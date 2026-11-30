@@ -1,12 +1,16 @@
 ---
-home: true
+type: home
 
-actions:
-    - text: Get Started
-      link: /guide/
-    - text: Download
-      link: https://github.com/SierraSoftworks/buckle/releases
-      type: secondary
+hero:
+    name: Buckle
+    tagline: Lightweight fleet configuration with phased, health-gated rollouts.
+    actions:
+        - theme: brand
+          text: Get Started
+          link: /guide/
+        - theme: alt
+          text: Download
+          link: https://github.com/SierraSoftworks/buckle/releases
 
 features:
     - title: One Binary

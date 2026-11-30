@@ -19,58 +19,58 @@ function fixPageHeader(header: PageHeader) {
 const sections = {
     guide: {
         text: "Getting Started",
-        children: [
-            "/guide/README.md",
-            "/guide/installation.md",
-            "/guide/standalone.md",
-            "/guide/fleet.md",
+        items: [
+            { link: "/guide/README.md" },
+            { link: "/guide/installation.md" },
+            { link: "/guide/standalone.md" },
+            { link: "/guide/fleet.md" },
         ],
     },
     agent: {
         text: "Agent",
-        children: [
-            "/agent/README.md",
-            "/agent/local.md",
-            "/agent/agent.md",
-            "/agent/server.md",
-            "/agent/maintenance.md",
-            "/agent/facts.md",
+        items: [
+            { link: "/agent/README.md" },
+            { link: "/agent/local.md" },
+            { link: "/agent/agent.md" },
+            { link: "/agent/server.md" },
+            { link: "/agent/maintenance.md" },
+            { link: "/agent/facts.md" },
         ],
     },
     modules: {
         text: "Modules",
-        children: [
-            "/modules/README.md",
-            "/modules/fleet.md",
-            "/modules/workloads.md",
-            "/modules/expressions.md",
-            "/modules/secrets.md",
-            "/modules/health.md",
+        items: [
+            { link: "/modules/README.md" },
+            { link: "/modules/fleet.md" },
+            { link: "/modules/workloads.md" },
+            { link: "/modules/expressions.md" },
+            { link: "/modules/secrets.md" },
+            { link: "/modules/health.md" },
         ],
     },
     tasks: {
         text: "Tasks",
-        children: [
-            "/modules/tasks/README.md",
-            "/modules/tasks/files.md",
-            "/modules/tasks/downloads.md",
-            "/modules/tasks/packages.md",
-            "/modules/tasks/services.md",
-            "/modules/tasks/firewall.md",
-            "/modules/tasks/users.md",
-            "/modules/tasks/system.md",
-            "/modules/tasks/commands.md",
+        items: [
+            { link: "/modules/tasks/README.md" },
+            { link: "/modules/tasks/files.md" },
+            { link: "/modules/tasks/downloads.md" },
+            { link: "/modules/tasks/packages.md" },
+            { link: "/modules/tasks/services.md" },
+            { link: "/modules/tasks/firewall.md" },
+            { link: "/modules/tasks/users.md" },
+            { link: "/modules/tasks/system.md" },
+            { link: "/modules/tasks/commands.md" },
         ],
     },
     operations: {
         text: "Operations",
-        children: [
-            "/operations/README.md",
-            "/operations/bootstrapping.md",
-            "/operations/rollouts.md",
-            "/operations/recovery.md",
-            "/operations/hosts.md",
-            "/operations/upgrading.md",
+        items: [
+            { link: "/operations/README.md" },
+            { link: "/operations/bootstrapping.md" },
+            { link: "/operations/rollouts.md" },
+            { link: "/operations/recovery.md" },
+            { link: "/operations/hosts.md" },
+            { link: "/operations/upgrading.md" },
         ],
     },
 };
@@ -97,7 +97,11 @@ export default defineUserConfig({
     // docs/design/ holds the design document, which is not part of the site.
     pagePatterns: ["**/*.md", "!.vuepress", "!node_modules", "!design"],
 
-    bundler: viteBundler(),
+    // The theme helper imports a VuePress `@temp` module, which only resolves when
+    // it is bundled into the SSR build rather than loaded from node_modules.
+    bundler: viteBundler({
+        viteOptions: { ssr: { noExternal: ["@vuepress/theme-helper"] } },
+    }),
 
     extendsPage(page, _app) {
         const fixedHeaders = page.headers || [];
@@ -109,18 +113,26 @@ export default defineUserConfig({
     },
 
     theme: defaultTheme({
-        logo: "https://cdn.sierrasoftworks.com/logos/icon.png",
-        logoDark: "https://cdn.sierrasoftworks.com/logos/icon_light.png",
+        logo: {
+            light: "https://cdn.sierrasoftworks.com/logos/icon.png",
+            dark: "https://cdn.sierrasoftworks.com/logos/icon_light.png",
+        },
 
-        repo: "SierraSoftworks/buckle",
-        docsRepo: "SierraSoftworks/buckle",
-        docsDir: "docs",
-        navbar: [
+        socialLinks: [
+            { icon: "github", link: "https://github.com/SierraSoftworks/buckle" },
+        ],
+
+        editLink: {
+            pattern: "https://github.com/SierraSoftworks/buckle/edit/main/docs/:path",
+            text: "Edit this page on GitHub",
+        },
+
+        nav: [
             { text: "Getting Started", link: "/guide/" },
             { text: "Agent", link: "/agent/" },
             {
                 text: "Modules",
-                children: [sections.modules, sections.tasks],
+                items: [sections.modules, sections.tasks],
             },
             { text: "Operations", link: "/operations/" },
             {
