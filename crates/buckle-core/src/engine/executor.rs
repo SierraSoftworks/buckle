@@ -25,7 +25,7 @@ use crate::model::{RemovalPolicy, RetryPolicy};
 use crate::plan::{HandlerRun, Plan, Planned, RevisionId, Step};
 use crate::secrets::redact::Redactor;
 use crate::state::{ResourceRecord, RunOutcome, RunRecord, State};
-use crate::task::{Applied, Cx, DynTask, ErasedSpec, Mode};
+use crate::task::{Applied, Cx, DynTask, ErasedSpec, Mode, Progress};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -74,6 +74,17 @@ struct ModuleRun {
     blocked: Vec<String>,
 }
 
+/// The longest progress message a step sends, in characters.
+pub const PROGRESS_MAX_CHARS: usize = 200;
+
+/// `message` cut to [`PROGRESS_MAX_CHARS`], with an ellipsis when cut.
+fn clip_progress(message: String) -> String {
+    match message.char_indices().nth(PROGRESS_MAX_CHARS) {
+        Some((end, _)) => format!("{}…", &message[..end]),
+        None => message,
+    }
+}
+
 type ModuleFuture<'a> = Pin<Box<dyn Future<Output = ModuleRun> + Send + 'a>>;
 
 struct Executor<'a> {
@@ -81,7 +92,7 @@ struct Executor<'a> {
     events: Sender<ApplyEvent>,
     locks: LockTable,
     state: Arc<Mutex<State>>,
-    redactor: Redactor,
+    redactor: Arc<Redactor>,
     /// Steps that changed something so far in this run; gates re-planning of blocked steps.
     changed_so_far: AtomicUsize,
     /// The facts as refreshed so far in this run.
@@ -151,7 +162,7 @@ pub(super) async fn apply(
         events,
         locks: LockTable::default(),
         state: Arc::new(Mutex::new(state)),
-        redactor: Redactor::new(&inputs.secrets),
+        redactor: Arc::new(Redactor::new(&inputs.secrets)),
         changed_so_far: AtomicUsize::new(0),
         facts: Mutex::new(facts),
         scheduled: Mutex::new(rich.order.iter().cloned().collect()),
@@ -202,7 +213,7 @@ pub(super) async fn apply_action(
         events,
         locks: LockTable::default(),
         state: Arc::new(Mutex::new(state)),
-        redactor: Redactor::new(&inputs.secrets),
+        redactor: Arc::new(Redactor::new(&inputs.secrets)),
         changed_so_far: AtomicUsize::new(0),
         facts: Mutex::new(facts),
         scheduled: Mutex::new(HashSet::new()),
@@ -273,6 +284,35 @@ impl<'a> Executor<'a> {
         } else {
             self.redactor.redact(text).into_inner()
         }
+    }
+
+    /// Where a step being applied says how far it got: each message,
+    /// redacted and cut to [`PROGRESS_MAX_CHARS`], goes out as the step's
+    /// progress. It is sent without waiting: a message the channel has no
+    /// room for is dropped (the next one replaces it anyway), so a chatty
+    /// command never holds up its own step.
+    fn progress(&self, module: &str, task_id: &str, id: &str, kind: &str) -> Progress {
+        let (events, redactor) = (self.events.clone(), self.redactor.clone());
+        let (module, task_id, id, kind) = (
+            module.to_owned(),
+            task_id.to_owned(),
+            id.to_owned(),
+            kind.to_owned(),
+        );
+        Progress::new(move |message| {
+            let message = if redactor.is_empty() {
+                message.to_owned()
+            } else {
+                redactor.redact(message).into_inner()
+            };
+            let _ = events.try_send(ApplyEvent::StepProgress {
+                module: module.clone(),
+                task_id: task_id.clone(),
+                id: id.clone(),
+                kind: kind.clone(),
+                message: clip_progress(message),
+            });
+        })
     }
 
     /// A snapshot of the facts as refreshed so far.
@@ -452,6 +492,7 @@ impl<'a> Executor<'a> {
         let mut cx = rs.cx.clone();
         cx.mode = Mode::Apply;
         cx.system = self.inputs.system.clone();
+        cx.progress = self.progress(module, &step.task.id, &id, &step.task.kind);
         cx.previous = self
             .with_state(|s| s.get(&step.resource).cloned())
             .map(Arc::new);
@@ -591,6 +632,7 @@ impl<'a> Executor<'a> {
             let mut cx = rh.cx.clone();
             cx.mode = Mode::Apply;
             cx.system = self.inputs.system.clone();
+            cx.progress = self.progress(module, &id, &id, &run.kind);
             let locks: Vec<String> = rh.task.locks_for(&rh.spec);
             let result = async {
                 let _guards = self.locks.acquire(&locks).await;

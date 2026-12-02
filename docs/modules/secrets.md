@@ -77,8 +77,8 @@ therefore a fingerprint change on exactly the lines that use it:
 
 Elsewhere, Buckle scrubs known secret values (plain, JSON-escaped, URL-encoded and base64) from
 command output, health check reasons and diffs of files on the host before they leave the agent.
-A `command.run` whose environment carries a secret does not record its output at all unless it
-sets `capture: always`.
+A `command.run` whose environment carries a secret neither records its output nor shows it on the
+step while it runs, unless it sets `capture: always`.
 
 ## Delivery
 

@@ -257,6 +257,44 @@ pub struct Cx {
     pub previous: Option<Arc<ResourceRecord>>,
     /// Cluster credentials, when the host's agent can obtain them.
     pub clusters: Option<Arc<dyn ClusterCredentials>>,
+    /// Where a step being applied says how far it got (the last line its
+    /// command printed). Quiet outside an apply.
+    pub progress: Progress,
+}
+
+/// Reports how far a step being applied got, while it runs: the latest
+/// message replaces the one before. Cheap to clone; the default reports
+/// nothing.
+#[derive(Clone, Default)]
+pub struct Progress(Option<Arc<ReportFn>>);
+
+type ReportFn = dyn Fn(&str) + Send + Sync;
+
+impl Progress {
+    pub fn new(report: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(report)))
+    }
+
+    /// Whether anything listens: a task need not gather progress otherwise.
+    pub fn is_active(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn report(&self, message: &str) {
+        if let Some(report) = &self.0 {
+            report(message);
+        }
+    }
+}
+
+impl std::fmt::Debug for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.is_active() {
+            "Progress(active)"
+        } else {
+            "Progress(none)"
+        })
+    }
 }
 
 impl Cx {

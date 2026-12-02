@@ -118,6 +118,10 @@ impl System for PlanGuard {
         self.inner.run(command).await
     }
 
+    async fn run_streaming(&self, command: Command, line: OnLine<'_>) -> crate::Result<Output> {
+        self.inner.run_streaming(command, line).await
+    }
+
     async fn which(&self, program: &str) -> crate::Result<Option<PathBuf>> {
         self.inner.which(program).await
     }

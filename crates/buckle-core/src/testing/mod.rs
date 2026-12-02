@@ -528,6 +528,22 @@ impl System for FakeSystem {
         }
     }
 
+    /// Runs like [`FakeSystem::run`], then passes the scripted stdout and
+    /// stderr on line by line.
+    async fn run_streaming(
+        &self,
+        command: Command,
+        line: crate::system::OnLine<'_>,
+    ) -> Result<Output> {
+        let out = self.run(command).await?;
+        for pipe in [&out.stdout, &out.stderr] {
+            let mut lines = crate::system::Lines::default();
+            lines.push(pipe, line);
+            lines.finish(line);
+        }
+        Ok(out)
+    }
+
     async fn which(&self, program: &str) -> Result<Option<PathBuf>> {
         let inner = self.inner.lock().unwrap();
         Ok(inner
@@ -631,6 +647,7 @@ pub struct CxBuilder {
     module: String,
     previous: Option<Arc<crate::state::ResourceRecord>>,
     clusters: Option<Arc<dyn crate::task::ClusterCredentials>>,
+    progress: crate::task::Progress,
 }
 
 impl CxBuilder {
@@ -646,6 +663,7 @@ impl CxBuilder {
             module: "test".into(),
             previous: None,
             clusters: None,
+            progress: Default::default(),
         }
     }
 
@@ -663,6 +681,12 @@ impl CxBuilder {
     /// Cluster credentials, as an agent would provide them.
     pub fn clusters(mut self, clusters: Arc<dyn crate::task::ClusterCredentials>) -> Self {
         self.clusters = Some(clusters);
+        self
+    }
+
+    /// Where the step reports how far it got, as the executor would.
+    pub fn progress(mut self, progress: crate::task::Progress) -> Self {
+        self.progress = progress;
         self
     }
 
@@ -699,6 +723,7 @@ impl CxBuilder {
             waived_checks: Arc::new(Vec::new()),
             previous: self.previous,
             clusters: self.clusters,
+            progress: self.progress,
         }
     }
 }

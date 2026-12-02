@@ -239,6 +239,117 @@ fn default_file_mode() -> Option<u32> {
     }
 }
 
+/// Runs `command` to completion, capturing its output, and passes each line
+/// it prints to `line` as it prints it.
+async fn run_process(command: Command, line: Option<OnLine<'_>>) -> crate::Result<Output> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = tokio::process::Command::new(&command.program);
+    cmd.args(&command.args);
+    if command.clear_env {
+        cmd.env_clear();
+    }
+    cmd.envs(command.env.iter());
+    if let Some(cwd) = &command.cwd {
+        cmd.current_dir(cwd);
+    }
+    cmd.stdin(if command.stdin.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    });
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.kill_on_drop(true);
+    // Its own process group, so a timeout can kill everything it started
+    // (a shell's children included), not just the direct child.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().map_err(|e| {
+        crate::error::wrap_user(
+            e,
+            format!("Failed to start '{}'.", command.program),
+            &["Make sure the program is installed and on the PATH of the Buckle process."],
+        )
+    })?;
+    if let Some(stdin) = &command.stdin
+        && let Some(mut pipe) = child.stdin.take()
+    {
+        let _ = pipe.write_all(stdin).await;
+        drop(pipe);
+    }
+    let pid = child.id();
+    // Both pipes are read as they fill (a full pipe would stall the
+    // child), each line passed on as it ends.
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let wait = async {
+        let (stdout, stderr) = tokio::join!(drain(stdout, line), drain(stderr, line));
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>(std::process::Output {
+            status,
+            stdout: stdout?,
+            stderr: stderr?,
+        })
+    };
+    let (result, timed_out) = match command.timeout {
+        Some(t) => match tokio::time::timeout(t, wait).await {
+            Ok(r) => (r, false),
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()) {
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(pid),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+                #[cfg(not(unix))]
+                let _ = pid;
+                return Ok(Output {
+                    code: None,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    timed_out: true,
+                });
+            }
+        },
+        None => (wait.await, false),
+    };
+    let out = result.to_human_error()?;
+    Ok(Output {
+        code: out.status.code(),
+        stdout: out.stdout,
+        stderr: out.stderr,
+        timed_out,
+    })
+}
+
+/// Reads `pipe` to its end, passing each line to `line` as it ends.
+async fn drain(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    line: Option<OnLine<'_>>,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let Some(mut pipe) = pipe else {
+        return Ok(out);
+    };
+    let mut lines = Lines::default();
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n]);
+        if let Some(line) = line {
+            lines.push(&chunk[..n], line);
+        }
+    }
+    if let Some(line) = line {
+        lines.finish(line);
+    }
+    Ok(out)
+}
+
 #[async_trait]
 impl System for RealSystem {
     fn platform(&self) -> Platform {
@@ -402,73 +513,11 @@ impl System for RealSystem {
     }
 
     async fn run(&self, command: Command) -> crate::Result<Output> {
-        use tokio::io::AsyncWriteExt;
-        let mut cmd = tokio::process::Command::new(&command.program);
-        cmd.args(&command.args);
-        if command.clear_env {
-            cmd.env_clear();
-        }
-        cmd.envs(command.env.iter());
-        if let Some(cwd) = &command.cwd {
-            cmd.current_dir(cwd);
-        }
-        cmd.stdin(if command.stdin.is_some() {
-            std::process::Stdio::piped()
-        } else {
-            std::process::Stdio::null()
-        });
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
-        cmd.kill_on_drop(true);
-        // Its own process group, so a timeout can kill everything it started
-        // (a shell's children included), not just the direct child.
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let mut child = cmd.spawn().map_err(|e| {
-            crate::error::wrap_user(
-                e,
-                format!("Failed to start '{}'.", command.program),
-                &["Make sure the program is installed and on the PATH of the Buckle process."],
-            )
-        })?;
-        if let Some(stdin) = &command.stdin
-            && let Some(mut pipe) = child.stdin.take()
-        {
-            let _ = pipe.write_all(stdin).await;
-            drop(pipe);
-        }
-        let pid = child.id();
-        let wait = child.wait_with_output();
-        let (result, timed_out) = match command.timeout {
-            Some(t) => match tokio::time::timeout(t, wait).await {
-                Ok(r) => (r, false),
-                Err(_) => {
-                    #[cfg(unix)]
-                    if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()) {
-                        let _ = nix::sys::signal::killpg(
-                            nix::unistd::Pid::from_raw(pid),
-                            nix::sys::signal::Signal::SIGKILL,
-                        );
-                    }
-                    #[cfg(not(unix))]
-                    let _ = pid;
-                    return Ok(Output {
-                        code: None,
-                        stdout: Vec::new(),
-                        stderr: Vec::new(),
-                        timed_out: true,
-                    });
-                }
-            },
-            None => (wait.await, false),
-        };
-        let out = result.to_human_error()?;
-        Ok(Output {
-            code: out.status.code(),
-            stdout: out.stdout,
-            stderr: out.stderr,
-            timed_out,
-        })
+        run_process(command, None).await
+    }
+
+    async fn run_streaming(&self, command: Command, line: OnLine<'_>) -> crate::Result<Output> {
+        run_process(command, Some(line)).await
     }
 
     async fn which(&self, program: &str) -> crate::Result<Option<PathBuf>> {
@@ -605,6 +654,44 @@ impl System for RealSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A streamed run passes on every line, stdout and stderr, as it is
+    /// printed, and still captures the output in full.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_streamed_run_passes_each_line_on_and_captures_them() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let line = |l: &str| seen.lock().unwrap().push(l.to_owned());
+        let out = RealSystem::new()
+            .run_streaming(
+                Command::new("sh").args(["-c", "echo one; printf 'two\\rthree'; echo err >&2"]),
+                &line,
+            )
+            .await
+            .unwrap();
+        assert!(out.success());
+        assert_eq!(out.stdout, b"one\ntwo\rthree");
+        assert_eq!(out.stderr, b"err\n");
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen, vec!["err", "one", "three", "two"]);
+    }
+
+    /// A streamed run that outlives its timeout is killed like any other.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_streamed_run_still_times_out() {
+        let out = RealSystem::new()
+            .run_streaming(
+                Command::new("sh")
+                    .args(["-c", "echo started; sleep 5"])
+                    .timeout(Duration::from_millis(200)),
+                &|_| {},
+            )
+            .await
+            .unwrap();
+        assert!(out.timed_out);
+    }
 
     #[tokio::test]
     async fn write_atomic_creates_parents_and_round_trips() {

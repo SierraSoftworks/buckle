@@ -311,6 +311,9 @@ struct CmdSpec {
     remove: Option<Vec<String>>,
     #[serde(default)]
     log: String,
+    /// Lines the command "prints" while it runs, as step progress.
+    #[serde(default)]
+    prints: Vec<String>,
 }
 
 struct TestCommand;
@@ -330,8 +333,11 @@ impl Task for TestCommand {
         }))
     }
 
-    async fn apply(&self, _cx: &Cx, spec: &CmdSpec, _planned: &Planned) -> crate::Result<Applied> {
+    async fn apply(&self, cx: &Cx, spec: &CmdSpec, _planned: &Planned) -> crate::Result<Applied> {
         record(&spec.log, format!("run {}", spec.run.join(" ")));
+        for line in &spec.prints {
+            cx.progress.report(line);
+        }
         Ok(
             Applied::changed(format!("ran {}", spec.run.join(" "))).with_artefact(
                 Artefact::Other {
@@ -1142,6 +1148,63 @@ async fn undefined_var_and_secret_references_in_vars_are_user_errors() {
     assert!(!outcome.succeeded);
     assert_eq!(status_of(&outcome, "m"), ModuleStatus::Failed);
     assert_eq!(outcome.failed_module.as_deref(), Some("m"));
+}
+
+/// What a step reports while it runs goes out as its progress, redacted of
+/// known secrets and cut to one short line.
+#[tokio::test]
+async fn a_steps_progress_is_sent_redacted_and_clipped() {
+    let long = "x".repeat(super::executor::PROGRESS_MAX_CHARS + 50);
+    let rev = revision(
+        "r1",
+        FLEET,
+        vec![module(&format!(
+            "name: m\ntasks:\n  - command.run: {{ run: [dpkg, --configure, -a], prints: ['Setting up libc6', 'token hunter2-progress', '{long}'] }}\n"
+        ))],
+    );
+    let mut inputs = inputs(rev, &FakeSystem::new());
+    let mut store = SecretStore::new();
+    store.insert(Secret::new(
+        "token",
+        "hunter2-progress".into(),
+        &InstallKey::from_bytes([1; 32]),
+    ));
+    inputs.secrets = Arc::new(store);
+    let (outcome, events) = apply(&inputs).await;
+    assert!(outcome.succeeded);
+    let progress: Vec<(&str, &str)> = events
+        .iter()
+        .filter_map(|e| match e {
+            ApplyEvent::StepProgress { id, message, .. } => Some((id.as_str(), message.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(progress.len(), 3, "{progress:?}");
+    assert!(
+        progress
+            .iter()
+            .all(|(id, _)| *id == "command.run[dpkg --configure -a]")
+    );
+    assert_eq!(progress[0].1, "Setting up libc6");
+    assert!(
+        !progress[1].1.contains("hunter2-progress"),
+        "{}",
+        progress[1].1
+    );
+    assert_eq!(
+        progress[2].1,
+        format!("{}…", "x".repeat(super::executor::PROGRESS_MAX_CHARS))
+    );
+    // Its progress comes before the step's end.
+    let finished = events
+        .iter()
+        .position(|e| matches!(e, ApplyEvent::StepFinished { .. }))
+        .unwrap();
+    let last = events
+        .iter()
+        .rposition(|e| matches!(e, ApplyEvent::StepProgress { .. }))
+        .unwrap();
+    assert!(last < finished);
 }
 
 #[tokio::test]

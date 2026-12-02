@@ -480,15 +480,21 @@ impl CommandRun {
         }
     }
 
+    /// Whether `capture` lets the command's output be recorded (and shown
+    /// on the step while it runs).
+    fn captures(spec: &Spec, command: &Command) -> bool {
+        match spec.capture {
+            Capture::Never => false,
+            Capture::Redacted => !command.sensitive_env,
+            Capture::Always => true,
+        }
+    }
+
     /// Records the exit code and, when `capture` allows, the output on the
     /// span. Output always goes through the secret scrubber first: a command
     /// may print a secret it read from a file, not only from its environment.
     fn record_output(cx: &Cx, spec: &Spec, command: &Command, out: &Output) {
-        let allowed = match spec.capture {
-            Capture::Never => false,
-            Capture::Redacted => !command.sensitive_env,
-            Capture::Always => true,
-        };
+        let allowed = Self::captures(spec, command);
         let span = tracing::Span::current();
         if let Some(code) = out.code {
             span.record("exit_code", code);
@@ -598,7 +604,9 @@ impl Task for CommandRun {
         )?;
         let line = command.display_line();
         let sensitive = command.sensitive_env;
-        let out = cx.system.run(command.clone()).await?;
+        // What it prints shows on the step as it runs, when `capture` would
+        // record it.
+        let out = hostkit::run_showing(cx, command.clone(), Self::captures(spec, &command)).await?;
         Self::record_output(cx, spec, &command, &out);
         let tolerated =
             matches!(spec.changed_when, Some(ChangedWhen::Exit(code)) if out.code == Some(code));
@@ -1167,6 +1175,42 @@ mod tests {
             "{fields:?}"
         );
         assert!(fields.iter().any(|(k, v)| k == "exit_code" && v == "0"));
+    }
+
+    /// What the command prints shows on the step while it runs, where
+    /// `capture` would record it.
+    #[rstest]
+    #[case::redacted_shows_plain_runs(json!({}), false, true)]
+    #[case::never_shows_nothing(json!({"capture": "never"}), false, false)]
+    #[case::redacted_hides_secret_runs(json!({"env": {"T": "{{ secrets.api }}"}}), true, false)]
+    #[case::always_shows_secret_runs(json!({"env": {"T": "{{ secrets.api }}"}, "capture": "always"}), true, true)]
+    #[tokio::test]
+    async fn output_streams_to_the_step_as_capture_allows(
+        #[case] extra: serde_json::Value,
+        #[case] with_secrets: bool,
+        #[case] expect_lines: bool,
+    ) {
+        let sys = FakeSystem::new().on_command_ok("do-thing", &[], "Reading lists\nSetting up x\n");
+        let mut c = if with_secrets {
+            secret_cx(&sys)
+        } else {
+            cx(&sys)
+        };
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        c.progress = buckle_core::task::Progress::new({
+            let seen = seen.clone();
+            move |line| seen.lock().unwrap().push(line.to_owned())
+        });
+        CommandRun
+            .apply(&c, &s(extra), &Planned::NoOp)
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        if expect_lines {
+            assert_eq!(seen, vec!["Reading lists", "Setting up x"]);
+        } else {
+            assert!(seen.is_empty(), "{seen:?}");
+        }
     }
 
     #[tokio::test]

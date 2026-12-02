@@ -561,6 +561,18 @@ pub fn render_event(event: &ApplyEvent) -> Option<String> {
     })
 }
 
+/// The most of a step's progress message its live line shows, so that the
+/// line stays one line on most terminals.
+const LIVE_PROGRESS_CHARS: usize = 60;
+
+/// `text` cut to `max` characters, with an ellipsis when cut.
+fn clip_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
 /// Prints apply events as they arrive. On an interactive terminal a step
 /// that starts shows as `»` and its line is rewritten in place when it ends
 /// (when nothing else printed in between), so the screen keeps one line per
@@ -583,6 +595,28 @@ impl LiveRenderer {
     /// The text to print for `event` (possibly empty).
     pub fn event(&mut self, event: &ApplyEvent) -> String {
         let mut out = String::new();
+        // A step's progress (the latest line its command printed) only
+        // redraws its open `»` line: printed one per line it would bury the
+        // run, and piped output only prints the end of each step.
+        if let ApplyEvent::StepProgress {
+            module,
+            id,
+            task_id,
+            message,
+            ..
+        } = event
+        {
+            let id = if id.is_empty() { task_id } else { id };
+            if self.open.as_ref() == Some(&(module.clone(), id.clone())) {
+                let _ = write!(
+                    out,
+                    "\r\x1b[2K  {} {module}/{id} · {}",
+                    glyph(StepState::Running),
+                    clip_chars(message, LIVE_PROGRESS_CHARS)
+                );
+            }
+            return out;
+        }
         if self.interactive
             && let ApplyEvent::StepStarted {
                 module,
@@ -1093,6 +1127,42 @@ mod tests {
             vec!["m", "  ✗ m/file.copy[/x]  The file could not be written."]
         );
         assert!(!text.contains("Free space"), "no advice in the live line");
+    }
+
+    /// A step's progress redraws its open line on a terminal, and prints
+    /// nothing when piped or for a step whose line is not open.
+    #[rstest::rstest]
+    #[case::interactive(true)]
+    #[case::piped(false)]
+    fn live_progress_redraws_the_open_step(#[case] interactive: bool) {
+        let mut live = LiveRenderer::new(interactive);
+        let step = |id: &str| ApplyEvent::StepStarted {
+            module: "m".into(),
+            task_id: id.into(),
+            id: format!("command.run[{id}]"),
+            kind: "command.run".into(),
+        };
+        let progress = |id: &str, message: &str| ApplyEvent::StepProgress {
+            module: "m".into(),
+            task_id: id.into(),
+            id: format!("command.run[{id}]"),
+            kind: "command.run".into(),
+            message: message.into(),
+        };
+        live.event(&step("a"));
+        let line = live.event(&progress("a", "Setting up libc6 (2.36-9) ..."));
+        let other = live.event(&progress("b", "elsewhere"));
+        let long = live.event(&progress("a", &"x".repeat(100)));
+        assert_eq!(other, "", "not the open step");
+        if interactive {
+            assert_eq!(
+                line,
+                "\r\x1b[2K  » m/command.run[a] · Setting up libc6 (2.36-9) ..."
+            );
+            assert!(long.ends_with(&format!("{}…", "x".repeat(60))), "{long:?}");
+        } else {
+            assert_eq!((line.as_str(), long.as_str()), ("", ""));
+        }
     }
 
     #[test]
