@@ -332,12 +332,33 @@ pub fn output_tail(bytes: &[u8]) -> String {
     format!("...{}", &text[start..])
 }
 
+/// Runs a command, passing each line it prints to the step's progress while
+/// it runs (the step shows the latest), unless its environment carries
+/// secrets: such a command's output is withheld from progress as it is from
+/// errors.
+pub async fn run_reporting(cx: &Cx, command: Command) -> Result<Output> {
+    let show = !command.sensitive_env;
+    run_showing(cx, command, show).await
+}
+
+/// [`run_reporting`], the caller deciding whether the output may be shown.
+pub async fn run_showing(cx: &Cx, command: Command, show: bool) -> Result<Output> {
+    if !show || !cx.progress.is_active() {
+        return cx.system.run(command).await;
+    }
+    let progress = cx.progress.clone();
+    cx.system
+        .run_streaming(command, &move |line| progress.report(line))
+        .await
+}
+
 /// Runs a command and turns a non-zero exit into a user error carrying stderr
-/// (withheld when the command's environment carried secrets).
+/// (withheld when the command's environment carried secrets). While it runs,
+/// the step shows the latest line it printed ([`run_reporting`]).
 pub async fn run_checked(cx: &Cx, command: Command, what: &str) -> Result<Output> {
     let sensitive = command.sensitive_env;
     let line = command.display_line();
-    let out = cx.system.run(command).await?;
+    let out = run_reporting(cx, command).await?;
     if out.success() {
         return Ok(out);
     }

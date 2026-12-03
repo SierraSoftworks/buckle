@@ -22,10 +22,11 @@ pub(crate) fn state_dir(cx: &Cx) -> PathBuf {
     cx.system.state_dir()
 }
 
-/// Runs a command and fails with its stderr unless it exits 0.
+/// Runs a command and fails with its stderr unless it exits 0. While it
+/// runs, the step shows the latest line it printed.
 pub(crate) async fn run_checked(cx: &Cx, command: Command) -> Result<Output> {
     let line = command.display_line();
-    let out = cx.system.run(command).await?;
+    let out = super::hostkit::run_reporting(cx, command).await?;
     if out.success() {
         return Ok(out);
     }

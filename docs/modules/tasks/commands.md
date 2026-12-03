@@ -15,6 +15,12 @@ Buckle how to know whether it needs to run:
 counts as a change, which is what fires handlers. `unless` and `only_if` also run while planning, so they must be read-only. A command with none of
 `creates`, `unless`, `only_if` or `changed_when` is planned as **always runs**, which every plan shows.
 
+While the command runs, the step shows the last line it printed, in the run report and on the
+rollout page, so a long `dpkg --configure -a` says which package it's on. That follows `capture`:
+a command with `capture: never`, or one whose environment carries a secret (unless it sets
+`capture: always`), shows nothing while it runs. Known secret values are scrubbed from each line
+either way. The `apt.*`, `systemd.*` and `ufw.*` tasks show their commands' output the same way.
+
 ```yaml
 # Join the tailnet once. The key only ever exists in the process environment.
 - command.run:

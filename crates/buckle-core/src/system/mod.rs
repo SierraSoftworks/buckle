@@ -195,6 +195,53 @@ impl fmt::Debug for Command {
     }
 }
 
+/// Called with each line a process prints while it runs, for
+/// [`System::run_streaming`].
+pub type OnLine<'a> = &'a (dyn Fn(&str) + Send + Sync);
+
+/// Cuts a process's output into lines as it arrives. A line ends at `\n`, or
+/// at `\r` (a progress bar redrawing itself); blank lines are skipped and
+/// each line is trimmed. A line longer than [`Lines::MAX`] bytes is cut there.
+#[derive(Debug, Default)]
+pub struct Lines {
+    partial: Vec<u8>,
+}
+
+impl Lines {
+    /// The most of one line kept.
+    pub const MAX: usize = 1024;
+
+    /// Takes the next bytes, calling `line` for each line they end.
+    pub fn push(&mut self, bytes: &[u8], line: OnLine<'_>) {
+        for chunk in bytes.split_inclusive(|b| *b == b'\n' || *b == b'\r') {
+            let room = Self::MAX.saturating_sub(self.partial.len());
+            let (text, ended) = match chunk.split_last() {
+                Some((b'\n' | b'\r', text)) => (text, true),
+                _ => (chunk, false),
+            };
+            self.partial
+                .extend_from_slice(&text[..text.len().min(room)]);
+            if ended {
+                self.emit(line);
+            }
+        }
+    }
+
+    /// The output ended: its last line, when it had no newline.
+    pub fn finish(&mut self, line: OnLine<'_>) {
+        self.emit(line);
+    }
+
+    fn emit(&mut self, line: OnLine<'_>) {
+        let text = String::from_utf8_lossy(&self.partial);
+        let text = text.trim();
+        if !text.is_empty() {
+            line(text);
+        }
+        self.partial.clear();
+    }
+}
+
 /// A finished process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
@@ -404,6 +451,15 @@ pub trait System: Send + Sync {
     /// Runs a process to completion, capturing output.
     async fn run(&self, command: Command) -> crate::Result<Output>;
 
+    /// Runs a process to completion like [`System::run`], and calls `line`
+    /// with each line it prints (stdout or stderr) as it prints it, so a
+    /// long command can say what it is doing. The output is captured in
+    /// full all the same.
+    async fn run_streaming(&self, command: Command, line: OnLine<'_>) -> crate::Result<Output> {
+        let _ = line;
+        self.run(command).await
+    }
+
     /// Whether `program` is on the PATH.
     async fn which(&self, program: &str) -> crate::Result<Option<PathBuf>>;
 
@@ -445,6 +501,36 @@ pub trait System: Send + Sync {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    fn lines_of(chunks: &[&[u8]]) -> Vec<String> {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let line = |l: &str| seen.lock().unwrap().push(l.to_owned());
+        let mut lines = Lines::default();
+        for chunk in chunks {
+            lines.push(chunk, &line);
+        }
+        lines.finish(&line);
+        seen.into_inner().unwrap()
+    }
+
+    /// Lines end at a newline or a carriage return, may arrive split across
+    /// reads, and blank ones are skipped.
+    #[test]
+    fn output_is_cut_into_lines_as_it_arrives() {
+        assert_eq!(
+            lines_of(&[b"Reading pack", b"age lists...\n\n  50%\r 100%\r\nlast"]),
+            vec!["Reading package lists...", "50%", "100%", "last"]
+        );
+        assert!(lines_of(&[b"\n \r\n"]).is_empty());
+    }
+
+    #[test]
+    fn a_line_is_cut_at_its_limit() {
+        let long = vec![b'x'; Lines::MAX + 10];
+        let seen = lines_of(&[&long, b"\nnext"]);
+        assert_eq!(seen[0].len(), Lines::MAX);
+        assert_eq!(seen[1], "next");
+    }
 
     #[rstest]
     #[case("\"0644\"", Some(0o644))]

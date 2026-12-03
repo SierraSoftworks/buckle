@@ -356,6 +356,7 @@ impl<'a> Planner<'a> {
             waived_checks: self.waived.clone(),
             previous: None,
             clusters: self.clusters.clone(),
+            progress: Default::default(),
         }
     }
 

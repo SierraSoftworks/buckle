@@ -196,6 +196,7 @@ impl Runner for EngineRunner {
             waived_checks: Arc::new(Vec::new()),
             previous: None,
             clusters: None,
+            progress: Default::default(),
         };
         let mut facts = previous.clone();
         if facts.tree.is_null() {
