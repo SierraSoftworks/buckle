@@ -705,6 +705,15 @@ pub fn activity(r: &RunReport) -> Option<Activity> {
     })
 }
 
+/// What a host's run says while it is on no step yet: it has its plan but
+/// the agent has not started applying it.
+pub fn waiting(r: &RunReport) -> Option<&'static str> {
+    (r.state == RunState::Pending).then_some(WAITING_TO_START)
+}
+
+/// A run the host has been given but has not started.
+pub const WAITING_TO_START: &str = "waiting for the agent to start";
+
 /// What a host is doing after an update, from the updates alone (for a host
 /// whose report is not held): a step or module starting is what it is on, a
 /// step's progress says how far it got, and it finishing leaves the rest.
@@ -899,13 +908,22 @@ impl RolloutActivity {
     }
 
     /// What each host is doing, described for its block
-    /// (`nomad › file.template[…]`).
+    /// (`nomad › file.template[…]`), or that it has yet to start.
     pub fn describe(&self) -> BTreeMap<String, String> {
         self.held
             .iter()
-            .map(|h| (h.host.as_str(), h.now.as_ref()))
-            .chain(self.loose.iter().map(|(h, a)| (h.as_str(), a.as_ref())))
-            .filter_map(|(host, a)| a.map(|a| (host.to_string(), a.describe())))
+            .filter_map(|h| {
+                let text = match &h.now {
+                    Some(a) => a.describe(),
+                    None => waiting(&h.report)?.to_string(),
+                };
+                Some((h.host.clone(), text))
+            })
+            .chain(
+                self.loose
+                    .iter()
+                    .filter_map(|(h, a)| a.as_ref().map(|a| (h.clone(), a.describe()))),
+            )
             .collect()
     }
 }
@@ -1722,6 +1740,36 @@ pub(crate) mod tests {
         a.sync("42", 0, &applying, &log);
         assert_eq!(a.describe()["pi-1"], "nomad › file.copy[new]");
         assert!(a.to_ask(&applying, 24).is_empty());
+    }
+
+    /// A host handed its plan whose agent has not started on it says so,
+    /// rather than reading "applying" with nothing under it.
+    #[test]
+    fn a_host_yet_to_start_says_so() {
+        let mut log = EventLog::default();
+        let applying = hosts(&["pi-1"]);
+        let mut a = RolloutActivity::default();
+        a.sync("42", 0, &applying, &log);
+        a.asking(&applying);
+        let mut pending = live_report();
+        pending.state = RunState::Pending;
+        for m in &mut pending.modules {
+            m.state = ModuleState::Pending;
+            for s in &mut m.steps {
+                s.state = StepState::Pending;
+            }
+        }
+        pending.recount();
+        a.answered(0, 0, [("pi-1".to_string(), Some(pending))]);
+        a.sync("42", 0, &applying, &log);
+        assert_eq!(a.describe()["pi-1"], WAITING_TO_START);
+
+        // Once it starts, the step it is on replaces it.
+        let mut start = progress(Some("nomad"), Some("file.copy[b]"));
+        start.step_state = Some(StepState::Running);
+        log.push(LiveEvent::RunProgress { progress: start });
+        a.sync("42", 0, &applying, &log);
+        assert_eq!(a.describe()["pi-1"], "nomad › file.copy[b]");
     }
 
     #[test]

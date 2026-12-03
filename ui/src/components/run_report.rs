@@ -256,6 +256,7 @@ fn summary(r: &RunReport, now: DateTime<Utc>, in_rollout: bool, noun: &str) -> H
             <span class="run__meta">
                 { match r.started_at {
                     Some(at) => html! { <span title={timestamp(at)}>{ format!("started {}", relative(at, now)) }</span> },
+                    None if r.state == buckle_api::RunState::Pending => html! { <span>{ crate::logic::run::WAITING_TO_START }</span> },
                     None => html! { <span>{ "not started" }</span> },
                 } }
                 <Changes {tally} />
