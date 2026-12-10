@@ -5949,7 +5949,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -6323,7 +6323,7 @@ dependencies = [
 [[package]]
 name = "tracing-batteries"
 version = "0.1.0"
-source = "git+https://github.com/sierrasoftworks/tracing-batteries-rs.git#47fab0cab8e41984a9706488b6527ac135ba1853"
+source = "git+https://github.com/sierrasoftworks/tracing-batteries-rs.git#6be937132393d20ed00c42e035ed40bb5f3d3454"
 dependencies = [
  "opentelemetry",
  "opentelemetry-appender-tracing",
