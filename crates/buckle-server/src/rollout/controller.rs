@@ -813,7 +813,7 @@ enum PredState {
 
 /// A few names in words, and how many more there are: a wait on a large
 /// group stays a line.
-fn some_of(names: &[String]) -> String {
+pub(crate) fn some_of(names: &[String]) -> String {
     const SHOWN: usize = 3;
     let mut shown: Vec<String> = names.iter().take(SHOWN).cloned().collect();
     if names.len() > SHOWN {

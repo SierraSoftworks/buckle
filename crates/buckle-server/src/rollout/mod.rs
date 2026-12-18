@@ -11,6 +11,7 @@ pub mod model;
 pub mod stages;
 pub mod view;
 
+pub(crate) use controller::some_of;
 pub use controller::{
     Command, CommandError, CommandErrorKind, Connected, ControllerDeps, ControllerHandle,
     ControllerOptions, NODE_OP_PREFIX, OwnPlacement, UNIT_PAUSE_CAPABILITY, approval_token,

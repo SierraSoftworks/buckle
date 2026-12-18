@@ -10,13 +10,12 @@ use async_trait::async_trait;
 use buckle_agent::config::AgentConfig;
 use buckle_agent::runner::EngineRunner;
 use buckle_agent::session::{Agent, AgentOptions};
-use buckle_agent::stacks::{StackOperation, StackRun};
+use buckle_agent::stacks::{Left, StackOperation, StackRun};
 use buckle_agent::store::{AgentState, Store};
 use buckle_agent::transport::grpc::GrpcTransport;
 use buckle_agent::transport::{Hello, Report, RevisionSource, Session, Transport, WireSecret};
 use buckle_agent::update::{UpdateOutcome, Updater};
 use buckle_core::plan::RevisionId;
-use buckle_core::secrets::SecretStore;
 use buckle_core::system::{FilePerms, System};
 use buckle_core::testing::FakeSystem;
 use std::net::SocketAddr;
@@ -181,12 +180,8 @@ impl Transport for Recording {
         self.inner.write_stack_state(run, replace, state).await
     }
 
-    async fn close_stack(
-        &self,
-        run: &StackRun,
-        outputs: Option<&SecretStore>,
-    ) -> buckle_core::Result<bool> {
-        self.inner.close_stack(run, outputs).await
+    async fn close_stack(&self, run: &StackRun, left: &Left) -> buckle_core::Result<bool> {
+        self.inner.close_stack(run, left).await
     }
 }
 

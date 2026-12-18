@@ -9,7 +9,7 @@ use crate::store::{Db, HostRecord, NewCluster};
 use buckle_api::{ClusterInfo, ClusterSpec, HostStatus, StackInfo, StackRemoval, TargetKind};
 use buckle_core::Filter;
 use buckle_core::engine::{LoadedStack, Revision};
-use buckle_core::model::{ClusterDecl, ClusterIdentity};
+use buckle_core::model::{ClusterDecl, ClusterIdentity, FleetConfig};
 use buckle_core::selectors::selector_namespaces;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
@@ -253,6 +253,59 @@ pub fn stack_info(stack: &LoadedStack, revision: &Revision) -> StackInfo {
         },
         drift_seconds: config.watch.drift.as_secs(),
     }
+}
+
+/// The hosts of `targets` that a runner's `hosts` selects.
+pub fn runner_hosts<'a>(
+    hosts: &'a Filter,
+    fleet: &'a FleetConfig,
+    targets: &'a [(HostRecord, serde_json::Value)],
+) -> impl Iterator<Item = &'a (HostRecord, serde_json::Value)> {
+    targets.iter().filter(move |(h, _)| {
+        h.kind == TargetKind::Host
+            && h.executor_of().is_none()
+            && crate::fleet::trust_context(h, fleet).matches(hosts)
+    })
+}
+
+/// What keeps `host` from running a stack: it is `connected`, and its agent
+/// knows of stacks (`capable`).
+pub fn runner_lacks(
+    host: &HostRecord,
+    facts: &serde_json::Value,
+    connected: bool,
+    capable: bool,
+) -> Option<String> {
+    if host.status != HostStatus::Active {
+        Some("is not active".to_owned())
+    } else if !connected {
+        Some("is offline".to_owned())
+    } else if !capable {
+        Some("has an agent that predates stacks".to_owned())
+    } else {
+        buckle_core::stacks::opentofu(facts).err()
+    }
+}
+
+/// Why none of the hosts that runner `name` selects can run a stack now, by
+/// what each `lacks`; `None` when one can.
+pub fn without_runner(
+    name: &str,
+    hosts: &Filter,
+    fleet: &FleetConfig,
+    targets: &[(HostRecord, serde_json::Value)],
+    lacks: impl Fn(&HostRecord, &serde_json::Value) -> Option<String>,
+) -> Option<String> {
+    let mut problems = Vec::new();
+    for (host, facts) in runner_hosts(hosts, fleet, targets) {
+        problems.push(format!("{} {}", host.id, lacks(host, facts)?));
+    }
+    if problems.is_empty() {
+        return Some(format!("no host can run it: runner '{name}' selects none"));
+    }
+    problems.sort();
+    let shown = crate::rollout::some_of(&problems);
+    Some(format!("no host can run it: {shown}"))
 }
 
 /// The name of the stack whose row `record` is.

@@ -1,6 +1,7 @@
 //! Host views shared by the gRPC and HTTP fronts.
 
 mod report;
+pub mod stacks;
 
 pub use report::{
     error_view, event_key, finished_progress, outcome_error, pending_report, progress, run_report,

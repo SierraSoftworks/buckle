@@ -34,12 +34,19 @@ impl EventBus {
         let _ = self.tx.send(event);
     }
 
-    /// Tells the UI about a host or a cluster that changed. A stack is not
-    /// one of its hosts, so nothing is said about those.
+    /// Tells the UI about a target that changed.
     pub fn target_changed(&self, target: HostSummary) {
-        if target.kind != TargetKind::Stack {
-            self.publish(LiveEvent::HostChanged { host: target });
+        match (target.kind, buckle_core::stacks::of_target(&target.id)) {
+            (TargetKind::Stack, Some(name)) => self.stack_changed(name),
+            _ => self.publish(LiveEvent::HostChanged { host: target }),
         }
+    }
+
+    /// Tells the UI to read stack `name` again.
+    pub fn stack_changed(&self, name: &str) {
+        self.publish(LiveEvent::StackChanged {
+            stack: name.to_owned(),
+        });
     }
 
     /// A new subscription.

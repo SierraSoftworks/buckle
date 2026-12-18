@@ -158,6 +158,7 @@ impl FleetService {
                 .lock(&run.stack, &by, operation, self.now())
                 .await
                 .map_err(refused)?;
+            self.events.stack_changed(&run.stack);
             if operation == IMPORT {
                 self.audit_entry(NewAudit {
                     at: self.now(),
@@ -251,16 +252,22 @@ impl FleetService {
         let by = holder(host, &run);
         // A run whose lock was taken away has nothing to say about the stack
         // any more; one that asks again has had its outputs taken already.
-        if let Some(outputs) = request.outputs
-            && states.held_by(&run.stack, &by).await.is_ok()
-        {
-            let outputs = published(outputs).map_err(internal)?;
-            self.secrets
-                .outputs
-                .save(&run.stack, &outputs)
-                .map_err(internal)?;
+        if let Ok(lock) = states.held_by(&run.stack, &by).await {
+            if let Some(outputs) = request.outputs {
+                let outputs = published(outputs).map_err(internal)?;
+                self.secrets
+                    .outputs
+                    .save(&run.stack, &outputs)
+                    .map_err(internal)?;
+            }
+            let resources = request.resources.map(|r| r.addresses);
+            states
+                .note(&run.stack, &lock, &run.revision, resources, self.now())
+                .await
+                .map_err(refused)?;
         }
         let stored = states.unlock(&run.stack, &by).await.map_err(refused)?;
+        self.events.stack_changed(&run.stack);
         Ok(Response::new(ClosedStack { stored }))
     }
 }

@@ -823,6 +823,14 @@ message CloseStackRequest {
   // ones. Absent when the run did not get to the end of an apply; the stack
   // then keeps what it published before.
   SecretBundle outputs = 2;
+  // What is in the state now, when the run changed it and could tell.
+  StackResources resources = 3;
+}
+
+message StackResources {
+  // Of the resources the stack manages (not its data sources):
+  // `module.cdn.cloudflare_workers_script.cdn`.
+  repeated string addresses = 1;
 }
 
 message ClosedStack {

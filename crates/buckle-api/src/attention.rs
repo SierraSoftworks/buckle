@@ -62,7 +62,8 @@ impl AttentionSubject {
             SubjectKind::Cluster => Some(format!("/clusters/{id}")),
             SubjectKind::Rollout => Some(format!("/rollouts/{id}")),
             SubjectKind::Schedule => Some(format!("/schedules/{id}")),
-            SubjectKind::Webhook | SubjectKind::Stack => None,
+            SubjectKind::Stack => Some(format!("/stacks/{id}")),
+            SubjectKind::Webhook => None,
         }
     }
 
@@ -72,7 +73,10 @@ impl AttentionSubject {
         let kind = match kind {
             TargetKind::Host => SubjectKind::Host,
             TargetKind::Cluster | TargetKind::Workload => SubjectKind::Cluster,
-            TargetKind::Stack => SubjectKind::Stack,
+            TargetKind::Stack => {
+                let name = id.strip_prefix("stack:").unwrap_or(id);
+                return Self::new(SubjectKind::Stack, name);
+            }
         };
         Self::new(kind, id)
     }
@@ -106,6 +110,13 @@ pub enum AttentionKind {
     HealthHeld,
     /// A cluster's workloads have a required check failing.
     WorkloadsFailing,
+    /// A stack stays locked: its runner went away during a run, or the store
+    /// does not take its state.
+    StackLocked,
+    /// No host can run a stack.
+    NoRunner,
+    /// A stack was changed outside Buckle, which does not correct it.
+    Drifted,
     /// A rollout is paused.
     RolloutPaused,
     /// A schedule's latest occurrence started nothing.
@@ -226,6 +237,7 @@ pub struct WebhookFailure {
 pub struct AttentionInputs<'a> {
     pub hosts: &'a [HostSummary],
     pub clusters: &'a [HostSummary],
+    pub stacks: &'a [crate::StackSummary],
     /// The agent version hosts should run.
     pub expected_version: Option<&'a str>,
     /// The live rollout, when one runs.
@@ -342,6 +354,36 @@ pub fn build(inputs: &AttentionInputs<'_>, now: DateTime<Utc>) -> Vec<AttentionI
         }
     }
 
+    for s in inputs.stacks {
+        let subject = AttentionSubject::new(SubjectKind::Stack, s.name.clone());
+        let mut item = |kind, tone, summary: String, since| {
+            out.push(AttentionItem::new(kind, tone, subject.clone(), "", summary).since(since));
+        };
+        if let Some(lock) = &s.lock {
+            let (host, operation, since) = (&lock.host, &lock.operation, Some(lock.since));
+            if lock.finished {
+                let summary = format!("locked until the state of its last {operation} is stored");
+                item(K::StackLocked, T::Warn, summary, since);
+            } else if !lock.online {
+                let summary = format!("locked: {host} went offline during an {operation}");
+                item(K::StackLocked, T::Danger, summary, since);
+            }
+        }
+        if let Some(why) = &s.waiting {
+            item(K::NoRunner, T::Warn, why.clone(), None);
+        }
+        if !s.drift.is_empty() {
+            let n = s.drift.len();
+            let resources = if n == 1 { "resource" } else { "resources" };
+            let summary = format!("{n} {resources} changed outside Buckle");
+            item(K::Drifted, T::Warn, summary, s.drift_at);
+        }
+        if s.health == HealthSummary::Failing {
+            let summary = "health checks failing".to_owned();
+            item(K::Unhealthy, T::Danger, summary, s.health_at);
+        }
+    }
+
     if let Some(r) = inputs.rollout.filter(|r| !finished(r.summary.state)) {
         let rid = &r.summary.id;
         let name = r.summary.name.clone().unwrap_or_else(|| format!("#{rid}"));
@@ -377,7 +419,7 @@ pub fn build(inputs: &AttentionInputs<'_>, now: DateTime<Utc>) -> Vec<AttentionI
                     .unwrap_or(if entry.workload.is_some() {
                         TargetKind::Cluster
                     } else {
-                        TargetKind::Host
+                        entry.kind
                     });
                 let subject = AttentionSubject::target(kind_of, &entry.host);
                 let mut key = format!("{rid}/{}", phase.name);
@@ -575,6 +617,9 @@ fn kind_str(k: AttentionKind) -> &'static str {
         AttentionKind::Unhealthy => "unhealthy",
         AttentionKind::HealthHeld => "health_held",
         AttentionKind::WorkloadsFailing => "workloads_failing",
+        AttentionKind::StackLocked => "stack_locked",
+        AttentionKind::NoRunner => "no_runner",
+        AttentionKind::Drifted => "drifted",
         AttentionKind::RolloutPaused => "rollout_paused",
         AttentionKind::ScheduleSkipped => "schedule_skipped",
         AttentionKind::IdentityRefused => "identity_refused",
@@ -778,6 +823,55 @@ mod tests {
         assert_eq!(list[1].summary, "agent 1.9.0, expected 2.0.0");
         assert_eq!(list[3].since, Some(now - Duration::minutes(25)));
         assert_eq!(list[0].path().as_deref(), Some("/hosts/pi-5"));
+    }
+
+    #[test]
+    fn stacks_are_listed_for_what_buckle_leaves_to_an_operator() {
+        let now = Utc::now();
+        let stack = |name: &str, more: serde_json::Value| -> crate::StackSummary {
+            let mut stack = serde_json::json!({
+                "name": name, "runner": "home", "declared": true, "health": "unknown",
+            });
+            let more = more.as_object().unwrap().clone();
+            stack.as_object_mut().unwrap().extend(more);
+            serde_json::from_value(stack).unwrap()
+        };
+        let lock = |online: bool| serde_json::json!({ "lock": { "host": "pi", "operation": "apply", "since": now, "online": online } });
+        let drift =
+            serde_json::json!({ "module": "d", "kind": "tofu", "key": "a.b", "summary": "" });
+        let stacks = [
+            stack("applying", lock(true)),
+            stack("lost", lock(false)),
+            stack("drifted", serde_json::json!({ "drift": [drift] })),
+            stack(
+                "stuck",
+                serde_json::json!({ "waiting": "no host can run it: pi is offline" }),
+            ),
+        ];
+        let mut failed = entry("stack:broken", HostRolloutState::Failed, false);
+        failed.kind = TargetKind::Stack;
+        let r = rollout(RolloutState::Rolling, vec![failed]);
+        let list = build(
+            &AttentionInputs {
+                stacks: &stacks,
+                rollout: Some(&r),
+                ..Default::default()
+            },
+            now,
+        );
+        let mut found = ids(&list);
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                "stack/broken/failed/42/home",
+                "stack/drifted/drifted",
+                "stack/lost/stack_locked",
+                "stack/stuck/no_runner",
+            ]
+        );
+        let broken = list.iter().find(|i| i.subject.id == "broken").unwrap();
+        assert_eq!(broken.path().as_deref(), Some("/stacks/broken"));
     }
 
     #[test]

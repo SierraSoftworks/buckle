@@ -79,6 +79,9 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/units/paused", web::get().to(paused_units))
             .route("/units/{verb}", web::post().to(units_action))
             .route("/actions/runs", web::get().to(action_runs))
+            .route("/stacks", web::get().to(stacks))
+            .route("/stacks/{name}", web::get().to(stack))
+            .route("/stacks/{name}/unlock", web::post().to(stack_unlock))
             .route("/schedules", web::get().to(schedules))
             .route("/schedules/{name}", web::get().to(schedule))
             .route("/rollouts/{id}", web::get().to(rollout))
@@ -586,6 +589,68 @@ async fn hosts(state: Data, _: Authenticated) -> ApiResult {
 /// `GET /targets`: every target, hosts and clusters alike.
 async fn targets(state: Data, _: Authenticated) -> ApiResult {
     Ok(HttpResponse::Ok().json(summaries_of(&state, None).await?))
+}
+
+/// `GET /stacks`: the Terraform stacks, and the runners that apply them.
+async fn stacks(state: Data, _: Authenticated) -> ApiResult {
+    let revision = crate::views::reference_revision_synced(&state.store, &state.revisions).await;
+    let list = state
+        .store
+        .call(move |db| crate::views::stacks::list(db, revision.as_deref()))
+        .await?;
+    Ok(HttpResponse::Ok().json(list))
+}
+
+/// `GET /stacks/{name}`.
+async fn stack(state: Data, _: Authenticated, path: web::Path<String>) -> ApiResult {
+    Ok(HttpResponse::Ok().json(stack_detail(&state, &path).await?))
+}
+
+async fn stack_detail(state: &AppState, name: &str) -> Result<buckle_api::StackDetail, ApiError> {
+    let revision = crate::views::reference_revision_synced(&state.store, &state.revisions).await;
+    let kept_in = state.stacks.as_ref().map(|s| s.describe());
+    let (n, outputs) = (name.to_owned(), state.outputs.clone());
+    state
+        .store
+        .call(move |db| {
+            crate::views::stacks::detail(db, &n, revision.as_deref(), outputs.as_ref(), kept_in)
+        })
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("No stack '{name}'.")))
+}
+
+/// `POST /stacks/{name}/unlock`: takes a stack's lock away from a run that
+/// will not give it back.
+async fn stack_unlock(
+    state: Data,
+    admin: Administrative,
+    path: web::Path<String>,
+    body: web::Json<buckle_api::UnlockStack>,
+) -> ApiResult {
+    let name = path.into_inner();
+    let reason = body.reason.trim();
+    if reason.is_empty() {
+        return Err(ApiError::bad_request(
+            "Say how you know that the run is over; the audit log keeps it.",
+        ));
+    }
+    if body.confirm.trim() != name {
+        return Err(ApiError::bad_request(format!(
+            "Type the stack's name, {name}, to unlock it."
+        )));
+    }
+    let unlocked = match &state.stacks {
+        Some(stacks) => stacks
+            .force_unlock(&name, &admin.0.actor(), reason, chrono::Utc::now())
+            .await
+            .map_err(|e| ApiError::from(e.error))?,
+        None => None,
+    };
+    if unlocked.is_none() {
+        return Err(ApiError::conflict(format!("'{name}' is not locked.")));
+    }
+    state.events.stack_changed(&name);
+    Ok(HttpResponse::Ok().json(stack_detail(&state, &name).await?))
 }
 
 /// `POST /targets`: creates a cluster target. Hosts register themselves,

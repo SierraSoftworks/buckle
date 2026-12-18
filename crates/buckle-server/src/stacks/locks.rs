@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Prefix of each stack's lock in the `kv` table.
-const PREFIX: &str = "stack.lock/";
+pub(super) const PREFIX: &str = "stack.lock/";
 
 type Result<T> = std::result::Result<T, StateError>;
 

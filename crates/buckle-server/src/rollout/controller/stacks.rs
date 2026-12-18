@@ -496,7 +496,7 @@ impl Controller {
         let Some((_, hosts)) = self.runner_of(target, fleet) else {
             return Vec::new();
         };
-        let mut found: Vec<String> = selected(&hosts, fleet, targets)
+        let mut found: Vec<String> = crate::targets::runner_hosts(&hosts, fleet, targets)
             .filter(|(h, facts)| self.runner_lacks(h, facts).is_none())
             .map(|(h, _)| h.id.clone())
             .collect();
@@ -514,14 +514,10 @@ impl Controller {
         let Some((runner, hosts)) = self.runner_of(target, fleet) else {
             return "no host can run it: its runner is not declared".to_owned();
         };
-        let mut lacks: Vec<String> = selected(&hosts, fleet, targets)
-            .filter_map(|(h, facts)| Some(format!("{} {}", h.id, self.runner_lacks(h, facts)?)))
-            .collect();
-        lacks.sort();
-        if lacks.is_empty() {
-            return format!("no host can run it: runner '{runner}' selects none");
-        }
-        format!("no host can run it: {}", some_of(&lacks))
+        crate::targets::without_runner(&runner, &hosts, fleet, targets, |h, facts| {
+            self.runner_lacks(h, facts)
+        })
+        .unwrap_or_else(|| "waiting for a host to run it".to_owned())
     }
 
     /// What keeps `host` from running a stack.
@@ -530,15 +526,15 @@ impl Controller {
         host: &crate::store::HostRecord,
         facts: &serde_json::Value,
     ) -> Option<String> {
-        if host.status != HostStatus::Active || self.excluded.contains(&host.id) {
-            Some("is not active".to_owned())
-        } else if !self.connected(&host.id) {
-            Some("is offline".to_owned())
-        } else if !self.has_capability(&host.id, STACKS_CAPABILITY) {
-            Some("has an agent that predates stacks".to_owned())
-        } else {
-            buckle_core::stacks::opentofu(facts).err()
+        if self.excluded.contains(&host.id) {
+            return Some("is not active".to_owned());
         }
+        crate::targets::runner_lacks(
+            host,
+            facts,
+            self.connected(&host.id),
+            self.has_capability(&host.id, STACKS_CAPABILITY),
+        )
     }
 
     /// Whether an apply of stack `target` is under way.
@@ -758,16 +754,3 @@ impl Controller {
 
 /// How often a stack's checks are read between rollouts.
 const HEALTH_SECONDS: i64 = 300;
-
-/// The hosts of `targets` that `hosts` (a runner's) selects.
-fn selected<'a>(
-    hosts: &'a buckle_core::Filter,
-    fleet: &'a buckle_core::model::FleetConfig,
-    targets: &'a Targets,
-) -> impl Iterator<Item = &'a (crate::store::HostRecord, serde_json::Value)> {
-    targets.iter().filter(move |(h, _)| {
-        h.kind == TargetKind::Host
-            && h.executor_of().is_none()
-            && crate::fleet::trust_context(h, fleet).matches(hosts)
-    })
-}
