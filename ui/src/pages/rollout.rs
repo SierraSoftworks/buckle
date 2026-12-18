@@ -450,6 +450,7 @@ pub(crate) fn use_rollout_actions(id: String, set: Callback<RolloutDetail>) -> R
                             &ApproveRequest {
                                 phase: phase.clone(),
                                 plan_digests: digests.clone(),
+                                target: None,
                                 note,
                             },
                         )

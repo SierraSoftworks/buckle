@@ -2,7 +2,7 @@
 
 use super::controller::{
     CHECK_DRIFT_CAPABILITY, NODE_OPS_CAPABILITY, SCHEDULED_NEEDS_CAPABILITY, SCOPES_CAPABILITY,
-    TARGETS_CAPABILITY, UNIT_PAUSE_CAPABILITY, WORKLOADS_CAPABILITY,
+    STACKS_CAPABILITY, TARGETS_CAPABILITY, UNIT_PAUSE_CAPABILITY, WORKLOADS_CAPABILITY,
 };
 use super::model::{HostPhase, RolloutHostRecord, RolloutRecord, STRAGGLERS};
 use super::*;
@@ -22,6 +22,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+
+mod stacks;
 
 #[derive(Debug, Clone, Default)]
 struct Script {
@@ -114,6 +116,8 @@ struct Script {
     undrain_error: Option<String>,
     /// As a steward: never answer node operations.
     silent_node_ops: bool,
+    /// As a runner: an Apply of a stack fails to plan, with this error.
+    stack_apply_error: Option<String>,
 }
 
 /// A node as the fake scheduler sees it.
@@ -149,6 +153,10 @@ struct Harness {
     scheduler: Scheduler,
     /// How many reads a drain takes to finish.
     drain_reads: Arc<Mutex<u32>>,
+    /// Holds what stacks publish: applying `stack:dns` publishes its output
+    /// `zone`, whose value is the digest of the plan applied.
+    secrets: ServerSecrets,
+    states: crate::stacks::States,
 }
 
 const KEY: [u8; 32] = [9; 32];
@@ -167,6 +175,7 @@ async fn start_controller(
     revisions: &Arc<RevisionCache>,
     clock: &Arc<TokioClock>,
     options: &ControllerOptions,
+    (secrets, states): (&ServerSecrets, &crate::stacks::States),
 ) -> (
     ControllerHandle,
     CancellationToken,
@@ -179,7 +188,8 @@ async fn start_controller(
         clock: clock.clone(),
         events: EventBus::default(),
         revisions: revisions.clone(),
-        secrets: ServerSecrets::new(&Default::default(), InstallKey::from_bytes(KEY)),
+        secrets: secrets.clone(),
+        states: Some(states.clone()),
         approval_key: KEY,
         options: options.clone(),
     };
@@ -201,8 +211,22 @@ impl Harness {
         let sessions = Arc::new(Sessions::new());
         let revisions = Arc::new(RevisionCache::new(data.path()));
         let clock = Arc::new(TokioClock::new());
-        let (handle, cancel, task) =
-            start_controller(&store, &sessions, &revisions, &clock, &options).await;
+        let secrets = ServerSecrets::new(&Default::default(), InstallKey::from_bytes(KEY));
+        let config = crate::config::StacksConfig {
+            state: Some(crate::config::StateStoreConfig::Disk {}),
+        };
+        let states = crate::stacks::States::from_config(&config, store.clone(), data.path())
+            .unwrap()
+            .unwrap();
+        let (handle, cancel, task) = start_controller(
+            &store,
+            &sessions,
+            &revisions,
+            &clock,
+            &options,
+            (&secrets, &states),
+        )
+        .await;
         Self {
             options,
             _data: data,
@@ -218,6 +242,8 @@ impl Harness {
             session_ids: BTreeMap::new(),
             scheduler: Arc::default(),
             drain_reads: Arc::default(),
+            secrets,
+            states,
         }
     }
 
@@ -275,6 +301,7 @@ impl Harness {
             &self.revisions,
             &self.clock,
             &self.options,
+            (&self.secrets, &self.states),
         )
         .await;
         self.handle = handle;
@@ -414,6 +441,7 @@ impl Harness {
         let name = host.to_owned();
         let scheduler = self.scheduler.clone();
         let drain_reads = self.drain_reads.clone();
+        let (store, outputs) = (self.store.clone(), self.secrets.outputs.clone());
         tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
                 let Some(m) = m.msg else { continue };
@@ -441,6 +469,10 @@ impl Harness {
                     }
                     SMsg::Plan(p) => reply(AMsg::Plan(PlanResult {
                         digest: match &s.target_digest {
+                            // A plan of a stack names it.
+                            Some(d) if buckle_core::stacks::of_target(&p.target).is_some() => {
+                                format!("{}:{d}", p.target)
+                            }
                             Some(d) if !p.target.is_empty() => d.clone(),
                             _ => s.digest.clone(),
                         },
@@ -604,12 +636,35 @@ impl Harness {
                             continue;
                         }
                         let failed = s.apply_fail.clone();
+                        let stack = buckle_core::stacks::of_target(&a.target);
+                        if let (Some(_), Some(error)) = (stack, &s.stack_apply_error) {
+                            reply(AMsg::Plan(PlanResult {
+                                target: a.target.clone(),
+                                revision: a.revision.clone(),
+                                error: error.clone(),
+                                ..Default::default()
+                            }));
+                            continue;
+                        }
+                        if let (Some(stack), None) = (stack, &failed) {
+                            outputs
+                                .save(stack, &stacks::zone(stack, &a.plan_digest))
+                                .unwrap();
+                            // The RPC layer records what a target is on.
+                            let (target, revision) = (a.target.clone(), a.revision.clone());
+                            store
+                                .call(move |db| db.hosts().set_applied_revision(&target, &revision))
+                                .await
+                                .unwrap();
+                        }
                         let changed = if s.unchanged && a.target.is_empty() {
                             vec![]
                         } else {
                             // A placement's run changes its workload.
                             s.changed.clone().unwrap_or_else(|| {
-                                vec![if a.workload.is_empty() {
+                                vec![if let Some(stack) = stack {
+                                    stack.into()
+                                } else if a.workload.is_empty() {
                                     "web".into()
                                 } else {
                                     a.workload.clone()
@@ -780,6 +835,7 @@ impl Harness {
                     WORKLOADS_CAPABILITY.into(),
                     CHECK_DRIFT_CAPABILITY.into(),
                     SCHEDULED_NEEDS_CAPABILITY.into(),
+                    STACKS_CAPABILITY.into(),
                 ]
                 .into_iter()
                 .chain((!no_scopes).then(|| SCOPES_CAPABILITY.to_owned()))
@@ -1006,6 +1062,7 @@ async fn a_phase_is_approved_only_once_the_phases_before_it_finish() {
     })
     .await;
     let approve = || Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "web".into(),
         digests: vec!["plan-a".into()],
@@ -1052,6 +1109,7 @@ async fn approval_gates_the_canary_and_waves_respect_parallel() {
 
     let refused = h
         .command(Command::Approve {
+            target: None,
             rollout: id.clone(),
             phase: "canary".into(),
             digests: vec!["other".into()],
@@ -1062,6 +1120,7 @@ async fn approval_gates_the_canary_and_waves_respect_parallel() {
     assert_eq!(refused.kind, CommandErrorKind::Conflict);
 
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "canary".into(),
         digests: vec!["plan-a".into()],
@@ -1138,6 +1197,7 @@ async fn if_destructive_gates_only_destructive_plans() {
         .unwrap();
     assert!(a.needs_approval);
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "web".into(),
         digests: vec!["plan-destroy".into(), "plan-a".into()],
@@ -1664,6 +1724,7 @@ fn superseding(policy: &str, gated: bool) -> String {
 
 async fn approve_web(h: &mut Harness, rollout: &str) {
     h.command(Command::Approve {
+        target: None,
         rollout: rollout.to_owned(),
         phase: "web".into(),
         digests: vec!["plan-a".into()],
@@ -1902,6 +1963,7 @@ async fn a_plan_that_changes_after_approval_needs_reapproval() {
     let id = h.start("r1").await;
     h.wait_state(&id, RolloutState::AwaitingApproval).await;
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "web".into(),
         digests: vec!["plan-a".into()],
@@ -1933,6 +1995,7 @@ async fn a_plan_that_changes_after_approval_needs_reapproval() {
             .any(|x| x.host == "b" && x.needs_approval)
     );
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "web".into(),
         digests: vec!["plan-b".into()],
@@ -2016,6 +2079,7 @@ async fn an_agent_reported_stale_plan_needs_reapproval_for_that_host() {
     })
     .await;
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "web".into(),
         digests: vec!["plan-a".into()],
@@ -2038,6 +2102,7 @@ async fn an_agent_reported_stale_plan_needs_reapproval_for_that_host() {
             .any(|g| g.digest == "plan-fresh")
     );
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "web".into(),
         digests: vec!["plan-fresh".into()],
@@ -2409,6 +2474,7 @@ async fn a_restart_while_awaiting_approval_keeps_awaiting_it() {
     let (r, _) = h.snapshot(&id).await;
     assert_eq!(r.state, RolloutState::AwaitingApproval);
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "canary".into(),
         digests: vec!["plan-a".into()],
@@ -2465,6 +2531,7 @@ async fn a_disconnect_while_awaiting_approval_keeps_the_host_in_its_phase() {
     let (r, _) = h.snapshot(&id).await;
     assert_eq!(r.state, RolloutState::AwaitingApproval);
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "web".into(),
         digests: vec!["plan-a".into()],
@@ -2497,6 +2564,7 @@ async fn a_host_that_stays_disconnected_misses_its_phase() {
     .await;
     h.disconnect("b");
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "web".into(),
         digests: vec!["plan-a".into()],
@@ -2538,6 +2606,7 @@ async fn a_host_that_stays_away_after_a_restart_misses_its_phase() {
     h.restart().await;
     h.connect("a", None);
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "web".into(),
         digests: vec!["plan-a".into()],
@@ -2581,6 +2650,7 @@ async fn a_dropped_session_not_yet_reported_does_not_miss_its_phase() {
     let session = h.session_ids.remove("b").expect("b has a session");
     h.sessions.detach("b", session);
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "web".into(),
         digests: vec!["plan-a".into()],
@@ -2649,6 +2719,7 @@ async fn a_required_phase_whose_hosts_are_all_offline_waits(#[case] decision: &s
             h.connect("c1", None);
             h.wait_state(&id, RolloutState::AwaitingApproval).await;
             h.command(Command::Approve {
+                target: None,
                 rollout: id.clone(),
                 phase: "canary".into(),
                 digests: vec!["plan-a".into()],
@@ -3036,6 +3107,7 @@ async fn a_failed_checkpoint_keeps_its_audit_outbox_and_finished_rollout() {
     h.fail_checkpoints(true).await;
     let refused = h
         .command(Command::Approve {
+            target: None,
             rollout: id.clone(),
             phase: "web".into(),
             digests: vec!["plan-a".into()],
@@ -3379,6 +3451,7 @@ async fn a_plan_error_in_a_later_phase_is_charged_when_that_phase_starts() {
     );
     h.wait_state(&id, RolloutState::AwaitingApproval).await;
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "canary".into(),
         digests: vec!["plan-a".into()],
@@ -3766,6 +3839,7 @@ async fn deferred_modules_need_approval_under_if_destructive() {
         .unwrap();
     assert!(a.needs_approval);
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "web".into(),
         digests: vec!["plan-deferred".into(), "plan-a".into()],
@@ -4200,6 +4274,7 @@ async fn an_approval_covers_a_replan_that_only_changes_content() {
     // The host's content drifts after the plan was reviewed.
     h.script("a", |s| s.digest = "plan-b".into());
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "web".into(),
         digests: vec!["plan-a".into()],
@@ -4438,6 +4513,7 @@ async fn a_target_appearing_mid_rollout_joins_a_phase_not_yet_started() {
     );
 
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "canary".into(),
         digests: vec!["plan-a".into()],
@@ -5508,6 +5584,7 @@ async fn a_previewed_cluster_needs_approval_again_only_when_its_plan_drifted() {
             .await;
         assert!(host(&hosts, CLUSTER).runtime.preview);
         h.command(Command::Approve {
+            target: None,
             rollout: id.clone(),
             phase: "all".into(),
             digests: vec!["plan-a".into()],
@@ -5550,6 +5627,7 @@ async fn a_previewed_cluster_needs_approval_again_only_when_its_plan_drifted() {
                 .any(|a| a == "rollout.target.plan_drifted")
         );
         h.command(Command::Approve {
+            target: None,
             rollout: id.clone(),
             phase: "all".into(),
             digests: vec!["plan-b".into()],
@@ -5749,6 +5827,7 @@ async fn an_action_rollout_waits_for_one_approval_per_phase(
     assert_eq!(digests.len(), 1, "one action, one plan to approve");
     assert!(action_runs(&h).is_empty());
     h.command(Command::Approve {
+        target: None,
         rollout: id.clone(),
         phase: "web".into(),
         digests: digests.into_iter().collect(),

@@ -52,7 +52,10 @@ impl Route {
             buckle_api::TargetKind::Cluster | buckle_api::TargetKind::Workload => {
                 Route::Cluster { id: id.to_owned() }
             }
-            buckle_api::TargetKind::Host => Route::Host { id: id.to_owned() },
+            // A stack has no page of its own yet; the host's shows what there is.
+            buckle_api::TargetKind::Host | buckle_api::TargetKind::Stack => {
+                Route::Host { id: id.to_owned() }
+            }
         }
     }
 

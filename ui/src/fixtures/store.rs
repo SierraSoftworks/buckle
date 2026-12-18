@@ -513,7 +513,7 @@ pub fn run_action(
         let kind = detail.summary.kind;
         let noun = match detail.summary.kind {
             buckle_api::TargetKind::Host => "host",
-            buckle_api::TargetKind::Cluster | buckle_api::TargetKind::Workload => "target",
+            _ => "target",
         };
         let place = match instances.filter(|_| info.instances.is_some()) {
             Some(buckle_api::ActionInstances::All) => " (every instance)",

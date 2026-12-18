@@ -2,25 +2,31 @@
 //!
 //! Cluster targets live in the same table with `kind = 'cluster'` and their
 //! spec in `cluster`, so status, labels, notes, health and drift work alike
-//! for both. [`Hosts::get`] and [`Hosts::list`] see hosts only; the
-//! `target`/`targets`/`clusters` methods see every kind.
+//! for both; Terraform stacks do too, with `kind = 'stack'` and what the
+//! repository declares of them in `stack`. [`Hosts::get`] and [`Hosts::list`]
+//! see hosts only, [`Hosts::targets`] hosts and clusters, [`Hosts::stacks`]
+//! stacks, and [`Hosts::target`] every kind.
 
 use super::{db_error, from_json, parse_ts, parse_ts_opt, to_json, ts};
-use buckle_api::{ClusterInfo, Connection as LinkState, HealthSummary, HostStatus, TargetKind};
+use buckle_api::{
+    ClusterInfo, Connection as LinkState, HealthSummary, HostStatus, StackInfo, TargetKind,
+};
 use buckle_core::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::BTreeMap;
 
-/// One row of `hosts`: a host, or a cluster target.
+/// One row of `hosts`: a host, a cluster target or a stack.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostRecord {
     pub id: String,
     pub kind: TargetKind,
     /// The cluster half of a cluster target; `None` for a host.
     pub cluster: Option<ClusterInfo>,
-    /// For a host, the labels its agent reports; for a cluster, the labels
-    /// its declaration (or creation) seeded.
+    /// What the repository declares of a stack; `None` for anything else.
+    pub stack: Option<StackInfo>,
+    /// For a host, the labels its agent reports; for a cluster or a stack,
+    /// the labels its declaration (or creation) seeded.
     pub agent_labels: BTreeMap<String, String>,
     pub labels: BTreeMap<String, String>,
     /// The ACL tags the server's own tailscaled reported for the host when
@@ -46,7 +52,8 @@ pub struct HostRecord {
     /// When the latest drift report arrived (for a cluster, of any of its
     /// placements); `None` before the first.
     pub drift_at: Option<DateTime<Utc>>,
-    /// For a cluster: the host agent holding its lease (its steward).
+    /// For a cluster or a stack: the host agent holding its lease (its
+    /// steward, or the host that runs the stack).
     pub steward: Option<String>,
     /// For a cluster: whether its API answers the steward, as last reported;
     /// `None` until a steward reports.
@@ -107,7 +114,7 @@ pub struct Hosts<'c> {
     conn: &'c Connection,
 }
 
-const COLUMNS: &str = "host_id, agent_labels, labels, status, notes, token_hash, platform, arch, agent_version, applied_revision, last_plan_digest, connection, auth_method, first_seen, last_seen, health, health_at, drifted, kind, cluster, steward, reachable, reachable_error, drift_at, verified_tags";
+const COLUMNS: &str = "host_id, agent_labels, labels, status, notes, token_hash, platform, arch, agent_version, applied_revision, last_plan_digest, connection, auth_method, first_seen, last_seen, health, health_at, drifted, kind, cluster, steward, reachable, reachable_error, drift_at, verified_tags, stack";
 
 pub(crate) fn status_str(s: HostStatus) -> &'static str {
     match s {
@@ -170,6 +177,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<RawHost> {
         reachable_error: r.get(22)?,
         drift_at: r.get(23)?,
         verified_tags: r.get(24)?,
+        stack: r.get(25)?,
     })
 }
 
@@ -199,17 +207,19 @@ struct RawHost {
     reachable_error: Option<String>,
     drift_at: Option<String>,
     verified_tags: Option<String>,
+    stack: Option<String>,
 }
 
 impl RawHost {
     fn into_record(self) -> Result<HostRecord> {
         Ok(HostRecord {
             id: self.id,
-            kind: if self.kind == "cluster" {
-                TargetKind::Cluster
-            } else {
-                TargetKind::Host
+            kind: match self.kind.as_str() {
+                "cluster" => TargetKind::Cluster,
+                "stack" => TargetKind::Stack,
+                _ => TargetKind::Host,
             },
+            stack: self.stack.map(|s| from_json(&s)).transpose()?,
             cluster: self.cluster.map(|c| from_json(&c)).transpose()?,
             agent_labels: from_json(&self.agent_labels)?,
             labels: from_json(&self.labels)?,
@@ -298,7 +308,7 @@ impl<'c> Hosts<'c> {
             .transpose()
     }
 
-    /// The target (host or cluster) of this id, if known.
+    /// The target (host, cluster or stack) of this id, if known.
     pub fn target(&self, id: &str) -> Result<Option<HostRecord>> {
         self.conn
             .query_row(
@@ -331,9 +341,14 @@ impl<'c> Hosts<'c> {
         self.select("WHERE kind = 'host'")
     }
 
-    /// Every target of every kind, by id.
+    /// Every host and cluster, by id.
     pub fn targets(&self) -> Result<Vec<HostRecord>> {
-        self.select("")
+        self.select("WHERE kind != 'stack'")
+    }
+
+    /// Every stack, by id.
+    pub fn stacks(&self) -> Result<Vec<HostRecord>> {
+        self.select("WHERE kind = 'stack'")
     }
 
     /// Every cluster target, by id.
@@ -372,6 +387,25 @@ impl<'c> Hosts<'c> {
             )
             .map_err(db_error)?;
         Ok(n > 0)
+    }
+
+    /// Creates the stack `id` (`stack:NAME`), or records what the repository
+    /// now declares of it.
+    pub fn put_stack(
+        &self,
+        id: &str,
+        stack: &StackInfo,
+        labels: &BTreeMap<String, String>,
+        at: DateTime<Utc>,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO hosts (host_id, kind, stack, agent_labels, status, first_seen) VALUES (?1, 'stack', ?2, ?3, 'active', ?4)
+                 ON CONFLICT (host_id) DO UPDATE SET stack = excluded.stack, agent_labels = excluded.agent_labels WHERE kind = 'stack'",
+                params![id, to_json(stack)?, to_json(labels)?, ts(at)],
+            )
+            .map_err(db_error)?;
+        Ok(())
     }
 
     /// Records a Hello: version, platform, seed labels and connection.

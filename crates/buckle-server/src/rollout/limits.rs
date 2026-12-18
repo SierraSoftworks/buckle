@@ -1,9 +1,10 @@
-//! What a rollout's modules and workloads have in flight, queued and failed,
-//! against their own `parallel` and `max_failures`: one account for the
+//! What a rollout's modules, workloads and runners have in flight, queued and
+//! failed, against their own `parallel` and `max_failures`: one account for the
 //! controller (which starts targets by it) and the API (which shows it).
 
 use std::collections::{BTreeSet, HashMap};
 
+use buckle_api::TargetKind;
 use buckle_core::engine::Revision;
 use buckle_core::model::{FailureBudget, Parallelism};
 
@@ -42,8 +43,12 @@ pub fn plan_changes(h: &RolloutHostRecord) -> Option<BTreeSet<String>> {
 
 /// The modules or workloads row `h`'s failure is charged to: the module
 /// whose task failed and those of its failed checks, else what its plan
-/// changes, else everything it runs.
+/// changes, else everything it runs. A stack's is its own, never its
+/// runner's.
 pub fn attributed(h: &RolloutHostRecord) -> Vec<String> {
+    if h.runtime.kind == TargetKind::Stack {
+        return vec![h.host.clone()];
+    }
     let layer = if h.runtime.kind.on_cluster() {
         "workload"
     } else {
@@ -85,7 +90,9 @@ pub fn usage(hosts: &[RolloutHostRecord]) -> HashMap<String, Usage> {
             u.total += 1;
             u.in_flight += usize::from(in_flight);
             u.queued += usize::from(queued);
-            if failed {
+            // A module's failed target keeps its place, so that a bad change
+            // spreads no further; a runner's stacks have nothing in common.
+            if failed && !key.starts_with(RUNNER) {
                 u.failed_holders.push(view::row_key(h));
             }
         }
@@ -102,8 +109,15 @@ pub fn usage(hosts: &[RolloutHostRecord]) -> HashMap<String, Usage> {
     usage
 }
 
-/// The `parallel` and `max_failures` of the module or workload `key`
-/// (`module:NAME`, `workload:NAME`) names.
+/// How a stack's row names the runner whose `parallel` it counts against.
+pub fn runner(name: &str) -> String {
+    format!("{RUNNER}{name}")
+}
+
+const RUNNER: &str = "runner:";
+
+/// The `parallel` and `max_failures` of the module, workload or runner `key`
+/// (`module:NAME`, `workload:NAME`, `runner:NAME`) names.
 pub fn of(revision: &Revision, key: &str) -> (Option<Parallelism>, Option<FailureBudget>) {
     match key.split_once(':') {
         Some(("module", m)) => revision
@@ -112,6 +126,14 @@ pub fn of(revision: &Revision, key: &str) -> (Option<Parallelism>, Option<Failur
         Some(("workload", w)) => revision
             .workload(w)
             .map(|w| (w.config.parallel, w.config.max_failures)),
+        // One that left the repository runs its last stacks one at a time.
+        Some(("runner", r)) => {
+            let runner = revision.fleet.fleet.runners.get(r);
+            Some((
+                Some(Parallelism::Count(runner.map_or(1, |r| r.parallel))),
+                None,
+            ))
+        }
         _ => None,
     }
     .unwrap_or((None, None))
@@ -128,8 +150,8 @@ pub fn budget(revision: &Revision, key: &str, total: usize) -> usize {
     }
 }
 
-/// The limits worth showing: every module or workload that sets a
-/// `parallel` or a `max_failures`, and any other that has a failure charged
+/// The limits worth showing: every runner, every module or workload that
+/// sets a `parallel` or a `max_failures`, and any other that has a failure charged
 /// to it (which stops its other targets), by layer and name.
 pub fn view(revision: &Revision, hosts: &[RolloutHostRecord]) -> Vec<buckle_api::RolloutLimit> {
     let usage = usage(hosts);
@@ -141,11 +163,15 @@ pub fn view(revision: &Revision, hosts: &[RolloutHostRecord]) -> Vec<buckle_api:
                 return None;
             }
             let (kind, name) = key.split_once(':')?;
+            let kind = match kind {
+                "module" => buckle_api::RolloutLimitKind::Module,
+                "workload" => buckle_api::RolloutLimitKind::Workload,
+                "runner" => buckle_api::RolloutLimitKind::Runner,
+                // A stack runs once: its row says all there is to say.
+                _ => return None,
+            };
             Some(buckle_api::RolloutLimit {
-                kind: match kind {
-                    "module" => buckle_api::RolloutLimitKind::Module,
-                    _ => buckle_api::RolloutLimitKind::Workload,
-                },
+                kind,
                 name: name.to_owned(),
                 parallel: parallel.map(|p| p.resolve(u.total) as u32),
                 max_failures: budget(revision, key, u.total) as u32,

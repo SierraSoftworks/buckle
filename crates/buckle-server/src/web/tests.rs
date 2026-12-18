@@ -77,6 +77,7 @@ async fn env_on(store: Store, web_config: WebConfig, adjust: impl FnOnce(&mut Ap
             events: events.clone(),
             revisions: revisions.clone(),
             secrets: ServerSecrets::new(&Default::default(), InstallKey::from_bytes([2; 32])),
+            states: None,
             approval_key: [2; 32],
             options: ControllerOptions::default(),
         },

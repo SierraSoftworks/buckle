@@ -22,10 +22,9 @@ The directory name must equal the stack's `name`: lower-case letters, digits, `-
 several stacks share live in `terraform/` and are used by path
 (`source = "../../terraform/record"`).
 
-::: warning Status
-This version of Buckle loads and validates stacks and keeps their [state](#state), but does not
-plan or apply them yet: nothing waits for a stack, and its outputs have no value. Agents older than the version that added
-`fleet.runners` cannot read a `buckle.yaml` that declares it, so upgrade them first.
+::: warning Before the first stack
+Agents older than the version that added `fleet.runners` cannot read a `buckle.yaml` that declares
+it, so upgrade them all first. The server needs somewhere to keep the [state](../agent/server.md#stacks).
 :::
 
 ## stack.yaml
@@ -78,7 +77,58 @@ vars:
   `stacks`, no name taken from a variable, and none in the fleet's [`vars`](./fleet.md#vars),
   which have no single reader.
 - **Sensitive outputs are secrets**: one declared `sensitive = true` may be used only where
-  [`secrets`](./secrets.md) may, and shows as a fingerprint in plans.
+  [`secrets`](./secrets.md) may, and shows as a fingerprint in plans. It goes to every host whose
+  modules read it: unlike a declared secret, it has no `hosts` to narrow that.
+
+## Rolling out
+
+A stack is a target of its own in a [rollout](../operations/rollouts.md), named `stack:NAME`. It
+joins the first phase that selects it (`stack.*`; `'true'` selects every stack too), and is planned
+once what it needs has applied. Three things set it apart from a host.
+
+### When it is planned
+
+Only when something it is given has changed since it last applied: its files, `terraform/`, its
+runner's `env`, the fleet's `vars`, or an output it reads. A new value of a declared secret does not
+count. A [re-apply](../operations/rollouts.md#re-apply-the-stable-revision) plans every stack.
+
+A host its runner selects does the work: one that is connected and has OpenTofu. Until there is
+one, the stack says what each host lacks, and misses its phase as an offline host does. The host
+applies nothing of its own meanwhile, and stacks on one runner go up to its `parallel` at a time.
+
+### What asks for approval
+
+- **A delete or a replacement**, in any phase, as `approval` says.
+- **The first apply** that would change anything: a stack that already exists elsewhere needs its
+  [state](#stack-state-push) first, or it is made a second time. Push the state while the plan
+  waits, then **Retry**.
+- **A destroy**, always.
+
+The approval is for that very plan. The runner plans again before it applies, and refuses if
+anything in it differs. The rest of the phase does not wait: only what needs the stack does.
+
+### When something goes wrong
+
+- **It fails**: what needs it waits. **Retry** plans what is left to do.
+- **Its runner disappears during an apply**: the stack fails and stays locked, and no other host
+  takes it over. When the runner returns it hands over the state it kept.
+- **The rollout is aborted**: OpenTofu is interrupted, and stops once the resource it is working on
+  is done.
+- **The rollout is rolled back**: stacks stay as they are, since undoing one may delete what it
+  made. Rolling out the older revision plans it, and asks.
+
+### Removing one
+
+Once a rollout without the stack completes, its state is archived and its resources stay
+(`removal: keep`). With `removal: destroy` the rollout ends with a plan that destroys them, after
+every other target has moved off what the stack provided. Set it, and let it apply, before the
+commit that removes the directory: the last revision the stack applied is what counts. A stack that
+comes back starts with no state.
+
+### Drift
+
+Every `watch.drift` the runner plans the stack as it was last applied. A difference is shown on the
+stack and nothing is corrected; a re-apply does that, once its plan is approved.
 
 ## State
 

@@ -147,6 +147,7 @@ async fn server_full(
             events: events.clone(),
             revisions: revisions.clone(),
             secrets: secrets.clone(),
+            states: None,
             approval_key: [1; 32],
             options: ControllerOptions::default(),
         },

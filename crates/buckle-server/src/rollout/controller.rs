@@ -8,8 +8,9 @@ use super::bake::{self, BakeWindow};
 use super::limits::{self, Usage};
 use super::link::HostLink;
 use super::model::{
-    GateRuntime, HostPhase, HostRuntime, PauseInfo, PhaseRuntime, PlanAttempt, RebootWait,
-    RolloutAction, RolloutHostRecord, RolloutRecord, RolloutRuntime, STRAGGLERS, WaitKind, Waiting,
+    AppliedStack, GateRuntime, HostPhase, HostRuntime, PauseInfo, PhaseRuntime, PlanAttempt,
+    RebootWait, RolloutAction, RolloutHostRecord, RolloutRecord, RolloutRuntime, STRAGGLERS,
+    WaitKind, Waiting,
 };
 use super::stages;
 use super::view;
@@ -36,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Span;
 
 mod maintenance;
+mod stacks;
 pub use maintenance::NODE_OP_PREFIX;
 
 /// Tunables that are not part of the fleet's rollout policy.
@@ -142,6 +144,8 @@ pub struct ControllerDeps {
     pub secrets: ServerSecrets,
     /// Key for approval tokens (the server install key).
     pub approval_key: [u8; 32],
+    /// Where stacks' states are kept; `None` on a server that keeps none.
+    pub states: Option<crate::stacks::States>,
     pub options: ControllerOptions,
 }
 
@@ -175,11 +179,13 @@ pub enum Command {
         revision: String,
         note: String,
     },
-    /// Approve a phase, binding plan digests.
+    /// Approve a phase, binding plan digests; with a `target` (a row's key),
+    /// that one's plan alone.
     Approve {
         rollout: String,
         phase: String,
         digests: Vec<String>,
+        target: Option<String>,
         note: String,
     },
     Pause {
@@ -645,8 +651,8 @@ impl Live {
     }
 
     /// The row a report from `host` is about: the host's own, or, when the
-    /// report names a `target`, that cluster's row (the placement of
-    /// `workload`, or the whole cluster's when it names none) while `host`
+    /// report names a `target`, that stack's or cluster's row (the placement
+    /// of `workload`, or the whole target's when it names none) while `host`
     /// is its executor (a report from an executor since replaced is not its).
     fn find_target(&self, host: &str, target: &str, workload: &str) -> Option<usize> {
         if target.is_empty() {
@@ -655,7 +661,7 @@ impl Live {
         self.hosts.iter().position(|h| {
             h.host == target
                 && h.workload == workload
-                && h.runtime.kind.on_cluster()
+                && h.runtime.kind.is_executed()
                 && h.runtime.executor.as_deref() == Some(host)
         })
     }
@@ -771,6 +777,10 @@ pub const UNIT_PAUSE_CAPABILITY: &str = "unit_pause";
 /// never its steward.
 pub const SCOPES_CAPABILITY: &str = "scopes";
 
+/// An agent runs Terraform stacks, and plans modules that need one, only
+/// once it announces it.
+pub const STACKS_CAPABILITY: &str = "stacks";
+
 /// Whether what a row's current step needs lets it start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Gate {
@@ -823,8 +833,8 @@ fn take_places(usage: &mut HashMap<String, Usage>, runs: &[String]) {
     }
 }
 
-/// The members (active hosts and clusters) of each fleet group a `needs`
-/// of `revision` names, as the targets' latest facts place them.
+/// The members (active hosts and clusters, and stacks) of each fleet group a
+/// `needs` of `revision` names, as the targets' latest facts place them.
 fn group_members(
     revision: &Revision,
     targets: &[(crate::store::HostRecord, serde_json::Value)],
@@ -835,6 +845,7 @@ fn group_members(
         .iter()
         .flat_map(|m| m.config.needs())
         .chain(revision.workloads.iter().flat_map(|w| w.config.needs()))
+        .chain(revision.stacks.iter().flat_map(|s| s.needs(revision)))
         .filter_map(|n| match n {
             Need::Group(g) => Some(g),
             _ => None,
@@ -855,6 +866,15 @@ fn group_members(
                 .entry(group.clone())
                 .or_default()
                 .push(host.id.clone());
+        }
+    }
+    for stack in &revision.stacks {
+        let ctx = buckle_core::engine::stack_context(revision, &stack.config);
+        for group in ctx.groups.iter().filter(|g| needed.contains(*g)) {
+            members
+                .entry(group.clone())
+                .or_default()
+                .push(buckle_core::stacks::target(&stack.config.name));
         }
     }
     members
@@ -889,6 +909,25 @@ const LEASE_INTERVAL: Duration = Duration::from_secs(30);
 /// How far ahead of its end a bake has to be cut short for its agent to be
 /// told (one that ends on time stops by itself).
 const BAKE_STOP_MARGIN: Duration = Duration::from_secs(5);
+
+/// A stack, as the controller goes by it.
+#[derive(Debug, Clone, PartialEq)]
+struct KnownStack {
+    info: buckle_api::StackInfo,
+    /// What it last applied; `None` before the first time.
+    applied: Option<String>,
+}
+
+impl KnownStack {
+    /// The stack of `record`, by its id.
+    fn of(record: crate::store::HostRecord) -> (String, Self) {
+        let known = Self {
+            info: record.stack.unwrap_or_default(),
+            applied: record.applied_revision,
+        };
+        (record.id, known)
+    }
+}
 
 struct Controller {
     store: Store,
@@ -925,9 +964,10 @@ struct Controller {
     /// Each host's tailnet DNS name as its last session verified it, for
     /// naming its node to a cluster's steward.
     dns_names: HashMap<String, String>,
-    /// Each cluster's steward (kv `executor/<cluster>`): the host agent
-    /// holding its lease, which watches it and runs its placements. Sticky:
-    /// it stays while the host qualifies.
+    /// Each cluster's steward and each stack's runner (kv
+    /// `executor/<target>`): the host agent holding the target's lease,
+    /// which watches it and runs its rows. Sticky: it stays while the host
+    /// qualifies.
     executors: BTreeMap<String, String>,
     /// Clusters whose steward changed since the last checkpoint.
     executors_dirty: BTreeSet<String>,
@@ -948,6 +988,20 @@ struct Controller {
     /// Each cluster target's spec as last loaded (its `executors` and
     /// `nodes` selectors), for the executor pick and the stage layout.
     clusters: HashMap<String, buckle_api::ClusterSpec>,
+    /// Each stack as last loaded, by target id.
+    stacks: HashMap<String, KnownStack>,
+    /// Why no host can run a stack, for those none can.
+    no_runner: HashMap<String, String>,
+    /// What each stack last applied (kv `stack.applied/`), by name, for
+    /// those whose last apply finished well.
+    applied_stacks: HashMap<String, AppliedStack>,
+    /// Those whose entry changed since the last checkpoint.
+    applied_dirty: BTreeSet<String>,
+    /// Stacks destroyed, and still to be forgotten (see
+    /// [`Controller::retire_stack`]).
+    destroyed: Vec<String>,
+    /// Where stacks' states are kept.
+    states: Option<crate::stacks::States>,
     /// Each host's status and effective labels as last seen, so a host
     /// update that changes neither (e.g. notes) is not acted on.
     host_seen: HashMap<String, (HostStatus, BTreeMap<String, String>)>,
@@ -1006,6 +1060,15 @@ fn report_key(agent: &str, target: &str, workload: &str) -> String {
     }
 }
 
+/// What an approval of `plan` covers besides that very plan: any with the same
+/// resources and actions. A stack's binds everything in it, since Terraform
+/// cannot take back what new content under an old approval would do.
+fn intent_digest(kind: TargetKind, plan: &PlanResult) -> Option<String> {
+    (kind != TargetKind::Stack)
+        .then(|| non_empty(&plan.approval_digest))
+        .flatten()
+}
+
 fn timestamp(t: DateTime<Utc>) -> prost_types::Timestamp {
     prost_types::Timestamp {
         seconds: t.timestamp(),
@@ -1027,9 +1090,11 @@ fn is_failure(r: &pb::HealthResult, waived: &[String]) -> bool {
 }
 
 /// A host a rollback applies the previous stable revision to: one this
-/// rollout sent an Apply, unless an operator excluded (skipped) it.
+/// rollout sent an Apply, unless an operator excluded (skipped) it. Never a
+/// stack: undoing it may delete what it made, which is for a plan of its own
+/// to show and an operator to approve.
 fn rollback_target(h: &RolloutHostRecord) -> bool {
-    h.runtime.applied && h.state != HostPhase::Skipped
+    h.runtime.applied && h.state != HostPhase::Skipped && h.runtime.kind != TargetKind::Stack
 }
 
 /// Host states that wait on the agent: the disconnect clock starts for them
@@ -1129,7 +1194,7 @@ fn run_span(id: &str, revision: &str, traceparent: Option<&str>) -> Span {
 
 impl Controller {
     async fn load(deps: ControllerDeps) -> buckle_core::Result<Self> {
-        let (records, stable, excluded) = deps
+        let (records, stable, excluded, stacks) = deps
             .store
             .call(|db| {
                 let live = db.rollouts().live()?;
@@ -1146,8 +1211,10 @@ impl Controller {
                     .into_iter()
                     .map(|u| (u.target, u.unit))
                     .collect();
+                let stacks = db.hosts().stacks()?;
                 let excluded: HashSet<String> = all
                     .iter()
+                    .chain(&stacks)
                     .filter(|h| h.status != HostStatus::Active)
                     .map(|h| h.id.clone())
                     .collect();
@@ -1166,10 +1233,20 @@ impl Controller {
                     out,
                     db.kv().get(keys::STABLE_REVISION)?,
                     (excluded, seen, pending, executors, paused),
+                    (stacks, db.kv().with_prefix(keys::STACK_APPLIED_PREFIX)?),
                 ))
             })
             .await?;
+        let (stacks, applied) = stacks;
+        let applied_stacks = applied
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let name = k.strip_prefix(keys::STACK_APPLIED_PREFIX)?;
+                Some((name.to_owned(), serde_json::from_str(&v).ok()?))
+            })
+            .collect();
         let (excluded, host_seen, pending, executors, paused) = excluded;
+        let stacks = stacks.into_iter().map(KnownStack::of).collect();
         let mut replay = Vec::new();
         for (key, value) in pending {
             match decode_pending_report(&value) {
@@ -1295,6 +1372,12 @@ impl Controller {
             leases_due: now,
             steward_away: BTreeMap::new(),
             clusters: HashMap::new(),
+            stacks,
+            no_runner: HashMap::new(),
+            applied_stacks,
+            applied_dirty: BTreeSet::new(),
+            destroyed: Vec::new(),
+            states: deps.states,
             host_seen,
             flush_retry: None,
             flush_failures: 0,
@@ -1347,7 +1430,9 @@ impl Controller {
         let h = &self.live[ri].hosts[hi];
         match h.runtime.kind {
             TargetKind::Host => Some(h.host.clone()),
-            TargetKind::Cluster | TargetKind::Workload => h.runtime.executor.clone(),
+            TargetKind::Cluster | TargetKind::Workload | TargetKind::Stack => {
+                h.runtime.executor.clone()
+            }
         }
     }
 
@@ -1449,7 +1534,7 @@ impl Controller {
         if h.runtime.disconnected_at.is_some() {
             return false;
         }
-        if h.runtime.kind.on_cluster() && !self.stage_open(ri, hi) {
+        if h.runtime.kind.is_executed() && !self.stage_open(ri, hi) {
             return false;
         }
         match self.row_session(ri, hi) {
@@ -1699,13 +1784,13 @@ impl Controller {
         view::row_key(&self.live[ri].hosts[hi])
     }
 
-    /// The `target` a row's messages carry: the cluster's id, or empty for
-    /// a host (its own).
+    /// The `target` a row's messages carry: the cluster's or stack's id, or
+    /// empty for a host (its own).
     fn row_target(&self, ri: usize, hi: usize) -> String {
         let h = &self.live[ri].hosts[hi];
         match h.runtime.kind {
             TargetKind::Host => String::new(),
-            TargetKind::Cluster | TargetKind::Workload => h.host.clone(),
+            TargetKind::Cluster | TargetKind::Workload | TargetKind::Stack => h.host.clone(),
         }
     }
 
@@ -2088,7 +2173,7 @@ impl Controller {
                     );
                     h.plan_digest = Some(plan.digest.clone());
                     h.plan = serde_json::from_slice(&plan.plan_json).ok();
-                    h.runtime.approval_digest = non_empty(&plan.approval_digest);
+                    h.runtime.approval_digest = intent_digest(h.runtime.kind, &plan);
                     h.runtime.error = Some(error.clone());
                     self.set_host_state(ri, hi, HostPhase::Held, "the plan is not deterministic");
                     continue;
@@ -2104,7 +2189,7 @@ impl Controller {
                 let h = &mut self.live[ri].hosts[hi];
                 h.plan_digest = Some(plan.digest.clone());
                 h.plan = serde_json::from_slice(&plan.plan_json).ok();
-                h.runtime.approval_digest = non_empty(&plan.approval_digest);
+                h.runtime.approval_digest = intent_digest(h.runtime.kind, &plan);
                 h.runtime.plan_changes = Some(plan.changes);
                 h.runtime.plan_removals = Some(plan.removals);
                 h.runtime.destructive = plan.destructive;
@@ -2129,15 +2214,25 @@ impl Controller {
                     );
                 }
                 continue;
+            } else if h.state == HostPhase::Applying
+                && h.runtime.kind == TargetKind::Stack
+                && !plan.error.is_empty()
+            {
+                // An apply of a stack plans first, and could not: nothing
+                // was applied, and no result follows.
+                self.live[ri].hosts[hi].runtime.applied = false;
+                self.live[ri].hosts[hi].runtime.error = Some(plan.error.clone());
+                self.fail_host(ri, hi, &plan.error);
+                continue;
             } else if !matches!(h.state, HostPhase::PlanPending | HostPhase::Planned) {
                 continue;
             }
             if !plan.error.is_empty() && !stale && self.live[ri].hosts[hi].runtime.preview {
-                // A cluster's (or placement's) preview may fail on what an
-                // earlier stage provides: it waits for its stage to plan
-                // for real.
+                // A cluster's, placement's or stack's preview may fail on
+                // what an earlier stage provides: it waits for its stage to
+                // plan for real.
                 let h = &mut self.live[ri].hosts[hi];
-                if h.runtime.kind.on_cluster() {
+                if h.runtime.kind.is_executed() {
                     h.runtime.error = Some(format!(
                         "the preview could not be planned: {}; plans again when its stage opens",
                         plan.error
@@ -2164,7 +2259,7 @@ impl Controller {
                 let h = &mut self.live[ri].hosts[hi];
                 h.plan_digest = Some(plan.digest.clone());
                 h.plan = plan_json;
-                h.runtime.approval_digest = non_empty(&plan.approval_digest);
+                h.runtime.approval_digest = intent_digest(h.runtime.kind, &plan);
                 h.runtime.plan_changes = Some(plan.changes);
                 h.runtime.plan_removals = Some(plan.removals);
                 h.runtime.destructive = plan.destructive;
@@ -2201,6 +2296,11 @@ impl Controller {
         // The cluster's applied revision moved: its steward's watch follows.
         if !target.is_empty() && result.succeeded {
             self.lease_resend.insert(target.clone());
+            if let Some(stack) = self.stacks.get_mut(&target)
+                && !result.applied_revision.is_empty()
+            {
+                stack.applied = Some(result.applied_revision.clone());
+            }
         }
         for ri in 0..self.live.len() {
             if self.live[ri].record.runtime.action.is_some() {
@@ -2263,6 +2363,7 @@ impl Controller {
                         self.live[ri].hosts[hi].runtime.server_boot = Some(self.boot.clone());
                     }
                     if result.succeeded {
+                        self.stack_applied(ri, hi);
                         let changed = self.result_changes(ri, hi, &result);
                         self.live[ri].hosts[hi].runtime.bake =
                             Some(self.bake_window(ri, hi, changed));
@@ -2622,6 +2723,13 @@ impl Controller {
             self.forget_host(host);
             return;
         }
+        if let Some(r) = &record
+            && r.kind == TargetKind::Stack
+        {
+            let (id, known) = KnownStack::of(r.clone());
+            self.stacks.insert(id, known);
+            return;
+        }
         // A cluster target has no agent to push to: its spec is noted for
         // the executor pick, and an active one may join a running rollout
         // or the stragglers stage, as a host that connects does.
@@ -2867,6 +2975,12 @@ impl Controller {
             ));
         }
         let session = match record.kind {
+            TargetKind::Stack => {
+                return Err(CommandError::invalid(
+                    format!("{target} is a stack, which has no actions."),
+                    &["Plan and apply it through a rollout."],
+                ));
+            }
             TargetKind::Host if self.eligible(&target) => target.clone(),
             TargetKind::Host => {
                 return Err(CommandError::conflict(
@@ -2933,7 +3047,7 @@ impl Controller {
         }));
         self.outbox.push(match record.kind {
             TargetKind::Host => Out::Msg(session, Box::new(m)),
-            TargetKind::Cluster | TargetKind::Workload => Out::Targeted {
+            _ => Out::Targeted {
                 session,
                 target: target.clone(),
                 workload: String::new(),
@@ -2942,7 +3056,7 @@ impl Controller {
         });
         let noun = match record.kind {
             TargetKind::Host => "host",
-            TargetKind::Cluster | TargetKind::Workload => "target",
+            _ => "target",
         };
         let place = match instances {
             Some(buckle_api::ActionInstances::All) => " (every instance)",
@@ -3015,6 +3129,8 @@ impl Controller {
     async fn tell_paused(&mut self, record: &crate::store::HostRecord) {
         match record.kind {
             TargetKind::Host => self.push_host_update(record).await,
+            // A stack has no units to suspend.
+            TargetKind::Stack => {}
             TargetKind::Cluster | TargetKind::Workload => {
                 if let Some(steward) = self.executors.get(&record.id).cloned()
                     && self.connected(&steward)
@@ -3075,7 +3191,9 @@ impl Controller {
         }
         let session = match record.kind {
             TargetKind::Host => Some(target.clone()),
-            TargetKind::Cluster | TargetKind::Workload => self.executors.get(&target).cloned(),
+            TargetKind::Cluster | TargetKind::Workload | TargetKind::Stack => {
+                self.executors.get(&target).cloned()
+            }
         };
         let Some(session) = session.filter(|s| self.eligible(s)) else {
             return Err(CommandError::conflict(
@@ -3259,7 +3377,7 @@ impl Controller {
             self.revive_placement(&record, &facts, unit).await;
         }
         if let Some(host) = crate::views::load_summary(&self.store, &self.revisions, target).await {
-            self.events.publish(LiveEvent::HostChanged { host });
+            self.events.target_changed(host);
         }
         Ok(())
     }
@@ -3331,10 +3449,13 @@ impl Controller {
             .map_err(CommandError::internal)?
             .ok_or_else(|| CommandError::not_found(format!("No target '{target}'.")))?;
         let workload = workload.filter(|w| !w.is_empty());
-        if workload.is_some() && record.kind == TargetKind::Host {
+        if workload.is_some() && !record.kind.on_cluster() {
             return Err(CommandError::invalid(
-                format!("{target} is a host; only a cluster has workload placements."),
-                &["Check the whole host instead."],
+                format!(
+                    "{target} is a {}; only a cluster has workload placements.",
+                    record.kind
+                ),
+                &["Check the whole target instead."],
             ));
         }
         if record.applied_revision.is_none() {
@@ -3345,14 +3466,13 @@ impl Controller {
         }
         let (session, noun) = match record.kind {
             TargetKind::Host => (Some(target.clone()), "host"),
-            TargetKind::Cluster | TargetKind::Workload => {
-                (self.executors.get(&target).cloned(), "target")
-            }
+            _ => (self.executors.get(&target).cloned(), "target"),
         };
         let session = session.filter(|s| self.eligible(s)).ok_or_else(|| {
             CommandError::conflict(
                 match record.kind {
                     TargetKind::Host => format!("{target} is offline."),
+                    TargetKind::Stack => format!("No runner of {target} is connected."),
                     _ => format!("No steward of {target} is connected."),
                 },
                 &["Check again once its agent reconnects."],
@@ -3371,7 +3491,7 @@ impl Controller {
         let m = msg(server_message::Msg::CheckDrift(pb::CheckDrift {
             target: match record.kind {
                 TargetKind::Host => String::new(),
-                TargetKind::Cluster | TargetKind::Workload => target.clone(),
+                _ => target.clone(),
             },
             workload: workload.clone().unwrap_or_default(),
         }));
@@ -3798,8 +3918,12 @@ impl Controller {
                 rollout,
                 phase,
                 digests,
+                target,
                 note,
-            } => self.approve(actor, &rollout, &phase, digests, &note).await,
+            } => {
+                self.approve(actor, &rollout, &phase, digests, target, &note)
+                    .await
+            }
             Command::Pause { rollout, note } => {
                 let ri = self.find_rollout(&rollout)?;
                 if !self.live[ri].record.is_running() {
@@ -4163,6 +4287,7 @@ impl Controller {
                 let Some(session) = self.row_session(ri, hi).filter(|s| self.connected(s)) else {
                     let what = match self.live[ri].hosts[hi].runtime.kind {
                         TargetKind::Host => format!("Host '{host}' is not connected."),
+                        TargetKind::Stack => format!("No runner of '{host}' is connected."),
                         TargetKind::Cluster | TargetKind::Workload => {
                             format!(
                                 "Cluster '{}' has no connected executor.",
@@ -4175,13 +4300,22 @@ impl Controller {
                         &["Wait for the agent to reconnect, then force it again."],
                     ));
                 };
+                let is_stack = self.live[ri].hosts[hi].runtime.kind == TargetKind::Stack;
+                if is_stack && state != HostPhase::Held {
+                    return Err(CommandError::conflict(
+                        format!("'{host}' applies only a plan someone has read."),
+                        &["Approve its plan, or retry it for a new one."],
+                    ));
+                }
                 // Applying whatever the host plans needs an agent that can
                 // skip its digest check; an older one still applies a host
                 // held at baseline with its approved plan.
                 let force_plan = self
                     .capabilities
                     .get(&session)
-                    .is_some_and(|c| c.iter().any(|c| c == "force_plan"));
+                    .is_some_and(|c| c.iter().any(|c| c == "force_plan"))
+                    // A stack held by its health has a plan to go by.
+                    && !(is_stack && self.live[ri].hosts[hi].runtime.held_at_baseline);
                 if !force_plan && state != HostPhase::Held {
                     return Err(CommandError::conflict(
                         format!("Host '{host}' runs an agent that cannot force apply a plan."),
@@ -4405,6 +4539,7 @@ impl Controller {
         rollout: &str,
         phase: &str,
         digests: Vec<String>,
+        target: Option<String>,
         note: &str,
     ) -> Result<String, CommandError> {
         let ri = self.find_rollout(rollout)?;
@@ -4443,7 +4578,19 @@ impl Controller {
                 &["Review its plans now; approve it when the rollout reaches it."],
             ));
         }
-        let hosts = self.live[ri].phase_hosts(pi);
+        let mut hosts = self.live[ri].phase_hosts(pi);
+        if let Some(target) = &target {
+            hosts.retain(|&i| self.row_key(ri, i) == *target);
+            if hosts.is_empty() {
+                return Err(CommandError::not_found(format!(
+                    "'{target}' is not part of phase '{phase}'."
+                )));
+            }
+        }
+        let what = match &target {
+            Some(target) => format!("'{target}' in phase '{phase}'"),
+            None => format!("phase '{phase}'"),
+        };
         // Rows still to start (planned, or held at their baseline): one
         // already applying or past it has nothing left to approve.
         let planned: Vec<(String, String)> = hosts
@@ -4456,7 +4603,7 @@ impl Controller {
             .collect();
         if planned.is_empty() {
             return Err(CommandError::conflict(
-                format!("No host in phase '{phase}' has a plan to approve yet."),
+                format!("There is no plan to approve yet for {what}."),
                 &["Wait for the plans to arrive; offline hosts show as plan pending."],
             ));
         }
@@ -4468,7 +4615,7 @@ impl Controller {
         if !uncovered.is_empty() {
             return Err(CommandError::conflict(
                 format!(
-                    "The approval does not cover every plan in phase '{phase}': {}.",
+                    "The approval does not cover every plan of {what}: {}.",
                     uncovered.join(", ")
                 ),
                 &[
@@ -4531,14 +4678,14 @@ impl Controller {
             "rollout.approve",
             ri,
             format!(
-                "{actor} approved phase '{phase}' ({}){also}. {note}",
+                "{actor} approved {what} ({}){also}. {note}",
                 digests
                     .iter()
                     .map(|d| short(d))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            serde_json::json!({"phase": phase, "plan_digests": digests, "accepted_baseline": accepted, "note": note}),
+            serde_json::json!({"phase": phase, "host": target, "plan_digests": digests, "accepted_baseline": accepted, "note": note}),
         );
         Ok(id)
     }
@@ -4717,16 +4864,16 @@ impl Controller {
         Ok(id)
     }
 
-    /// Every target (host or cluster) with its latest facts, as the
-    /// selectors see them. With `sync`, the clusters that revision declares
-    /// are materialised as rows first. Refreshes the cluster specs the
-    /// executor pick and the stage layout read.
+    /// Every host and cluster with its latest facts, as the selectors see
+    /// them. With `sync`, the clusters and stacks that revision declares are
+    /// materialised as rows first. Refreshes the cluster specs and the
+    /// stacks the executor pick and the stage layout read.
     async fn load_targets(
         &mut self,
         sync: Option<Arc<Revision>>,
     ) -> buckle_core::Result<Vec<(crate::store::HostRecord, serde_json::Value)>> {
         let now = self.now();
-        let targets = self
+        let (targets, stacks) = self
             .store
             .call(move |db| {
                 if let Some(rev) = &sync {
@@ -4737,19 +4884,21 @@ impl Controller {
                     let facts = db.hosts().latest_facts(&h.id)?.map(|(f, _)| f);
                     out.push((h, facts.unwrap_or(serde_json::Value::Null)));
                 }
-                Ok(out)
+                Ok((out, db.hosts().stacks()?))
             })
             .await?;
+        let stacks: HashMap<String, KnownStack> = stacks.into_iter().map(KnownStack::of).collect();
         let clusters: HashMap<String, buckle_api::ClusterSpec> = targets
             .iter()
             .filter_map(|(h, _)| h.cluster.as_ref().map(|c| (h.id.clone(), c.spec.clone())))
             .collect();
         // A cluster that appeared (synced from a revision), went or changed
         // (a narrowed `executors`) needs its lease reviewed.
-        if clusters != self.clusters {
+        if clusters != self.clusters || stacks != self.stacks {
             self.leases_dirty = true;
         }
         self.clusters = clusters;
+        self.stacks = stacks;
         Ok(targets)
     }
 
@@ -4881,6 +5030,12 @@ impl Controller {
                 }),
                 None => untargeted.push(buckle_api::placement_key(&host.id, Some(&workload))),
             }
+        }
+        if only.is_none() {
+            let stacks = self.stack_rows(ri, &phases).await;
+            rows.extend(stacks.rows);
+            untargeted.extend(stacks.untargeted);
+            self.live[ri].record.runtime.settled_stacks = stacks.settled;
         }
         let live = &mut self.live[ri];
         live.hosts.extend(rows);
@@ -5056,14 +5211,14 @@ impl Controller {
         out
     }
 
-    /// Plans the clusters whose stage has not opened yet as previews, through
+    /// Plans the clusters and stacks whose stage has not opened yet as previews, through
     /// an executor free now. One without a free executor stays unplanned
     /// until its stage opens, as does one whose preview fails.
     async fn preview_clusters(&mut self, ri: usize) {
         let rows: Vec<usize> = (0..self.live[ri].hosts.len())
             .filter(|&hi| {
                 let h = &self.live[ri].hosts[hi];
-                h.runtime.kind.on_cluster()
+                h.runtime.kind.is_executed()
                     && h.state == HostPhase::PlanPending
                     && !self.stage_open(ri, hi)
             })
@@ -5163,7 +5318,7 @@ impl Controller {
                             .map(|name| stages::ModuleUnit {
                                 needs: revision
                                     .module(&name)
-                                    .map(|m| m.config.needs())
+                                    .map(|m| m.needs())
                                     .unwrap_or_default(),
                                 name,
                             })
@@ -5189,6 +5344,11 @@ impl Controller {
                     TargetKind::Workload => {
                         runs.insert(hi, vec![format!("workload:{}", row.workload)]);
                         placements.entry(row.host.clone()).or_default().push(hi)
+                    }
+                    TargetKind::Stack => {
+                        let (unit, limits) = self.stack_input(ri, hi, targets);
+                        runs.insert(hi, limits);
+                        fleet.stacks.push(unit);
                     }
                 }
             }
@@ -5316,7 +5476,7 @@ impl Controller {
             .map(|w| stages::WorkloadUnit {
                 name: w.config.name.clone(),
                 phase,
-                needs: w.config.needs(),
+                needs: w.needs(),
             })
             .collect();
         Some(stages::ClusterInput {
@@ -5355,7 +5515,7 @@ impl Controller {
                 } else {
                     live.revision
                         .workload(&r.workload)
-                        .map(|w| w.config.needs())
+                        .map(|w| w.needs())
                         .unwrap_or_default()
                 };
                 stages::WorkloadUnit {
@@ -5441,6 +5601,10 @@ impl Controller {
         if !self.row_eligible(ri, hi) {
             return;
         }
+        // Nothing to preview by: it reads what a stack has yet to publish.
+        if !open && self.awaits_outputs(ri, hi) {
+            return;
+        }
         let Some(session) = self.row_session(ri, hi) else {
             return;
         };
@@ -5471,24 +5635,29 @@ impl Controller {
     /// A `needs` entry of a module host row `hi` runs that the agent behind
     /// `session` would take for a missing module: a group, or a module the
     /// host does not run, on an agent that predates both
-    /// ([`SCHEDULED_NEEDS_CAPABILITY`]).
+    /// ([`SCHEDULED_NEEDS_CAPABILITY`]), or a stack, on one that predates
+    /// those ([`STACKS_CAPABILITY`]).
     fn unplannable_need(&self, ri: usize, hi: usize, session: &str) -> Option<String> {
         use buckle_core::model::Need;
         let live = &self.live[ri];
         let h = &live.hosts[hi];
-        if h.runtime.kind != TargetKind::Host
-            || self.has_capability(session, SCHEDULED_NEEDS_CAPABILITY)
-        {
+        if h.runtime.kind != TargetKind::Host {
+            return None;
+        }
+        let scheduled = self.has_capability(session, SCHEDULED_NEEDS_CAPABILITY);
+        let stacks = self.has_capability(session, STACKS_CAPABILITY);
+        if scheduled && stacks {
             return None;
         }
         h.runtime
             .runs
             .iter()
             .filter_map(|key| live.revision.module(key.strip_prefix("module:")?))
-            .flat_map(|m| m.config.needs())
+            .flat_map(|m| m.needs())
             .find(|need| match need {
-                Need::Group(_) | Need::Stack(_) => true,
-                Need::Module(n) => !h.runtime.runs.contains(&format!("module:{n}")),
+                Need::Stack(_) => !stacks,
+                Need::Group(_) => !scheduled,
+                Need::Module(n) => !scheduled && !h.runtime.runs.contains(&format!("module:{n}")),
                 Need::Workload(_) | Need::Placement { .. } => false,
             })
             .map(|need| need.qualified())
@@ -5677,6 +5846,9 @@ impl Controller {
         self.live[ri].host_spans.clear();
         self.live[ri].phase_spans.clear();
         self.set_rollout_state(ri, state, actor, why);
+        if state == RolloutState::Aborted {
+            self.interrupt_stacks(ri, why);
+        }
     }
 
     fn begin_rollback(&mut self, ri: usize, actor: &str) {
@@ -5724,9 +5896,10 @@ impl Controller {
         self.live[ri].dirty = true;
         self.live[ri].hosts[hi].wave = Some(started / parallel.max(1) + 1);
         self.live[ri].hosts[hi].runtime.waiting = None;
-        if unchanged {
-            // Nothing to change: its health before the run says nothing
-            // about the run, so it is not checked (nor held for it).
+        if unchanged || !self.has_baseline(ri, hi) {
+            // Nothing to change (or nothing there yet, or no longer): its
+            // health before the run says nothing about the run, so it is not
+            // checked (nor held for it).
             self.send_apply(ri, hi);
             return;
         }
@@ -5743,6 +5916,7 @@ impl Controller {
             && h.plan_digest.is_some()
             && h.runtime.baseline_probed != h.plan_digest
             && !self.unchanged(ri, hi)
+            && self.has_baseline(ri, hi)
             && self.row_eligible(ri, hi)
             && !self.row_session(ri, hi).is_some_and(|s| busy.contains(&s))
             && !self.approved(ri, hi);
@@ -5868,6 +6042,7 @@ impl Controller {
             self.live[ri].hosts[hi].runtime.server_boot = Some(self.boot.clone());
         }
         self.set_host_state(ri, hi, HostPhase::Applying, "apply sent");
+        self.stack_apply_sent(ri, hi);
         self.touch_host(ri, hi);
         self.send_to(ri, hi, server_message::Msg::Apply(apply));
     }
@@ -5932,13 +6107,20 @@ impl Controller {
             };
         };
         let revision = &live.revision;
-        let cluster = live.hosts[hi].runtime.kind.on_cluster();
-        bake::window(min, &changed, |name| {
-            if cluster {
+        let row = &live.hosts[hi].runtime;
+        if row.kind == TargetKind::Stack && row.removal {
+            // Nothing is left to watch.
+            return BakeWindow {
+                unchanged: true,
+                ..Default::default()
+            };
+        }
+        bake::window(min, &changed, |name| match row.kind {
+            TargetKind::Host => revision.module(name).and_then(|m| m.config.bake),
+            TargetKind::Cluster | TargetKind::Workload => {
                 revision.workload(name).and_then(|w| w.config.bake)
-            } else {
-                revision.module(name).and_then(|m| m.config.bake)
             }
+            TargetKind::Stack => revision.stack(name).and_then(|s| s.config.bake),
         })
     }
 
@@ -6336,8 +6518,6 @@ impl Controller {
             |l: &Live| chrono::Duration::from_std(l.record.policy.settle).unwrap_or_default();
         let timeout =
             chrono::Duration::from_std(self.options.disconnect_timeout).unwrap_or_default();
-        let apply_timeout =
-            chrono::Duration::from_std(self.options.apply_timeout).unwrap_or_default();
         let mut next: Option<DateTime<Utc>> = None;
         let mut consider = |t: DateTime<Utc>| {
             next = Some(next.map_or(t, |n| n.min(t)));
@@ -6393,7 +6573,7 @@ impl Controller {
                 if h.state == HostPhase::Applying
                     && let Some(started) = h.runtime.apply_started_at
                 {
-                    consider(started + apply_timeout);
+                    consider(started + self.apply_timeout(h));
                 }
                 Controller::node_deadlines(h, &mut consider);
             }
@@ -6405,8 +6585,6 @@ impl Controller {
         let now = self.now();
         let timeout =
             chrono::Duration::from_std(self.options.disconnect_timeout).unwrap_or_default();
-        let apply_timeout =
-            chrono::Duration::from_std(self.options.apply_timeout).unwrap_or_default();
         // Node operations time out in finished rollouts too: one handing a
         // node back after a rollback stays live until it has.
         for ri in 0..self.live.len() {
@@ -6498,12 +6676,13 @@ impl Controller {
                     continue;
                 }
                 let h = &self.live[ri].hosts[hi];
+                let apply_timeout = self.apply_timeout(h);
                 if h.state == HostPhase::Applying
                     && h.runtime
                         .apply_started_at
                         .is_some_and(|started| started + apply_timeout <= now)
                 {
-                    let mins = self.options.apply_timeout.as_secs() / 60;
+                    let mins = apply_timeout.num_minutes();
                     let why = format!("no apply result within {mins}m");
                     self.live[ri].hosts[hi].runtime.error = Some(why.clone());
                     self.fail_host(ri, hi, &why);
@@ -6527,7 +6706,7 @@ impl Controller {
                     && !self.row_connected(ri, hi)
                 {
                     let state = h.state;
-                    if h.runtime.kind.on_cluster() {
+                    if h.runtime.kind.is_executed() {
                         self.live[ri].hosts[hi].runtime.disconnected_at = None;
                         self.touch_host(ri, hi);
                         self.executor_lost(ri, hi).await;
@@ -6571,6 +6750,11 @@ impl Controller {
     async fn drive(&mut self) {
         self.on_time().await;
         self.assign_leases().await;
+        for target in std::mem::take(&mut self.destroyed) {
+            if !self.retire_stack(&target).await {
+                self.destroyed.push(target);
+            }
+        }
         for _ in 0..64 {
             let mut changed = false;
             for ri in 0..self.live.len() {
@@ -6791,12 +6975,12 @@ impl Controller {
                             HostPhase::Missed,
                             "suspended during its phase",
                         ),
-                        None => self.set_host_state(
-                            ri,
-                            hi,
-                            HostPhase::Missed,
-                            "offline or excluded during its phase",
-                        ),
+                        None => {
+                            let why = self
+                                .without_runner(ri, hi)
+                                .unwrap_or("offline or excluded during its phase".to_owned());
+                            self.set_host_state(ri, hi, HostPhase::Missed, &why);
+                        }
                     }
                 }
             }
@@ -6920,7 +7104,7 @@ impl Controller {
         let clusters: Vec<usize> = opened
             .iter()
             .copied()
-            .filter(|&hi| self.live[ri].hosts[hi].runtime.kind.on_cluster())
+            .filter(|&hi| self.live[ri].hosts[hi].runtime.kind.is_executed())
             .collect();
         if !clusters.is_empty() {
             self.assign_executors(ri, &clusters, true).await;
@@ -6953,6 +7137,9 @@ impl Controller {
                 h.runtime.current_step(),
             )
         };
+        if removal && self.live[ri].hosts[hi].runtime.kind == TargetKind::Stack {
+            return self.destroy_gate(ri, hi);
+        }
         if removal {
             let pending: Vec<String> = after
                 .iter()
@@ -7017,10 +7204,11 @@ impl Controller {
                 }
             }
             let label = wait.label();
-            let hosts_only = away
-                .iter()
-                .chain(&outside)
-                .all(|k| !k.contains('/') && !self.clusters.contains_key(k));
+            let hosts_only = away.iter().chain(&outside).all(|k| {
+                !k.contains('/')
+                    && !self.clusters.contains_key(k)
+                    && buckle_core::stacks::of_target(k).is_none()
+            });
             let edge = if !failed.is_empty() {
                 Gate::Blocked(format!("{label}: {} failed", some_of(&failed)))
             } else if !pending.is_empty() {
@@ -7088,6 +7276,9 @@ impl Controller {
         // A later phase's, or not in the rollout: it counts when it runs.
         let running = match workload {
             Some(w) => self.running_on(target, w).await,
+            None if buckle_core::stacks::of_target(target).is_some() => {
+                self.stacks.get(target).is_some_and(|s| s.applied.is_some())
+            }
             None => {
                 self.clusters.contains_key(target)
                     || self.connected(target)
@@ -7155,6 +7346,30 @@ impl Controller {
         (live.hosts[hi].runtime.kind == TargetKind::Workload).then_some(hi)
     }
 
+    /// Row `hi` and every row that waits for it, however indirectly.
+    fn behind(&self, ri: usize, hi: usize) -> HashSet<String> {
+        let live = &self.live[ri];
+        let mut after: HashSet<String> = HashSet::from([self.row_key(ri, hi)]);
+        loop {
+            let more: Vec<String> = (0..live.hosts.len())
+                .filter(|&i| {
+                    live.hosts[i]
+                        .runtime
+                        .current_step()
+                        .needs
+                        .iter()
+                        .any(|w| w.on.iter().any(|p| after.contains(&p.key)))
+                })
+                .map(|i| self.row_key(ri, i))
+                .filter(|k| !after.contains(k))
+                .collect();
+            if more.is_empty() {
+                return after;
+            }
+            after.extend(more);
+        }
+    }
+
     /// What keeps row `hi` back on account of the placement that runs this
     /// server. Applying that placement replaces the server, so it goes last
     /// and alone: it waits until every other target of the phases has
@@ -7166,25 +7381,7 @@ impl Controller {
         let live = &self.live[ri];
         let reason = if own == hi {
             // What needs this placement goes after it, as its `needs` say.
-            let mut after: HashSet<String> = HashSet::from([self.row_key(ri, own)]);
-            loop {
-                let more: Vec<String> = (0..live.hosts.len())
-                    .filter(|&i| {
-                        live.hosts[i]
-                            .runtime
-                            .current_step()
-                            .needs
-                            .iter()
-                            .any(|w| w.on.iter().any(|p| after.contains(&p.key)))
-                    })
-                    .map(|i| self.row_key(ri, i))
-                    .filter(|k| !after.contains(k))
-                    .collect();
-                if more.is_empty() {
-                    break;
-                }
-                after.extend(more);
-            }
+            let after = self.behind(ri, own);
             let pending: Vec<String> = (0..live.hosts.len())
                 .filter(|&i| !self.is_virtual(ri, i) && !self.stage_done(ri, i))
                 .map(|i| self.row_key(ri, i))
@@ -7405,7 +7602,9 @@ impl Controller {
             self.set_waiting(ri, hi, Some(own));
             return false;
         }
-        let limit = slot.then(|| self.limited(ri, hi, usage)).flatten();
+        let limit = self
+            .runner_wait(ri, hi)
+            .or_else(|| slot.then(|| self.limited(ri, hi, usage)).flatten());
         let clear = limit.is_none();
         self.set_waiting(ri, hi, limit);
         clear
@@ -7565,6 +7764,7 @@ impl Controller {
                 let h = &self.live[ri].hosts[hi];
                 h.state == HostPhase::Healthy
                     && h.runtime.phase_index.is_some_and(|i| i <= p)
+                    && !(h.runtime.kind == TargetKind::Stack && h.runtime.removal)
                     && !(h.runtime.step == 0 && self.unchanged(ri, hi))
             })
             .collect();
@@ -7745,6 +7945,7 @@ impl Controller {
             }
             self.add_straggler(ri, &host.id, si, host.kind);
         }
+        self.settle_stacks(ri).await;
     }
 
     /// Adds the placements of cluster `record` that have no row in rollout
@@ -8191,7 +8392,7 @@ impl Controller {
             .copied()
             .filter(|&hi| {
                 let h = &self.live[ri].hosts[hi];
-                h.runtime.kind.on_cluster()
+                h.runtime.kind.is_executed()
                     && h.runtime.executor.is_none()
                     && matches!(h.state, HostPhase::PlanPending | HostPhase::Planned)
             })
@@ -8248,7 +8449,7 @@ impl Controller {
             .into_iter()
             .filter(|&hi| {
                 let h = &self.live[ri].hosts[hi];
-                h.runtime.kind.on_cluster()
+                h.runtime.kind.is_executed()
                     && h.runtime.executor.is_none()
                     && !h.state.finished()
                     && self.stage_open(ri, hi)
@@ -8336,7 +8537,7 @@ impl Controller {
             .find(|l| {
                 l.record.is_active()
                     && l.hosts.iter().any(|h| {
-                        h.host == cluster && h.runtime.kind.on_cluster() && !h.state.finished()
+                        h.host == cluster && h.runtime.kind.is_executed() && !h.state.finished()
                     })
             })
             .map(|l| &l.revision.fleet)
@@ -8360,6 +8561,9 @@ impl Controller {
         fleet: &buckle_core::model::FleetConfig,
         targets: &[(crate::store::HostRecord, serde_json::Value)],
     ) -> Vec<String> {
+        if buckle_core::stacks::of_target(target).is_some() {
+            return self.runners(target, fleet, targets);
+        }
         // `fleet`'s own declaration wins over the stored row, which follows
         // whichever revision synced it last.
         let declared = fleet.fleet.clusters.get(target);
@@ -8455,8 +8659,11 @@ impl Controller {
             let live = &self.live[ri];
             (live.record.id.clone(), live.record.runtime.trace_id.clone())
         };
+        let stack = self.live[ri].hosts[hi].runtime.kind == TargetKind::Stack;
         let message = match (&from, &executor) {
+            (_, Some(e)) if stack => format!("{cluster}: {e} runs the stack"),
             (_, Some(e)) => format!("{cluster}: {e} speaks for the cluster"),
+            (Some(f), None) if stack => format!("{cluster}: {f} no longer runs the stack"),
             (Some(f), None) => format!("{cluster}: {f} no longer speaks for the cluster"),
             (None, None) => return,
         };
@@ -8478,6 +8685,18 @@ impl Controller {
         let lost = self.live[ri].hosts[hi].runtime.executor.clone();
         let state = self.live[ri].hosts[hi].state;
         let cluster = self.live[ri].hosts[hi].host.clone();
+        let is_stack = self.live[ri].hosts[hi].runtime.kind == TargetKind::Stack;
+        if is_stack && state == HostPhase::Applying {
+            // Its apply may still be running there: nothing else may take
+            // the stack until that is known, so neither lease nor lock move.
+            let why = format!(
+                "its runner {} was lost while applying, and may still be: the stack stays locked until the runner returns or an operator unlocks it",
+                lost.unwrap_or_default()
+            );
+            self.live[ri].hosts[hi].runtime.error = Some(why.clone());
+            self.fail_host(ri, hi, &why);
+            return;
+        }
         let targets = self.load_targets(None).await.unwrap_or_default();
         let fleet = self.live[ri].revision.fleet.clone();
         let picked = self
@@ -8501,8 +8720,13 @@ impl Controller {
         match state {
             s if s.in_flight() || s == HostPhase::RollingBack => {
                 let why = format!(
-                    "executor {} lost and no other connected host can speak for the cluster",
-                    lost.unwrap_or_default()
+                    "executor {} lost and no other connected host can {}",
+                    lost.unwrap_or_default(),
+                    if is_stack {
+                        "run the stack"
+                    } else {
+                        "speak for the cluster"
+                    }
                 );
                 self.live[ri].hosts[hi].runtime.error = Some(why.clone());
                 if s == HostPhase::RollingBack {
@@ -8529,12 +8753,10 @@ impl Controller {
                         HostPhase::PlanPending | HostPhase::Planned
                     )
                 {
-                    self.set_host_state(
-                        ri,
-                        hi,
-                        HostPhase::Missed,
-                        "no connected host could speak for the cluster within the grace",
-                    );
+                    let why = self.without_runner(ri, hi).unwrap_or_else(|| {
+                        "no connected host could speak for the cluster within the grace".to_owned()
+                    });
+                    self.set_host_state(ri, hi, HostPhase::Missed, &why);
                 }
             }
         }
@@ -8776,6 +8998,15 @@ impl Controller {
             .iter()
             .filter_map(|c| self.executors.get(c).map(|e| (c.clone(), e.clone())))
             .collect();
+        let applied: Vec<(String, Option<String>)> = self
+            .applied_dirty
+            .iter()
+            .map(|name| {
+                let applied = self.applied_stacks.get(name);
+                let value = applied.and_then(|a| serde_json::to_string(a).ok());
+                (format!("{}{name}", keys::STACK_APPLIED_PREFIX), value)
+            })
+            .collect();
         let stewards: Vec<(String, Option<String>)> = self
             .stewards_dirty
             .iter()
@@ -8789,6 +9020,7 @@ impl Controller {
             && cleared.is_empty()
             && executors.is_empty()
             && converged.is_empty()
+            && applied.is_empty()
             && stewards.is_empty())
         {
             let (r2, h2, a2, n2, s2) = (
@@ -8820,6 +9052,14 @@ impl Controller {
                         db.kv()
                             .set(&format!("{}{cluster}", keys::EXECUTOR_PREFIX), executor)?;
                     }
+                    for (key, value) in &applied {
+                        match value {
+                            Some(value) => db.kv().set(key, value)?,
+                            None => {
+                                db.kv().delete(key)?;
+                            }
+                        }
+                    }
                     for (cluster, revision) in &converged {
                         db.hosts().set_applied_revision(cluster, revision)?;
                         db.drift().clear(cluster)?;
@@ -8849,11 +9089,12 @@ impl Controller {
                     self.flush_failures = 0;
                     self.pending_clear.clear();
                     self.executors_dirty.clear();
+                    self.applied_dirty.clear();
                     for (cluster, _) in &stewards {
                         if let Some(host) =
                             crate::views::load_summary(&self.store, &self.revisions, cluster).await
                         {
-                            self.events.publish(LiveEvent::HostChanged { host });
+                            self.events.target_changed(host);
                         }
                     }
                     self.stewards_dirty.clear();
@@ -9102,6 +9343,17 @@ impl Controller {
         let Ok((Some(record), facts, tree_digest, Some(receiver))) = found else {
             return None;
         };
+        if record.kind == TargetKind::Stack {
+            // It comes without secrets: each run is given its own.
+            return Some(msg(server_message::Msg::Assign(Assign {
+                target: target.to_owned(),
+                revision: revision.to_owned(),
+                stable,
+                tree_digest: tree_digest.unwrap_or_default(),
+                destroy: self.destroying(target, Some(revision)),
+                ..Default::default()
+            })));
+        }
         let ctx = crate::fleet::record_context(&record, &facts, &rev.fleet);
         // Whoever receives the bundle: the host itself, or the executor
         // of the cluster.
@@ -9227,11 +9479,21 @@ impl Controller {
             .iter()
             .filter(|(h, _)| h.kind == TargetKind::Cluster)
             .map(|(h, _)| h.id.clone())
+            .chain(self.stacks.keys().cloned())
             .collect();
+        self.no_runner.clear();
         for cluster in &clusters {
+            if self.applying_stack(cluster) {
+                continue;
+            }
             let current = self.executors.get(cluster).cloned();
             let desired =
                 self.choose_steward(cluster, self.governing_fleet(cluster, fleet), &targets);
+            if desired.is_none() && buckle_core::stacks::of_target(cluster).is_some() {
+                let why =
+                    self.why_no_runner(cluster, self.governing_fleet(cluster, fleet), &targets);
+                self.no_runner.insert(cluster.clone(), why);
+            }
             let inside = desired
                 .as_ref()
                 .is_some_and(|d| in_cluster_executor(d, &targets));
@@ -9281,7 +9543,7 @@ impl Controller {
                 }
             }
         }
-        // A lease of a cluster that is gone ends.
+        // A lease of a target that is gone ends.
         let stale: Vec<String> = self
             .executors
             .keys()
@@ -9289,7 +9551,7 @@ impl Controller {
             .cloned()
             .collect();
         for cluster in stale {
-            self.set_steward(&cluster, None, "controller", "the cluster was forgotten");
+            self.set_steward(&cluster, None, "controller", "the target is gone");
         }
     }
 
@@ -9403,7 +9665,7 @@ impl Controller {
             host.to_owned(),
             Box::new(msg(server_message::Msg::Release(pb::Release {
                 target: target.to_owned(),
-                reason: "another host stewards the cluster".to_owned(),
+                reason: "another host holds its lease".to_owned(),
             }))),
         ));
     }
@@ -9480,6 +9742,9 @@ impl Controller {
         let Ok(Some(record)) = found else {
             return true;
         };
+        if record.kind == TargetKind::Stack {
+            return self.send_stack_lease(session, &record).await;
+        }
         let Some(spec) = record.cluster.as_ref().map(|c| c.spec.clone()) else {
             return true;
         };

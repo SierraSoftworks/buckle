@@ -482,8 +482,8 @@ async fn audit_action(
     }
 }
 
-/// The summary rows of the targets of `kind` (`None`: every kind), with the
-/// reference revision's declared clusters synced first.
+/// The summary rows of the targets of `kind` (`None`: hosts and clusters),
+/// with the reference revision's declared clusters synced first.
 async fn summaries_of(
     state: &AppState,
     kind: Option<TargetKind>,
@@ -497,6 +497,7 @@ async fn summaries_of(
                 Some(TargetKind::Cluster) => db.hosts().clusters()?,
                 // A placement is a rollout row, never a stored target.
                 Some(TargetKind::Workload) => Vec::new(),
+                Some(TargetKind::Stack) => db.hosts().stacks()?,
                 None => db.hosts().targets()?,
             };
             let mut out = Vec::new();
@@ -734,11 +735,11 @@ async fn summary_or_404(state: &AppState, id: &str) -> Result<buckle_api::HostSu
 }
 
 /// The audit noun for a target: `host.*` actions for hosts, `target.*` for
-/// cluster targets.
+/// clusters and stacks.
 fn audit_noun(kind: TargetKind) -> &'static str {
     match kind {
         TargetKind::Host => "host",
-        TargetKind::Cluster | TargetKind::Workload => "target",
+        TargetKind::Cluster | TargetKind::Workload | TargetKind::Stack => "target",
     }
 }
 
@@ -1108,9 +1109,7 @@ async fn host_run(state: Data, _: Authenticated, path: web::Path<(String, String
 async fn host_changed(state: &AppState, id: &str) -> Result<buckle_api::HostSummary, ApiError> {
     state.controller.host_changed(id);
     let summary = summary_or_404(state, id).await?;
-    state.events.publish(LiveEvent::HostChanged {
-        host: summary.clone(),
-    });
+    state.events.target_changed(summary.clone());
     Ok(summary)
 }
 
@@ -1206,6 +1205,12 @@ async fn host_forget(state: Data, admin: Administrative, path: web::Path<String>
     if current.cluster.as_ref().is_some_and(|c| c.declared) {
         return Err(ApiError::conflict(format!(
             "The cluster target '{id}' is declared in buckle.yaml; remove it there."
+        )));
+    }
+    if current.kind == TargetKind::Stack {
+        return Err(ApiError::conflict(format!(
+            "The stack '{}' is declared in the repository; remove it there.",
+            crate::targets::stack_name(&current)
         )));
     }
     let i2 = id.clone();
@@ -1342,9 +1347,7 @@ async fn run_action(
         )
         .await?;
     if let Ok(summary) = summary_or_404(&state, &id).await {
-        state
-            .events
-            .publish(LiveEvent::HostChanged { host: summary });
+        state.events.target_changed(summary);
     }
     Ok(HttpResponse::Accepted().json(buckle_api::ActionStarted { run_id }))
 }
@@ -1454,9 +1457,7 @@ async fn units_action(
             return Err(e.into());
         }
         if let Ok(summary) = summary_or_404(&state, &target).await {
-            state
-                .events
-                .publish(LiveEvent::HostChanged { host: summary });
+            state.events.target_changed(summary);
         }
         outcomes.push(match result {
             Ok(run) => buckle_api::UnitOutcome {
@@ -1604,9 +1605,7 @@ async fn host_upgrade(
     .await;
     // Nothing about the host's record changed, so the controller is not told.
     let summary = summary_or_404(&state, &id).await?;
-    state.events.publish(LiveEvent::HostChanged {
-        host: summary.clone(),
-    });
+    state.events.target_changed(summary.clone());
     Ok(HttpResponse::Ok().json(summary))
 }
 
@@ -2302,6 +2301,7 @@ async fn rollout_approve(
             Command::Approve {
                 rollout: id.clone(),
                 phase: b.phase,
+                target: b.target,
                 digests: b.plan_digests,
                 note: b.note,
             },

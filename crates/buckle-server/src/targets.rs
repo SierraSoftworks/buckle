@@ -2,12 +2,13 @@
 //! kept as rows beside the hosts (so status, labels, notes, health and drift
 //! work for them too), with the repository's spec and seed labels winning
 //! over the row's whenever the reference revision is read. Operators create
-//! further clusters through `POST /api/v1/targets`.
+//! further clusters through `POST /api/v1/targets`. Terraform stacks have
+//! rows of their own as well, which only the repository creates.
 
 use crate::store::{Db, HostRecord, NewCluster};
-use buckle_api::{ClusterInfo, ClusterSpec, HostStatus, TargetKind};
+use buckle_api::{ClusterInfo, ClusterSpec, HostStatus, StackInfo, StackRemoval, TargetKind};
 use buckle_core::Filter;
-use buckle_core::engine::Revision;
+use buckle_core::engine::{LoadedStack, Revision};
 use buckle_core::model::{ClusterDecl, ClusterIdentity};
 use buckle_core::selectors::selector_namespaces;
 use chrono::{DateTime, Utc};
@@ -151,7 +152,9 @@ pub fn check_spec(
 /// declared cluster without a row is created (active, with the
 /// declaration's labels as its seed labels), a row whose spec or seed labels
 /// differ is updated, and a row that was declared but no longer is becomes
-/// an operator-owned target. Returns the ids that changed.
+/// an operator-owned target. A stack's row follows its declaration the same
+/// way, but keeps the last one once the stack leaves the repository: that is
+/// what its removal goes by. Returns the ids that changed.
 pub fn sync_declared(
     db: &Db<'_>,
     revision: &Revision,
@@ -202,7 +205,59 @@ pub fn sync_declared(
             changed.push(r.id.clone());
         }
     }
+    changed.extend(sync_stacks(db, revision, now)?);
     Ok(changed)
+}
+
+fn sync_stacks(
+    db: &Db<'_>,
+    revision: &Revision,
+    now: DateTime<Utc>,
+) -> buckle_core::Result<Vec<String>> {
+    if revision.stacks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let existing = db.hosts().stacks()?;
+    let mut changed = Vec::new();
+    for stack in &revision.stacks {
+        let id = buckle_core::stacks::target(&stack.config.name);
+        let info = stack_info(stack, revision);
+        let labels = stack
+            .config
+            .labels
+            .iter()
+            .map(|(k, v)| (k.clone(), buckle_core::model::yaml_scalar_text(v)))
+            .collect();
+        let known = existing.iter().find(|r| r.id == id);
+        if known.is_some_and(|r| r.stack.as_ref() == Some(&info) && r.agent_labels == labels) {
+            continue;
+        }
+        db.hosts().put_stack(&id, &info, &labels, now)?;
+        changed.push(id);
+    }
+    Ok(changed)
+}
+
+/// What `revision` declares of a stack, as its row keeps it.
+pub fn stack_info(stack: &LoadedStack, revision: &Revision) -> StackInfo {
+    let config = &stack.config;
+    let runner = revision.fleet.fleet.runners.get(&config.runner);
+    StackInfo {
+        description: config.description.clone(),
+        runner: config.runner.clone(),
+        runner_hosts: runner.map_or_else(String::new, |r| r.hosts.raw().to_owned()),
+        tags: config.tags.clone(),
+        removal: match config.removal {
+            buckle_core::model::StackRemoval::Keep => StackRemoval::Keep,
+            buckle_core::model::StackRemoval::Destroy => StackRemoval::Destroy,
+        },
+        drift_seconds: config.watch.drift.as_secs(),
+    }
+}
+
+/// The name of the stack whose row `record` is.
+pub fn stack_name(record: &HostRecord) -> &str {
+    buckle_core::stacks::of_target(&record.id).unwrap_or(&record.id)
 }
 
 /// Whether `record` is a cluster target.

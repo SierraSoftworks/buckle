@@ -611,13 +611,6 @@ pub(super) fn validate_stacks(report: &mut ValidationReport, revision: &Revision
         );
     }
 
-    if !revision.stacks.is_empty() {
-        report.warning(
-            None,
-            "stacks",
-            "this version of Buckle checks stacks but does not plan or apply them yet: nothing waits for them, and their outputs have no value",
-        );
-    }
     match revision.state_key() {
         Some(key) if !secrets.contains_key(key) => report.error(
             None,
@@ -962,7 +955,7 @@ mod tests {
         let revision = load(&[]);
         let report = validate(&revision).unwrap();
         assert!(report.is_ok(), "{report}");
-        assert_eq!(report.warnings.len(), 1, "{report}");
+        assert!(report.warnings.is_empty(), "{report}");
 
         let site = revision.stack("grey-site").unwrap();
         assert_eq!(site.modules, vec![PathBuf::from("terraform/record")]);

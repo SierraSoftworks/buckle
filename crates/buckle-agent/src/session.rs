@@ -311,6 +311,10 @@ struct Shared {
     host_id: String,
     store: Store,
     transport: Arc<dyn Transport>,
+    /// Held while a revision is fetched and unpacked. The lanes work beside
+    /// each other and are often given the same one at once: the second would
+    /// replace the files the first is reading.
+    fetching: tokio::sync::Mutex<()>,
     runner: Arc<dyn Runner>,
     updater: Arc<dyn Updater>,
     install_key: InstallKey,
@@ -588,6 +592,7 @@ impl Agent {
                 host_id,
                 store,
                 transport,
+                fetching: Default::default(),
                 runner,
                 updater,
                 install_key,
@@ -1740,6 +1745,10 @@ impl Shared {
             }
         };
         let tree_digest = tree_digest.as_deref();
+        let _fetching = self.fetching.lock().await;
+        if let Some(r) = self.data.lock().await.revisions.get(revision) {
+            return Ok(r.clone());
+        }
         let dir = if self.store.has_revision(revision) {
             self.store.revision_dir(revision)?
         } else {

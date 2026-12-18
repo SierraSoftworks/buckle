@@ -88,10 +88,15 @@ fn line(l: &RolloutLimit) -> LimitLine {
     let layer = match l.kind {
         RolloutLimitKind::Module => "module",
         RolloutLimitKind::Workload => "workload",
+        RolloutLimitKind::Runner => "runner",
     };
     let tip = format!(
-        "{} of this rollout's targets run {layer} {}: {}, max_failures {}",
+        "{} of this rollout's targets run {} {}: {}, max_failures {}",
         l.total,
+        match l.kind {
+            RolloutLimitKind::Runner => "on runner",
+            _ => layer,
+        },
         l.name,
         match places {
             Some(p) => format!("{p} at a time (parallel)"),

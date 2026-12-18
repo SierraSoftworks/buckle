@@ -5,8 +5,10 @@
 //! workload on one cluster (`workload:vault:nomad`) or a fleet group
 //! (`group:k3s-server`); a module may need a workload (on the cluster its
 //! host is a node of, else on every cluster that runs it), a group, or a
-//! module its own host does not run (then: on every host that does). Each
-//! such entry is resolved here into the rows that satisfy it, and recorded
+//! module its own host does not run (then: on every host that does). Any of
+//! them may need a Terraform stack (`stack:dns`, also implied by reading its
+//! outputs), and a stack may need any of them: a module it needs is the one
+//! on its runner's hosts, when they run it. Each such entry is resolved here into the rows that satisfy it, and recorded
 //! on the target's step as a [`Wait`]: the controller starts a target once
 //! every wait of its current step is met, a phase slot is free and the
 //! `parallel` limits of what it runs allow it. There are no barriers
@@ -82,20 +84,32 @@ pub struct ClusterInput {
     pub placements: bool,
 }
 
-/// What a rollout schedules: its hosts and clusters, and the members (host
-/// or cluster ids, in the rollout or not) of each fleet group a `needs`
-/// names.
+/// A Terraform stack of the rollout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackInput {
+    /// The target's id, `stack:NAME`.
+    pub id: String,
+    pub phase: usize,
+    pub needs: Vec<Need>,
+    /// The hosts its runner selects.
+    pub runner_hosts: Vec<String>,
+}
+
+/// What a rollout schedules: its hosts, clusters and stacks, and the members
+/// (their ids, in the rollout or not) of each fleet group a `needs` names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Fleet {
     pub hosts: Vec<HostInput>,
     pub clusters: Vec<ClusterInput>,
+    pub stacks: Vec<StackInput>,
     pub groups: BTreeMap<String, Vec<String>>,
 }
 
 /// A row a step waits for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Pred {
-    /// The row's key: a host, a cluster, or `cluster/workload`.
+    /// The row's key: a host, a cluster, `cluster/workload`, or
+    /// `stack:NAME`.
     pub key: String,
     /// The step of that row that must be done (a host laid out in steps,
     /// when the need is for a module of an earlier one); `None`: the row.
@@ -165,7 +179,7 @@ impl Step {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Staged {
     /// Each target's steps in order (at least one per target), keyed by
-    /// host, cluster, or `cluster/workload` for a placement.
+    /// host, cluster, `cluster/workload` for a placement, or `stack:NAME`.
     pub steps: BTreeMap<String, Vec<Step>>,
     /// How deep each phase's dependency order goes (at least 1).
     pub stages: BTreeMap<usize, u32>,
@@ -180,13 +194,14 @@ enum Unit {
     Module(String, String),
     Workload(String, String),
     Cluster(String),
+    Stack(String),
 }
 
 impl Unit {
     /// The row the unit belongs to.
     fn key(&self) -> String {
         match self {
-            Unit::Module(h, _) | Unit::Cluster(h) => h.clone(),
+            Unit::Module(h, _) | Unit::Cluster(h) | Unit::Stack(h) => h.clone(),
             Unit::Workload(c, w) => buckle_api::placement_key(c, Some(w)),
         }
     }
@@ -219,12 +234,17 @@ enum Node {
     Done(String),
     Workload(String, String),
     Cluster(String),
+    Stack(String),
 }
 
 impl Node {
     fn key(&self) -> String {
         match self {
-            Node::Host(h) | Node::Module(h, _) | Node::Done(h) | Node::Cluster(h) => h.clone(),
+            Node::Host(h)
+            | Node::Module(h, _)
+            | Node::Done(h)
+            | Node::Cluster(h)
+            | Node::Stack(h) => h.clone(),
             Node::Workload(c, w) => buckle_api::placement_key(c, Some(w)),
         }
     }
@@ -334,6 +354,7 @@ struct Solver<'a> {
     host_phase: HashMap<&'a str, usize>,
     host_modules: HashMap<&'a str, BTreeSet<&'a str>>,
     clusters: HashMap<&'a str, &'a ClusterInput>,
+    stacks: HashMap<&'a str, &'a StackInput>,
     /// Every unit with its phase and resolved needs, hosts first.
     units: Vec<(Unit, usize, Vec<Edge>)>,
 }
@@ -358,6 +379,7 @@ impl<'a> Solver<'a> {
                 })
                 .collect(),
             clusters: fleet.clusters.iter().map(|c| (c.id.as_str(), c)).collect(),
+            stacks: fleet.stacks.iter().map(|s| (s.id.as_str(), s)).collect(),
             units: Vec::new(),
         };
         solver.resolve();
@@ -376,8 +398,8 @@ impl<'a> Solver<'a> {
         })
     }
 
-    /// A group's members as targets; `None` when `owner` (a host or a
-    /// cluster) is one of them: a member never waits for its own group.
+    /// A group's members as targets; `None` when `owner` (a host, a
+    /// cluster or a stack) is one of them: a member never waits for its own group.
     fn group(&self, name: &str, owner: &str) -> Option<Vec<Target>> {
         let members = self.fleet.groups.get(name).map_or(&[][..], Vec::as_slice);
         if members.iter().any(|m| m == owner) {
@@ -397,6 +419,8 @@ impl<'a> Solver<'a> {
                 } else {
                     out.push(Target::Unit(Unit::Cluster(c.id.clone())));
                 }
+            } else if self.stacks.contains_key(member.as_str()) {
+                out.push(Target::Unit(Unit::Stack(member.clone())));
             } else {
                 out.push(Target::Absent(member.clone()));
             }
@@ -417,6 +441,54 @@ impl<'a> Solver<'a> {
         }
     }
 
+    /// `stack:NAME` as a target: the stack, in the rollout or not.
+    fn stack(&self, name: &str) -> Target {
+        let id = buckle_core::stacks::target(name);
+        if self.stacks.contains_key(id.as_str()) {
+            Target::Unit(Unit::Stack(id))
+        } else {
+            Target::Absent(id)
+        }
+    }
+
+    /// `module:NAME` on each of `hosts` that runs it.
+    fn modules_on<'h>(&self, module: &str, hosts: impl Iterator<Item = &'h str>) -> Vec<Target> {
+        hosts
+            .filter(|h| {
+                self.host_modules
+                    .get(h)
+                    .is_some_and(|ms| ms.contains(module))
+            })
+            .map(|h| Target::Unit(Unit::Module(h.to_owned(), module.to_owned())))
+            .collect()
+    }
+
+    /// What a stack's `needs` entry points at; `None` for its own group.
+    fn stack_need(&self, stack: &StackInput, need: &Need) -> Option<Vec<Target>> {
+        Some(match need {
+            // On the hosts that may run the stack; one none of them runs: on
+            // every host that does.
+            Need::Module(m) => {
+                let mine = self.modules_on(m, stack.runner_hosts.iter().map(String::as_str));
+                if mine.is_empty() {
+                    self.modules_on(m, self.fleet.hosts.iter().map(|h| h.id.as_str()))
+                } else {
+                    mine
+                }
+            }
+            Need::Workload(w) => self
+                .fleet
+                .clusters
+                .iter()
+                .filter_map(|c| Self::workload_unit(c, w))
+                .map(Target::Unit)
+                .collect(),
+            Need::Placement { workload, cluster } => vec![self.placement(workload, cluster)],
+            Need::Group(g) => self.group(g, &stack.id)?,
+            Need::Stack(s) => vec![self.stack(s)],
+        })
+    }
+
     fn resolve(&mut self) {
         let fleet = self.fleet;
         let mut units = Vec::new();
@@ -432,12 +504,9 @@ impl<'a> Solver<'a> {
                         {
                             vec![Target::Unit(Unit::Module(h.id.clone(), n.clone()))]
                         }
-                        Need::Module(n) => fleet
-                            .hosts
-                            .iter()
-                            .filter(|t| t.modules.iter().any(|x| x.name == *n))
-                            .map(|t| Target::Unit(Unit::Module(t.id.clone(), n.clone())))
-                            .collect(),
+                        Need::Module(n) => {
+                            self.modules_on(n, fleet.hosts.iter().map(|t| t.id.as_str()))
+                        }
                         // On the clusters the host is a node of; a host
                         // outside them waits for every placement.
                         Need::Workload(w) => {
@@ -464,9 +533,7 @@ impl<'a> Solver<'a> {
                             Some(targets) => targets,
                             None => continue,
                         },
-                        // No rollout applies stacks yet, so there is
-                        // nothing to wait for.
-                        Need::Stack(_) => continue,
+                        Need::Stack(s) => vec![self.stack(s)],
                     };
                     edges.push(Edge {
                         need: need.qualified(),
@@ -482,16 +549,7 @@ impl<'a> Solver<'a> {
                 let mut edges = Vec::new();
                 for need in &w.needs {
                     let targets = match need {
-                        Need::Module(m) => c
-                            .nodes
-                            .iter()
-                            .filter(|n| {
-                                self.host_modules
-                                    .get(n.as_str())
-                                    .is_some_and(|ms| ms.contains(m.as_str()))
-                            })
-                            .map(|n| Target::Unit(Unit::Module(n.clone(), m.clone())))
-                            .collect(),
+                        Need::Module(m) => self.modules_on(m, c.nodes.iter().map(String::as_str)),
                         // Between two placements of the cluster; inside one
                         // cluster unit the apply orders them itself. A
                         // workload the target does not run is looked for on
@@ -520,9 +578,7 @@ impl<'a> Solver<'a> {
                             Some(targets) => targets,
                             None => continue,
                         },
-                        // No rollout applies stacks yet, so there is
-                        // nothing to wait for.
-                        Need::Stack(_) => continue,
+                        Need::Stack(s) => vec![self.stack(s)],
                     };
                     edges.push(Edge {
                         need: need.qualified(),
@@ -532,6 +588,19 @@ impl<'a> Solver<'a> {
                 let phase = if c.placements { w.phase } else { c.phase };
                 units.push((unit, phase, edges));
             }
+        }
+        for s in &fleet.stacks {
+            let edges = s
+                .needs
+                .iter()
+                .filter_map(|need| {
+                    Some(Edge {
+                        need: need.qualified(),
+                        targets: self.stack_need(s, need)?,
+                    })
+                })
+                .collect();
+            units.push((Unit::Stack(s.id.clone()), s.phase, edges));
         }
         self.units = units;
     }
@@ -549,6 +618,7 @@ impl<'a> Solver<'a> {
                 .find(|x| x.name == *w)
                 .map(|x| x.phase),
             Node::Cluster(c) => self.clusters.get(c.as_str()).map(|c| c.phase),
+            Node::Stack(s) => self.stacks.get(s.as_str()).map(|s| s.phase),
         }
     }
 
@@ -558,6 +628,7 @@ impl<'a> Solver<'a> {
             Unit::Module(h, _) => Node::Host(h.clone()),
             Unit::Workload(c, w) => Node::Workload(c.clone(), w.clone()),
             Unit::Cluster(c) => Node::Cluster(c.clone()),
+            Unit::Stack(s) => Node::Stack(s.clone()),
         }
     }
 
@@ -811,6 +882,20 @@ pub fn layer(fleet: &Fleet) -> Staged {
             );
         }
     }
+    for s in &fleet.stacks {
+        let unit = Unit::Stack(s.id.clone());
+        let (stage, rank) = at(&Node::Stack(s.id.clone())).unwrap_or((0, 0));
+        seen(s.phase, stage);
+        steps.insert(
+            s.id.clone(),
+            vec![Step {
+                stage,
+                modules: None,
+                needs: waits(&s.id, &|u| *u == unit),
+                rank,
+            }],
+        );
+    }
     Staged {
         steps,
         stages,
@@ -881,7 +966,17 @@ mod tests {
         Fleet {
             hosts,
             clusters,
+            stacks: Vec::new(),
             groups: BTreeMap::new(),
+        }
+    }
+
+    fn stack(name: &str, runner_hosts: &[&str], needs: &[&str]) -> StackInput {
+        StackInput {
+            id: buckle_core::stacks::target(name),
+            phase: 0,
+            needs: needs.iter().map(|n| Need::parse(n, Layer::Stack)).collect(),
+            runner_hosts: runner_hosts.iter().map(|h| (*h).to_owned()).collect(),
         }
     }
 
@@ -1272,5 +1367,64 @@ mod tests {
             vec![Step { rank: 1, ..whole() }]
         );
         assert_eq!(stage(&staged, "home/platform"), 1);
+    }
+    /// A stack orders like any other target: after the module on its
+    /// runner's hosts and the stacks it reads, before what needs it.
+    #[test]
+    fn stacks_wait_for_what_they_need_and_hold_what_needs_them() {
+        let mut fleet = fleet(
+            vec![
+                host("pi-1", vec![module("opentofu", &[])]),
+                host("pi-2", vec![module("opentofu", &[])]),
+                host("web", vec![module("nginx", &["stack:site"])]),
+            ],
+            vec![placed(
+                "home",
+                &[],
+                vec![
+                    workload("grey", &["stack:site"]),
+                    workload("lost", &["stack:gone"]),
+                ],
+            )],
+        );
+        fleet.stacks = vec![
+            stack("dns", &["pi-1"], &["module:opentofu"]),
+            stack("site", &["elsewhere"], &["dns", "module:opentofu"]),
+            stack("late", &[], &["workload:grey", "group:infra"]),
+        ];
+        let staged = layer(&grouped(fleet, &[("infra", &["stack:dns"])]));
+        assert!(staged.cycles.is_empty(), "{:?}", staged.cycles);
+        assert_eq!(waits_for(&staged, "stack:dns", 0), ["pi-1"]);
+        assert_eq!(
+            waits_for(&staged, "stack:site", 0),
+            ["pi-1", "pi-2", "stack:dns"]
+        );
+        assert_eq!(waits_for(&staged, "web", 0), ["stack:site"]);
+        assert_eq!(waits_for(&staged, "home/grey", 0), ["stack:site"]);
+        assert_eq!(waits_for(&staged, "home/lost", 0), ["stack:gone"]);
+        assert_eq!(
+            waits_for(&staged, "stack:late", 0),
+            ["home/grey", "stack:dns"]
+        );
+        assert_eq!(stage(&staged, "stack:late"), 4);
+    }
+
+    /// The host that runs a stack may also use what the stack publishes:
+    /// it installs OpenTofu first and the rest once the stack applied.
+    #[test]
+    fn a_runner_host_that_reads_its_own_stack_is_split() {
+        let mut fleet = fleet(
+            vec![host(
+                "pi-1",
+                vec![module("opentofu", &[]), module("web", &["stack:dns"])],
+            )],
+            vec![],
+        );
+        fleet.stacks = vec![stack("dns", &["pi-1"], &["module:opentofu"])];
+        let staged = layer(&fleet);
+        assert!(staged.cycles.is_empty(), "{:?}", staged.cycles);
+        assert_eq!(staged.steps["pi-1"].len(), 2);
+        assert_eq!(waits_for(&staged, "stack:dns", 0), ["pi-1#0"]);
+        assert_eq!(waits_for(&staged, "pi-1", 1), ["stack:dns"]);
     }
 }

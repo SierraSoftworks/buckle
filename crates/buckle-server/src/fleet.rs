@@ -1,12 +1,12 @@
 //! Evaluating the fleet configuration against targets: labels, groups,
 //! phases. A host's context reads as `host.*`, a cluster target's as
-//! `cluster.*`; the same groups and phase selectors are evaluated against
-//! both, each matching only the kind it is written for.
+//! `cluster.*`, a stack's as `stack.*`; the same groups and phase selectors
+//! are evaluated against each, matching only the kind they are written for.
 
 use crate::store::HostRecord;
 use buckle_api::TargetKind;
 use buckle_core::model::{FleetConfig, PhasePolicy, RolloutPolicy};
-use buckle_core::selectors::{HostContext, HostIdentity, Labels};
+use buckle_core::selectors::{HostContext, HostIdentity, Labels, StackScope};
 use std::collections::BTreeMap;
 
 /// Converts string labels into selector values: `true`/`false` become
@@ -129,8 +129,9 @@ fn with_groups(mut ctx: HostContext, fleet: &FleetConfig) -> HostContext {
 
 /// The selector context of a stored target: a host's from its effective
 /// labels ([`effective_labels`]) and facts, with its verified tags in place
-/// of the reported ones; a cluster's from [`cluster_context`]. Groups and
-/// `phase_for` work for either.
+/// of the reported ones; a cluster's from [`cluster_context`]; a stack's
+/// from what the repository declares of it. Groups and `phase_for` work for
+/// each.
 pub fn record_context(
     host: &HostRecord,
     facts: &serde_json::Value,
@@ -139,6 +140,16 @@ pub fn record_context(
     match (&host.kind, &host.cluster) {
         (TargetKind::Cluster, Some(c)) => {
             cluster_context(&host.id, c.spec.kind, &host.effective_labels(), fleet)
+        }
+        (TargetKind::Stack, _) => {
+            let info = host.stack.clone().unwrap_or_default();
+            let ctx = HostContext::for_stack(StackScope {
+                name: crate::targets::stack_name(host).to_owned(),
+                runner: info.runner,
+                labels: labels_to_core(&host.effective_labels()),
+                tags: info.tags,
+            });
+            with_groups(ctx, fleet)
         }
         _ => {
             let ctx = HostContext::new(HostIdentity {
