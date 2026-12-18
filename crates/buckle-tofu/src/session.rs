@@ -72,6 +72,8 @@ pub struct Applied {
     /// What the stack publishes, once all of it applied: its outputs, and
     /// the values of the sensitive ones.
     pub outputs: Option<SecretStore>,
+    /// See [`Session::resources`].
+    pub resources: Option<Vec<String>>,
 }
 
 /// One run: the stack's files in a private directory, OpenTofu's backend,
@@ -271,6 +273,7 @@ impl Session {
                 Err(e) => failed = Some(e),
             }
         }
+        let resources = self.resources().await;
         let (rest, outcome, error) = tracker.end(failed);
         for event in rest {
             let _ = events.send(event).await;
@@ -279,6 +282,7 @@ impl Session {
             outcome,
             error,
             outputs,
+            resources,
         }
     }
 
@@ -287,6 +291,25 @@ impl Session {
         let json = self.print(&["output", "-json"]).await?;
         outputs::parse(self.stack()?, &json, &self.redactor, &self.fingerprints)
             .ok_or_else(|| self.unreadable("outputs"))
+    }
+
+    /// The addresses of the resources in the state, less data sources;
+    /// `None` when OpenTofu does not say. They are for people to read, so
+    /// nothing fails for want of them.
+    pub async fn resources(&self) -> Option<Vec<String>> {
+        match self.print(&["state", "list"]).await {
+            Ok(listed) => Some(
+                listed
+                    .lines()
+                    .filter(|a| !a.is_empty() && !is_data(a))
+                    .map(|a| self.redactor.redact(a).into_inner())
+                    .collect(),
+            ),
+            Err(error) => {
+                tracing::warn!(error = %error.description(), "the stack's resources could not be listed");
+                None
+            }
+        }
     }
 
     /// The decrypted state, for an operator who asked for it.
@@ -448,10 +471,53 @@ impl Session {
     }
 }
 
+/// Whether an address is a data source's: `data.` begins what follows its
+/// modules, whose keys (`module.site["a.b"]`) may hold anything.
+fn is_data(address: &str) -> bool {
+    let mut rest = address;
+    while let Some(module) = rest.strip_prefix("module.") {
+        let mut quoted = false;
+        let mut escaped = false;
+        let end = module.find(|c: char| {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = !quoted;
+            } else if c == '.' && !quoted {
+                return true;
+            }
+            false
+        });
+        match end {
+            Some(end) => rest = &module[end + 1..],
+            None => return false,
+        }
+    }
+    rest.starts_with("data.")
+}
+
 /// The text of a value that goes into OpenTofu's environment.
 fn reveal(value: &Rendered) -> String {
     match value {
         Rendered::Plain(text) => text.clone(),
         Rendered::Sensitive(text) => text.expose(ProcessEnvSink.witness()).clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case("cloudflare_dns_record.cname", false)]
+    #[case("data.cloudflare_zone.main", true)]
+    #[case(r#"module.site["data.example.com"].null_resource.data"#, false)]
+    #[case(r#"module.site["a.b"].module.c.data.http.ip"#, true)]
+    #[case(r#"module.site["a\".b"].data.http.ip"#, true)]
+    fn data_sources_are_told_from_resources(#[case] address: &str, #[case] data: bool) {
+        assert_eq!(is_data(address), data);
     }
 }

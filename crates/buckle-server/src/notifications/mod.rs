@@ -225,6 +225,7 @@ impl Notifier {
                     }
                     targets.push(s);
                 }
+                let stacks = crate::views::stacks::list(db, fleet.as_deref())?.stacks;
                 let active = db
                     .rollouts()
                     .list(50, 0)?
@@ -269,10 +270,10 @@ impl Notifier {
                         });
                     }
                 }
-                Ok((targets, checks, rollout, refusals, webhooks))
+                Ok((targets, stacks, checks, rollout, refusals, webhooks))
             })
             .await?;
-        let (mut hosts, checks, rollout, refusals, webhooks) = gathered;
+        let (mut hosts, stacks, checks, rollout, refusals, webhooks) = gathered;
         let clusters: Vec<_> = hosts
             .extract_if(.., |h| h.kind == TargetKind::Cluster)
             .collect();
@@ -286,6 +287,7 @@ impl Notifier {
             &AttentionInputs {
                 hosts: &hosts,
                 clusters: &clusters,
+                stacks: &stacks,
                 expected_version: Some(&self.expected_version),
                 rollout: rollout.as_ref(),
                 checks: &checks,

@@ -780,6 +780,11 @@ pub enum LiveEvent {
     HostChanged {
         host: HostSummary,
     },
+    /// Something about a stack changed other than its row in a rollout:
+    /// `GET /api/v1/stacks/{stack}` says what.
+    StackChanged {
+        stack: String,
+    },
     RolloutChanged {
         rollout: RolloutSummary,
     },

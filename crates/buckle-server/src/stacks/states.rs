@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 const RETRY: Duration = Duration::from_secs(30);
 
 /// Prefix of the newest state seen of each stack, in the `kv` table.
-const KNOWN: &str = "stack.state/";
+pub(super) const KNOWN: &str = "stack.state/";
 
 const SUFFIX: &str = ".tfstate";
 const ARCHIVED: &str = "archived";
@@ -109,11 +109,11 @@ impl Version {
 
 /// What the server knows of a stack's state without asking the store.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct Known {
+pub(super) struct Known {
     /// The generation the stack is in; 0 before its first state.
-    generation: u32,
+    pub(super) generation: u32,
     /// Its newest state; `None` when it has none yet or was archived.
-    latest: Option<Version>,
+    pub(super) latest: Option<Version>,
 }
 
 /// What an object's name says, ordered by age.
@@ -445,7 +445,8 @@ impl States {
             generation,
             latest: None,
         };
-        self.remember(stack, archived).await
+        self.remember(stack, archived).await?;
+        self.forget(stack).await
     }
 
     /// Sends what the store has not confirmed yet; an error means some of it
@@ -469,7 +470,7 @@ impl States {
         Ok(())
     }
 
-    async fn known(&self, stack: &str) -> Result<Option<Known>> {
+    pub(super) async fn known(&self, stack: &str) -> Result<Option<Known>> {
         let key = format!("{KNOWN}{stack}");
         let json = self.store.call(move |db| db.kv().get(&key)).await?;
         json.map(|json| super::locks::decode(&json)).transpose()

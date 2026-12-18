@@ -3834,3 +3834,189 @@ async fn admins_suspend_and_resume_units_by_target_or_selector() {
     assert!(paused.is_empty(), "{paused:?}");
     drop(sessions);
 }
+
+// ------------------------------------------------------------ stacks
+
+/// An env whose repository has the stacks `dns` and `site`, which reads an
+/// output of `dns`. Host `pi` runs them; it applied `dns` and went offline
+/// during the next apply.
+async fn env_with_stacks() -> Env {
+    use crate::stacks::{Disk, Holder, Published, States};
+    use buckle_core::stacks::{StackOutput, StackOutputs};
+    let store = Store::in_memory().await.unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let states = States::new(
+        store.clone(),
+        Arc::new(Disk::new(bucket.path().join("bucket"))),
+        Disk::new(bucket.path().join("unsaved")),
+    );
+    let key = Arc::new(InstallKey::from_bytes([3; 32]));
+    let outputs = Published::in_memory(key.clone());
+    let mut published = buckle_core::secrets::SecretStore::new();
+    let mut values = StackOutputs::default();
+    values.insert(
+        "dns",
+        [
+            (
+                "zone".to_owned(),
+                StackOutput::Value(serde_json::json!("z1")),
+            ),
+            ("token".to_owned(), StackOutput::Sensitive),
+        ]
+        .into(),
+    );
+    published.insert(buckle_core::secrets::Secret::new(
+        "stacks.dns.outputs.token",
+        "hunter22".into(),
+        &key,
+    ));
+    outputs
+        .save("dns", &published.with_outputs(values))
+        .unwrap();
+
+    let at = chrono::Utc::now();
+    let run = |run: &str| Holder {
+        host: "pi".into(),
+        run: run.into(),
+    };
+    states.lock("dns", &run("1"), "apply", at).await.unwrap();
+    let state = serde_json::json!({ "serial": 4, "lineage": "l", "encrypted_data": "x" });
+    states
+        .write("dns", state.to_string().into_bytes(), false)
+        .await
+        .unwrap();
+    let lock = states.locked("dns").await.unwrap().unwrap();
+    let made = vec!["module.zones.cloudflare_zone.main".to_owned()];
+    states
+        .note("dns", &lock, "r1", Some(made), at)
+        .await
+        .unwrap();
+    states.unlock("dns", &run("1")).await.unwrap();
+    states.lock("dns", &run("2"), "apply", at).await.unwrap();
+
+    let web_config = WebConfig {
+        admin_acl: acl("true"),
+        ..Default::default()
+    };
+    let e = env_on(store, web_config, |state| {
+        state.stacks = Some(states);
+        state.outputs = Some(outputs);
+    })
+    .await;
+    add_host(&e.store, "pi", HostStatus::Active).await;
+    let dir = e.state.revisions.dir("r1");
+    for (name, vars) in [
+        ("dns", ""),
+        (
+            "site",
+            "vars:\n  zone: '{{ stacks.dns.outputs.zone }}'\n  url: '{{ stacks.dns.outputs.url }}'\n",
+        ),
+    ] {
+        let stack = dir.join("stacks").join(name);
+        std::fs::create_dir_all(&stack).unwrap();
+        std::fs::write(stack.join("main.tf"), "").unwrap();
+        std::fs::write(
+            stack.join("stack.yaml"),
+            format!("name: {name}\nrunner: home\n{vars}"),
+        )
+        .unwrap();
+    }
+    revision(
+        &e,
+        "r1",
+        "version: 2\nfleet:\n  runners:\n    home: { hosts: 'host.id == \"pi\"', parallel: 2 }\n",
+    )
+    .await;
+    e
+}
+
+#[actix_web::test]
+async fn stacks_are_listed_with_their_runners_and_what_reads_them() {
+    let e = env_with_stacks().await;
+    let app = test::init_service(app(e.state.clone())).await;
+    let get = |path: &str| test::TestRequest::get().uri(path).to_request();
+    let list: buckle_api::StackList =
+        test::call_and_read_body_json(&app, get("/api/v1/stacks")).await;
+    let names: Vec<_> = list.stacks.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["dns", "site"]);
+    let dns = &list.stacks[0];
+    assert!(dns.declared);
+    assert_eq!((dns.resources, dns.state.unwrap().serial), (Some(1), 4));
+    let lock = dns.lock.as_ref().unwrap();
+    assert_eq!((lock.host.as_str(), lock.online), ("pi", false));
+    assert!(dns.waiting.as_ref().unwrap().contains("pi is offline"));
+    assert_eq!(list.stacks[1].state, None);
+    let runner = &list.runners[0];
+    assert_eq!((runner.name.as_str(), runner.parallel), ("home", 2));
+    assert_eq!(runner.hosts[0].problem.as_deref(), Some("is offline"));
+
+    let body = test::call_and_read_body(&app, get("/api/v1/stacks/dns")).await;
+    assert!(!String::from_utf8_lossy(&body).contains("hunter22"));
+    let detail: buckle_api::StackDetail = serde_json::from_slice(&body).unwrap();
+    let site = vec![buckle_api::StackReader {
+        kind: buckle_api::StackReaderKind::Stack,
+        name: "site".into(),
+    }];
+    assert_eq!(detail.needed_by, site);
+    let outputs: Vec<_> = detail
+        .outputs
+        .iter()
+        .map(|o| {
+            (
+                o.name.as_str(),
+                o.value.is_some(),
+                o.fingerprint.is_some(),
+                o.readers.len(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outputs,
+        [
+            ("token", false, true, 0),
+            ("url", false, false, 1),
+            ("zone", true, false, 1)
+        ]
+    );
+    assert_eq!(detail.addresses, ["module.zones.cloudflare_zone.main"]);
+    assert_eq!(detail.states[0].revision, "r1");
+    let missing = test::call_service(&app, get("/api/v1/stacks/nope")).await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[actix_web::test]
+async fn a_stack_is_unlocked_with_a_reason_and_its_name() {
+    let e = env_with_stacks().await;
+    let app = test::init_service(app(e.state.clone())).await;
+    let (cookie, token) = csrf(&app).await;
+    let unlock = |reason: &str, confirm: &str| {
+        test::TestRequest::post()
+            .uri("/api/v1/stacks/dns/unlock")
+            .cookie(cookie.clone())
+            .insert_header((auth::CSRF_HEADER, token.clone()))
+            .set_json(buckle_api::UnlockStack {
+                reason: reason.into(),
+                confirm: confirm.into(),
+            })
+            .to_request()
+    };
+    for (reason, confirm) in [(" ", "dns"), ("pi is gone", "site")] {
+        let refused = test::call_service(&app, unlock(reason, confirm)).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    }
+    let detail: buckle_api::StackDetail =
+        test::call_and_read_body_json(&app, unlock("pi is gone", "dns")).await;
+    assert_eq!(detail.summary.lock, None);
+    let again = test::call_service(&app, unlock("pi is gone", "dns")).await;
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+    let audited = e
+        .store
+        .call(|db| db.audit().for_subject("dns", 10))
+        .await
+        .unwrap();
+    assert!(
+        audited
+            .iter()
+            .any(|a| a.action == "stack.unlock" && a.message.contains("pi is gone"))
+    );
+}

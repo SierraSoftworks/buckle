@@ -49,6 +49,15 @@ pub enum StackOperation {
     Import,
 }
 
+/// What a run tells the server about its stack as it ends.
+#[derive(Debug, Clone, Default)]
+pub struct Left {
+    /// What the stack publishes from now on, if an apply got that far.
+    pub outputs: Option<SecretStore>,
+    /// The addresses of what the stack manages now, if the run changed that.
+    pub resources: Option<Vec<String>>,
+}
+
 /// What [`RUN_FILE`] holds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Record {
@@ -101,7 +110,7 @@ impl Stacks {
             import: operation == StackOperation::Import,
             locked,
             sending: Default::default(),
-            outputs: Default::default(),
+            left: Default::default(),
             run,
         });
         if locked {
@@ -180,7 +189,7 @@ impl Stacks {
                 import: false,
                 locked: true,
                 sending: Default::default(),
-                outputs: Default::default(),
+                left: Default::default(),
             };
             match state.hand_over().await {
                 Ok(_) => {
@@ -206,8 +215,9 @@ pub struct RunState {
     /// Held while states are written or sent, so they go in order.
     sending: tokio::sync::Mutex<()>,
     /// Goes with the lock. A run that another agent process finishes has
-    /// none: they are not kept on disk, and the next apply publishes them.
-    outputs: Mutex<Option<SecretStore>>,
+    /// nothing here: outputs are not kept on disk, and the next apply
+    /// publishes them.
+    left: Mutex<Left>,
 }
 
 impl RunState {
@@ -220,9 +230,9 @@ impl RunState {
         write_private(&self.dir.join(RUN_FILE), &json)
     }
 
-    /// What the stack publishes once the run is closed.
-    pub fn publish(&self, outputs: SecretStore) {
-        *self.outputs.lock().unwrap_or_else(|e| e.into_inner()) = Some(outputs);
+    /// What the server hears once the run is closed.
+    pub fn leave(&self, left: Left) {
+        *self.left.lock().unwrap_or_else(|e| e.into_inner()) = left;
     }
 
     fn forget(&self) {
@@ -265,17 +275,14 @@ impl RunState {
         if let Err(e) = self.send().await {
             if e.is(Kind::User) {
                 self.set_aside(&e);
-                let _ = self.stacks.transport.close_stack(&self.run, None).await;
+                let nothing = Left::default();
+                let _ = self.stacks.transport.close_stack(&self.run, &nothing).await;
             }
             return Err(e);
         }
-        let outputs = self
-            .outputs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let left = self.left.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let transport = &self.stacks.transport;
-        let stored = transport.close_stack(&self.run, outputs.as_ref()).await?;
+        let stored = transport.close_stack(&self.run, &left).await?;
         self.forget();
         Ok(stored)
     }
@@ -470,14 +477,10 @@ mod tests {
             self.states.lock().unwrap().push(state);
             Ok(true)
         }
-        async fn close_stack(
-            &self,
-            _: &StackRun,
-            outputs: Option<&SecretStore>,
-        ) -> buckle_core::Result<bool> {
+        async fn close_stack(&self, _: &StackRun, left: &Left) -> buckle_core::Result<bool> {
             self.check()?;
             *self.held.lock().unwrap() = None;
-            *self.published.lock().unwrap() = outputs.is_some();
+            *self.published.lock().unwrap() = left.outputs.is_some();
             Ok(true)
         }
     }
@@ -510,7 +513,10 @@ mod tests {
         // It is running: nobody else ends it.
         stacks.recover().await;
         assert!(server.locked());
-        state.publish(SecretStore::new());
+        state.leave(Left {
+            outputs: Some(SecretStore::new()),
+            resources: None,
+        });
         assert!(state.close().await.unwrap());
         assert!(*server.published.lock().unwrap());
         assert_eq!(server.states(), [b"1"]);

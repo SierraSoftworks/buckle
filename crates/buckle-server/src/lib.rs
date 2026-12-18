@@ -153,6 +153,7 @@ pub async fn run_with(
     let clock: Arc<dyn clock::Clock> = Arc::new(clock::TokioClock::new());
     let cancel = shutdown.child_token();
     let stacks = stacks::States::from_config(&config.stacks, store.clone(), &config.data_dir)?;
+    let (web_stacks, web_outputs) = (stacks.clone(), secrets.outputs.clone());
 
     let (controller, controller_task) = rollout::spawn(
         rollout::ControllerDeps {
@@ -380,6 +381,8 @@ pub async fn run_with(
     state.trace_url_template = config.telemetry.trace_url_template.clone();
     state.identity = Some(issuer);
     state.builder = Some(builder);
+    state.stacks = web_stacks;
+    state.outputs = Some(web_outputs);
     state.schedules = Some(scheduler);
     state.attention = Some(notifier);
     state.agents_serving = Some(agents_serving);

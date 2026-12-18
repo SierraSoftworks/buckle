@@ -110,6 +110,15 @@ fn place(root: &HtmlElement, block: &Element, key: String) -> Option<Shown> {
     })
 }
 
+/// The block the keyboard is on; one that was clicked is not.
+fn focused(root: &NodeRef) -> On {
+    let block = root
+        .cast::<Element>()
+        .and_then(|r| r.query_selector(".block[data-host]:focus-visible").ok())
+        .flatten();
+    on(block)
+}
+
 /// What the pointer or the focus is on.
 enum On {
     Block(Element, String),
@@ -150,23 +159,47 @@ pub fn pipeline(props: &PipelineProps) -> Html {
     let over = {
         let (root, shown, timer, hide_in) =
             (root.clone(), shown.clone(), timer.clone(), hide_in.clone());
-        Callback::from(move |target: Option<Element>| match on(target) {
-            On::Card => *timer.borrow_mut() = None,
-            On::Nothing => hide_in(HIDE_MS),
-            On::Block(_, key) if shown.as_ref().is_some_and(|s| s.key == key) => {
-                *timer.borrow_mut() = None
-            }
-            On::Block(block, key) => {
-                let (root, shown) = (root.clone(), shown.clone());
-                *timer.borrow_mut() = Some(Timeout::new(SHOW_MS, move || {
-                    if let Some(root) = root.cast::<HtmlElement>() {
-                        shown.set(place(&root, &block, key));
-                    }
-                }));
+        Callback::from(move |target: Option<Element>| {
+            let on = match on(target) {
+                On::Nothing => focused(&root),
+                on => on,
+            };
+            match on {
+                On::Card => *timer.borrow_mut() = None,
+                On::Nothing => hide_in(HIDE_MS),
+                On::Block(_, key) if shown.as_ref().is_some_and(|s| s.key == key) => {
+                    *timer.borrow_mut() = None
+                }
+                On::Block(block, key) => {
+                    let (root, shown) = (root.clone(), shown.clone());
+                    *timer.borrow_mut() = Some(Timeout::new(SHOW_MS, move || {
+                        if let Some(root) = root.cast::<HtmlElement>() {
+                            shown.set(place(&root, &block, key));
+                        }
+                    }));
+                }
             }
         })
     };
-    let onmouseover = over.reform(|e: MouseEvent| e.target_dyn_into::<Element>());
+    // Where the pointer last moved to. A browser also says what is under a
+    // pointer that did not move, once the page changes there (a card that
+    // was closed): that is no reason to show another card, or to take away
+    // the one the keyboard asked for.
+    let moved_to = use_mut_ref(|| None::<(i32, i32)>);
+    let onmousemove = {
+        let moved_to = moved_to.clone();
+        Callback::from(move |e: MouseEvent| {
+            *moved_to.borrow_mut() = Some((e.client_x(), e.client_y()));
+        })
+    };
+    let onmouseover = {
+        let over = over.clone();
+        Callback::from(move |e: MouseEvent| {
+            if *moved_to.borrow() != Some((e.client_x(), e.client_y())) {
+                over.emit(e.target_dyn_into::<Element>());
+            }
+        })
+    };
     let onfocusin = over.reform(|e: FocusEvent| e.target_dyn_into::<Element>());
     let onfocusout = {
         let hide_in = hide_in.clone();
@@ -179,10 +212,7 @@ pub fn pipeline(props: &PipelineProps) -> Html {
             }
         })
     };
-    let onmouseleave = {
-        let hide_in = hide_in.clone();
-        Callback::from(move |_: MouseEvent| hide_in(HIDE_MS))
-    };
+    let onmouseleave = over.reform(|_: MouseEvent| None);
     let onkeydown = {
         let (shown, timer) = (shown.clone(), timer.clone());
         Callback::from(move |e: KeyboardEvent| {
@@ -228,7 +258,7 @@ pub fn pipeline(props: &PipelineProps) -> Html {
         })
     });
     html! {
-        <div class="pipeline" ref={root} {onmouseover} {onmouseleave} {onfocusin} {onfocusout} {onkeydown}>
+        <div class="pipeline" ref={root} {onmousemove} {onmouseover} {onmouseleave} {onfocusin} {onfocusout} {onkeydown}>
             <div class="pipeline__track" role="list" aria-label="Rollout stages">
                 { for stages }
             </div>

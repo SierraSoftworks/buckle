@@ -2783,7 +2783,7 @@ async fn a_run_saves_a_stacks_state_while_it_holds_the_lock() {
         .close_stack(with_token(
             CloseStackRequest {
                 run: Some(stack_run("dns", "a1")),
-                outputs: None,
+                ..Default::default()
             },
             &token,
         ))

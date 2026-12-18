@@ -144,6 +144,17 @@ server.yaml names. A runner fetches it for one run at a time and hands back ever
 - **Every version is kept** as an object of its own, never overwritten. A state older than the
   newest one, or one with another history, is refused.
 
+### Unlocking by hand
+
+A runner that is gone for good never hands its lock back. An admin can take it away with
+`POST /api/v1/stacks/NAME/unlock` and a body of `{"reason": …, "confirm": "NAME"}`; the reason goes
+into the audit log.
+
+- **Make sure the run is over first.** If it still goes on, a second one can create the same
+  resources twice.
+- **What the lost run did may be missing from the state.** The next plan then offers to create it
+  again: import it instead.
+
 ### stack state push
 
 <CliCommand command="stack state push" />

@@ -75,8 +75,10 @@ async fn approve_stack(world: &World, revision: &str) -> String {
     let id = world.rollout_for(revision).await.summary.id;
     let detail = world
         .wait_rollout(&id, "the stack's plan asks", |d| {
-            rollout_host(d, "stack:dns")
-                .is_some_and(|h| h.state == HostRolloutState::Planned && h.plan_digest.is_some())
+            // One planned before its turn is a preview, and planned again.
+            rollout_host(d, "stack:dns").is_some_and(|h| {
+                h.state == HostRolloutState::Planned && h.plan_digest.is_some() && !h.preview
+            })
         })
         .await;
     let digest = rollout_host(&detail, "stack:dns")
@@ -236,6 +238,12 @@ async fn a_rollout_applies_a_stack_then_what_reads_it_and_destroys_it_once_remov
         reader.file("/etc/reader.conf").as_deref(),
         Some("app.one.example hunter2-one.example\n")
     );
+
+    let stack: buckle_api::StackDetail = world.api().get("/api/v1/stacks/dns").await;
+    assert_eq!(stack.addresses, ["terraform_data.record"]);
+    assert_eq!((stack.states.len(), stack.summary.lock), (1, None));
+    assert_eq!(stack.summary.applied_revision, Some(added));
+    assert!(stack.outputs.iter().all(|o| !o.readers.is_empty()));
 
     // An update deletes nothing, so it does not ask in this phase; what reads
     // from the stack follows it.

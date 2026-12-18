@@ -63,6 +63,10 @@ pub struct AppState {
     /// list would otherwise union every listed rollout's plans each time).
     pub rollout_changes:
         Arc<std::sync::Mutex<std::collections::HashMap<String, buckle_api::ChangeCounts>>>,
+    /// The states of Terraform stacks; `None` when the server keeps none.
+    pub stacks: Option<crate::stacks::States>,
+    /// What each stack publishes.
+    pub outputs: Option<crate::stacks::Published>,
     /// Starts scheduled actions, and answers for them.
     pub schedules: Option<Arc<crate::schedules::Scheduler>>,
     /// Works out what needs attention, and announces it to webhooks.
@@ -118,6 +122,8 @@ impl AppState {
             identity: None,
             builder: None,
             rollout_changes: Default::default(),
+            stacks: None,
+            outputs: None,
             schedules: None,
             attention: None,
             agents_serving: None,

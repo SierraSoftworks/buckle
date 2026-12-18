@@ -15,11 +15,10 @@ use super::convert::{hello_to_proto, instruction_from_proto, report_to_proto};
 use super::{Hello, Instruction, Report, RevisionSource, Session, Transport, WireSecret};
 use crate::bundle::{MAX_BUNDLE_BYTES, digests_match, verify_digest};
 use crate::config::AgentConfig;
-use crate::stacks::{StackOperation, StackRun};
+use crate::stacks::{Left, StackOperation, StackRun};
 use crate::store::Store;
 use async_trait::async_trait;
 use buckle_core::plan::RevisionId;
-use buckle_core::secrets::SecretStore;
 use buckle_proto::v1 as pb;
 use buckle_proto::v1::fleet_client::FleetClient;
 use futures::StreamExt;
@@ -603,15 +602,15 @@ impl Transport for GrpcTransport {
         Ok(kept.stored)
     }
 
-    async fn close_stack(
-        &self,
-        run: &StackRun,
-        outputs: Option<&SecretStore>,
-    ) -> buckle_core::Result<bool> {
+    async fn close_stack(&self, run: &StackRun, left: &Left) -> buckle_core::Result<bool> {
         let token = self.token();
         let message = pb::CloseStackRequest {
             run: Some(stack_run(run)),
-            outputs: outputs.map(super::convert::secrets_to_proto),
+            outputs: left.outputs.as_ref().map(super::convert::secrets_to_proto),
+            resources: left
+                .resources
+                .clone()
+                .map(|addresses| pb::StackResources { addresses }),
         };
         let closed = self
             .client()

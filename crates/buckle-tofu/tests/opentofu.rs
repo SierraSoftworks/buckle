@@ -216,6 +216,8 @@ async fn a_stack_is_planned_applied_and_left_alone() {
         count(|e| matches!(e, ApplyEvent::StepFinished { .. })),
         steps
     );
+    let resources = applied.resources.unwrap();
+    assert!(resources.contains(&"module.echo.terraform_data.echo".to_owned()));
     let published = applied.outputs.unwrap();
     let outputs = published.outputs().stack("site").unwrap();
     assert_eq!(outputs["names"], StackOutput::Value(json!(["a", "b"])));

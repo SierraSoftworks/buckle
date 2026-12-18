@@ -14,7 +14,7 @@
 use super::lanes::{Decrement, LaneHandle, LaneOp, LeaseTerms, SETTLE, is_bake, may_start};
 use super::{Report, RunContext, Shared, failed_outcome};
 use crate::cluster::Assignments;
-use crate::stacks::{RunState, StackOperation, StackRun};
+use crate::stacks::{Left, RunState, StackOperation, StackRun};
 use crate::transport::grpc::set_parent_from_traceparent;
 use crate::transport::{Instruction, WatchConfig};
 use buckle_core::engine::{ApplyOutcome, ModuleStatus, Revision};
@@ -552,9 +552,10 @@ impl Shared {
         let applied = session.apply(&planned, &tx).await;
         drop(tx);
         let _ = forwarder.await;
-        if let Some(outputs) = applied.outputs {
-            state.publish(outputs);
-        }
+        state.leave(Left {
+            outputs: applied.outputs,
+            resources: applied.resources,
+        });
         // Before the result: whatever waits for the stack reads its outputs.
         let closed = state.close().await;
         let error = applied.error.or(closed.err());

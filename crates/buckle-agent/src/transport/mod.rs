@@ -13,10 +13,9 @@ pub mod grpc;
 pub mod local;
 pub mod tls;
 
-use crate::stacks::{StackOperation, StackRun};
+use crate::stacks::{Left, StackOperation, StackRun};
 use async_trait::async_trait;
 use buckle_core::plan::RevisionId;
-use buckle_core::secrets::SecretStore;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -618,14 +617,9 @@ pub trait Transport: Send + Sync + 'static {
         Err(no_stacks())
     }
 
-    /// Releases the run's lock. `outputs` is what the stack publishes from
-    /// now on, if an apply got that far. Returns whether the state's store
-    /// has all the run saved.
-    async fn close_stack(
-        &self,
-        _run: &StackRun,
-        _outputs: Option<&SecretStore>,
-    ) -> buckle_core::Result<bool> {
+    /// Releases the run's lock, and says how it leaves the stack. Returns
+    /// whether the state's store has all the run saved.
+    async fn close_stack(&self, _run: &StackRun, _left: &Left) -> buckle_core::Result<bool> {
         Err(no_stacks())
     }
 }

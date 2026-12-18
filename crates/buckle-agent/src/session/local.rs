@@ -6,7 +6,7 @@
 
 use super::{Op, Shared, WeakQueue};
 use crate::local::{Actor, Choice, Event, PlainState, Request, Status};
-use crate::stacks::{RunState, StackOperation, StackRun};
+use crate::stacks::{Left, RunState, StackOperation, StackRun};
 use crate::transport::{ApplyPolicy, LocalOrigin, Report, WireSecret};
 use buckle_core::engine::{ApplyEvent, Revision};
 use buckle_core::error::ErrorReport;
@@ -529,13 +529,20 @@ impl Shared {
             tofu,
             secrets,
             state_key,
-            state,
+            state: state.clone(),
             base: self.stacks.workspace()?,
             cancel: Default::default(),
         })
         .await?;
         match import {
-            Some(state) => session.push(&state.0).await.map(|()| None),
+            Some(given) => {
+                session.push(&given.0).await?;
+                state.leave(Left {
+                    outputs: None,
+                    resources: session.resources().await,
+                });
+                Ok(None)
+            }
             None => {
                 let state = session.pull().await?;
                 let text = state.expose(TransportSink.witness());
