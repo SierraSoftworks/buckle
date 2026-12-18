@@ -1,0 +1,773 @@
+//! Terraform stacks in a rollout: which ones have something to apply, the
+//! host that runs each, what one waits for beyond its `needs`, and what
+//! becomes of one that leaves the repository.
+//!
+//! A stack's row moves like any other target's, with these differences:
+//!
+//! 1. it has a row only when something it is given changed since it last
+//!    applied ([`LoadedStack::input_digest`]), or a stack it reads from has
+//!    one;
+//! 2. its messages travel through a host its runner selects, which holds
+//!    its lease the way a steward holds a cluster's. The two take turns: a
+//!    host applies nothing of its own while it runs a stack, and the other
+//!    way round;
+//! 3. an apply under way never moves to another host: the lease and the
+//!    server's lock stay until its outcome is known;
+//! 4. one that left the repository is destroyed by a row of its own, last,
+//!    when it says so (`removal: destroy`), and is otherwise let go of once
+//!    the rollout completes: its state is archived, its resources stay.
+//!
+//! [`LoadedStack::input_digest`]: buckle_core::engine::LoadedStack::input_digest
+
+use super::super::model::{AppliedStack, StackRow};
+use super::*;
+use buckle_core::model::Need;
+use buckle_core::stacks::{OutputRef, of_target};
+
+type Targets = [(crate::store::HostRecord, serde_json::Value)];
+
+/// The rows a rollout's freeze lays out for its stacks.
+pub(super) struct StackRows {
+    pub rows: Vec<RolloutHostRecord>,
+    /// Stacks no phase selects.
+    pub untargeted: Vec<String>,
+    /// Stacks (by name) with nothing new to apply.
+    pub settled: Vec<String>,
+}
+
+impl Controller {
+    /// The rows of the stacks rollout `ri` has work for.
+    pub(super) async fn stack_rows(
+        &self,
+        ri: usize,
+        phases: &[buckle_core::model::PhasePolicy],
+    ) -> StackRows {
+        let live = &self.live[ri];
+        let revision = &live.revision;
+        let mut out = StackRows {
+            rows: Vec::new(),
+            untargeted: Vec::new(),
+            settled: Vec::new(),
+        };
+        let mut selected = Vec::new();
+        for stack in &revision.stacks {
+            let ctx = buckle_core::engine::stack_context(revision, &stack.config);
+            match crate::fleet::phase_for(&ctx, phases) {
+                Some(phase) => selected.push((stack, phase)),
+                None => out
+                    .untargeted
+                    .push(buckle_core::stacks::target(&stack.config.name)),
+            }
+        }
+        // A re-apply plans everything again: it is there to correct drift.
+        let mut going: BTreeSet<&str> = selected
+            .iter()
+            .filter(|(stack, _)| {
+                let given = self.secrets.outputs.pick(&stack.reads());
+                live.record.runtime.reapply
+                    || self
+                        .applied_stacks
+                        .get(&stack.config.name)
+                        .is_none_or(|a| a.inputs != stack.input_digest(revision, &given).as_str())
+            })
+            .map(|(stack, _)| stack.config.name.as_str())
+            .collect();
+        // What reads from a stack that applies may be given something new.
+        loop {
+            let more: Vec<&str> = selected
+                .iter()
+                .filter(|(stack, _)| {
+                    !going.contains(stack.config.name.as_str())
+                        && stack.reads().iter().any(|r| going.contains(&*r.stack))
+                })
+                .map(|(stack, _)| stack.config.name.as_str())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            going.extend(more);
+        }
+        for (stack, phase) in &selected {
+            let name = &stack.config.name;
+            if !going.contains(name.as_str()) {
+                out.settled.push(name.clone());
+                continue;
+            }
+            let target = buckle_core::stacks::target(name);
+            let first = self
+                .stacks
+                .get(&target)
+                .is_none_or(|known| known.applied.is_none());
+            out.rows.push(self.stack_row(
+                ri,
+                target,
+                (*phase, &phases[*phase].name),
+                HostRuntime {
+                    revision: live.record.revision.clone(),
+                    stack: Some(StackRow::new(&stack.config, &revision.fleet, first)),
+                    ..Default::default()
+                },
+            ));
+        }
+        out.rows.extend(self.removal_rows(ri, phases).await);
+        out
+    }
+
+    /// A row in the last phase for each stack that left the repository with
+    /// `removal: destroy`: it goes by the revision the stack last applied,
+    /// after the other removed stacks that needed it.
+    async fn removal_rows(
+        &self,
+        ri: usize,
+        phases: &[buckle_core::model::PhasePolicy],
+    ) -> Vec<RolloutHostRecord> {
+        let revision = &self.live[ri].revision;
+        let Some((last, phase)) = phases.iter().enumerate().next_back() else {
+            return Vec::new();
+        };
+        let mut gone = Vec::new();
+        for (target, known) in &self.stacks {
+            let (Some(name), Some(applied)) = (of_target(target), &known.applied) else {
+                continue;
+            };
+            if known.info.removal != buckle_api::StackRemoval::Destroy
+                || revision.stack(name).is_some()
+            {
+                continue;
+            }
+            match self.revisions.load(applied).await {
+                Ok(old) if old.stack(name).is_some() => gone.push((target, name, applied, old)),
+                Ok(_) => {
+                    tracing::warn!(stack = %name, revision = %applied, "the revision a removed stack last applied does not have it; it is not destroyed by this rollout")
+                }
+                Err(error) => {
+                    tracing::warn!(stack = %name, revision = %applied, %error, "the revision a removed stack last applied could not be loaded; it is not destroyed by this rollout")
+                }
+            }
+        }
+        gone.sort_by_key(|(target, ..)| *target);
+        gone.iter()
+            .filter_map(|(target, name, applied, old)| {
+                let config = &old.stack(name)?.config;
+                let after = gone
+                    .iter()
+                    .filter(|(_, other, _, theirs)| {
+                        theirs.stack(other).is_some_and(|s| {
+                            s.needs(theirs)
+                                .iter()
+                                .any(|n| matches!(n, Need::Stack(s) if s == name))
+                        })
+                    })
+                    .map(|(other, ..)| (*other).clone())
+                    .collect();
+                let runtime = HostRuntime {
+                    revision: (*applied).clone(),
+                    removal: true,
+                    after,
+                    stack: Some(StackRow::new(config, &old.fleet, false)),
+                    ..Default::default()
+                };
+                Some(self.stack_row(ri, (*target).clone(), (last, &phase.name), runtime))
+            })
+            .collect()
+    }
+
+    fn stack_row(
+        &self,
+        ri: usize,
+        target: String,
+        (index, phase): (usize, &str),
+        runtime: HostRuntime,
+    ) -> RolloutHostRecord {
+        let now = self.now();
+        RolloutHostRecord {
+            rollout: self.live[ri].record.id.clone(),
+            host: target,
+            workload: String::new(),
+            phase: phase.to_owned(),
+            wave: None,
+            state: HostPhase::PlanPending,
+            plan_digest: None,
+            plan: None,
+            result: None,
+            health: None,
+            created_at: now,
+            updated_at: now,
+            runtime: HostRuntime {
+                phase_index: Some(index),
+                kind: TargetKind::Stack,
+                ..runtime
+            },
+        }
+    }
+
+    /// The stage input for stack row `hi`, and what its limits count: its
+    /// runner's `parallel`, and itself.
+    pub(super) fn stack_input(
+        &self,
+        ri: usize,
+        hi: usize,
+        targets: &Targets,
+    ) -> (stages::StackInput, Vec<String>) {
+        let revision = &self.live[ri].revision;
+        let row = &self.live[ri].hosts[hi];
+        // A removal has nothing left to need: it waits for everything (see
+        // [`Controller::destroy_gate`]).
+        let needs = match self.stack_of(ri, hi) {
+            Some(stack) if !row.runtime.removal => stack.needs(revision),
+            _ => Vec::new(),
+        };
+        let hosts = row.runtime.stack.as_ref().and_then(|s| {
+            let hosts = buckle_core::Filter::new(&s.hosts).ok()?;
+            Some((hosts, limits::runner(&s.runner)))
+        });
+        let (runner_hosts, limit) = match hosts {
+            Some((hosts, limit)) => (
+                targets
+                    .iter()
+                    .filter(|(h, _)| h.kind == TargetKind::Host)
+                    .filter(|(h, _)| {
+                        crate::fleet::trust_context(h, &revision.fleet).matches(&hosts)
+                    })
+                    .map(|(h, _)| h.id.clone())
+                    .collect(),
+                Some(limit),
+            ),
+            None => (Vec::new(), None),
+        };
+        let unit = stages::StackInput {
+            id: row.host.clone(),
+            phase: row.runtime.phase_index.unwrap_or(usize::MAX),
+            needs,
+            runner_hosts,
+        };
+        (unit, limit.into_iter().chain([row.host.clone()]).collect())
+    }
+
+    /// The stack row `hi` applies, as the rollout's revision has it.
+    fn stack_of(&self, ri: usize, hi: usize) -> Option<&buckle_core::engine::LoadedStack> {
+        let live = &self.live[ri];
+        live.revision.stack(of_target(&live.hosts[hi].host)?)
+    }
+
+    /// Whether row `hi` reads an output that no stack has published yet:
+    /// its plan would fail on it.
+    pub(super) fn awaits_outputs(&self, ri: usize, hi: usize) -> bool {
+        let live = &self.live[ri];
+        let row = &live.hosts[hi];
+        if live.revision.stacks.is_empty() || row.runtime.removal {
+            return false;
+        }
+        let reads: BTreeSet<OutputRef> = match row.runtime.kind {
+            TargetKind::Host => {
+                let step = row.runtime.current_step().modules;
+                row.runtime
+                    .runs
+                    .iter()
+                    .filter_map(|key| key.strip_prefix("module:"))
+                    .filter(|m| step.as_ref().is_none_or(|s| s.iter().any(|x| x == m)))
+                    .filter_map(|m| live.revision.module(m))
+                    .flat_map(|m| m.reads())
+                    .collect()
+            }
+            TargetKind::Cluster | TargetKind::Workload => row
+                .runtime
+                .runs
+                .iter()
+                .filter_map(|key| live.revision.workload(key.strip_prefix("workload:")?))
+                .flat_map(|w| w.reads())
+                .collect(),
+            TargetKind::Stack => self.stack_of(ri, hi).map(|s| s.reads()).unwrap_or_default(),
+        };
+        reads.iter().any(|output| {
+            self.secrets
+                .outputs
+                .stack(&output.stack)
+                .is_none_or(|published| !published.outputs().contains(output))
+        })
+    }
+
+    /// Whether row `hi`'s health before its run says anything: not for a
+    /// stack that is not there yet, or is on its way out.
+    pub(super) fn has_baseline(&self, ri: usize, hi: usize) -> bool {
+        let r = &self.live[ri].hosts[hi].runtime;
+        r.stack.as_ref().is_none_or(|s| !s.first && !r.removal)
+    }
+
+    /// How long row `h` may stay applying without a result.
+    pub(super) fn apply_timeout(&self, h: &RolloutHostRecord) -> chrono::Duration {
+        match &h.runtime.stack {
+            Some(stack) => chrono::Duration::seconds(stack.apply_seconds as i64),
+            None => chrono::Duration::from_std(self.options.apply_timeout).unwrap_or_default(),
+        }
+    }
+
+    /// Row `hi`'s Apply went out: a stack may be anywhere from now on, so
+    /// what it last applied no longer describes it.
+    pub(super) fn stack_apply_sent(&mut self, ri: usize, hi: usize) {
+        let inputs = match self.stack_of(ri, hi) {
+            Some(stack) => {
+                let given = self.secrets.outputs.pick(&stack.reads());
+                Some(stack.input_digest(&self.live[ri].revision, &given))
+            }
+            None => None,
+        };
+        let row = &mut self.live[ri].hosts[hi];
+        let Some(stack) = &mut row.runtime.stack else {
+            return;
+        };
+        stack.inputs = inputs.map(|d| d.to_string());
+        if let Some(name) = of_target(&row.host).map(str::to_owned)
+            && self.applied_stacks.remove(&name).is_some()
+        {
+            self.applied_dirty.insert(name);
+        }
+    }
+
+    /// Row `hi` applied: a stack is on what it was given, or destroyed.
+    pub(super) fn stack_applied(&mut self, ri: usize, hi: usize) {
+        let now = self.now();
+        let row = &self.live[ri].hosts[hi];
+        let (Some(stack), Some(name)) = (&row.runtime.stack, of_target(&row.host)) else {
+            return;
+        };
+        if row.runtime.removal {
+            self.destroyed.push(row.host.clone());
+            return;
+        }
+        let Some(inputs) = stack.inputs.clone() else {
+            return;
+        };
+        let name = name.to_owned();
+        self.applied_stacks
+            .insert(name.clone(), AppliedStack { inputs, at: now });
+        self.applied_dirty.insert(name);
+    }
+
+    /// Whether removed stack `hi` may be destroyed: it goes last, once every
+    /// other target of the rollout is off what it used to be given.
+    pub(super) fn destroy_gate(&self, ri: usize, hi: usize) -> Gate {
+        let live = &self.live[ri];
+        let row = &live.hosts[hi];
+        let name = of_target(&row.host).unwrap_or(&row.host);
+        // The placement that runs this server goes after everything, and so
+        // does what needs it: neither can be waited for.
+        let last = self
+            .own_row(ri)
+            .filter(|&own| !self.is_virtual(ri, own))
+            .map(|own| self.behind(ri, own))
+            .unwrap_or_default();
+        let (mut pending, mut away, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, other) in live.hosts.iter().enumerate() {
+            let key = self.row_key(ri, i);
+            if i == hi || last.contains(&key) {
+                continue;
+            }
+            if other.runtime.kind == TargetKind::Stack
+                && other.runtime.removal
+                && !row.runtime.after.contains(&other.host)
+            {
+                continue;
+            }
+            match other.state {
+                HostPhase::Healthy | HostPhase::Skipped => {}
+                HostPhase::Failed if self.failure_tolerated(ri, i) => away.push(key),
+                HostPhase::Failed | HostPhase::RollingBack | HostPhase::RolledBack => {
+                    failed.push(key)
+                }
+                HostPhase::Missed => away.push(key),
+                HostPhase::PlanPending | HostPhase::Planned
+                    if self.offline_for_phase(ri, i) || self.held(ri, i) =>
+                {
+                    away.push(key)
+                }
+                _ => pending.push(key),
+            }
+        }
+        if !failed.is_empty() {
+            Gate::Blocked(format!(
+                "{name} is destroyed last, and {} failed",
+                some_of(&failed)
+            ))
+        } else if !pending.is_empty() {
+            Gate::Wait(format!(
+                "{name} is destroyed last: waiting for {}",
+                some_of(&pending)
+            ))
+        } else if !away.is_empty() {
+            Gate::Hold(format!(
+                "{name} is destroyed last, and {} may still use it",
+                some_of(&away)
+            ))
+        } else {
+            Gate::Open
+        }
+    }
+
+    /// What keeps row `hi` back on account of where stacks run: a host and
+    /// the stacks it runs take turns, and a stack needs a host to run it.
+    pub(super) fn runner_wait(&self, ri: usize, hi: usize) -> Option<Waiting> {
+        let row = &self.live[ri].hosts[hi];
+        let rows = || self.live.iter().flat_map(|l| &l.hosts);
+        match row.runtime.kind {
+            TargetKind::Host => {
+                let stack = rows().find(|h| {
+                    h.runtime.kind == TargetKind::Stack
+                        && h.runtime.executor.as_deref() == Some(&*row.host)
+                        && matches!(h.state, HostPhase::Baseline | HostPhase::Applying)
+                })?;
+                Some(Waiting {
+                    kind: WaitKind::Limit,
+                    reason: format!("{} is running {}", row.host, stack.host),
+                })
+            }
+            TargetKind::Stack => {
+                let Some(runner) = &row.runtime.executor else {
+                    return Some(Waiting {
+                        kind: WaitKind::Needs,
+                        reason: self
+                            .without_runner(ri, hi)
+                            .unwrap_or_else(|| "waiting for a host to run it".to_owned()),
+                    });
+                };
+                let busy = rows().any(|h| {
+                    h.runtime.kind == TargetKind::Host
+                        && h.host == *runner
+                        && matches!(
+                            h.state,
+                            HostPhase::Baseline
+                                | HostPhase::Draining
+                                | HostPhase::Applying
+                                | HostPhase::Rebooting
+                                | HostPhase::RollingBack
+                        )
+                });
+                busy.then(|| Waiting {
+                    kind: WaitKind::Limit,
+                    reason: format!("{runner}, which runs it, is applying its own changes"),
+                })
+            }
+            TargetKind::Cluster | TargetKind::Workload => None,
+        }
+    }
+
+    /// Why no host can run the stack of row `hi`; `None` when one can (or
+    /// the row is no stack's).
+    pub(super) fn without_runner(&self, ri: usize, hi: usize) -> Option<String> {
+        self.no_runner.get(&self.live[ri].hosts[hi].host).cloned()
+    }
+
+    /// The runner of stack `target` and the hosts it selects: as the newest
+    /// rollout still to finish the stack has them, else as `fleet` does,
+    /// else as the repository last did.
+    fn runner_of(
+        &self,
+        target: &str,
+        fleet: &buckle_core::model::FleetConfig,
+    ) -> Option<(String, buckle_core::Filter)> {
+        let row = self
+            .live
+            .iter()
+            .rev()
+            .filter(|l| l.record.is_active() || l.record.runtime.stragglers_open)
+            .flat_map(|l| &l.hosts)
+            .find(|h| h.host == target && !h.state.finished())
+            .and_then(|h| h.runtime.stack.as_ref());
+        if let Some(row) = row {
+            let hosts = buckle_core::Filter::new(&row.hosts).ok()?;
+            return Some((row.runner.clone(), hosts));
+        }
+        let info = &self.stacks.get(target)?.info;
+        let hosts = match fleet.fleet.runners.get(&info.runner) {
+            Some(runner) => runner.hosts.clone(),
+            None => buckle_core::Filter::new(&info.runner_hosts).ok()?,
+        };
+        Some((info.runner.clone(), hosts))
+    }
+
+    /// The hosts that can run stack `target` now, by name: those its runner
+    /// selects that are connected and have OpenTofu.
+    pub(super) fn runners(
+        &self,
+        target: &str,
+        fleet: &buckle_core::model::FleetConfig,
+        targets: &Targets,
+    ) -> Vec<String> {
+        let Some((_, hosts)) = self.runner_of(target, fleet) else {
+            return Vec::new();
+        };
+        let mut found: Vec<String> = selected(&hosts, fleet, targets)
+            .filter(|(h, facts)| self.runner_lacks(h, facts).is_none())
+            .map(|(h, _)| h.id.clone())
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Why no host can run stack `target` now.
+    pub(super) fn why_no_runner(
+        &self,
+        target: &str,
+        fleet: &buckle_core::model::FleetConfig,
+        targets: &Targets,
+    ) -> String {
+        let Some((runner, hosts)) = self.runner_of(target, fleet) else {
+            return "no host can run it: its runner is not declared".to_owned();
+        };
+        let mut lacks: Vec<String> = selected(&hosts, fleet, targets)
+            .filter_map(|(h, facts)| Some(format!("{} {}", h.id, self.runner_lacks(h, facts)?)))
+            .collect();
+        lacks.sort();
+        if lacks.is_empty() {
+            return format!("no host can run it: runner '{runner}' selects none");
+        }
+        format!("no host can run it: {}", some_of(&lacks))
+    }
+
+    /// What keeps `host` from running a stack.
+    fn runner_lacks(
+        &self,
+        host: &crate::store::HostRecord,
+        facts: &serde_json::Value,
+    ) -> Option<String> {
+        if host.status != HostStatus::Active || self.excluded.contains(&host.id) {
+            Some("is not active".to_owned())
+        } else if !self.connected(&host.id) {
+            Some("is offline".to_owned())
+        } else if !self.has_capability(&host.id, STACKS_CAPABILITY) {
+            Some("has an agent that predates stacks".to_owned())
+        } else {
+            buckle_core::stacks::opentofu(facts).err()
+        }
+    }
+
+    /// Whether an apply of stack `target` is under way.
+    pub(super) fn applying_stack(&self, target: &str) -> bool {
+        of_target(target).is_some()
+            && self
+                .live
+                .iter()
+                .flat_map(|l| &l.hosts)
+                .any(|h| h.host == target && h.state == HostPhase::Applying)
+    }
+
+    /// Whether a rollout has yet to destroy stack `target` (as `revision`
+    /// has it, when given).
+    pub(super) fn destroying(&self, target: &str, revision: Option<&str>) -> bool {
+        self.live
+            .iter()
+            .filter(|l| l.record.is_active() || l.record.runtime.stragglers_open)
+            .flat_map(|l| &l.hosts)
+            .any(|h| {
+                h.host == target
+                    && h.runtime.kind == TargetKind::Stack
+                    && h.runtime.removal
+                    && !h.state.finished()
+                    && revision.is_none_or(|r| h.runtime.revision == r)
+            })
+    }
+
+    /// Rollout `ri` was aborted: what its stacks are applying stops where it
+    /// can, and those it was to destroy are watched again.
+    pub(super) fn interrupt_stacks(&mut self, ri: usize, why: &str) {
+        for hi in 0..self.live[ri].hosts.len() {
+            let row = &self.live[ri].hosts[hi];
+            if row.runtime.kind != TargetKind::Stack {
+                continue;
+            }
+            let target = row.host.clone();
+            if row.state == HostPhase::Applying
+                && let Some(runner) = row.runtime.executor.clone()
+                && self.connected(&runner)
+            {
+                self.outbox.push(Out::Msg(
+                    runner,
+                    Box::new(msg(server_message::Msg::Interrupt(pb::Interrupt {
+                        target: target.clone(),
+                        reason: why.to_owned(),
+                    }))),
+                ));
+            }
+            if row.runtime.removal {
+                self.lease_resend.insert(target);
+            }
+        }
+    }
+
+    /// Rollout `ri` completed: the stacks it had nothing to apply to count
+    /// as on its revision, and those its revision no longer has are let go
+    /// of, unless they are still to be destroyed.
+    pub(super) async fn settle_stacks(&mut self, ri: usize) {
+        let revision = self.live[ri].record.revision.clone();
+        for name in self.live[ri].record.runtime.settled_stacks.clone() {
+            let target = buckle_core::stacks::target(&name);
+            let Some(known) = self.stacks.get_mut(&target) else {
+                continue;
+            };
+            if known.applied.is_none() || known.applied.as_ref() == Some(&revision) {
+                continue;
+            }
+            known.applied = Some(revision.clone());
+            let (id, applied) = (target.clone(), revision.clone());
+            if let Err(error) = self
+                .store
+                .call(move |db| db.hosts().set_applied_revision(&id, &applied))
+                .await
+            {
+                tracing::warn!(stack = %name, %error, "the revision an unchanged stack is on could not be recorded");
+            }
+            self.lease_resend.insert(target);
+        }
+        let gone: Vec<String> = self
+            .stacks
+            .iter()
+            .filter(|(target, known)| {
+                let name = of_target(target).unwrap_or(target);
+                let kept = known.info.removal == buckle_api::StackRemoval::Keep;
+                // One a newer revision brings back is not gone.
+                self.live
+                    .iter()
+                    .filter(|l| l.record.id == self.live[ri].record.id || l.record.is_active())
+                    .all(|l| l.revision.stack(name).is_none())
+                    && (kept || known.applied.is_none())
+            })
+            .map(|(target, _)| target.clone())
+            .collect();
+        for target in gone {
+            self.retire_stack(&target).await;
+        }
+    }
+
+    /// Forgets stack `target`, which left the repository: its state is
+    /// archived, its outputs and its target go. `false` when that has to
+    /// wait: a run still holds it, or the state cannot be archived now.
+    pub(super) async fn retire_stack(&mut self, target: &str) -> bool {
+        let (Some(name), Some(known)) = (of_target(target), self.stacks.get(target)) else {
+            return true;
+        };
+        let name = name.to_owned();
+        let message = match (known.applied.is_some(), known.info.removal) {
+            (false, _) => {
+                format!("{name} left the repository before it ever applied; nothing is left of it")
+            }
+            (true, buckle_api::StackRemoval::Keep) => format!(
+                "{name} left the repository: its state is archived, and its resources stay as they are"
+            ),
+            (true, buckle_api::StackRemoval::Destroy) => {
+                format!("{name} left the repository: it is destroyed, and its state archived")
+            }
+        };
+        if let Some(states) = &self.states {
+            match states.locked(&name).await {
+                Ok(None) => {}
+                Ok(Some(lock)) => {
+                    tracing::debug!(stack = %name, held_by = %lock.holder.host, "a removed stack is still locked; it is let go of later");
+                    return false;
+                }
+                Err(error) => {
+                    tracing::warn!(stack = %name, %error, "the lock of a removed stack could not be read; it is let go of later");
+                    return false;
+                }
+            }
+            if let Err(error) = states.archive(&name).await {
+                tracing::warn!(stack = %name, %error, "the state of a removed stack could not be archived; it is let go of later");
+                return false;
+            }
+        }
+        let id = target.to_owned();
+        if let Err(error) = self.store.call(move |db| db.hosts().delete(&id)).await {
+            tracing::warn!(stack = %name, %error, "a removed stack's target could not be deleted; it is let go of later");
+            return false;
+        }
+        self.secrets.outputs.remove(&name);
+        self.set_steward(target, None, "controller", "the stack was removed");
+        self.stewards_dirty.remove(target);
+        self.stacks.remove(target);
+        self.no_runner.remove(target);
+        if self.applied_stacks.remove(&name).is_some() {
+            self.applied_dirty.insert(name.clone());
+        }
+        self.audit(
+            "controller",
+            "stack.removed",
+            target,
+            message,
+            serde_json::json!({"stack": name}),
+            None,
+        );
+        true
+    }
+
+    /// Hands stack `record`'s lease to `session`: the revision it is on, how
+    /// often to look for drift, and when that is next due. `false` when the
+    /// session is gone.
+    pub(super) async fn send_stack_lease(
+        &mut self,
+        session: &str,
+        record: &crate::store::HostRecord,
+    ) -> bool {
+        let target = record.id.as_str();
+        // One about to be destroyed is not looked at for drift: its runner
+        // knows it by the plan that destroys it.
+        let mut applied = match self.destroying(target, None) {
+            true => String::new(),
+            false => record.applied_revision.clone().unwrap_or_default(),
+        };
+        if !applied.is_empty() {
+            let stable = self.stable.as_deref() == Some(applied.as_str());
+            match self.assign_message(session, target, &applied, stable).await {
+                Some(assign) => {
+                    if !self.link.send(session, assign) {
+                        return false;
+                    }
+                }
+                None => applied.clear(),
+            }
+        }
+        let every = record.stack.as_ref().map_or(0, |s| s.drift_seconds) as i64;
+        // Leases come and go more often than that: the check is due an
+        // interval after the stack was last known to match, whoever held it.
+        let last = of_target(target)
+            .and_then(|name| self.applied_stacks.get(name))
+            .map(|a| a.at)
+            .max(record.drift_at);
+        let now = self.now();
+        let seconds = |seconds| prost_types::Duration { seconds, nanos: 0 };
+        let drift_in = last.map(|at| {
+            let due = at + chrono::Duration::seconds(every);
+            seconds((due - now).num_seconds().max(0))
+        });
+        let until =
+            now + chrono::Duration::from_std(self.options.disconnect_timeout).unwrap_or_default();
+        self.link.send(
+            session,
+            msg(server_message::Msg::Lease(pb::Lease {
+                target: target.to_owned(),
+                cluster: None,
+                applied_revision: applied,
+                watch: Some(pb::Watch {
+                    health: Some(seconds(HEALTH_SECONDS)),
+                    drift: Some(seconds(every)),
+                }),
+                until: Some(timestamp(until)),
+                drift_in,
+            })),
+        )
+    }
+}
+
+/// How often a stack's checks are read between rollouts.
+const HEALTH_SECONDS: i64 = 300;
+
+/// The hosts of `targets` that `hosts` (a runner's) selects.
+fn selected<'a>(
+    hosts: &'a buckle_core::Filter,
+    fleet: &'a buckle_core::model::FleetConfig,
+    targets: &'a Targets,
+) -> impl Iterator<Item = &'a (crate::store::HostRecord, serde_json::Value)> {
+    targets.iter().filter(move |(h, _)| {
+        h.kind == TargetKind::Host
+            && h.executor_of().is_none()
+            && crate::fleet::trust_context(h, fleet).matches(hosts)
+    })
+}

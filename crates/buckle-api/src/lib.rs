@@ -14,6 +14,7 @@ pub mod plan;
 pub mod revision;
 pub mod rollout;
 pub mod run;
+pub mod stack;
 pub mod target;
 mod words;
 
@@ -28,6 +29,7 @@ pub use plan::*;
 pub use revision::*;
 pub use rollout::*;
 pub use run::*;
+pub use stack::*;
 pub use target::*;
 
 use serde::{Deserialize, Serialize};

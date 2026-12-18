@@ -3,10 +3,11 @@
 
 use super::stages::Step;
 use buckle_api::{HostRolloutState, PhaseState, RolloutState, TargetKind};
-use buckle_core::model::{ApprovalPolicy, Parallelism};
+use buckle_core::model::{ApprovalPolicy, FleetConfig, Parallelism, StackApproval, StackConfig};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// The name of the virtual final stage.
 pub const STRAGGLERS: &str = "stragglers";
@@ -240,6 +241,11 @@ pub struct RolloutRuntime {
     /// (correcting drift), so it has nothing to roll back to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reapply: bool,
+    /// Stacks of the revision with no row, because nothing they are given
+    /// changed since they last applied: they count as on it once it
+    /// completes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled_stacks: Vec<String>,
 }
 
 /// The action an action rollout runs on each of its targets, from the
@@ -449,9 +455,13 @@ pub struct HostRuntime {
     /// apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reboot: Option<RebootWait>,
-    /// A host, or a cluster applied through an executor.
+    /// A host, a cluster applied through an executor, a placement on one, or
+    /// a stack.
     #[serde(default)]
     pub kind: TargetKind,
+    /// What a stack's row goes by beyond its phase; `None` for the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<StackRow>,
     /// The target's steps through its phase, in order, each with what it
     /// waits for (see [`super::stages`]). Empty means one whole step that
     /// waits for nothing.
@@ -463,7 +473,7 @@ pub struct HostRuntime {
     /// How deep the current step sits in its phase's dependency order.
     #[serde(default)]
     pub stage: u32,
-    /// For a cluster: the host agent its messages travel through.
+    /// For a cluster or a stack: the host agent its messages travel through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
     /// The latest plan request went out before the target's stage opened:
@@ -508,7 +518,8 @@ pub struct HostRuntime {
     /// What the row runs that a module's or workload's `parallel` and
     /// `max_failures` count: `module:NAME` for each module selected on a
     /// host, `workload:NAME` for a placement (for a cluster applied as one
-    /// unit: each of its workloads).
+    /// unit: each of its workloads); for a stack `runner:NAME`, whose
+    /// `parallel` it counts against, and its own id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<String>,
     /// On the placement that runs the server: the run of the server that
@@ -536,6 +547,60 @@ pub struct HostRuntime {
     /// Apply goes out without draining again. Cleared once it is sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drain_ready: bool,
+}
+
+/// What a stack's row goes by beyond its phase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackRow {
+    /// Its own `approval`: the stricter of it and the phase's holds.
+    pub approval: StackApproval,
+    /// It has never applied: there is no health to read beforehand, and its
+    /// first changes always ask.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first: bool,
+    /// How long an apply (which plans again first) may take before the
+    /// server gives up on the runner. OpenTofu is interrupted sooner.
+    pub apply_seconds: u64,
+    /// Its runner (`fleet.runners`).
+    #[serde(default)]
+    pub runner: String,
+    /// The hosts the runner selects, as selector text.
+    #[serde(default)]
+    pub hosts: String,
+    /// What it is given, as of the Apply sent last (see
+    /// [`AppliedStack::inputs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<String>,
+}
+
+impl StackRow {
+    /// What the server allows on top of a stack's own timeouts: installing
+    /// providers, and the time OpenTofu takes to stop.
+    const GRACE: Duration = Duration::from_secs(15 * 60);
+
+    pub fn new(config: &StackConfig, fleet: &FleetConfig, first: bool) -> Self {
+        let apply = config.timeouts.plan + config.timeouts.apply + Self::GRACE;
+        let runner = fleet.fleet.runners.get(&config.runner);
+        Self {
+            approval: config.approval,
+            first,
+            apply_seconds: apply.as_secs(),
+            runner: config.runner.clone(),
+            hosts: runner.map_or_else(String::new, |r| r.hosts.raw().to_owned()),
+            inputs: None,
+        }
+    }
+}
+
+/// What a stack last applied (kv `stack.applied/NAME`). There is none from
+/// the moment an apply is sent until one succeeds: until then the stack may
+/// be anywhere between the two.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedStack {
+    /// [`buckle_core::engine::LoadedStack::input_digest`] of what it was
+    /// given: while that is unchanged there is nothing to plan.
+    pub inputs: String,
+    pub at: DateTime<Utc>,
 }
 
 /// A host's node of a cluster that drains it around disruptive runs
@@ -691,10 +756,10 @@ impl HostRuntime {
     }
 
     /// Whether the plan of the current step waits for the row to open: a
-    /// cluster's or a placement's (it depends on what applies before it),
-    /// or any later step.
+    /// cluster's, a placement's or a stack's (it depends on what applies
+    /// before it), or any later step.
     pub fn plan_deferred(&self) -> bool {
-        self.kind.on_cluster() || self.step > 0
+        self.kind.is_executed() || self.step > 0
     }
 
     /// Lays the target out as `steps` and points it at the first.

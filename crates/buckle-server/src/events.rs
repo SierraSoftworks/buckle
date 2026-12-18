@@ -1,6 +1,6 @@
 //! The live event bus the UI's SSE stream reads from.
 
-use buckle_api::LiveEvent;
+use buckle_api::{HostSummary, LiveEvent, TargetKind};
 use tokio::sync::broadcast;
 
 /// Fan-out of [`LiveEvent`]s. Slow subscribers lose old events rather than
@@ -32,6 +32,14 @@ impl EventBus {
     /// Publishes an event; dropped when nobody listens.
     pub fn publish(&self, event: LiveEvent) {
         let _ = self.tx.send(event);
+    }
+
+    /// Tells the UI about a host or a cluster that changed. A stack is not
+    /// one of its hosts, so nothing is said about those.
+    pub fn target_changed(&self, target: HostSummary) {
+        if target.kind != TargetKind::Stack {
+            self.publish(LiveEvent::HostChanged { host: target });
+        }
     }
 
     /// A new subscription.

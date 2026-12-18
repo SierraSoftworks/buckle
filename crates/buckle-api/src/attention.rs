@@ -37,6 +37,7 @@ pub enum SubjectKind {
     Rollout,
     Schedule,
     Webhook,
+    Stack,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -61,15 +62,17 @@ impl AttentionSubject {
             SubjectKind::Cluster => Some(format!("/clusters/{id}")),
             SubjectKind::Rollout => Some(format!("/rollouts/{id}")),
             SubjectKind::Schedule => Some(format!("/schedules/{id}")),
-            SubjectKind::Webhook => None,
+            SubjectKind::Webhook | SubjectKind::Stack => None,
         }
     }
 
-    /// A target's subject: a host, or a cluster (also for its placements).
+    /// A target's subject: a host, a cluster (also for its placements), or a
+    /// stack.
     pub fn target(kind: TargetKind, id: &str) -> Self {
         let kind = match kind {
             TargetKind::Host => SubjectKind::Host,
             TargetKind::Cluster | TargetKind::Workload => SubjectKind::Cluster,
+            TargetKind::Stack => SubjectKind::Stack,
         };
         Self::new(kind, id)
     }
@@ -556,6 +559,7 @@ fn subject_kind_str(k: SubjectKind) -> &'static str {
         SubjectKind::Rollout => "rollout",
         SubjectKind::Schedule => "schedule",
         SubjectKind::Webhook => "webhook",
+        SubjectKind::Stack => "stack",
     }
 }
 

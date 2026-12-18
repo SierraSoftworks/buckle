@@ -91,7 +91,7 @@ fn title(s: &AttentionSubject) -> String {
             .unwrap_or_else(|| format!("rollout #{}", s.id)),
         SubjectKind::Schedule => format!("schedule {}", s.id),
         SubjectKind::Webhook => format!("webhook {}", s.id),
-        SubjectKind::Host | SubjectKind::Cluster => s.id.clone(),
+        SubjectKind::Host | SubjectKind::Cluster | SubjectKind::Stack => s.id.clone(),
     }
 }
 
@@ -102,7 +102,7 @@ fn route(s: &AttentionSubject) -> Option<Route> {
         SubjectKind::Cluster => Route::Cluster { id },
         SubjectKind::Rollout => Route::Rollout { id },
         SubjectKind::Schedule => Route::Schedule { name: id },
-        SubjectKind::Webhook => return None,
+        SubjectKind::Webhook | SubjectKind::Stack => return None,
     })
 }
 

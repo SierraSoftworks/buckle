@@ -42,6 +42,7 @@ pub fn list(
                 })
                 .collect()
         }
+        TargetKind::Stack => Vec::new(),
         TargetKind::Cluster | TargetKind::Workload => {
             let ctx = crate::fleet::record_context(record, facts, &revision.fleet);
             buckle_core::engine::selected_workloads(revision, &ctx)
@@ -129,6 +130,7 @@ pub fn unit(
                 resume: module.config.actions.contains_key(RESUME_ACTION),
             })
         }
+        TargetKind::Stack => None,
         TargetKind::Cluster | TargetKind::Workload => {
             let ctx = crate::fleet::record_context(record, facts, &revision.fleet);
             let workload = buckle_core::engine::selected_workloads(revision, &ctx)

@@ -102,6 +102,7 @@ rules) and the targets nothing holds back fill the slots the waiting ones leave.
 | `workload:NAME` (on a module) | that workload's placement on the cluster the host is a node of, else on every cluster that runs it |
 | `workload:NAME:CLUSTER` | that one placement |
 | `module:NAME` (on a workload) | that module on the cluster's nodes |
+| `stack:NAME`, or an output of one | that Terraform [stack](../modules/stacks.md#rolling-out), and any `needs` of its own |
 | another workload (on a workload) | its placement on the same cluster; `workload:NAME:CLUSTER` and `group:NAME` reach other clusters |
 
 A host waits **whole**: all of its modules apply in one run once every need of every module is

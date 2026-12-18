@@ -152,6 +152,7 @@ pub async fn run_with(
     let sessions = Arc::new(rollout::Sessions::new());
     let clock: Arc<dyn clock::Clock> = Arc::new(clock::TokioClock::new());
     let cancel = shutdown.child_token();
+    let stacks = stacks::States::from_config(&config.stacks, store.clone(), &config.data_dir)?;
 
     let (controller, controller_task) = rollout::spawn(
         rollout::ControllerDeps {
@@ -161,6 +162,7 @@ pub async fn run_with(
             events: events.clone(),
             revisions: revisions.clone(),
             secrets: secrets.clone(),
+            states: stacks.clone(),
             approval_key: key,
             options: rollout::ControllerOptions {
                 disconnect_timeout: config.agents.disconnect_timeout,
@@ -288,7 +290,6 @@ pub async fn run_with(
             .clone()
             .unwrap_or_else(|| VERSION.to_owned()),
     ));
-    let stacks = stacks::States::from_config(&config.stacks, store.clone(), &config.data_dir)?;
     if let Some(stacks) = &stacks {
         tracing::info!(store = %stacks.describe(), "keeping the state of stacks");
         tasks.push(tokio::spawn(stacks.clone().run(cancel.clone())));

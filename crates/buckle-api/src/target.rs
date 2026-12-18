@@ -1,9 +1,10 @@
 //! Targets: what a revision is applied to. A host is a target with an agent;
 //! a cluster is a virtual target (a Nomad or Kubernetes API) that hosts speak
-//! for. Both share the `/api/v1/targets` routes and the `HostSummary` row;
-//! `kind` and `cluster` say which is which. A rollout moves a cluster one
-//! workload placement (workload × cluster) at a time: those rows carry the
-//! `workload` kind and name the workload beside the cluster.
+//! for, and so is a Terraform stack (see [`crate::stack`]). All share the
+//! `/api/v1/targets` routes and the `HostSummary` row; `kind` says which is
+//! which. A rollout moves a cluster one workload placement (workload ×
+//! cluster) at a time: those rows carry the `workload` kind and name the
+//! workload beside the cluster.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -17,6 +18,8 @@ pub enum TargetKind {
     Cluster,
     /// One workload on one cluster: a rollout row, never a stored target.
     Workload,
+    /// A Terraform stack (`stack:NAME`), run by a host its runner selects.
+    Stack,
 }
 
 impl TargetKind {
@@ -25,13 +28,20 @@ impl TargetKind {
             TargetKind::Host => "host",
             TargetKind::Cluster => "cluster",
             TargetKind::Workload => "workload",
+            TargetKind::Stack => "stack",
         }
     }
 
     /// Whether the target lives on a cluster (a cluster, or a placement on
-    /// one), so an executor speaks for it.
+    /// one).
     pub fn on_cluster(self) -> bool {
         matches!(self, TargetKind::Cluster | TargetKind::Workload)
+    }
+
+    /// Whether the target has no agent of its own, so a host's speaks for
+    /// it: a cluster's steward, or the runner of a stack.
+    pub fn is_executed(self) -> bool {
+        self != TargetKind::Host
     }
 }
 
@@ -49,8 +59,9 @@ impl std::str::FromStr for TargetKind {
             "host" => Ok(TargetKind::Host),
             "cluster" => Ok(TargetKind::Cluster),
             "workload" => Ok(TargetKind::Workload),
+            "stack" => Ok(TargetKind::Stack),
             other => Err(format!(
-                "'{other}' is not a target kind (host, cluster, workload)"
+                "'{other}' is not a target kind (host, cluster, workload, stack)"
             )),
         }
     }

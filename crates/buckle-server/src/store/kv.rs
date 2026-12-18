@@ -20,6 +20,9 @@ pub mod keys {
     /// Prefix of each cluster's last executor (the host agent speaking for
     /// it), `<prefix><cluster>`; a pick stays with it while it qualifies.
     pub const EXECUTOR_PREFIX: &str = "executor/";
+    /// Prefix of what each stack last applied (see
+    /// [`crate::rollout::AppliedStack`]), `<prefix><name>`.
+    pub const STACK_APPLIED_PREFIX: &str = "stack.applied/";
 }
 
 /// Repository over the `kv` table.

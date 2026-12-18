@@ -36,7 +36,17 @@ pub fn needs_approval(
         return true;
     }
     let Some(phase) = phase else { return false };
-    let required = match phase.approval {
+    let policy = match &host.runtime.stack {
+        // A plan that changes nothing asks only where the phase always does.
+        Some(_) if super::limits::unchanged(host) => match phase.approval {
+            ApprovalPolicy::Required => ApprovalPolicy::Required,
+            _ => ApprovalPolicy::Auto,
+        },
+        Some(stack) if stack.first || host.runtime.removal => ApprovalPolicy::Required,
+        Some(stack) => stack.approval.in_phase(phase.approval),
+        None => phase.approval,
+    };
+    let required = match policy {
         ApprovalPolicy::Auto => false,
         ApprovalPolicy::Required => true,
         // A deferred module's plan is only known at apply time, so it may

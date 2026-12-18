@@ -85,6 +85,7 @@ struct Inner {
     revisions: Mutex<HashMap<String, Vec<u8>>>,
     secrets: Mutex<Vec<pb::SecretValue>>,
     corrupt: AtomicBool,
+    fetches: std::sync::atomic::AtomicUsize,
     unreachable: AtomicBool,
     attempts: Mutex<Vec<Instant>>,
     stack: Mutex<FakeStack>,
@@ -150,6 +151,11 @@ impl FakeFleet {
     /// [`FakeFleet::set_secrets`].
     pub fn stack(&self) -> FakeStack {
         self.inner.stack.lock().expect("lock").clone()
+    }
+
+    /// How many revisions were fetched.
+    pub fn fetches(&self) -> usize {
+        self.inner.fetches.load(Ordering::SeqCst)
     }
 
     /// Flip a byte of every revision sent (keeping the true digest).
@@ -277,6 +283,8 @@ impl Fleet for FakeFleet {
         request: Request<pb::FetchRevisionRequest>,
     ) -> Result<Response<Self::FetchRevisionStream>, Status> {
         let id = request.into_inner().revision;
+        self.inner.fetches.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let bundle = self
             .inner
             .revisions

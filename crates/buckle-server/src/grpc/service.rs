@@ -258,7 +258,7 @@ impl FleetService {
     async fn publish_host(&self, id: &str) {
         if let Some(mut host) = crate::views::load_summary(&self.store, &self.revisions, id).await {
             host.upgrade = self.upgrades.get(id);
-            self.events.publish(LiveEvent::HostChanged { host });
+            self.events.target_changed(host);
         }
     }
 
@@ -953,15 +953,23 @@ impl FleetService {
     /// The revisions `host` may fetch content and secrets for: only an
     /// active host, and only the stable revision and the revisions its
     /// rollouts assign it (design §06: content and secrets are scoped to what
-    /// the host is meant to run).
+    /// the host is meant to run). A host that runs stacks fetches the
+    /// revisions they are on and move to as well.
     async fn entitled(&self, host: &str) -> Result<BTreeSet<String>, Status> {
         let h = host.to_owned();
         let (record, mut revisions, stable) = self
             .store
             .call(move |db| {
+                let mut revisions = db.rollouts().revisions_for_host(&h)?;
+                for stack in db.hosts().stacks()? {
+                    if stack.steward.as_deref() == Some(h.as_str()) {
+                        revisions.extend(db.rollouts().revisions_for_host(&stack.id)?);
+                        revisions.extend(stack.applied_revision);
+                    }
+                }
                 Ok((
                     db.hosts().get(&h)?,
-                    db.rollouts().revisions_for_host(&h)?,
+                    revisions,
                     db.kv().get(crate::store::kv::keys::STABLE_REVISION)?,
                 ))
             })

@@ -449,6 +449,10 @@ CREATE INDEX health_events_last ON health_events(last_at);
     r#"
 ALTER TABLE runs ADD COLUMN local TEXT;
 "#,
+    // 21: Terraform stacks as targets (`kind = 'stack'`).
+    r#"
+ALTER TABLE hosts ADD COLUMN stack TEXT;
+"#,
 ];
 
 /// A handle to the database. Cheap to clone.

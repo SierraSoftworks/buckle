@@ -120,7 +120,8 @@ pub struct RolloutHost {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reboot: Option<HostReboot>,
     /// A host, a whole cluster applied through an executor (an executor
-    /// that predates placements), or one workload placement on a cluster.
+    /// that predates placements), one workload placement on a cluster, or
+    /// a Terraform stack.
     #[serde(default)]
     pub kind: crate::TargetKind,
     /// The dependency step inside the phase the target's current step runs
@@ -633,6 +634,8 @@ fn trim(report: &mut crate::RunReport) {
 pub enum RolloutLimitKind {
     Module,
     Workload,
+    /// A runner: how many stacks it runs at once.
+    Runner,
 }
 
 /// A module's or workload's own limits across a rollout, and how much of
@@ -707,6 +710,10 @@ pub struct ApproveRequest {
     pub phase: String,
     /// The plan digests being approved; the server rejects if a host's plan differs.
     pub plan_digests: Vec<String>,
+    /// Approves this target's plan alone (`stack:NAME`, a host, or
+    /// `cluster/workload`); absent, every plan of the phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     #[serde(default)]
     pub note: String,
 }

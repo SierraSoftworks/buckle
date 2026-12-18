@@ -679,3 +679,30 @@ async fn a_steward_answers_node_operations() {
     assert_eq!(ambiguous.op_id, "op-2");
     assert!(ambiguous.result.is_none() && !ambiguous.error.is_empty());
 }
+
+/// Two lanes given a revision at once share one copy of it: neither unpacks
+/// it again under the other.
+#[tokio::test]
+async fn lanes_given_the_same_revision_fetch_it_once() {
+    let mut h = Harness::start(Setup::default()).await;
+    let bundle = bundle_files(&[("buckle.yaml", NOMAD_FLEET)]);
+    let digest = h.fleet.add_revision("r1", bundle);
+    let mut session = h.sessions.accept().await;
+    session.send(welcome(None, None)).await;
+    session.send(assign("r1", &digest)).await;
+    session
+        .send(targeted_assign(NOMAD, "nomad", "r1", &digest))
+        .await;
+    for target in ["", NOMAD] {
+        let plan = pb::RequestPlan {
+            target: target.into(),
+            revision: "r1".into(),
+            ..Default::default()
+        };
+        session.send(SMsg::Plan(plan)).await;
+    }
+    for _ in 0..2 {
+        session.expect(plan_result).await;
+    }
+    assert_eq!(h.fleet.fetches(), 1);
+}
