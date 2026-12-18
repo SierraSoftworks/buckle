@@ -7,6 +7,7 @@ use super::{Revision, graph::Graph};
 use crate::facts::Facts;
 use crate::model::{Need, TaskDecl};
 use crate::selectors::{HostContext, HostIdentity, selector_namespaces};
+use crate::stacks::OutputRef;
 use crate::template::Templater;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -794,18 +795,8 @@ pub fn reads_unknown_facts(raw: &str, facts: &serde_json::Value) -> bool {
 /// they are known.
 pub fn secret_names_for_host(revision: &Revision, ctx: &HostContext) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    for module in &revision.modules {
+    for module in possible_modules(revision, ctx) {
         let cfg = &module.config;
-        let selected = match &cfg.when {
-            None => true,
-            Some(when) => {
-                ctx.in_module(&cfg.name, &cfg.tags).matches(when)
-                    || reads_unknown_facts(when.raw(), &ctx.facts)
-            }
-        };
-        if !selected {
-            continue;
-        }
         if let Ok(yaml) = serde_yaml::to_string(cfg) {
             names.extend(secret_references(&yaml));
         }
@@ -832,6 +823,42 @@ pub fn secret_names_for_host(revision: &Revision, ctx: &HostContext) -> BTreeSet
     }
     names.retain(|n| revision.fleet.secrets.contains_key(n));
     names
+}
+
+/// The modules `ctx` selects, and those whose `when` reads facts it lacks.
+fn possible_modules<'a>(
+    revision: &'a Revision,
+    ctx: &'a HostContext,
+) -> impl Iterator<Item = &'a super::LoadedModule> {
+    revision.modules.iter().filter(|module| {
+        let cfg = &module.config;
+        cfg.when.as_ref().is_none_or(|when| {
+            ctx.in_module(&cfg.name, &cfg.tags).matches(when)
+                || reads_unknown_facts(when.raw(), &ctx.facts)
+        })
+    })
+}
+
+/// The stack outputs the modules selected on a host read, chosen as
+/// [`secret_names_for_host`] chooses them.
+pub fn outputs_for_host(revision: &Revision, ctx: &HostContext) -> BTreeSet<OutputRef> {
+    if revision.stacks.is_empty() {
+        return BTreeSet::new();
+    }
+    possible_modules(revision, ctx)
+        .flat_map(super::LoadedModule::reads)
+        .collect()
+}
+
+/// The stack outputs a cluster target's selected workloads read.
+pub fn outputs_for_cluster(revision: &Revision, ctx: &HostContext) -> BTreeSet<OutputRef> {
+    if revision.stacks.is_empty() {
+        return BTreeSet::new();
+    }
+    super::targets::selected_workloads(revision, ctx)
+        .into_iter()
+        .flat_map(super::LoadedWorkload::reads)
+        .collect()
 }
 
 /// The declared secrets a cluster target's selected workloads and matching

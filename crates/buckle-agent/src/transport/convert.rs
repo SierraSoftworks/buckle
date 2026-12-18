@@ -7,6 +7,8 @@ use super::{
 };
 use buckle_core::health::{HealthReport, HealthResult, HealthStatus};
 use buckle_core::plan::RevisionId;
+use buckle_core::secrets::SecretStore;
+use buckle_core::secrets::sinks::TransportSink;
 use buckle_proto::v1 as pb;
 
 /// A protobuf timestamp for a UTC instant.
@@ -43,8 +45,9 @@ fn json_bytes<T: serde::Serialize>(value: &T) -> Vec<u8> {
 /// `scheduled_needs` (it plans modules whose `needs` name a group, or a
 /// module its host does not run: the rollout orders those), `scopes` (it
 /// holds a cluster target to its bounds), `node_ops` (as a cluster's
-/// steward it acts on the cluster's nodes for their hosts) and `unit_pause`
-/// (it leaves the modules and workloads the server names as paused alone).
+/// steward it acts on the cluster's nodes for their hosts), `unit_pause`
+/// (it leaves the modules and workloads the server names as paused alone)
+/// and `stacks` (it runs Terraform stacks, given an OpenTofu to do it with).
 pub const CAPABILITIES: &[&str] = &[
     "force_plan",
     "approval_digest",
@@ -55,6 +58,7 @@ pub const CAPABILITIES: &[&str] = &[
     "scopes",
     "node_ops",
     "unit_pause",
+    "stacks",
 ];
 
 /// A node operation on the wire.
@@ -201,6 +205,20 @@ pub fn secrets_from_proto(bundle: Option<pb::SecretBundle>) -> Vec<WireSecret> {
         .unwrap_or_default()
 }
 
+/// What a stack publishes, for the server to hand on.
+pub fn secrets_to_proto(store: &SecretStore) -> pb::SecretBundle {
+    let secrets = store
+        .export(&TransportSink)
+        .into_iter()
+        .map(|(name, fingerprint, value)| pb::SecretValue {
+            name,
+            value,
+            fingerprint: fingerprint.as_hex(),
+        })
+        .collect();
+    pb::SecretBundle { secrets }
+}
+
 /// The instruction a server message carries, or `None` for an empty message.
 pub fn instruction_from_proto(message: pb::ServerMessage) -> Option<Instruction> {
     use pb::server_message::Msg;
@@ -225,6 +243,11 @@ pub fn instruction_from_proto(message: pb::ServerMessage) -> Option<Instruction>
             target: non_empty(a.target),
             workload: non_empty(a.workload),
             cluster: a.cluster.map(cluster_from_proto),
+            destroy: a.destroy,
+        },
+        Msg::Interrupt(i) => Instruction::Interrupt {
+            target: i.target,
+            reason: i.reason,
         },
         Msg::Lease(l) => {
             let watch = l.watch.unwrap_or_default();
@@ -237,6 +260,7 @@ pub fn instruction_from_proto(message: pb::ServerMessage) -> Option<Instruction>
                     health: duration_from_proto(watch.health.as_ref()).unwrap_or(defaults.health),
                     drift: duration_from_proto(watch.drift.as_ref()).unwrap_or(defaults.drift),
                 },
+                drift_in: duration_from_proto(l.drift_in.as_ref()),
             }
         }
         Msg::Release(r) => Instruction::Release {

@@ -7,11 +7,13 @@
 //! secrets go only to the hosts the module actually selects.
 
 use crate::config::{EnvProviderConfig, SecretsConfig};
+use crate::stacks::Published;
 use buckle_core::engine::Revision;
 use buckle_core::secrets::providers::{ExecProvider, FileProvider, ScopedEnvProvider};
 use buckle_core::secrets::sinks::TransportSink;
 use buckle_core::secrets::{InstallKey, Resolver, SecretStore};
 use buckle_core::selectors::HostContext;
+use buckle_core::stacks::OutputRef;
 use buckle_proto::v1::{SecretBundle, SecretValue};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -23,6 +25,9 @@ pub struct ServerSecrets {
     /// The server's install key: cluster targets' fingerprint keys derive
     /// from it.
     key: Arc<InstallKey>,
+    /// What applied stacks published. A target is given the outputs it reads
+    /// with its secrets, of which the sensitive ones are more.
+    pub outputs: Published,
 }
 
 impl std::fmt::Debug for ServerSecrets {
@@ -67,8 +72,15 @@ impl ServerSecrets {
         }
         Self {
             resolver: Arc::new(resolver),
+            outputs: Published::in_memory(derive_from.clone()),
             key: derive_from,
         }
+    }
+
+    /// Keeps the outputs of stacks in `dir`.
+    pub fn with_outputs(mut self, dir: std::path::PathBuf) -> Self {
+        self.outputs = Published::open(dir, self.key.clone());
+        self
     }
 
     /// The key a cluster target's executors fingerprint planned values with
@@ -91,7 +103,8 @@ impl ServerSecrets {
     ) -> SecretBundle {
         let mut names = buckle_core::engine::secret_names_for_cluster(revision, ctx, identity);
         Self::cap(revision, executor, &mut names);
-        self.bundle(revision, &names).await
+        let reads = buckle_core::engine::outputs_for_cluster(revision, ctx);
+        self.bundle(revision, &names, &reads).await
     }
 
     /// Drops from `names` the secrets whose `hosts` does not select the
@@ -178,10 +191,17 @@ impl ServerSecrets {
         store
     }
 
-    /// Resolves `names` (which must be declared by the revision) into a bundle.
-    /// Secrets that fail to resolve are left out and logged by name.
-    pub async fn bundle(&self, revision: &Revision, names: &BTreeSet<String>) -> SecretBundle {
-        let store = self.resolve(revision, names).await;
+    /// Resolves `names` (which must be declared by the revision) into a bundle,
+    /// with the outputs `reads` lists. Secrets that fail to resolve are left out
+    /// and logged by name; outputs no stack has published are left out.
+    pub async fn bundle(
+        &self,
+        revision: &Revision,
+        names: &BTreeSet<String>,
+        reads: &BTreeSet<OutputRef>,
+    ) -> SecretBundle {
+        let mut store = self.resolve(revision, names).await;
+        store.extend(&self.outputs.pick(reads));
         SecretBundle {
             secrets: store
                 .export(&TransportSink)
@@ -206,11 +226,13 @@ impl ServerSecrets {
     ) -> SecretBundle {
         let mut names = self.scoped_names(revision, ctx).await;
         Self::cap(revision, trusted, &mut names);
-        self.bundle(revision, &names).await
+        let reads = buckle_core::engine::outputs_for_host(revision, ctx);
+        self.bundle(revision, &names, &reads).await
     }
 
     /// A FetchSecrets answer: only names the revision declares, the host's
-    /// selected modules reference and its `hosts` caps allow.
+    /// selected modules reference and its `hosts` caps allow. An output of a
+    /// stack is asked for as `stacks.NAME.outputs.KEY`.
     pub async fn fetch(
         &self,
         revision: &Revision,
@@ -225,7 +247,9 @@ impl ServerSecrets {
             .filter(|n| allowed.contains(*n))
             .cloned()
             .collect();
-        self.bundle(revision, &names).await
+        let mut reads = buckle_core::engine::outputs_for_host(revision, ctx);
+        reads.retain(|output| requested.contains(&output.secret_name()));
+        self.bundle(revision, &names, &reads).await
     }
 }
 
@@ -308,6 +332,75 @@ mod tests {
             names,
             vec!["nomad_token"],
             "only referenced, declared names are answered"
+        );
+    }
+
+    /// An output goes, with its value where it is a secret, to the hosts whose
+    /// modules read it, like a declared secret.
+    #[rstest::rstest]
+    #[case::reads_it("web", true)]
+    #[case::does_not("db", false)]
+    #[tokio::test]
+    async fn a_host_is_given_the_outputs_its_modules_read(#[case] role: &str, #[case] given: bool) {
+        use buckle_core::secrets::Secret;
+        use buckle_core::stacks::StackOutput;
+        let repo = tempfile::tempdir().unwrap();
+        write(
+            repo.path(),
+            "buckle.yaml",
+            "version: 2\nsecrets: { key: { file: key } }\nfleet:\n  runners: { home: { hosts: 'true' } }\n  stacks: { state_key: key }\n",
+        );
+        write(
+            repo.path(),
+            "stacks/dns/stack.yaml",
+            "name: dns\nrunner: home\n",
+        );
+        write(
+            repo.path(),
+            "stacks/dns/main.tf",
+            "output \"token\" {\n  value = \"x\"\n}\n",
+        );
+        write(
+            repo.path(),
+            "modules/web/module.yaml",
+            "name: web
+when: 'host.labels.role == \"web\"'
+tasks:
+  - command.run: { run: [\"x\"], env: { T: \"{{ stacks.dns.outputs.token }}\" } }
+",
+        );
+        let rev = buckle_core::engine::loader::load_dir(repo.path(), RevisionId::new("r")).unwrap();
+        let labels = [("role".to_owned(), role.to_owned())].into();
+        let ctx = crate::fleet::host_context("h", &labels, &serde_json::Value::Null, &rev.fleet);
+        let server = file_server(repo.path());
+        let token = OutputRef::new("dns", "token");
+        assert!(server.for_host(&rev, &ctx, &ctx).await.secrets.is_empty());
+
+        let mut published = SecretStore::new();
+        let outputs = [("token".to_owned(), StackOutput::Sensitive)].into();
+        published.outputs_mut().insert("dns", outputs);
+        let name = token.secret_name();
+        published.insert(Secret::new(
+            name.clone(),
+            "t".to_owned(),
+            &InstallKey::from_bytes([1; 32]),
+        ));
+        server.outputs.save("dns", &published).unwrap();
+        for bundle in [
+            server.for_host(&rev, &ctx, &ctx).await,
+            server
+                .fetch(&rev, &ctx, &ctx, std::slice::from_ref(&name))
+                .await,
+        ] {
+            assert_eq!(bundle.secrets.iter().any(|s| s.name == name), given);
+        }
+        let other = ["stacks.dns.outputs.other".to_owned()];
+        assert!(
+            server
+                .fetch(&rev, &ctx, &ctx, &other)
+                .await
+                .secrets
+                .is_empty()
         );
     }
 
@@ -456,7 +549,7 @@ tasks:
             .into_iter()
             .map(String::from)
             .collect();
-        let bundle = server.bundle(&rev, &names).await;
+        let bundle = server.bundle(&rev, &names, &BTreeSet::new()).await;
         let got: Vec<_> = bundle.secrets.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(got, vec!["fleet"]);
     }

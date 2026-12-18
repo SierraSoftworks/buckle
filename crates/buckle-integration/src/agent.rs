@@ -16,6 +16,7 @@ use buckle_agent::transport::grpc::GrpcTransport;
 use buckle_agent::transport::{Hello, Report, RevisionSource, Session, Transport, WireSecret};
 use buckle_agent::update::{UpdateOutcome, Updater};
 use buckle_core::plan::RevisionId;
+use buckle_core::secrets::SecretStore;
 use buckle_core::system::{FilePerms, System};
 use buckle_core::testing::FakeSystem;
 use std::net::SocketAddr;
@@ -41,9 +42,8 @@ pub struct AgentSpec {
     pub bootstrap_token: String,
     /// The state directory's name under the test directory (default: the id).
     pub state: Option<String>,
-    /// The OpenTofu it runs stacks with; it then serves its local socket,
-    /// too ([`AgentView::socket`]).
-    pub opentofu: Option<PathBuf>,
+    /// Whether it serves its local socket ([`AgentView::socket`]).
+    pub local_socket: bool,
 }
 
 impl AgentSpec {
@@ -58,7 +58,7 @@ impl AgentSpec {
             drift_correct: true,
             bootstrap_token: crate::server::BOOTSTRAP_TOKEN.to_owned(),
             state: None,
-            opentofu: None,
+            local_socket: false,
         }
     }
 
@@ -87,9 +87,9 @@ impl AgentSpec {
         self
     }
 
-    /// Runs stacks with the OpenTofu at `path`, and serves the local socket.
-    pub fn opentofu(mut self, path: &Path) -> Self {
-        self.opentofu = Some(path.to_owned());
+    /// Serves the local socket.
+    pub fn local_socket(mut self) -> Self {
+        self.local_socket = true;
         self
     }
 
@@ -181,8 +181,12 @@ impl Transport for Recording {
         self.inner.write_stack_state(run, replace, state).await
     }
 
-    async fn close_stack(&self, run: &StackRun) -> buckle_core::Result<bool> {
-        self.inner.close_stack(run).await
+    async fn close_stack(
+        &self,
+        run: &StackRun,
+        outputs: Option<&SecretStore>,
+    ) -> buckle_core::Result<bool> {
+        self.inner.close_stack(run, outputs).await
     }
 }
 
@@ -226,7 +230,7 @@ impl AgentView {
         Store::new(&self.state_dir).load_agent_state()
     }
 
-    /// Where the agent serves local runs, if it runs stacks.
+    /// Where the agent serves local runs, if it was told to.
     pub fn socket(&self) -> PathBuf {
         self.state_dir.join("agent.sock")
     }
@@ -322,11 +326,10 @@ impl RunningAgent {
             shutdown_grace: Duration::from_secs(5),
             welcome_timeout: Duration::from_secs(10),
             reboot_ack_grace: Duration::from_secs(5),
-            opentofu: spec.opentofu.clone(),
         };
         let mut agent = Agent::new(config, transport, runner, Arc::new(NoUpdates), options)
             .expect("the agent starts");
-        if spec.opentofu.is_some() {
+        if spec.local_socket {
             agent = agent.with_local_socket(state_dir.join("agent.sock"), None);
         }
         let cancel = CancellationToken::new();

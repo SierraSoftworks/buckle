@@ -19,6 +19,7 @@ use crate::stacks::{StackOperation, StackRun};
 use crate::store::Store;
 use async_trait::async_trait;
 use buckle_core::plan::RevisionId;
+use buckle_core::secrets::SecretStore;
 use buckle_proto::v1 as pb;
 use buckle_proto::v1::fleet_client::FleetClient;
 use futures::StreamExt;
@@ -602,11 +603,19 @@ impl Transport for GrpcTransport {
         Ok(kept.stored)
     }
 
-    async fn close_stack(&self, run: &StackRun) -> buckle_core::Result<bool> {
+    async fn close_stack(
+        &self,
+        run: &StackRun,
+        outputs: Option<&SecretStore>,
+    ) -> buckle_core::Result<bool> {
         let token = self.token();
+        let message = pb::CloseStackRequest {
+            run: Some(stack_run(run)),
+            outputs: outputs.map(super::convert::secrets_to_proto),
+        };
         let closed = self
             .client()
-            .close_stack(self.request(stack_run(run), token.as_deref()))
+            .close_stack(self.request(message, token.as_deref()))
             .await
             .map_err(|s| stack_error(s, run))?
             .into_inner();

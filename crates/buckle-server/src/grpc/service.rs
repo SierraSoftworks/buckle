@@ -14,10 +14,10 @@ use crate::store::{HealthEventRecord, NewAudit, NewHost, RunRecord, Store};
 use buckle_api::{Connection as LinkState, HealthSummary, HostStatus, LiveEvent, RevisionStatus};
 use buckle_proto::v1::fleet_server::{Fleet, FleetServer};
 use buckle_proto::v1::{
-    Ack, AgentMessage, Chunk, ClosedStack, FetchBlobRequest, FetchRevisionRequest,
-    FetchSecretsRequest, Hello, IssueIdentityRequest, IssuedIdentity, OpenStackRequest,
-    OpenedStack, Rejected, SecretBundle, ServerMessage, StackRun, StackStateKept, StackStatePart,
-    Welcome, agent_message, server_message,
+    Ack, AgentMessage, Chunk, CloseStackRequest, ClosedStack, FetchBlobRequest,
+    FetchRevisionRequest, FetchSecretsRequest, Hello, IssueIdentityRequest, IssuedIdentity,
+    OpenStackRequest, OpenedStack, Rejected, SecretBundle, ServerMessage, StackRun, StackStateKept,
+    StackStatePart, Welcome, agent_message, server_message,
 };
 use futures::{Stream, StreamExt};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2046,7 +2046,7 @@ impl Fleet for FleetService {
 
     async fn close_stack(
         &self,
-        request: Request<StackRun>,
+        request: Request<CloseStackRequest>,
     ) -> Result<Response<ClosedStack>, Status> {
         self.close_stack_run(request).await
     }

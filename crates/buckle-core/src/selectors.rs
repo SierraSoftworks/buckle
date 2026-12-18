@@ -23,7 +23,6 @@
 
 use crate::model::ClusterKind;
 use crate::secrets::SecretStore;
-use crate::stacks::StackOutputs;
 use crate::{FilterValue, Filterable};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -245,8 +244,6 @@ pub struct HostContext {
     pub workload: Option<WorkloadScope>,
     /// For a stack: read as `stack.*`.
     pub stack: Option<StackScope>,
-    /// The outputs of applied stacks, read as `stacks.NAME.outputs.KEY`.
-    pub stacks: Arc<StackOutputs>,
     pub groups: Vec<String>,
     /// The facts tree as collected by fact providers, mounted at `host.facts`.
     pub facts: serde_json::Value,
@@ -301,7 +298,6 @@ impl std::fmt::Debug for HostContext {
             .field("cluster_kind", &self.cluster_kind)
             .field("workload", &self.workload)
             .field("stack", &self.stack)
-            .field("stacks", &self.stacks)
             .field("groups", &self.groups)
             .field("vars", &self.vars.keys().collect::<Vec<_>>())
             .field("secrets", &self.secrets.names().collect::<Vec<_>>())
@@ -410,14 +406,9 @@ impl HostContext {
         self
     }
 
+    /// The secrets, and with them the stack outputs, that templates may read.
     pub fn with_secrets(mut self, secrets: Arc<SecretStore>) -> Self {
         self.secrets = secrets;
-        self
-    }
-
-    /// The stack outputs templates may read.
-    pub fn with_stacks(mut self, stacks: Arc<StackOutputs>) -> Self {
-        self.stacks = stacks;
         self
     }
 

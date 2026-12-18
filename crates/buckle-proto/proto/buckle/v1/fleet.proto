@@ -48,7 +48,7 @@ service Fleet {
   rpc WriteStackState(stream StackStatePart) returns (StackStateKept);
 
   // Ends the run's hold of the stack's lock.
-  rpc CloseStack(StackRun) returns (ClosedStack);
+  rpc CloseStack(CloseStackRequest) returns (ClosedStack);
 }
 
 // ---------------------------------------------------------------- agent → server
@@ -400,7 +400,17 @@ message ServerMessage {
     Release release = 14;
     CheckDrift check_drift = 15;
     RunNodeOperation node_operation = 16;
+    Interrupt interrupt = 17;
   }
+}
+
+// Ends the stack run under way, at the next point where that leaves nothing
+// half-done: OpenTofu finishes the resources it is changing and saves its
+// state. The run still reports how far it got.
+message Interrupt {
+  // `stack:NAME`.
+  string target = 1;
+  string reason = 2;
 }
 
 // The steward acts on one node of a cluster it holds the lease of, with a
@@ -470,6 +480,9 @@ message Lease {
   // When the lease lapses unless renewed. Informational for now: a lease
   // ends with a Release or the session (the server re-leases on reconnect).
   google.protobuf.Timestamp until = 5;
+  // How long until the target is next due a drift check, where that is not
+  // the whole interval: a stack is checked daily, by whichever host leases it.
+  google.protobuf.Duration drift_in = 6;
 }
 
 // How often the lease holder reads a cluster when nothing wakes it.
@@ -601,6 +614,10 @@ message Assign {
   // With `target`: the one workload placement this concerns. Empty: the
   // whole cluster.
   string workload = 7;
+  // For a stack (`target` is `stack:NAME`), which comes without `secrets`:
+  // each run is given its own by OpenStack. The stack left the repository,
+  // and `revision` is the last to have it: plan to remove all it manages.
+  bool destroy = 8;
 }
 
 // A cluster target as its executor needs it. `secrets` on the Assign are
@@ -798,6 +815,14 @@ message StackStatePart {
 message StackStateKept {
   // Whether the state's store has it, too; the server keeps sending it.
   bool stored = 1;
+}
+
+message CloseStackRequest {
+  StackRun run = 1;
+  // What the stack now publishes: its outputs, and the values of sensitive
+  // ones. Absent when the run did not get to the end of an apply; the stack
+  // then keeps what it published before.
+  SecretBundle outputs = 2;
 }
 
 message ClosedStack {

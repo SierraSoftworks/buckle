@@ -87,6 +87,15 @@ struct Inner {
     corrupt: AtomicBool,
     unreachable: AtomicBool,
     attempts: Mutex<Vec<Instant>>,
+    stack: Mutex<FakeStack>,
+}
+
+/// What the server keeps of a stack.
+#[derive(Clone, Default)]
+pub struct FakeStack {
+    pub locked: bool,
+    pub state: Vec<u8>,
+    pub outputs: Vec<pb::SecretValue>,
 }
 
 /// The fake server.
@@ -135,6 +144,12 @@ impl FakeFleet {
     /// Secrets returned by FetchSecrets.
     pub fn set_secrets(&self, secrets: Vec<pb::SecretValue>) {
         *self.inner.secrets.lock().expect("lock") = secrets;
+    }
+
+    /// The one stack it knows, whose secrets are those of
+    /// [`FakeFleet::set_secrets`].
+    pub fn stack(&self) -> FakeStack {
+        self.inner.stack.lock().expect("lock").clone()
     }
 
     /// Flip a byte of every revision sent (keeping the true digest).
@@ -376,29 +391,63 @@ impl Fleet for FakeFleet {
 
     async fn open_stack(
         &self,
-        _: Request<pb::OpenStackRequest>,
+        request: Request<pb::OpenStackRequest>,
     ) -> Result<Response<pb::OpenedStack>, Status> {
-        Err(Status::unimplemented("no stacks in the fake server"))
+        let request = request.into_inner();
+        let mut stack = self.inner.stack.lock().expect("lock");
+        if request.operation() != pb::StackOperation::Plan {
+            if stack.locked {
+                return Err(Status::failed_precondition("locked"));
+            }
+            stack.locked = true;
+        }
+        let secrets = self.inner.secrets.lock().expect("lock").clone();
+        Ok(Response::new(pb::OpenedStack {
+            secrets: Some(pb::SecretBundle { secrets }),
+        }))
     }
 
     async fn read_stack_state(
         &self,
         _: Request<pb::StackRun>,
     ) -> Result<Response<Self::ReadStackStateStream>, Status> {
-        Err(Status::unimplemented("no stacks in the fake server"))
+        let state = self.inner.stack.lock().expect("lock").state.clone();
+        let digest = match state.is_empty() {
+            true => String::new(),
+            false => buckle_core::Digest::of(&state).to_string(),
+        };
+        let whole = pb::Chunk {
+            total: state.len() as u64,
+            data: state,
+            digest,
+        };
+        Ok(Response::new(Box::pin(futures::stream::iter([Ok(whole)]))))
     }
 
     async fn write_stack_state(
         &self,
-        _: Request<tonic::Streaming<pb::StackStatePart>>,
+        request: Request<tonic::Streaming<pb::StackStatePart>>,
     ) -> Result<Response<pb::StackStateKept>, Status> {
-        Err(Status::unimplemented("no stacks in the fake server"))
+        let mut parts = request.into_inner();
+        let mut state = Vec::new();
+        while let Some(part) = parts.message().await? {
+            state.extend(part.data);
+        }
+        let mut stack = self.inner.stack.lock().expect("lock");
+        assert!(stack.locked, "a state was saved without the lock");
+        stack.state = state;
+        Ok(Response::new(pb::StackStateKept { stored: true }))
     }
 
     async fn close_stack(
         &self,
-        _: Request<pb::StackRun>,
+        request: Request<pb::CloseStackRequest>,
     ) -> Result<Response<pb::ClosedStack>, Status> {
-        Err(Status::unimplemented("no stacks in the fake server"))
+        let mut stack = self.inner.stack.lock().expect("lock");
+        stack.locked = false;
+        if let Some(outputs) = request.into_inner().outputs {
+            stack.outputs = outputs.secrets;
+        }
+        Ok(Response::new(pb::ClosedStack { stored: true }))
     }
 }

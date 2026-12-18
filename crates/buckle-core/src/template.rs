@@ -155,7 +155,6 @@ impl Templater {
         let touched = view.touched.clone();
         let missing = view.missing.clone();
         let stacks = StacksView {
-            outputs: ctx.stacks.clone(),
             secrets: view.clone(),
             missing: Default::default(),
         };
@@ -636,8 +635,7 @@ fn shown(groups: &[Vec<Line<'_>>], renders: &[Lines<'_>]) -> Option<String> {
 /// The `stacks` template variable: `stacks.NAME.outputs.KEY`.
 #[derive(Debug, Clone)]
 struct StacksView {
-    outputs: Arc<crate::stacks::StackOutputs>,
-    /// Holds the values of sensitive outputs.
+    /// Its store holds the outputs, and the values of sensitive ones.
     secrets: SecretsView,
     /// What the template asked for that no stack has published.
     missing: Arc<std::sync::Mutex<Vec<String>>>,
@@ -665,7 +663,7 @@ impl Object for StackView {
         use crate::stacks::{OutputRef, StackOutput};
         let output = OutputRef::new(&self.stack, key.as_str()?);
         let secrets = &self.stacks.secrets;
-        let found = self.stacks.outputs.stack(&self.stack);
+        let found = secrets.store.outputs().stack(&self.stack);
         let value = match found.and_then(|o| o.get(&output.output)) {
             Some(StackOutput::Value(v)) => Some(Value::from(minijinja::value::Serde(v.clone()))),
             Some(StackOutput::Sensitive) => {
@@ -1014,8 +1012,7 @@ mod tests {
             "hunter2".into(),
             &InstallKey::from_bytes([1; 32]),
         ));
-        ctx.secrets = Arc::new(secrets);
-        let ctx = ctx.with_stacks(Arc::new(outputs));
+        ctx.secrets = Arc::new(secrets.with_outputs(outputs));
         let t = Templater::new();
 
         let zone = "{{ stacks['grey-site'].outputs.zones['example.com'] }}";

@@ -30,6 +30,7 @@ human-errors.workspace = true
 humantime-serde.workspace = true
 indexmap.workspace = true
 inventory.workspace = true
+semver.workspace = true
 minijinja.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true

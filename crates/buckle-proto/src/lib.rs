@@ -64,6 +64,8 @@ pub mod v1 {
                 .field("tree_digest", &self.tree_digest)
                 .field("target", &self.target)
                 .field("cluster", &self.cluster)
+                .field("workload", &self.workload)
+                .field("destroy", &self.destroy)
                 .finish()
         }
     }

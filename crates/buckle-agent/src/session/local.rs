@@ -132,6 +132,11 @@ impl LocalRun {
         matches!(self.request, Request::Apply { reboot: true, .. })
     }
 
+    /// Whether the run may change the host.
+    pub fn changes_host(&self) -> bool {
+        matches!(self.request, Request::Apply { .. })
+    }
+
     /// Shows the caller the apply events passing through to the returned
     /// channel. A caller that is not reading misses progress, never the
     /// outcome.
@@ -469,10 +474,7 @@ impl Shared {
             run_id: run.id.clone(),
         };
         // Before the lock is taken.
-        let tofu = match &self.options.opentofu {
-            Some(path) => buckle_tofu::Tofu::at(path).await?,
-            None => buckle_tofu::Tofu::find().await?,
-        };
+        let tofu = buckle_tofu::Tofu::find().await?;
         let operation = match import {
             Some(_) => StackOperation::Import,
             None => StackOperation::Plan,
@@ -516,13 +518,7 @@ impl Shared {
         import: Option<&PlainState>,
     ) -> buckle_core::Result<Option<PlainState>> {
         let secrets = Arc::new(self.import_secrets(secrets));
-        let state_key = rev.state_key().and_then(|name| secrets.get(name)).cloned();
-        let state_key = state_key.ok_or_else(|| {
-            buckle_core::error::user(
-                "The server did not send the secret that the state of stacks is encrypted with.",
-                &["Check that the secret `fleet.stacks.state_key` names has a value on the server, and that its `hosts` select this host."],
-            )
-        })?;
+        let state_key = super::stacks::state_key(rev, &secrets)?;
         if import.is_none() && state.read().await?.is_none() {
             return Err(buckle_core::error::user(
                 "The stack has no state yet.",

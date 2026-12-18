@@ -7,8 +7,9 @@ use super::loader::LOCK_FILE;
 use super::validate::{ValidationReport, secret_references, yaml_strings};
 use super::{LoadedModule, LoadedWorkload, Revision};
 use crate::model::{Need, StackConfig};
+use crate::secrets::SecretStore;
 use crate::selectors::{HostContext, StackScope};
-use crate::stacks::{OutputRef, output_reference_problem, output_references};
+use crate::stacks::{OutputRef, StackOutput, output_reference_problem, output_references};
 use crate::task::{DirSource, Source};
 use crate::template::Templater;
 use sha2::{Digest as _, Sha256};
@@ -401,6 +402,51 @@ impl LoadedStack {
             }
         }
         with_reads(needs, &self.reads())
+    }
+
+    /// Changes with anything the repository or another stack gives this one:
+    /// its files and shared modules, its runner's environment, the fleet's
+    /// variables and the outputs it reads (in `known`). While it does not,
+    /// there is nothing to plan. The value of a declared secret is not part
+    /// of it, nor is the infrastructure: drift checks look at that.
+    pub fn input_digest(&self, revision: &Revision, known: &SecretStore) -> crate::Digest {
+        let runner = revision.fleet.fleet.runners.get(&self.config.runner);
+        let outputs: Vec<(String, String)> = self
+            .reads()
+            .into_iter()
+            .map(|r| {
+                let output = known
+                    .outputs()
+                    .stack(&r.stack)
+                    .and_then(|o| o.get(&r.output));
+                let value = match output {
+                    Some(StackOutput::Value(v)) => v.to_string(),
+                    Some(StackOutput::Sensitive) => known
+                        .get(&r.secret_name())
+                        .map_or_else(String::new, crate::secrets::Secret::token),
+                    None => String::new(),
+                };
+                (r.to_string(), value)
+            })
+            .collect();
+        let vars: Vec<_> = revision.fleet.vars.iter().map(|o| &o.values).collect();
+        let files: Vec<_> = revision
+            .var_files
+            .iter()
+            .map(|(path, v)| (path.to_string_lossy(), v))
+            .collect();
+        let inputs = (
+            self.digest.as_str(),
+            runner.map(|r| &r.env),
+            vars,
+            files,
+            outputs,
+        );
+        crate::Digest::of(
+            serde_yaml::to_string(&inputs)
+                .unwrap_or_default()
+                .as_bytes(),
+        )
     }
 
     /// The names of the declared secrets the stack's run needs: those its
@@ -859,6 +905,56 @@ mod tests {
             std::fs::write(path, content).unwrap();
         }
         load_dir(repo.path(), RevisionId::new("test")).unwrap()
+    }
+
+    /// Only what a stack is given may have it planned again.
+    #[rstest]
+    #[case::its_files("stacks/grey-site/main.tf", "variable \"zone_id\" {}\n", true)]
+    #[case::a_shared_module("terraform/record/main.tf", "", true)]
+    #[case::another_stack(
+        "stacks/dns/stack.yaml",
+        "name: dns\nrunner: home\ndescription: x\n",
+        false
+    )]
+    #[case::a_module(
+        "modules/tofu/module.yaml",
+        "name: tofu\ntags: [x]\ntasks: []\n",
+        false
+    )]
+    fn a_change_to_the_repository_changes_the_inputs_of_its_stacks(
+        #[case] path: &str,
+        #[case] content: &str,
+        #[case] changes: bool,
+    ) {
+        let digest = |revision: Revision| {
+            let stack = revision.stack("grey-site").unwrap();
+            stack.input_digest(&revision, &SecretStore::new())
+        };
+        let changed = digest(load(&[(path, Some(content))]));
+        assert_eq!(changed != digest(load(&[])), changes);
+    }
+
+    #[test]
+    fn an_output_changes_the_inputs_of_the_stacks_that_read_it() {
+        let revision = load(&[]);
+        let known = |output: &str| {
+            let mut outputs = crate::stacks::StackOutputs::default();
+            let value = StackOutput::Value(serde_json::json!("z"));
+            outputs.insert("dns", [(output.to_owned(), value)].into());
+            SecretStore::new().with_outputs(outputs)
+        };
+        let digest = |stack: &str, known: &SecretStore| {
+            let stack = revision.stack(stack).unwrap();
+            stack.input_digest(&revision, known)
+        };
+        let nothing = SecretStore::new();
+        assert_ne!(
+            digest("grey-site", &known("zone_id")),
+            digest("grey-site", &nothing)
+        );
+        for unread in ["grey-site", "dns"] {
+            assert_eq!(digest(unread, &known("other")), digest(unread, &nothing));
+        }
     }
 
     #[test]

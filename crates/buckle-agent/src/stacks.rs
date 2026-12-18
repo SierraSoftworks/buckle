@@ -15,6 +15,7 @@ use crate::transport::{Transport, WireSecret};
 use async_trait::async_trait;
 use buckle_core::error::{HumanizableResult, Kind};
 use buckle_core::plan::RevisionId;
+use buckle_core::secrets::SecretStore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -100,6 +101,7 @@ impl Stacks {
             import: operation == StackOperation::Import,
             locked,
             sending: Default::default(),
+            outputs: Default::default(),
             run,
         });
         if locked {
@@ -178,6 +180,7 @@ impl Stacks {
                 import: false,
                 locked: true,
                 sending: Default::default(),
+                outputs: Default::default(),
             };
             match state.hand_over().await {
                 Ok(_) => {
@@ -202,6 +205,9 @@ pub struct RunState {
     dir: PathBuf,
     /// Held while states are written or sent, so they go in order.
     sending: tokio::sync::Mutex<()>,
+    /// Goes with the lock. A run that another agent process finishes has
+    /// none: they are not kept on disk, and the next apply publishes them.
+    outputs: Mutex<Option<SecretStore>>,
 }
 
 impl RunState {
@@ -212,6 +218,11 @@ impl RunState {
         };
         let json = serde_json::to_vec(&record).to_human_error()?;
         write_private(&self.dir.join(RUN_FILE), &json)
+    }
+
+    /// What the stack publishes once the run is closed.
+    pub fn publish(&self, outputs: SecretStore) {
+        *self.outputs.lock().unwrap_or_else(|e| e.into_inner()) = Some(outputs);
     }
 
     fn forget(&self) {
@@ -254,11 +265,17 @@ impl RunState {
         if let Err(e) = self.send().await {
             if e.is(Kind::User) {
                 self.set_aside(&e);
-                let _ = self.stacks.transport.close_stack(&self.run).await;
+                let _ = self.stacks.transport.close_stack(&self.run, None).await;
             }
             return Err(e);
         }
-        let stored = self.stacks.transport.close_stack(&self.run).await?;
+        let outputs = self
+            .outputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let transport = &self.stacks.transport;
+        let stored = transport.close_stack(&self.run, outputs.as_ref()).await?;
         self.forget();
         Ok(stored)
     }
@@ -373,6 +390,7 @@ mod tests {
         mood: Mutex<Mood>,
         states: Mutex<Vec<Vec<u8>>>,
         held: Mutex<Option<StackRun>>,
+        published: Mutex<bool>,
     }
 
     impl Server {
@@ -381,6 +399,7 @@ mod tests {
                 mood: Mutex::new(Mood::Well),
                 states: Default::default(),
                 held: Default::default(),
+                published: Default::default(),
             })
         }
 
@@ -451,9 +470,14 @@ mod tests {
             self.states.lock().unwrap().push(state);
             Ok(true)
         }
-        async fn close_stack(&self, _: &StackRun) -> buckle_core::Result<bool> {
+        async fn close_stack(
+            &self,
+            _: &StackRun,
+            outputs: Option<&SecretStore>,
+        ) -> buckle_core::Result<bool> {
             self.check()?;
             *self.held.lock().unwrap() = None;
+            *self.published.lock().unwrap() = outputs.is_some();
             Ok(true)
         }
     }
@@ -486,7 +510,9 @@ mod tests {
         // It is running: nobody else ends it.
         stacks.recover().await;
         assert!(server.locked());
+        state.publish(SecretStore::new());
         assert!(state.close().await.unwrap());
+        assert!(*server.published.lock().unwrap());
         assert_eq!(server.states(), [b"1"]);
         assert!(!server.locked());
         assert_eq!(left(dir.path()), 0);

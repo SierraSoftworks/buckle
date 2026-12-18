@@ -44,6 +44,7 @@ mod bakes;
 mod board;
 mod lanes;
 mod local;
+mod stacks;
 mod targets;
 
 pub use local::LocalControl;
@@ -85,8 +86,6 @@ pub struct AgentOptions {
     /// that announced a reboot before rebooting anyway (60 s). The result is
     /// durable: it is re-sent after the reboot.
     pub reboot_ack_grace: Duration,
-    /// The OpenTofu stacks run with; by default the one the host has.
-    pub opentofu: Option<std::path::PathBuf>,
 }
 
 impl Default for AgentOptions {
@@ -103,7 +102,6 @@ impl Default for AgentOptions {
             shutdown_grace: Duration::from_secs(60),
             welcome_timeout: Duration::from_secs(30),
             reboot_ack_grace: Duration::from_secs(60),
-            opentofu: None,
         }
     }
 }
@@ -201,6 +199,23 @@ impl Op {
     }
 }
 
+impl Op {
+    /// Whether it may change the host, or restart it or the agent.
+    fn changes_host(&self) -> bool {
+        match self {
+            Op::Apply { .. }
+            | Op::Rollback { .. }
+            | Op::Action { .. }
+            | Op::Drift
+            | Op::Upgrade { .. }
+            | Op::WatchdogCheck
+            | Op::Reboot => true,
+            Op::Local(run) => run.changes_host(),
+            Op::Assign { .. } | Op::Plan { .. } | Op::Health { .. } | Op::Facts { .. } => false,
+        }
+    }
+}
+
 struct Queued {
     op: Op,
     /// The session that queued it; `None` for agent-initiated work.
@@ -285,6 +300,9 @@ struct Data {
     tree_digests: HashMap<RevisionId, String>,
     /// The latest targeted Assigns, per cluster target and revision.
     assignments: crate::cluster::Assignments,
+    /// The same for the stacks this host runs, by target; with each revision,
+    /// whether it is there to remove the stack.
+    stacks: HashMap<String, Vec<(RevisionId, bool)>>,
 }
 
 struct Shared {
@@ -333,6 +351,9 @@ struct Shared {
     executor: crate::cluster::Executor,
     /// The runs of Terraform stacks on this host.
     stacks: crate::stacks::Stacks,
+    /// OpenTofu runs share it; work that changes this host takes it alone,
+    /// so that neither pulls the ground from under the other.
+    gate: tokio::sync::RwLock<()>,
     /// Cluster credentials tasks ask for (`command.run` `identity`).
     credentials: Arc<crate::identity::Credentials>,
     /// One lane per cluster target this agent speaks for, beside the host's
@@ -407,6 +428,26 @@ pub(crate) fn action_failed(error: &buckle_core::Error, started: Instant) -> App
             started,
         )
     }
+}
+
+/// `report` without the values of `secrets` that its reasons may echo.
+fn scrub_health(secrets: &SecretStore, mut report: HealthReport) -> HealthReport {
+    if secrets.is_empty() {
+        return report;
+    }
+    let redactor = buckle_core::secrets::redact::Redactor::new(secrets);
+    for r in &mut report.results {
+        r.status = match std::mem::replace(&mut r.status, HealthStatus::Pass) {
+            HealthStatus::Fail { reason } => HealthStatus::Fail {
+                reason: redactor.redact(&reason).into_inner(),
+            },
+            HealthStatus::Unknown { reason } => HealthStatus::Unknown {
+                reason: redactor.redact(&reason).into_inner(),
+            },
+            other => other,
+        };
+    }
+    report
 }
 
 fn health_error_report(scope: HealthScope, error: &buckle_core::Error) -> HealthReport {
@@ -537,6 +578,7 @@ impl Agent {
             shared: Arc::new(Shared {
                 executor,
                 stacks,
+                gate: Default::default(),
                 credentials: Arc::new(crate::identity::Credentials::new(
                     transport.clone(),
                     reqwest::Client::new(),
@@ -716,6 +758,9 @@ impl Agent {
         // finish: stopping mid-apply leaves the host half-changed.
         shared.stopping.store(true, Ordering::SeqCst);
         drop(queue);
+        // The lanes likewise finish what they are running, but for a stack's
+        // run, which is interrupted.
+        let lanes = shared.lanes.close();
         let mut worker = worker;
         let waiting_since = Instant::now();
         loop {
@@ -728,14 +773,13 @@ impl Agent {
                 ),
             }
         }
-        // The cluster lanes likewise finish what they are running.
-        for mut lane in shared.lanes.close() {
+        for mut lane in lanes {
             loop {
                 match tokio::time::timeout(shared.options.shutdown_grace, &mut lane).await {
                     Ok(_) => break,
                     Err(_) => tracing::warn!(
                         waited = ?waiting_since.elapsed(),
-                        "waiting for a cluster operation to finish before exiting"
+                        "waiting for a cluster or stack operation to finish before exiting"
                     ),
                 }
             }
@@ -1055,12 +1099,16 @@ impl Shared {
                     Some(Instruction::Ping) => {}
                     Some(Instruction::Ack { report_ids }) => self.on_ack(&report_ids).await,
                     Some(Instruction::HostUpdate(update)) => self.on_host_update(update, queue).await,
-                    Some(Instruction::Lease { target, cluster, applied_revision, watch }) => {
+                    Some(Instruction::Lease { target, cluster, applied_revision, watch, drift_in }) => {
                         self.lanes.dispatch(&self, &target, lanes::LaneOp::Lease(lanes::LeaseTerms {
                             cluster,
                             applied: applied_revision,
                             watch,
+                            drift_in,
                         }));
+                    }
+                    Some(Instruction::Interrupt { target, reason }) => {
+                        self.lanes.dispatch(&self, &target, lanes::LaneOp::Interrupt { reason });
                     }
                     Some(Instruction::Release { target, reason }) => {
                         self.lanes.dispatch(&self, &target, lanes::LaneOp::Release { reason });
@@ -1421,8 +1469,20 @@ impl Shared {
             }
             deferring = false;
             self.busy.store(true, Ordering::SeqCst);
+            let mut alone = None;
+            if queued.op.changes_host() {
+                alone = self.gate.try_write().ok();
+                if alone.is_none() {
+                    self.board.start("a Terraform stack's run".into());
+                    alone = Some(self.gate.write().await);
+                    if self.stopping.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                }
+            }
             self.board.start(what);
             self.execute(queued.op).await;
+            drop(alone);
             self.board.finish();
             self.busy.store(false, Ordering::SeqCst);
         }
@@ -1608,11 +1668,7 @@ impl Shared {
                 }
             };
             match imported {
-                Ok(one) => {
-                    for s in one.iter() {
-                        store.insert(s.clone());
-                    }
-                }
+                Ok(one) => store.extend(&one),
                 Err(err) => {
                     tracing::warn!(secret = %secret.name, error = %err.description(), "ignoring a secret that could not be imported")
                 }
@@ -1633,9 +1689,7 @@ impl Shared {
                 })
                 .unwrap_or_default(),
         };
-        for secret in self.import_secrets(wire).iter() {
-            merged.insert(secret.clone());
-        }
+        merged.extend(&self.import_secrets(wire));
         if let Err(err) = self
             .store
             .save_secrets(revision, &merged, &self.install_key)
@@ -2245,6 +2299,18 @@ impl Shared {
             changes = outcome.changes,
             "apply finished"
         );
+        // A stack may be waiting for the OpenTofu this apply installed.
+        let mut facts = self.data.lock().await.agent.facts.clone();
+        let waits = !rev.stacks.is_empty() && buckle_core::stacks::opentofu(&facts.tree).is_err();
+        if outcome.changes > 0 && waits {
+            facts.expire("opentofu");
+            match self.runner.facts(&facts).await {
+                Ok(facts) => self.remember_facts(facts).await,
+                Err(e) => {
+                    tracing::warn!(error = %e.description(), "could not look for OpenTofu again")
+                }
+            }
+        }
         // An apply the engine refused outright (a stale plan) changed nothing.
         if outcome.succeeded || !outcome.module_results.is_empty() {
             self.maybe_arm_watchdog(&rev, connected_before, waived_checks)
@@ -2585,9 +2651,7 @@ impl Shared {
         current: &RevisionId,
     ) -> Arc<SecretStore> {
         let mut merged = (*self.secrets_for(stable).await).clone();
-        for secret in self.secrets_for(current).await.iter() {
-            merged.insert(secret.clone());
-        }
+        merged.extend(&*self.secrets_for(current).await);
         Arc::new(merged)
     }
 
@@ -2609,29 +2673,14 @@ impl Shared {
         }
         // Revisions of the cluster targets this host executes for.
         keep.extend(data.assignments.revisions().cloned());
+        keep.extend(data.stacks.values().flatten().map(|(id, _)| id.clone()));
         keep
     }
 
     /// Health reasons may echo secret values (a URL with a token, command
     /// output); scrub them before they go anywhere.
-    async fn scrub_report(&self, revision: &RevisionId, mut report: HealthReport) -> HealthReport {
-        let secrets = self.secrets_for(revision).await;
-        if secrets.is_empty() {
-            return report;
-        }
-        let redactor = buckle_core::secrets::redact::Redactor::new(&secrets);
-        for r in &mut report.results {
-            r.status = match std::mem::replace(&mut r.status, HealthStatus::Pass) {
-                HealthStatus::Fail { reason } => HealthStatus::Fail {
-                    reason: redactor.redact(&reason).into_inner(),
-                },
-                HealthStatus::Unknown { reason } => HealthStatus::Unknown {
-                    reason: redactor.redact(&reason).into_inner(),
-                },
-                other => other,
-            };
-        }
-        report
+    async fn scrub_report(&self, revision: &RevisionId, report: HealthReport) -> HealthReport {
+        scrub_health(&*self.secrets_for(revision).await, report)
     }
 
     async fn drift(&self) {
@@ -2750,7 +2799,8 @@ impl Shared {
     /// undefined secret. Failures are logged and the run goes ahead: the
     /// template error then names the missing secret.
     async fn ensure_secrets(&self, revision: &RevisionId, rev: &Revision) {
-        if rev.fleet.secrets.is_empty() || !self.connected.load(Ordering::SeqCst) {
+        let nothing = rev.fleet.secrets.is_empty() && rev.stacks.is_empty();
+        if nothing || !self.connected.load(Ordering::SeqCst) {
             return;
         }
         let ctx = {
@@ -2766,10 +2816,16 @@ impl Shared {
             buckle_core::engine::host_context(rev, host, &data.agent.facts.tree)
         };
         let held = self.secrets_for(revision).await;
-        let missing: Vec<String> = buckle_core::engine::secret_names_for_host(rev, &ctx)
+        let mut missing: Vec<String> = buckle_core::engine::secret_names_for_host(rev, &ctx)
             .into_iter()
             .filter(|name| !held.contains(name))
             .collect();
+        missing.extend(
+            buckle_core::engine::outputs_for_host(rev, &ctx)
+                .into_iter()
+                .filter(|output| !held.outputs().contains(output))
+                .map(|output| output.secret_name()),
+        );
         if missing.is_empty() {
             return;
         }
@@ -3140,6 +3196,7 @@ fn op_for(instruction: Instruction) -> Option<Op> {
             target: _,
             workload: _,
             cluster: _,
+            destroy: _,
         } => Op::Assign {
             revision,
             stable,
@@ -3229,6 +3286,7 @@ fn op_for(instruction: Instruction) -> Option<Op> {
         | Instruction::Lease { .. }
         | Instruction::Release { .. }
         | Instruction::CheckDrift { .. }
+        | Instruction::Interrupt { .. }
         | Instruction::NodeOperation { .. }
         | Instruction::Rejected { .. } => return None,
     })

@@ -5,14 +5,14 @@ use crate::common::{self, ONE_PHASE};
 use buckle_agent::local::client::Client;
 use buckle_agent::local::{Event, PlainState, Request};
 use buckle_integration::{AgentView, Fleet, World, eventually};
-use std::path::PathBuf;
 
-fn opentofu() -> Option<PathBuf> {
-    let path = std::env::var_os("BUCKLE_TOFU").map(PathBuf::from);
-    if path.is_none() {
+/// Whether there is an OpenTofu for the agents to find.
+fn opentofu() -> bool {
+    let found = std::env::var_os("BUCKLE_TOFU").is_some();
+    if !found {
         eprintln!("BUCKLE_TOFU is not set; skipping (run scripts/opentofu.sh)");
     }
-    path
+    found
 }
 
 /// A fleet whose stack `dns` runs on `pi-1` only.
@@ -89,12 +89,14 @@ fn anywhere(dir: &std::path::Path, text: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stacks_state_moves_in_and_out_through_its_runner_and_is_kept_encrypted() {
-    let Some(tofu) = opentofu() else { return };
+    if !opentofu() {
+        return;
+    }
     let mut world = World::start(fleet()).await;
     world.write_secret("state_key", "a passphrase that is long enough");
     let revision = world.source_revision();
     for id in ["pi-1", "pi-2"] {
-        world.spawn(common::host(id).opentofu(&tofu));
+        world.spawn(common::host(id).local_socket());
     }
     world.converge(&revision, &["pi-1", "pi-2"]).await;
     let (runner, other) = (world.agent("pi-1"), world.agent("pi-2"));

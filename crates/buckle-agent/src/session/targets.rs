@@ -429,7 +429,7 @@ impl Shared {
     /// request was scoped to a `workload`) at `revision`, once or (with
     /// `until`) every [`BAKE_INTERVAL`] until then.
     #[allow(clippy::too_many_arguments)]
-    async fn target_health(
+    pub(super) async fn target_health(
         &self,
         target: String,
         workload: Option<String>,
@@ -468,8 +468,18 @@ impl Shared {
             .await;
             return;
         };
-        let a = match self.assignment(&target, &revision).await {
-            Ok(a) => a,
+        let checked = match buckle_core::stacks::of_target(&target) {
+            Some(stack) => self
+                .checked_stack(stack, &revision)
+                .await
+                .map(|checks| Checked::Stack(Box::new(checks))),
+            None => self
+                .assignment(&target, &revision)
+                .await
+                .map(Checked::Cluster),
+        };
+        let checked = match checked {
+            Ok(checked) => checked,
             Err(err) => {
                 send(
                     self.sink.clone(),
@@ -500,11 +510,14 @@ impl Shared {
             _ => CancellationToken::new(),
         };
         loop {
-            let report = match self
-                .executor
-                .health(&a, scope, modules.as_deref(), None)
-                .await
-            {
+            let read = match &checked {
+                Checked::Cluster(a) => {
+                    let modules = modules.as_deref();
+                    self.executor.health(a, scope, modules, None).await
+                }
+                Checked::Stack(stack) => self.read_stack_health(stack, scope).await,
+            };
+            let report = match read {
                 Ok(report) => report,
                 Err(err) => health_error_report(scope, &err),
             };
@@ -524,6 +537,12 @@ impl Shared {
             }
         }
     }
+}
+
+/// What a health request reads.
+enum Checked {
+    Cluster(Assignment),
+    Stack(Box<super::stacks::Checks>),
 }
 
 /// What an apply must match.

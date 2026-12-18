@@ -221,6 +221,7 @@ fn assignment(revision: RevisionId, secrets: Vec<WireSecret>) -> [Instruction; 3
             target: None,
             workload: None,
             cluster: None,
+            destroy: false,
         },
         Instruction::RequestPlan {
             revision: revision.clone(),

@@ -10,7 +10,7 @@ use buckle_core::engine::{ApplyEvent, Revision, StepState};
 use buckle_core::plan::{Diff, Planned as StepPlan, RevisionId};
 use buckle_core::secrets::sinks::{ApiSink, Sink};
 use buckle_core::secrets::{InstallKey, Secret, SecretStore};
-use buckle_core::stacks::{StackOutput, StackOutputs};
+use buckle_core::stacks::StackOutput;
 use buckle_tofu::{Applied, Planned, Session, Settings, StateStore, Tofu};
 use serde_json::json;
 use std::path::Path;
@@ -95,11 +95,7 @@ impl Fixture {
         let revision = revision(tf, vars);
         let stack = revision.0.stack("site").unwrap();
         let settings = self.settings();
-        let inputs = stack.inputs(
-            &revision.0,
-            settings.secrets.clone(),
-            Arc::new(StackOutputs::default()),
-        )?;
+        let inputs = stack.inputs(&revision.0, settings.secrets.clone())?;
         Session::open(settings, stack, RevisionId::new("test"), &inputs).await
     }
 
@@ -220,14 +216,12 @@ async fn a_stack_is_planned_applied_and_left_alone() {
         count(|e| matches!(e, ApplyEvent::StepFinished { .. })),
         steps
     );
-    let outputs = applied.outputs.unwrap();
+    let published = applied.outputs.unwrap();
+    let outputs = published.outputs().stack("site").unwrap();
+    assert_eq!(outputs["names"], StackOutput::Value(json!(["a", "b"])));
+    assert_eq!(outputs["token"], StackOutput::Sensitive);
     assert_eq!(
-        outputs.values["names"],
-        StackOutput::Value(json!(["a", "b"]))
-    );
-    assert_eq!(outputs.values["token"], StackOutput::Sensitive);
-    assert_eq!(
-        outputs.secrets[0].reveal(ApiSink.witness()),
+        published.iter().next().unwrap().reveal(ApiSink.witness()),
         TOKEN,
         "a reader gets the value"
     );
