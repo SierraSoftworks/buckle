@@ -32,6 +32,10 @@ pub enum Route {
     Clusters,
     #[at("/clusters/:id")]
     Cluster { id: String },
+    #[at("/stacks")]
+    Stacks,
+    #[at("/stacks/:name")]
+    Stack { name: String },
     #[at("/schedules")]
     Schedules,
     #[at("/schedules/:name")]
@@ -46,16 +50,16 @@ pub enum Route {
 }
 
 impl Route {
-    /// A target's page: a cluster's own, else the host's.
+    /// A target's page: a cluster's or a stack's own, else the host's.
     pub fn target(id: &str, kind: buckle_api::TargetKind) -> Route {
         match kind {
             buckle_api::TargetKind::Cluster | buckle_api::TargetKind::Workload => {
                 Route::Cluster { id: id.to_owned() }
             }
-            // A stack has no page of its own yet; the host's shows what there is.
-            buckle_api::TargetKind::Host | buckle_api::TargetKind::Stack => {
-                Route::Host { id: id.to_owned() }
-            }
+            buckle_api::TargetKind::Stack => Route::Stack {
+                name: crate::logic::units::stack_name(id).to_owned(),
+            },
+            buckle_api::TargetKind::Host => Route::Host { id: id.to_owned() },
         }
     }
 
@@ -208,6 +212,8 @@ fn switch(route: Route) -> Html {
         Route::Workload { name } => html! { <pages::workload::WorkloadPage {name} /> },
         Route::Clusters => html! { <pages::clusters::Clusters /> },
         Route::Cluster { id } => html! { <pages::cluster::ClusterPage {id} /> },
+        Route::Stacks => html! { <pages::stacks::Stacks /> },
+        Route::Stack { name } => html! { <pages::stack::StackPage {name} /> },
         // Revisions and rollouts are one history now.
         Route::Schedules => html! { <pages::schedules::Schedules /> },
         Route::Schedule { name } => html! { <pages::schedule::SchedulePage {name} /> },

@@ -100,6 +100,8 @@ pub struct Stage<'a> {
     pub phase: &'a RolloutPhase,
     /// The stage's hosts, drawn first.
     pub targets: Vec<&'a RolloutHost>,
+    /// Then its stacks, by name.
+    pub stacks: Vec<&'a RolloutHost>,
     /// Then one section per cluster, by name.
     pub clusters: Vec<ClusterSection<'a>>,
     /// How many blocks a row holds before wrapping (the widest the column
@@ -110,10 +112,11 @@ pub struct Stage<'a> {
 }
 
 impl Stage<'_> {
-    /// Every unit of the stage: its hosts, then each cluster's.
+    /// Every unit of the stage: its hosts, its stacks, then each cluster's.
     pub fn hosts(&self) -> impl Iterator<Item = &RolloutHost> {
         self.targets
             .iter()
+            .chain(&self.stacks)
             .copied()
             .chain(self.clusters.iter().flat_map(|c| c.units.iter().copied()))
     }
@@ -189,6 +192,9 @@ pub fn layout<'a>(detail: &'a RolloutDetail) -> Pipeline<'a> {
             let gate = gate(phase, &hosts, &detail.plans);
             let (targets, rest): (Vec<_>, Vec<_>) =
                 hosts.into_iter().partition(|h| h.kind == TargetKind::Host);
+            let (mut stacks, rest): (Vec<_>, Vec<_>) =
+                rest.into_iter().partition(|h| h.kind == TargetKind::Stack);
+            stacks.sort_by_key(|h| units::name(h));
             let mut clusters: Vec<ClusterSection> = Vec::new();
             for unit in rest {
                 match clusters.iter_mut().find(|c| c.cluster == unit.host) {
@@ -206,12 +212,13 @@ pub fn layout<'a>(detail: &'a RolloutDetail) -> Pipeline<'a> {
             let widest = clusters
                 .iter()
                 .map(|c| c.units.len())
-                .chain([targets.len()])
+                .chain([targets.len(), stacks.len()])
                 .max()
                 .unwrap_or(0);
             Stage {
                 phase,
                 targets,
+                stacks,
                 clusters,
                 per_row: per_row(widest),
                 counts,
@@ -643,13 +650,16 @@ mod tests {
     }
 
     #[test]
-    fn hosts_come_first_then_a_section_per_cluster() {
+    fn hosts_come_first_then_stacks_then_a_section_per_cluster() {
+        let mut dns = host("stack:dns", "apps", HostRolloutState::Planned, 1);
+        dns.kind = TargetKind::Stack;
         let d = detail(
             vec![phase(
                 "apps",
                 PhaseState::Running,
                 "auto",
                 vec![
+                    dns,
                     placement("nomad", "loki", 1),
                     placement("k3s", "paste", 0),
                     host("pi-1", "apps", HostRolloutState::Pending, 1),
@@ -660,7 +670,7 @@ mod tests {
         );
         let p = layout(&d);
         let st = &p.stages[0];
-        assert_eq!(names(st)[0], "pi-1", "hosts lead the stage");
+        assert_eq!(names(st)[..2], ["pi-1", "stack:dns"]);
         let sections: Vec<(&str, Vec<&str>)> = st
             .clusters
             .iter()
@@ -670,7 +680,7 @@ mod tests {
             sections,
             vec![("k3s", vec!["paste"]), ("nomad", vec!["grafana", "loki"])]
         );
-        assert_eq!((st.counts.total, st.counts.unchanged), (4, 2));
+        assert_eq!((st.counts.total, st.counts.unchanged), (5, 2));
         assert!(
             p.duplicates.is_empty(),
             "placements of one cluster are distinct"

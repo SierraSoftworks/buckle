@@ -142,6 +142,14 @@ const SHOTS = [
     target: dialog,
   },
   { name: "overview-suspended", path: "/", target: (p) => p.locator("#suspended") },
+  { name: "stacks-list", path: "/stacks", target: (p) => p.locator("main .page"), pad: 14 },
+  {
+    name: "stacks-stack",
+    path: "/stacks/dns",
+    setup: (p) => p.getByTestId("stack-resources").waitFor(),
+    target: (p) => [p.locator(".page-head"), panel(p, "Resources")],
+    pad: 14,
+  },
   { name: "rollout-pipeline", path: "/rollouts/42", target: (p) => panel(p, "Pipeline") },
   { name: "rollout-changes", path: "/rollouts/42", target: (p) => p.locator("#changes") },
   {
@@ -158,6 +166,8 @@ const SHOTS = [
     name: "rollout-approve",
     path: "/rollouts/42",
     flags: "awaiting",
+    // Tall enough for the whole dialog.
+    viewport: { width: 1280, height: 1200 },
     setup: async (p) => {
       await p.getByRole("button", { name: "Approve cloud…" }).click();
       await dialog(p).getByRole("checkbox", { name: /I have reviewed/ }).check();
@@ -269,7 +279,7 @@ async function frame(context, png, { width, height }, theme) {
 }
 
 async function capture(browser, base, shot, theme) {
-  const context = await browser.newContext({ viewport: VIEWPORT, deviceScaleFactor: 2, colorScheme: theme });
+  const context = await browser.newContext({ viewport: shot.viewport ?? VIEWPORT, deviceScaleFactor: 2, colorScheme: theme });
   await context.addInitScript((t) => localStorage.setItem("yewi-theme", t), theme);
   const page = await context.newPage();
   page.setDefaultTimeout(15_000);

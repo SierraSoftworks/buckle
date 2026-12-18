@@ -138,11 +138,11 @@ pub fn phase_label(all: &[String], hosts: &[String], phases: &Phases) -> Option<
 /// The hosts a line covers, by phase where there are phases:
 /// `home: pi-2 · cloud: oci-1, oci-2`.
 /// A target name as a reader says it: a placement's `cluster/workload` key
-/// reads `workload on cluster`.
+/// reads `workload on cluster`, a stack's id its name.
 pub fn unit_label(key: &str) -> String {
     match buckle_api::split_placement_key(key) {
         (cluster, Some(workload)) => format!("{workload} on {cluster}"),
-        (host, None) => host.to_owned(),
+        (host, None) => super::units::stack_name(host).to_owned(),
     }
 }
 

@@ -6,9 +6,20 @@ use buckle_api::{DiffKind, FleetModule, RemovalView, StepOutcome, StepView};
 use super::diff::{LineKind, Segment, lines, rotated_secrets, segments};
 use super::format::count;
 
+/// Where, in the address of a stack's resource, its module ends and the
+/// resource itself begins: an address names its kind
+/// (`module.cdn.cloudflare_zone.a`), which no other key does.
+pub fn address(kind: &str, key: &str) -> Option<usize> {
+    let at = key.find(&format!("{kind}."))?;
+    (at == 0 || key[..at].ends_with('.')).then_some(at)
+}
+
 /// The last part of a resource's key: `nomad.hcl` for
 /// `/etc/nomad.d/nomad.hcl`, `sshd_config` for a line of it.
 pub fn short_name(kind: &str, key: &str) -> String {
+    if let Some(at) = address(kind, key) {
+        return key[at..].to_owned();
+    }
     let key = if kind == "file.line" || kind == "file.ini" {
         key.split_once(':').map_or(key, |(path, _)| path)
     } else {
@@ -153,6 +164,17 @@ fn rotated(s: &StepView) -> Vec<String> {
     out
 }
 
+/// What a change to a stack's resource is called.
+pub fn verb(diff: DiffKind) -> &'static str {
+    match diff {
+        DiffKind::Create => "create",
+        DiffKind::Update => "update",
+        DiffKind::Delete => "delete",
+        DiffKind::Replace => "replace",
+        DiffKind::Opaque => "",
+    }
+}
+
 /// What one step does, beside its resource: `rotates nomad_server, adds 1
 /// line`, `1.9.2 → 1.9.3`, else what its plan says of it.
 pub fn step_does(s: &StepView) -> String {
@@ -161,6 +183,14 @@ pub fn step_does(s: &StepView) -> String {
     }
     if let [(_, from, to)] = bumps_said(&s.kind, &s.key, &s.summary).as_slice() {
         return format!("{from} → {to}");
+    }
+    if address(&s.kind, &s.key).is_some() {
+        // Its line says the verb already.
+        let rest = s
+            .diff
+            .and_then(|d| s.summary.strip_prefix(verb(d)))
+            .unwrap_or(&s.summary);
+        return rest.trim_start_matches([':', ',', ' ']).to_owned();
     }
     let mut parts: Vec<String> = Vec::new();
     let secrets = rotated(s);
@@ -237,6 +267,49 @@ fn things(area: &str, of: &[(&str, &str)]) -> String {
     count(names.len(), what, &format!("{what}s"))
 }
 
+/// What a stack's plan does: `replaces 1 resource, deletes 1, creates 2`,
+/// or where it changes only outputs, `publishes cdn_url`; `None` for any
+/// other module's.
+fn stack_summary(steps: &[&StepView]) -> Option<String> {
+    if !steps.iter().any(|s| address(&s.kind, &s.key).is_some())
+        && !steps.iter().any(|s| s.kind == super::stacks::OUTPUT)
+    {
+        return None;
+    }
+    let changed = || steps.iter().filter(|s| s.outcome == StepOutcome::Change);
+    let mut phrases: Vec<String> = Vec::new();
+    for (verb, kind) in [
+        ("replaces", DiffKind::Replace),
+        ("deletes", DiffKind::Delete),
+        ("creates", DiffKind::Create),
+        ("updates", DiffKind::Update),
+    ] {
+        let n = changed()
+            .filter(|s| s.kind != super::stacks::OUTPUT && s.diff == Some(kind))
+            .count();
+        match n {
+            0 => {}
+            n if phrases.is_empty() => {
+                phrases.push(format!("{verb} {}", count(n, "resource", "resources")));
+            }
+            n => phrases.push(format!("{verb} {n}")),
+        }
+    }
+    if !phrases.is_empty() {
+        return Some(phrases.join(", "));
+    }
+    let outputs: Vec<String> = changed()
+        .filter(|s| s.kind == super::stacks::OUTPUT)
+        .map(|s| s.key.clone())
+        .collect();
+    match outputs.len() {
+        0 => {}
+        1 | 2 => phrases.push(format!("publishes {}", listed(&outputs))),
+        n => phrases.push(format!("publishes {n} outputs")),
+    }
+    (!phrases.is_empty()).then(|| phrases.join(", "))
+}
+
 /// The most phrases a summary holds.
 const MAX_PHRASES: usize = 4;
 
@@ -255,6 +328,9 @@ pub fn summary(
         .filter_map(|s| s.variants.first())
         .map(|v| &v.value)
         .collect();
+    if let Some(said) = stack_summary(&steps) {
+        return said;
+    }
     let mut phrases: Vec<String> = Vec::new();
 
     let versions: Vec<Bump> = steps.iter().flat_map(|s| bumps(s)).collect();
@@ -502,6 +578,48 @@ mod tests {
     }
 
     #[test]
+    fn a_stacks_plan_is_told_by_how_many_resources_it_touches() {
+        use DiffKind::*;
+        let kind = "cloudflare_dns_record";
+        let at = |name: &str, diff| step(kind, &format!("module.a.{kind}.{name}"), diff, "", None);
+        let output = |name: &str| step("output", name, Create, "publish", None);
+        for (steps, want) in [
+            (
+                vec![
+                    at("a", Update),
+                    at("b", Delete),
+                    at("c", Replace),
+                    output("url"),
+                ],
+                "replaces 1 resource, deletes 1, updates 1",
+            ),
+            (
+                vec![at("a[\"x/y\"]", Create), at("b", Create)],
+                "creates 2 resources",
+            ),
+            (vec![output("url")], "publishes url"),
+        ] {
+            let module = FleetModule {
+                steps: steps
+                    .into_iter()
+                    .map(|s| FleetStep {
+                        task: s.key.clone(),
+                        kind: s.kind.clone(),
+                        key: s.key.clone(),
+                        variants: vec![Shared {
+                            hosts: vec!["stack:dns".into()],
+                            value: s,
+                        }],
+                        unchanged: vec![],
+                    })
+                    .collect(),
+                ..FleetModule::default()
+            };
+            assert_eq!(summary("dns", Some(&module), &[], false, 0), want);
+        }
+    }
+
+    #[test]
     fn a_removal_names_what_goes() {
         let r = |kind: &str| RemovalView {
             kind: kind.into(),
@@ -519,6 +637,16 @@ mod tests {
     fn a_step_says_what_its_diff_does() {
         use DiffKind::*;
         for (s, want) in [
+            (
+                step(
+                    "aws_s3_bucket",
+                    "module.a[\"b/c\"].aws_s3_bucket.d",
+                    Replace,
+                    "replace: bucket cannot be changed in place",
+                    Some("-a\n+b\n"),
+                ),
+                "bucket cannot be changed in place",
+            ),
             (
                 step(
                     "file.template",

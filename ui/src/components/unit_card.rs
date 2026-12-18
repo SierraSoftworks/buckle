@@ -58,6 +58,7 @@ pub fn unit_head(h: &RolloutHost, target: Option<&HostSummary>, now: DateTime<Ut
     let kind = match (h.workload.is_some(), h.kind) {
         (true, _) => "workload",
         (_, TargetKind::Cluster) => "cluster",
+        (_, TargetKind::Stack) => "stack",
         _ => "host",
     };
     let baking = h
@@ -140,7 +141,7 @@ pub fn unit_card(
             if let Some(m) = baking { <p>{ format!("Baking for {m}.") }</p> }
             if let Some(s) = workloads { <p>{ tally(s).join(" · ") }</p> }
             if h.kind != TargetKind::Host && let Some(e) = &h.executor {
-                <p class="muted">{ "Applied by " }<span class="mono">{ e.clone() }</span></p>
+                <p class="muted">{ if h.kind == TargetKind::Stack { "Runs on " } else { "Applied by " } }<span class="mono">{ e.clone() }</span></p>
             }
             if let Some(fix) = &c.fix {
                 <p class="muted" data-testid="unit-fix"><strong>{ "To fix: " }</strong>{ secret_text(fix) }</p>

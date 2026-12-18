@@ -14,10 +14,22 @@ pub fn same(a: &RolloutHost, b: &RolloutHost) -> bool {
     a.host == b.host && a.workload == b.workload
 }
 
-/// What a unit is called: the workload, else the target.
+/// What a unit is called: the workload, the stack, else the target.
 pub fn name(h: &RolloutHost) -> &str {
-    h.workload.as_deref().unwrap_or(&h.host)
+    h.workload.as_deref().unwrap_or_else(|| stack_name(&h.host))
 }
+
+/// A stack's name, of its target id (`stack:NAME`); any other id as it is.
+pub fn stack_name(target: &str) -> &str {
+    target.strip_prefix(STACK_PREFIX).unwrap_or(target)
+}
+
+/// The id a stack goes by among the fleet's targets.
+pub fn stack_target(name: &str) -> String {
+    format!("{STACK_PREFIX}{name}")
+}
+
+const STACK_PREFIX: &str = "stack:";
 
 /// The cluster a placement runs on, `None` for a host or cluster row.
 pub fn cluster(h: &RolloutHost) -> Option<&str> {
@@ -48,16 +60,18 @@ pub fn unchanged(h: &RolloutHost) -> bool {
 /// 1 failed workload (grafana on nomad)`. `adjective` qualifies each noun
 /// ("failed"); `names` lists who is counted.
 pub fn tally(units: &[&RolloutHost], adjective: &str, names: bool) -> String {
-    let mut kinds: [(&str, &str, Vec<String>); 3] = [
+    let mut kinds: [(&str, &str, Vec<String>); 4] = [
         ("host", "hosts", vec![]),
         ("cluster", "clusters", vec![]),
         ("workload", "workloads", vec![]),
+        ("stack", "stacks", vec![]),
     ];
     for h in units {
         let (slot, label) = match cluster(h) {
             Some(c) => (2, format!("{} on {c}", name(h))),
             None if is_placement(h) => (2, h.host.clone()),
             None if h.kind == TargetKind::Cluster => (1, h.host.clone()),
+            None if h.kind == TargetKind::Stack => (3, name(h).to_owned()),
             None => (0, h.host.clone()),
         };
         kinds[slot].2.push(label);

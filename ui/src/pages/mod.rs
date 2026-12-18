@@ -13,6 +13,8 @@ pub mod rollout;
 pub mod rollouts;
 pub mod schedule;
 pub mod schedules;
+pub mod stack;
+pub mod stacks;
 pub mod workload;
 pub mod workloads;
 

@@ -198,6 +198,7 @@
     color: var(--yi-warn);
   }
 
+  &--replace,
   &--remove,
   &--blocked {
     color: var(--yi-danger);

@@ -1205,6 +1205,9 @@ pub fn report_for(host: &str, s: &RunSummary, now: DateTime<Utc>) -> RunReport {
     if s.local.is_some() {
         return drift_fix(host, s, now);
     }
+    if let Some(stack) = host.strip_prefix("stack:") {
+        return stack_run(host, stack, s, now);
+    }
     match (host, s.revision.as_str()) {
         ("home-nomad", _) => workloads_run(host, s, now),
         (LIVE_HOST, NEW_REV) => live(s.started_at, now),
@@ -1214,6 +1217,32 @@ pub fn report_for(host: &str, s: &RunSummary, now: DateTime<Utc>) -> RunReport {
         (_, NEW_REV) => clean(host, s.started_at, now),
         _ => generic(host, s, now),
     }
+}
+
+/// What a stack's last apply did: one record updated, the rest in line.
+fn stack_run(host: &str, stack: &str, s: &RunSummary, now: DateTime<Utc>) -> RunReport {
+    let applied = module(
+        stack,
+        ModuleState::Applied,
+        vec![step(
+            "cloudflare_dns_record",
+            "cloudflare_dns_record.root",
+            "update content",
+            StepState::Changed,
+            Some("updated"),
+            1_240,
+        )],
+        vec![],
+    );
+    report(
+        host,
+        &s.revision,
+        RunState::Succeeded,
+        s.started_at,
+        vec![applied],
+        vec![],
+        now,
+    )
 }
 
 /// A run someone started at the host's own command line: one module put
@@ -1304,6 +1333,13 @@ pub fn summaries(host: &HostSummary, now: DateTime<Utc>) -> Vec<RunSummary> {
         } else {
             vec![]
         };
+    }
+    if host.kind == buckle_api::TargetKind::Stack {
+        return host
+            .applied_revision
+            .iter()
+            .map(|r| entry(r, ago(3 * 24 * 60), "success", None))
+            .collect();
     }
     if id == "edge-1" {
         return vec![entry(

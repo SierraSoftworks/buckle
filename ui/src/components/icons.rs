@@ -2,6 +2,11 @@
 //! text around it and the theme needs no second set.
 
 use yew::prelude::*;
+use yewi::IconData;
+
+/// A workload: a diamond in a diamond.
+pub const WORKLOAD: IconData =
+    IconData::new("M12 3.2 20.8 12 12 20.8 3.2 12zM12 8.3 15.7 12 12 15.7 8.3 12z");
 
 fn icon(children: Html) -> Html {
     html! {
@@ -47,6 +52,14 @@ pub fn claude() -> Html {
         <line x1="10.9" y1="10.1" x2="7.8" y2="4.8" />
         </svg>
     }
+}
+
+/// Two links of a chain: something else reads this.
+pub fn link() -> Html {
+    icon(html! { <>
+        <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+        <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+    </> })
 }
 
 pub fn lock() -> Html {
@@ -138,6 +151,14 @@ pub fn modify() -> Html {
     icon(html! { <>
         <circle cx="12" cy="12" r="9" />
         <path d="M9 15l1-3 4.5-4.5 2 2L12 14z" />
+    </> })
+}
+
+/// A change that deletes something and makes it again: circled arrows.
+pub fn replace() -> Html {
+    icon(html! { <>
+        <circle cx="12" cy="12" r="9" />
+        <path d="M8 10h7.5l-2-2M16 14H8.5l2 2" />
     </> })
 }
 

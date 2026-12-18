@@ -225,6 +225,7 @@ pub const EVENT_NAMES: &[&str] = &[
     "rollout_changed",
     "rollout_host_changed",
     "rollout_timeline",
+    "stack_changed",
     "revision_added",
     "run_progress",
     "audit",
