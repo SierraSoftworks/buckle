@@ -79,6 +79,8 @@ pub enum DiffKind {
     Create,
     Update,
     Delete,
+    /// Destroyed and made anew.
+    Replace,
     /// Nothing to diff, e.g. "run `nomad node eligibility -enable`".
     Opaque,
 }

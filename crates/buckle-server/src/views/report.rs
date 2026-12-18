@@ -96,6 +96,7 @@ fn diff_kind(diff: &Diff) -> DiffKind {
         Diff::Create { .. } => DiffKind::Create,
         Diff::Update { .. } => DiffKind::Update,
         Diff::Delete { .. } => DiffKind::Delete,
+        Diff::Replace { .. } => DiffKind::Replace,
         Diff::Opaque { .. } => DiffKind::Opaque,
     }
 }

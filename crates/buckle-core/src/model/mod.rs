@@ -18,7 +18,9 @@ pub use cluster::{
     DrainPolicy, NodeMaintenance, PoolChoice, trust_problem, yaml_scalar_text,
 };
 pub use schedule::{Parsed as ParsedSchedule, ScheduleApproval, ScheduleDecl};
-pub use stack::{RunnerDecl, StackApproval, StackConfig, StackRemoval, StackTimeouts, StackWatch};
+pub use stack::{
+    RunnerDecl, StackApproval, StackConfig, StackRemoval, StackTimeouts, StackWatch, StacksSection,
+};
 pub use task_decl::{RetryPolicy, TaskDecl};
 pub use workload::{
     DispatchSpec, IMPLICIT_ACTIONS, ImplicitAction, Items, Layer, Need, PolicyAttach,
@@ -114,6 +116,9 @@ pub struct FleetSection {
     /// The runners stacks name: which hosts may run Terraform, by name.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub runners: IndexMap<String, RunnerDecl>,
+    /// What holds for every stack; declared once the repository has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stacks: Option<StacksSection>,
     #[serde(default, skip_serializing_if = "LabelsSection::is_empty")]
     pub labels: LabelsSection,
     /// Identities hosts may ask the server for beyond cluster credentials,

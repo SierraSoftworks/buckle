@@ -11,6 +11,7 @@ members = [
     "crates/buckle-integration",
     "crates/buckle-nomad",
     "crates/buckle-kube",
+    "crates/buckle-tofu",
 ]
 # The `ui` crate is compiled to WebAssembly with `trunk` and embedded into the
 # server at build time; it is excluded so that `cargo build` of the workspace
@@ -34,6 +35,7 @@ buckle-agent = { path = "crates/buckle-agent" }
 buckle-server = { path = "crates/buckle-server" }
 buckle-nomad = { path = "crates/buckle-nomad" }
 buckle-kube = { path = "crates/buckle-kube" }
+buckle-tofu = { path = "crates/buckle-tofu" }
 
 # Core
 aho-corasick = "1.1.5"

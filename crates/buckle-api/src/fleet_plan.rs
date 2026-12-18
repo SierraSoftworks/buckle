@@ -193,6 +193,8 @@ impl ChangeCounts {
             (crate::StepOutcome::Blocked, _) => c.blocked = 1,
             (_, Some(crate::DiffKind::Create)) => c.create = 1,
             (_, Some(crate::DiffKind::Delete)) => c.remove = 1,
+            // One goes and one comes, as Terraform counts it.
+            (_, Some(crate::DiffKind::Replace)) => (c.create, c.remove) = (1, 1),
             _ => c.modify = 1,
         }
         c

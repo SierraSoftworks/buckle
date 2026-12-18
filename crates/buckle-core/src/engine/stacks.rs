@@ -9,31 +9,48 @@ use super::{LoadedModule, LoadedWorkload, Revision};
 use crate::model::{Need, StackConfig};
 use crate::selectors::{HostContext, StackScope};
 use crate::stacks::{OutputRef, output_reference_problem, output_references};
+use crate::task::{DirSource, Source};
 use crate::template::Templater;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 /// One stack of a revision: its `stack.yaml` and what its Terraform files
 /// declare.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LoadedStack {
     pub config: StackConfig,
+    /// Reads the repository from its root, where the stack's own files and
+    /// the shared modules it uses both lie.
+    pub source: Arc<dyn Source>,
     /// The stack's files, relative to its directory.
     pub files: Vec<PathBuf>,
     /// Directories of the local child modules it uses, directly or through
     /// another, relative to the repository's root.
     pub modules: Vec<PathBuf>,
+    /// Every file a run needs, the stack's and its modules', relative to the
+    /// repository's root.
+    pub tree: Vec<PathBuf>,
     pub declared: Declared,
     /// Changes when a file of the stack or of a module it uses does.
     pub digest: crate::Digest,
 }
 
+impl std::fmt::Debug for LoadedStack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedStack")
+            .field("stack", &self.config.name)
+            .field("files", &self.files.len())
+            .field("digest", &self.digest)
+            .finish()
+    }
+}
+
 /// What a root module's Terraform files declare.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Declared {
-    /// Input variables, and whether each has a default.
-    pub variables: BTreeMap<String, bool>,
+    pub variables: BTreeMap<String, Variable>,
     /// Outputs, and whether each is sensitive.
     pub outputs: BTreeMap<String, bool>,
     /// Whether a value may come from a `.tfvars` file.
@@ -42,6 +59,24 @@ pub struct Declared {
     pub backends: Vec<PathBuf>,
     /// What could not be read, as shown to operators.
     pub problems: Vec<String>,
+}
+
+/// An input variable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Variable {
+    pub has_default: bool,
+    pub form: VariableForm,
+}
+
+/// How OpenTofu reads a variable's value from its environment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VariableForm {
+    /// As it stands: the variable has no `type`, or is a string, number or
+    /// bool.
+    #[default]
+    Text,
+    /// As an HCL expression: any other `type`.
+    Expression,
 }
 
 /// What one directory of Terraform files says.
@@ -82,20 +117,25 @@ pub(super) fn load(root: &Path, config: StackConfig) -> LoadedStack {
     modules.sort();
 
     let mut hasher = Sha256::new();
+    let mut tree = Vec::new();
     for base in std::iter::once(&dir).chain(&modules) {
         for file in files_in(&root.join(base)) {
-            let shown = base.join(&file).to_string_lossy().replace('\\', "/");
-            let content = std::fs::read(root.join(base).join(&file)).unwrap_or_default();
+            let path = base.join(&file);
+            let shown = path.to_string_lossy().replace('\\', "/");
+            let content = std::fs::read(root.join(&path)).unwrap_or_default();
             for part in [shown.as_bytes(), &content] {
                 hasher.update((part.len() as u64).to_le_bytes());
                 hasher.update(part);
             }
+            tree.push(path);
         }
     }
     LoadedStack {
         config,
+        source: Arc::new(DirSource::new(root)),
         files,
         modules,
+        tree,
         declared,
         digest: crate::Digest::from_hex(hex::encode(hasher.finalize())),
     }
@@ -188,6 +228,8 @@ struct Block {
     /// Literal attributes, and the names of nested blocks.
     attributes: BTreeMap<String, Option<serde_json::Value>>,
     nested: Vec<String>,
+    /// The `type` attribute, when it is a single word (`string`).
+    type_name: Option<String>,
 }
 
 fn parse(text: &str, json: bool) -> Result<Vec<Block>, String> {
@@ -212,6 +254,11 @@ fn parse(text: &str, json: bool) -> Result<Vec<Block>, String> {
                     (a.key().to_owned(), literal)
                 })
                 .collect(),
+            type_name: b.body().attributes().find_map(|a| match a.expr() {
+                hcl::Expression::Variable(v) if a.key() == "type" => Some(v.as_str().to_owned()),
+                hcl::Expression::String(s) if a.key() == "type" => Some(s.clone()),
+                _ => None,
+            }),
             nested: b
                 .body()
                 .blocks()
@@ -241,6 +288,7 @@ fn parse_json(text: &str) -> Result<Vec<Block>, String> {
             .map(|(k, v)| (k.clone(), Some(v.clone())))
             .collect(),
         nested: map.keys().cloned().collect(),
+        type_name: map.get("type").and_then(Value::as_str).map(str::to_owned),
     };
     let mut out = Vec::new();
     for (kind, value) in objects(&root).into_iter().flatten() {
@@ -267,8 +315,14 @@ impl Scan {
             |key: &str| block.attributes.get(key) == Some(&Some(serde_json::Value::Bool(true)));
         match (block.kind.as_str(), block.label) {
             ("variable", Some(name)) => {
-                let default = block.attributes.contains_key("default");
-                *self.declared.variables.entry(name).or_default() |= default;
+                let variable = self.declared.variables.entry(name).or_default();
+                variable.has_default |= block.attributes.contains_key("default");
+                if block.attributes.contains_key("type") {
+                    variable.form = match block.type_name.as_deref() {
+                        Some("string" | "number" | "bool") => VariableForm::Text,
+                        _ => VariableForm::Expression,
+                    };
+                }
             }
             ("output", Some(name)) => {
                 let sensitive = is_true("sensitive");
@@ -291,7 +345,7 @@ impl Scan {
 }
 
 /// Every string of a stack's configuration that may hold a template.
-fn stack_strings(config: &StackConfig) -> Vec<(String, &str)> {
+pub(super) fn stack_strings(config: &StackConfig) -> Vec<(String, &str)> {
     let mut out = Vec::new();
     let mut add = |location: String, value| {
         let mut strings = Vec::new();
@@ -350,7 +404,8 @@ impl LoadedStack {
     }
 
     /// The names of the declared secrets the stack's run needs: those its
-    /// `vars`, `env` and `health` reference, and its runner's `env`.
+    /// `vars`, `env` and `health` reference, its runner's `env`, and the key
+    /// its state is encrypted with.
     pub fn secret_names(&self, revision: &Revision) -> BTreeSet<String> {
         let runner = revision.fleet.fleet.runners.get(&self.config.runner);
         stack_strings(&self.config)
@@ -362,6 +417,7 @@ impl LoadedStack {
                     .flat_map(|r| r.env.values().map(String::as_str)),
             )
             .flat_map(secret_references)
+            .chain(revision.state_key().map(str::to_owned))
             .filter(|n| revision.fleet.secrets.contains_key(n))
             .collect()
     }
@@ -515,6 +571,19 @@ pub(super) fn validate_stacks(report: &mut ValidationReport, revision: &Revision
             "stacks",
             "this version of Buckle checks stacks but does not plan or apply them yet: nothing waits for them, and their outputs have no value",
         );
+    }
+    match revision.state_key() {
+        Some(key) if !secrets.contains_key(key) => report.error(
+            None,
+            "buckle.yaml fleet.stacks.state_key",
+            format!("names the secret '{key}', which buckle.yaml does not declare under `secrets`"),
+        ),
+        None if !revision.stacks.is_empty() => report.error(
+            None,
+            "buckle.yaml fleet.stacks",
+            "is missing: name the secret that stacks' state and plans are encrypted with (`stacks: { state_key: NAME }`)",
+        ),
+        _ => {}
     }
     for stack in &revision.stacks {
         let config = &stack.config;
@@ -698,20 +767,34 @@ fn validate_terraform(report: &mut ValidationReport, stack: &LoadedStack, file: 
     if !declared.problems.is_empty() {
         return;
     }
-    for var in stack.config.vars.keys() {
-        if !declared.variables.contains_key(var) {
-            report.error(
+    for (var, value) in &stack.config.vars {
+        let at = format!("{file} vars.{var}");
+        match declared.variables.get(var) {
+            None => report.error(
                 Some(name),
-                format!("{file} vars.{var}"),
+                at,
                 format!("sets '{var}', but the stack's .tf files declare no such variable"),
-            );
+            ),
+            Some(v) if v.form == VariableForm::Text => {
+                if matches!(
+                    value,
+                    serde_yaml::Value::Sequence(_) | serde_yaml::Value::Mapping(_)
+                ) {
+                    report.error(
+                        Some(name),
+                        at,
+                        format!("gives '{var}' a list or a mapping, which OpenTofu would read as text; declare its `type` in the .tf files (`list(string)`, say)"),
+                    );
+                }
+            }
+            Some(_) => {}
         }
     }
     if declared.tfvars {
         return;
     }
-    for (var, default) in &declared.variables {
-        if !default && !stack.config.vars.contains_key(var) {
+    for (var, variable) in &declared.variables {
+        if !variable.has_default && !stack.config.vars.contains_key(var) {
             report.error(
                 Some(name),
                 format!("{file} vars"),
@@ -733,7 +816,7 @@ mod tests {
     const BASE: &[(&str, &str)] = &[
         (
             "buckle.yaml",
-            "version: 2\nfleet:\n  runners:\n    home: { hosts: 'host.id == \"pi\"', needs: ['module:tofu'] }\nsecrets:\n  CF: { env: CF }\n",
+            "version: 2\nfleet:\n  runners:\n    home: { hosts: 'host.id == \"pi\"', needs: ['module:tofu'] }\n  stacks: { state_key: STATE }\nsecrets:\n  CF: { env: CF }\n  STATE: { env: STATE }\n",
         ),
         ("modules/tofu/module.yaml", "name: tofu\ntasks: []\n"),
         (
@@ -787,12 +870,19 @@ mod tests {
 
         let site = revision.stack("grey-site").unwrap();
         assert_eq!(site.modules, vec![PathBuf::from("terraform/record")]);
+        assert!(
+            site.tree
+                .contains(&PathBuf::from("terraform/record/main.tf"))
+        );
         assert_eq!(
             site.needs(&revision),
             vec![Need::Module("tofu".into()), Need::Stack("dns".into())]
         );
         let dns = revision.stack("dns").unwrap();
-        assert_eq!(dns.secret_names(&revision), BTreeSet::from(["CF".into()]));
+        assert_eq!(
+            dns.secret_names(&revision),
+            BTreeSet::from(["CF".into(), "STATE".into()])
+        );
         assert!(revision.output_is_sensitive(&OutputRef::new("dns", "token")));
         assert!(!revision.output_is_sensitive(&OutputRef::new("dns", "zone_id")));
     }
@@ -861,6 +951,21 @@ mod tests {
         "buckle.yaml",
         "version: 2\nfleet:\n  runners:\n    home: { hosts: 'cluster.id == \"x\"', needs: ['module:tofu'] }\nsecrets: { CF: { env: CF } }\n",
         "host.*"
+    )]
+    #[case::list_for_text(
+        "stacks/grey-site/stack.yaml",
+        "name: grey-site\nrunner: home\nvars: { zone_id: [a] }\n",
+        "a list or a mapping"
+    )]
+    #[case::no_state_key(
+        "buckle.yaml",
+        "version: 2\nfleet:\n  runners:\n    home: { hosts: 'host.id == \"pi\"' }\nsecrets: { CF: { env: CF } }\n",
+        "state_key"
+    )]
+    #[case::undeclared_state_key(
+        "buckle.yaml",
+        "version: 2\nfleet:\n  runners:\n    home: { hosts: 'host.id == \"pi\"' }\n  stacks: { state_key: GONE }\nsecrets: { CF: { env: CF } }\n",
+        "'GONE'"
     )]
     #[case::fleet_variable(
         "buckle.yaml",

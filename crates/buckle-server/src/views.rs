@@ -290,6 +290,10 @@ pub fn plan_view(plan: &Plan) -> PlanView {
                                     step.unified = unified.as_ref().map(|u| u.get().clone());
                                     DiffKind::Update
                                 }
+                                Diff::Replace { unified, .. } => {
+                                    step.unified = unified.as_ref().map(|u| u.get().clone());
+                                    DiffKind::Replace
+                                }
                                 Diff::Delete { .. } => DiffKind::Delete,
                                 Diff::Opaque { .. } => DiffKind::Opaque,
                             });

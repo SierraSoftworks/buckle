@@ -25,6 +25,9 @@ pub fn items_of(plan: &Plan) -> Vec<DriftItem> {
         let unified = match diff {
             Diff::Update {
                 unified: Some(u), ..
+            }
+            | Diff::Replace {
+                unified: Some(u), ..
             } => Some(u.get().clone()),
             _ => None,
         };

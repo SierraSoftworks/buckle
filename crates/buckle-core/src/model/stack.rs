@@ -79,6 +79,16 @@ impl StackConfig {
     }
 }
 
+/// `fleet.stacks`: what holds for every stack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StacksSection {
+    /// The declared secret every stack's state and plans are encrypted with,
+    /// by the runner: the server and the bucket hold ciphertext only. State
+    /// cannot be read again without it.
+    pub state_key: String,
+}
+
 /// When a stack's plan needs an operator. There is no `auto`: Terraform
 /// cannot undo a delete, so one always asks, even in a phase that does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

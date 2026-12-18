@@ -34,6 +34,7 @@ impl Tally {
             (StepOutcome::Blocked, _) => t.blocked = 1,
             (_, Some(DiffKind::Create)) => t.create = 1,
             (_, Some(DiffKind::Delete)) => t.remove = 1,
+            (_, Some(DiffKind::Replace)) => (t.create, t.remove) = (1, 1),
             _ => t.modify = 1,
         }
         t

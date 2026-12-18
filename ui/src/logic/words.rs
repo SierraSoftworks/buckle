@@ -285,12 +285,19 @@ pub fn summary(
             .collect()
     };
     let changed = of(&|s| {
-        !matches!(s.diff, Some(DiffKind::Create | DiffKind::Delete)) && rotated(s).is_empty()
+        !matches!(
+            s.diff,
+            Some(DiffKind::Create | DiffKind::Delete | DiffKind::Replace)
+        ) && rotated(s).is_empty()
     });
     if !changed.is_empty() {
         phrases.push(things(name, &changed));
     }
-    for (verb, kind) in [("adds", DiffKind::Create), ("deletes", DiffKind::Delete)] {
+    for (verb, kind) in [
+        ("adds", DiffKind::Create),
+        ("replaces", DiffKind::Replace),
+        ("deletes", DiffKind::Delete),
+    ] {
         let list = of(&|s| s.diff == Some(kind));
         if !list.is_empty() {
             phrases.push(format!("{verb} {}", things(name, &list)));
