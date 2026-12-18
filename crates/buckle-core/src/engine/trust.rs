@@ -1,5 +1,6 @@
 //! Trust decisions: selectors that decide who may hold a credential or a
-//! secret (`executors`, an identity's `hosts`, a secret's `hosts`).
+//! secret (`executors`, an identity's `hosts`, a runner's `hosts`, a secret's
+//! `hosts`).
 //!
 //! They are evaluated in a context holding only what the server itself
 //! knows about a host: its id, its verified tags and its reserved labels
@@ -80,7 +81,8 @@ pub fn trust_problems(fleet: &FleetConfig, raw: &str) -> Vec<String> {
 }
 
 /// Validates what `fleet` declares about trust: reserved labels,
-/// `fleet.identities`, secrets' `hosts` and each cluster's executors.
+/// `fleet.identities`, runners' and secrets' `hosts` and each cluster's
+/// executors.
 pub(super) fn validate_trust(report: &mut ValidationReport, fleet: &FleetConfig) {
     let reserved = fleet.reserved_labels();
     for (i, key) in reserved.iter().enumerate() {
@@ -96,12 +98,17 @@ pub(super) fn validate_trust(report: &mut ValidationReport, fleet: &FleetConfig)
         }
     }
     let selector = |report: &mut ValidationReport, location: String, raw: &str| {
-        if crate::selectors::selector_namespaces(raw).cluster {
-            report.error(
-                None,
-                &location,
-                "selects on `cluster.*`, but it chooses hosts; select on `host.*` instead",
-            );
+        let namespaces = crate::selectors::selector_namespaces(raw);
+        for (named, namespace) in [(namespaces.cluster, "cluster"), (namespaces.stack, "stack")] {
+            if named {
+                report.error(
+                    None,
+                    &location,
+                    format!(
+                        "selects on `{namespace}.*`, but it chooses hosts; select on `host.*` instead"
+                    ),
+                );
+            }
         }
         for problem in trust_problems(fleet, raw) {
             report.warning(None, &location, problem);
@@ -123,6 +130,13 @@ pub(super) fn validate_trust(report: &mut ValidationReport, fleet: &FleetConfig)
             );
         }
         selector(report, format!("{location}.hosts"), decl.hosts.raw());
+    }
+    for (name, decl) in &fleet.fleet.runners {
+        selector(
+            report,
+            format!("buckle.yaml fleet.runners.{name}.hosts"),
+            decl.hosts.raw(),
+        );
     }
     for (name, decl) in &fleet.secrets {
         if let Some(hosts) = &decl.hosts {

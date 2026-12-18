@@ -521,12 +521,17 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
 }
 
 /// The problem with a selector that must be evaluated against hosts (a
-/// module's or task's `when`) naming `cluster.*`, if it does: on a host that
-/// namespace is null, so the module could never be selected.
+/// module's or task's `when`) naming `cluster.*` or `stack.*`, if it does: on
+/// a host that namespace is null, so the module could never be selected.
 fn host_selector_problem(raw: &str) -> Option<String> {
-    selector_namespaces(raw).cluster.then(|| {
-        "selects on `cluster.*`, but a module is evaluated against hosts and `cluster.*` is null there; a workload (workloads/NAME/workload.yaml) is what runs on a cluster".to_owned()
-    })
+    let namespaces = selector_namespaces(raw);
+    if namespaces.cluster {
+        Some("selects on `cluster.*`, but a module is evaluated against hosts and `cluster.*` is null there; a workload (workloads/NAME/workload.yaml) is what runs on a cluster".to_owned())
+    } else if namespaces.stack {
+        Some("selects on `stack.*`, but a module is evaluated against hosts and `stack.*` is null there; a stack's runner (`fleet.runners`) is what chooses its hosts".to_owned())
+    } else {
+        None
+    }
 }
 
 /// What a dry planning pass decided for one host (`buckle validate --facts`).

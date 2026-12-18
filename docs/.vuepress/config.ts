@@ -43,6 +43,7 @@ const sections = {
             { link: "/modules/README.md" },
             { link: "/modules/fleet.md" },
             { link: "/modules/workloads.md" },
+            { link: "/modules/stacks.md" },
             { link: "/modules/expressions.md" },
             { link: "/modules/secrets.md" },
             { link: "/modules/health.md" },

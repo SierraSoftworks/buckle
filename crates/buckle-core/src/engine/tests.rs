@@ -796,6 +796,8 @@ fn revision_with_vars(
         var_files: files,
         unloaded: Vec::new(),
         workloads: Vec::new(),
+        stacks: Vec::new(),
+        unloaded_stacks: Vec::new(),
         unloaded_workloads: Vec::new(),
         schedules: Default::default(),
     })

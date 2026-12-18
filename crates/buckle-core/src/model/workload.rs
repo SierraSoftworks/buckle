@@ -12,10 +12,10 @@ use crate::Filter;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-/// A `needs` entry, as a module or a workload writes it: a bare name is the
-/// same layer, `module:NAME` and `workload:NAME` cross the layers (D2),
-/// `workload:NAME:CLUSTER` names the workload on one cluster, and
-/// `group:NAME` names every member of a fleet group.
+/// A `needs` entry, as a module, a workload or a stack writes it: a bare
+/// name is the same layer, `module:NAME`, `workload:NAME` and `stack:NAME`
+/// cross the layers (D2), `workload:NAME:CLUSTER` names the workload on one
+/// cluster, and `group:NAME` names every member of a fleet group.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Need {
     Module(String),
@@ -27,6 +27,8 @@ pub enum Need {
     },
     /// `group:NAME`: every target of the group (`fleet.groups`).
     Group(String),
+    /// `stack:NAME`: a Terraform stack (`stacks/NAME`).
+    Stack(String),
 }
 
 impl Need {
@@ -37,6 +39,8 @@ impl Need {
             Need::Module(name.trim().to_owned())
         } else if let Some(name) = raw.strip_prefix("group:") {
             Need::Group(name.trim().to_owned())
+        } else if let Some(name) = raw.strip_prefix("stack:") {
+            Need::Stack(name.trim().to_owned())
         } else if let Some(name) = raw.strip_prefix("workload:") {
             match name.split_once(':') {
                 Some((workload, cluster)) => Need::Placement {
@@ -49,14 +53,15 @@ impl Need {
             match layer {
                 Layer::Module => Need::Module(raw.to_owned()),
                 Layer::Workload => Need::Workload(raw.to_owned()),
+                Layer::Stack => Need::Stack(raw.to_owned()),
             }
         }
     }
 
-    /// The needed module's, workload's or group's name.
+    /// The needed module's, workload's, group's or stack's name.
     pub fn name(&self) -> &str {
         match self {
-            Need::Module(n) | Need::Workload(n) | Need::Group(n) => n,
+            Need::Module(n) | Need::Workload(n) | Need::Group(n) | Need::Stack(n) => n,
             Need::Placement { workload, .. } => workload,
         }
     }
@@ -65,18 +70,19 @@ impl Need {
     pub fn workload(&self) -> Option<&str> {
         match self {
             Need::Workload(w) | Need::Placement { workload: w, .. } => Some(w),
-            Need::Module(_) | Need::Group(_) => None,
+            Need::Module(_) | Need::Group(_) | Need::Stack(_) => None,
         }
     }
 
-    /// `module:NAME`, `workload:NAME`, `workload:NAME:CLUSTER` or
-    /// `group:NAME`: the unambiguous written form.
+    /// `module:NAME`, `workload:NAME`, `workload:NAME:CLUSTER`, `group:NAME`
+    /// or `stack:NAME`: the unambiguous written form.
     pub fn qualified(&self) -> String {
         match self {
             Need::Module(n) => format!("module:{n}"),
             Need::Workload(n) => format!("workload:{n}"),
             Need::Placement { workload, cluster } => format!("workload:{workload}:{cluster}"),
             Need::Group(n) => format!("group:{n}"),
+            Need::Stack(n) => format!("stack:{n}"),
         }
     }
 }
@@ -87,12 +93,13 @@ impl std::fmt::Display for Need {
     }
 }
 
-/// The two layers of a configuration: modules run on hosts, workloads on
-/// clusters.
+/// The layers of a configuration: modules run on hosts, workloads on
+/// clusters, stacks on runners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Layer {
     Module,
     Workload,
+    Stack,
 }
 
 /// What happens to a workload's objects when it leaves the configuration.
@@ -1426,6 +1433,8 @@ removal: purge
     #[case("module:nomad", Layer::Workload, Need::Module("nomad".into()))]
     #[case("workload: postgresql", Layer::Module, Need::Workload("postgresql".into()))]
     #[case("docker", Layer::Module, Need::Module("docker".into()))]
+    #[case("dns", Layer::Stack, Need::Stack("dns".into()))]
+    #[case("stack: dns", Layer::Workload, Need::Stack("dns".into()))]
     #[case("group:k3s-servers", Layer::Module, Need::Group("k3s-servers".into()))]
     #[case("group: k3s-servers", Layer::Workload, Need::Group("k3s-servers".into()))]
     #[case(

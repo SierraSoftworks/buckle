@@ -1,5 +1,6 @@
 //! Validation of the cluster layer: `fleet.clusters`, `workloads/*` and the
-//! `needs` edges that cross between modules and workloads. Nothing here
+//! `needs` edges that cross between modules, workloads and stacks (which
+//! have their own checks in [`super::stacks`]). Nothing here
 //! consults a task, health or fact registry, so the server runs the same
 //! checks as `buckle validate`.
 
@@ -20,13 +21,13 @@ fn cluster_location(name: &str) -> String {
     format!("buckle.yaml fleet.clusters.{name}")
 }
 
-/// The problem with a selector that names `host.*` beside `cluster.*` or
-/// `workload.*`, if it does: such a selector is evaluated against one target
-/// at a time (a host reads only `host.*`; a placement reads `cluster.*` and
-/// `workload.*` together), so the other half is always null.
+/// The problem with a selector that names the namespaces of different kinds
+/// of target, if it does: it is evaluated against one target at a time (a
+/// host reads only `host.*`, a stack only `stack.*`; a placement reads
+/// `cluster.*` and `workload.*` together), so the other half is always null.
 pub fn mixed_namespaces(raw: &str) -> Option<String> {
     selector_namespaces(raw).mixed().then(|| {
-        "names `host.*` beside `cluster.*` or `workload.*`; a selector is evaluated against one target at a time (a host reads only `host.*`, a workload placement `cluster.*` and `workload.*`), so the other namespace is always null here".to_owned()
+        "names more than one of `host.*`, `stack.*` and `cluster.*`/`workload.*`; a selector is evaluated against one target at a time (a host reads only `host.*`, a stack only `stack.*`, a workload placement `cluster.*` and `workload.*`), so the other namespace is always null here".to_owned()
     })
 }
 
@@ -66,6 +67,8 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
             }
         };
 
+    super::stacks::validate_stacks(&mut report, revision);
+
     for (name, decl) in &revision.fleet.fleet.clusters {
         validate_cluster(&mut report, revision, name, decl, &declared_secrets);
     }
@@ -78,12 +81,13 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
         );
     }
 
-    // A module's `workload:` and `group:` edges point out of its layer.
+    // A module's `workload:`, `stack:` and `group:` edges point out of its
+    // layer.
     for m in &revision.modules {
         let file = format!("modules/{}/module.yaml", m.config.name);
         for need in m.config.needs() {
             if !matches!(need, Need::Module(_)) {
-                check_need(&mut report, revision, &m.config.name, &file, &need);
+                check_need(&mut report, revision, Some(&m.config.name), &file, &need);
             }
         }
     }
@@ -126,6 +130,13 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
                     "selects on `workload.*`, but a workload's `when` decides which clusters run it and is evaluated before any placement exists; `workload.labels.*` and `workload.name` select placements in phase selectors and groups",
                 );
             }
+            if namespaces.stack {
+                report.error(
+                    Some(name),
+                    &location,
+                    "selects on `stack.*`, which no cluster has; a workload that must follow a stack names it in `needs` (`stack:NAME`)",
+                );
+            }
             check_secrets(&mut report, Some(name), &location, when.raw());
         }
         for (key, value) in &cfg.labels {
@@ -147,7 +158,7 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
             if need == Need::Workload(name.to_owned()) {
                 report.error(Some(name), &file, "a workload cannot need itself");
             } else {
-                check_need(&mut report, revision, name, &file, &need);
+                check_need(&mut report, revision, Some(name), &file, &need);
             }
         }
 
@@ -396,48 +407,48 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
         }
     }
 
-    // The `needs` graph across both layers. Module nodes carry only their
-    // workload edges (module-to-module cycles are the module graph's to
-    // report), so any cycle found here passes through a workload. A
-    // `workload:NAME:CLUSTER` edge counts as one on the workload, except a
-    // workload's on itself (its placement on another cluster first); `group:`
-    // edges depend on the fleet's facts and are resolved when a rollout
-    // starts.
+    // The `needs` graph across the layers, once the modules' own is known to
+    // be acyclic (the module graph reports that). A `workload:NAME:CLUSTER`
+    // edge counts as one on the workload, except a workload's on itself (its
+    // placement on another cluster first); `group:` edges depend on the
+    // fleet's facts and are resolved when a rollout starts.
     let mut graph = Graph::new();
-    let workload_edge = |from: &Need, need: &Need| -> Option<String> {
-        let to = Need::Workload(need.workload()?.to_owned());
-        (to != *from).then(|| to.qualified())
+    for m in &revision.modules {
+        graph.add(&m.config.name, &m.config.module_needs());
+    }
+    let modules_are_acyclic = graph.find_cycle().is_none();
+    let mut graph = Graph::new();
+    let mut add = |node: Need, needs: Vec<Need>| {
+        let edges: Vec<String> = needs
+            .into_iter()
+            .filter_map(|need| match need {
+                Need::Group(_) => None,
+                Need::Module(_) if matches!(node, Need::Module(_)) && !modules_are_acyclic => None,
+                Need::Placement { workload, .. } => {
+                    let to = Need::Workload(workload);
+                    (to != node).then_some(to)
+                }
+                need => Some(need),
+            })
+            .map(|need| need.qualified())
+            .collect();
+        graph.add(&node.qualified(), &edges);
     };
     for m in &revision.modules {
-        let node = Need::Module(m.config.name.clone());
-        let edges: Vec<String> = m
-            .config
-            .needs()
-            .iter()
-            .filter_map(|n| workload_edge(&node, n))
-            .collect();
-        graph.add(&node.qualified(), &edges);
+        add(Need::Module(m.config.name.clone()), m.needs());
     }
     for w in &revision.workloads {
-        let node = Need::Workload(w.config.name.clone());
-        let edges: Vec<String> = w
-            .config
-            .needs()
-            .iter()
-            .filter_map(|n| match n {
-                Need::Module(_) => Some(n.qualified()),
-                Need::Group(_) => None,
-                _ => workload_edge(&node, n),
-            })
-            .collect();
-        graph.add(&node.qualified(), &edges);
+        add(Need::Workload(w.config.name.clone()), w.needs());
+    }
+    for s in &revision.stacks {
+        add(Need::Stack(s.config.name.clone()), s.needs(revision));
     }
     if let Some(cycle) = graph.find_cycle() {
         report.error(
             None,
-            "workloads",
+            "needs",
             format!(
-                "the `needs` across modules and workloads form a cycle: {}",
+                "the `needs` across modules, workloads and stacks form a cycle: {}",
                 cycle.join(" -> ")
             ),
         );
@@ -449,14 +460,14 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
 }
 
 /// Reports a `needs` entry of `owner` (declared in `file`) that names
-/// something the revision does not have: an unknown module, workload or
-/// group is an error; `workload:NAME:CLUSTER` on a cluster `buckle.yaml`
+/// something the revision does not have: an unknown module, workload,
+/// stack or group is an error; `workload:NAME:CLUSTER` on a cluster `buckle.yaml`
 /// does not declare is a warning (clusters can be created through the API),
 /// the need being met there only once the cluster runs the workload.
-fn check_need(
+pub(super) fn check_need(
     report: &mut ValidationReport,
     revision: &Revision,
-    owner: &str,
+    owner: Option<&str>,
     file: &str,
     need: &Need,
 ) {
@@ -467,6 +478,7 @@ fn check_need(
             revision.workloads.iter().any(|w| w.config.name == *n),
         ),
         Need::Group(n) => ("group", revision.fleet.fleet.groups.contains_key(n)),
+        Need::Stack(n) => ("stack", revision.stack(n).is_some()),
     };
     if !exists {
         let hint = if matches!(need, Need::Group(_)) {
@@ -475,7 +487,7 @@ fn check_need(
             ""
         };
         report.error(
-            Some(owner),
+            owner,
             file,
             format!(
                 "needs the {what} '{}', which does not exist{hint}",
@@ -486,7 +498,7 @@ fn check_need(
         && !revision.fleet.fleet.clusters.contains_key(cluster)
     {
         report.warning(
-            Some(owner),
+            owner,
             file,
             format!(
                 "needs '{workload}' on the cluster '{cluster}', which buckle.yaml does not declare; the need holds until a cluster of that id runs the workload"

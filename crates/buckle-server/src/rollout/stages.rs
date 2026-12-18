@@ -464,6 +464,9 @@ impl<'a> Solver<'a> {
                             Some(targets) => targets,
                             None => continue,
                         },
+                        // No rollout applies stacks yet, so there is
+                        // nothing to wait for.
+                        Need::Stack(_) => continue,
                     };
                     edges.push(Edge {
                         need: need.qualified(),
@@ -517,6 +520,9 @@ impl<'a> Solver<'a> {
                             Some(targets) => targets,
                             None => continue,
                         },
+                        // No rollout applies stacks yet, so there is
+                        // nothing to wait for.
+                        Need::Stack(_) => continue,
                     };
                     edges.push(Edge {
                         need: need.qualified(),

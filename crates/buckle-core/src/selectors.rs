@@ -8,6 +8,8 @@
 //! * on a workload placement (one workload on one cluster): `workload.name`,
 //!   `workload.labels.<k>`, `workload.tags` and `workload.groups`, beside the
 //!   hosting cluster's `cluster.*`
+//! * on a Terraform stack: `stack.name`, `stack.runner`, `stack.labels.<k>`,
+//!   `stack.tags` and `stack.groups`
 //! * `vars.<name>` (scalars and lists)
 //! * `secrets.<name>` (a redacting secret value), `secrets.<name>.present`, `secrets.<name>.fingerprint`
 //! * `module.name`, `module.tags`, `task.kind`, `task.id`, `task.tags` when evaluating inside a module/task
@@ -16,18 +18,21 @@
 //! `cluster.*` is null on a host, and a selector applies only to the targets
 //! whose namespace it names ([`HostContext::applies`]), so `!(host.labels.x)`
 //! never leaks onto a cluster. A placement reads both `cluster.*` (its
-//! cluster) and `workload.*`; `host.*` is null there too.
+//! cluster) and `workload.*`; `host.*` is null there too. A stack reads
+//! `stack.*` alone: which host of its runner runs it is not its identity.
 
 use crate::model::ClusterKind;
 use crate::secrets::SecretStore;
+use crate::stacks::StackOutputs;
 use crate::{FilterValue, Filterable};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
 
 /// What a rollout deploys to: a host (an enrolled agent), a cluster (a
-/// virtual target an executor speaks for) or a workload placement (one
-/// workload on one cluster, the unit a rollout moves clusters by).
+/// virtual target an executor speaks for), a workload placement (one
+/// workload on one cluster, the unit a rollout moves clusters by) or a
+/// Terraform stack (run by a host of its runner).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {
@@ -35,6 +40,7 @@ pub enum TargetKind {
     Host,
     Cluster,
     Workload,
+    Stack,
 }
 
 impl TargetKind {
@@ -44,6 +50,7 @@ impl TargetKind {
             TargetKind::Host => "host",
             TargetKind::Cluster => "cluster",
             TargetKind::Workload => "workload",
+            TargetKind::Stack => "stack",
         }
     }
 
@@ -53,6 +60,7 @@ impl TargetKind {
         match self {
             TargetKind::Host => "host",
             TargetKind::Cluster | TargetKind::Workload => "cluster",
+            TargetKind::Stack => "stack",
         }
     }
 
@@ -78,6 +86,8 @@ static CLUSTER_NS: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)\bcluster\.").expect("static regex compiles"));
 static WORKLOAD_NS: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)\bworkload\.").expect("static regex compiles"));
+static STACK_NS: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)\bstack\.").expect("static regex compiles"));
 
 /// Which target namespaces a selector names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -85,6 +95,7 @@ pub struct Namespaces {
     pub host: bool,
     pub cluster: bool,
     pub workload: bool,
+    pub stack: bool,
 }
 
 impl Namespaces {
@@ -93,33 +104,43 @@ impl Namespaces {
     /// `vars.x == 1`), so a selector written for another kind alone is
     /// simply false here. A placement is also what `cluster.*` selects (every
     /// placement on the matching clusters), and `host.*` alone never selects
-    /// one; a whole cluster is never selected by `workload.*`. A selector
+    /// one; a whole cluster is never selected by `workload.*`, and only
+    /// `stack.*` selects stacks. A selector
     /// that names several (`host.x || workload.y`: a phase of hosts and
     /// placements) is evaluated for each kind it names, the other
     /// namespaces reading as null.
     pub fn applies_to(self, kind: TargetKind) -> bool {
-        match kind {
-            TargetKind::Host => self.host || (!self.cluster && !self.workload),
-            TargetKind::Cluster => self.cluster || (!self.host && !self.workload),
-            TargetKind::Workload => !self.host || self.cluster || self.workload,
+        let none = !(self.host || self.cluster || self.workload || self.stack);
+        none || match kind {
+            TargetKind::Host => self.host,
+            TargetKind::Cluster => self.cluster,
+            TargetKind::Workload => self.cluster || self.workload,
+            TargetKind::Stack => self.stack,
         }
     }
 
     /// Whether the selector names namespaces no one target reads together
-    /// (`host.*` beside `cluster.*` or `workload.*`): the other half is
-    /// always null, so it selects nothing it was meant to.
+    /// (`host.*`, `cluster.*` with `workload.*`, and `stack.*` belong to
+    /// different targets): the other half is always null, so it selects
+    /// nothing it was meant to.
     pub fn mixed(self) -> bool {
-        self.host && (self.cluster || self.workload)
+        let on_cluster = self.cluster || self.workload;
+        [self.host, on_cluster, self.stack]
+            .into_iter()
+            .filter(|named| *named)
+            .count()
+            > 1
     }
 }
 
-/// The target namespaces (`host.*`, `cluster.*`, `workload.*`) a selector's
-/// text names.
+/// The target namespaces (`host.*`, `cluster.*`, `workload.*`, `stack.*`) a
+/// selector's text names.
 pub fn selector_namespaces(raw: &str) -> Namespaces {
     Namespaces {
         host: HOST_NS.is_match(raw),
         cluster: CLUSTER_NS.is_match(raw),
         workload: WORKLOAD_NS.is_match(raw),
+        stack: STACK_NS.is_match(raw),
     }
 }
 
@@ -130,7 +151,7 @@ pub const VERIFIED_TAGS_FACT: &str = "tailscale.tags";
 
 static KEY_REF: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r"(?i)\b(?:host|cluster|workload|vars|secrets|module|task)\.[A-Za-z0-9_/-]+(?:\.[A-Za-z0-9_/:-]+)*",
+        r"(?i)\b(?:host|cluster|workload|stack|vars|secrets|module|task)\.[A-Za-z0-9_/-]+(?:\.[A-Za-z0-9_/:-]+)*",
     )
     .expect("static regex compiles")
 });
@@ -222,6 +243,10 @@ pub struct HostContext {
     pub cluster_kind: Option<ClusterKind>,
     /// For a placement: the workload, read as `workload.*`.
     pub workload: Option<WorkloadScope>,
+    /// For a stack: read as `stack.*`.
+    pub stack: Option<StackScope>,
+    /// The outputs of applied stacks, read as `stacks.NAME.outputs.KEY`.
+    pub stacks: Arc<StackOutputs>,
     pub groups: Vec<String>,
     /// The facts tree as collected by fact providers, mounted at `host.facts`.
     pub facts: serde_json::Value,
@@ -250,6 +275,17 @@ pub struct WorkloadScope {
     pub tags: Vec<String>,
 }
 
+/// A Terraform stack, as `stack.*` reads it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StackScope {
+    pub name: String,
+    pub runner: String,
+    #[serde(default)]
+    pub labels: Labels,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TaskScope {
     pub kind: String,
@@ -264,6 +300,8 @@ impl std::fmt::Debug for HostContext {
             .field("target", &self.target)
             .field("cluster_kind", &self.cluster_kind)
             .field("workload", &self.workload)
+            .field("stack", &self.stack)
+            .field("stacks", &self.stacks)
             .field("groups", &self.groups)
             .field("vars", &self.vars.keys().collect::<Vec<_>>())
             .field("secrets", &self.secrets.names().collect::<Vec<_>>())
@@ -341,6 +379,16 @@ impl HostContext {
         c
     }
 
+    /// The context of a Terraform stack: `stack.*` is all it reads of a
+    /// target.
+    pub fn for_stack(stack: StackScope) -> Self {
+        Self {
+            target: TargetKind::Stack,
+            stack: Some(stack),
+            ..Default::default()
+        }
+    }
+
     /// Whether `filter` applies to this kind of target at all (see
     /// [`Namespaces::applies_to`]).
     pub fn applies(&self, filter: &crate::Filter) -> bool {
@@ -364,6 +412,12 @@ impl HostContext {
 
     pub fn with_secrets(mut self, secrets: Arc<SecretStore>) -> Self {
         self.secrets = secrets;
+        self
+    }
+
+    /// The stack outputs templates may read.
+    pub fn with_stacks(mut self, stacks: Arc<StackOutputs>) -> Self {
+        self.stacks = stacks;
         self
     }
 
@@ -445,35 +499,21 @@ impl HostContext {
         })
     }
 
-    /// The template context (`host` or `cluster`, `workload` on a placement,
-    /// `vars`, `module`, `task`) as JSON. Secrets are added by the templater
-    /// as a special object, never as JSON.
+    /// The template context (`host`, `cluster` or `stack`, `workload` on a
+    /// placement, `vars`, `module`, `task`) as JSON. Secrets and stack
+    /// outputs are added by the templater as special objects, never as JSON.
     pub fn template_json(&self) -> serde_json::Value {
-        let mut host = serde_json::Map::new();
-        host.insert("id".into(), serde_json::Value::String(self.host.id.clone()));
-        if let Some(kind) = self.cluster_kind {
-            host.insert("kind".into(), serde_json::Value::String(kind.to_string()));
-        }
-        host.insert(
-            "labels".into(),
-            serde_json::Value::Object(self.host.labels.clone().into_iter().collect()),
-        );
-        host.insert(
-            "groups".into(),
-            serde_json::Value::Array(
-                self.groups
-                    .iter()
-                    .cloned()
-                    .map(serde_json::Value::String)
-                    .collect(),
-            ),
-        );
-        host.insert("facts".into(), self.facts.clone());
         let mut root = serde_json::Map::new();
-        root.insert(
-            self.target.identity_namespace().into(),
-            serde_json::Value::Object(host),
-        );
+        if let Some(stack) = &self.stack {
+            let mut scope = serde_json::to_value(stack).unwrap_or_default();
+            scope["groups"] = serde_json::json!(self.groups);
+            root.insert("stack".into(), scope);
+        } else {
+            root.insert(
+                self.target.identity_namespace().into(),
+                self.identity_json(),
+            );
+        }
         if let Some(w) = &self.workload {
             let mut workload = serde_json::Map::new();
             workload.insert("name".into(), serde_json::Value::String(w.name.clone()));
@@ -514,6 +554,66 @@ impl HostContext {
             root.insert("task".into(), serde_json::to_value(t).unwrap_or_default());
         }
         serde_json::Value::Object(root)
+    }
+}
+
+impl HostContext {
+    /// What a selector reads of a workload or a stack: its name, tags,
+    /// labels and groups. `key` is in lower case.
+    fn unit_value<'a>(
+        &'a self,
+        key: &str,
+        name: &'a str,
+        labels: &'a Labels,
+        tags: &'a [String],
+    ) -> FilterValue<'a> {
+        let tuple = |items: &'a [String]| {
+            FilterValue::Tuple(
+                items
+                    .iter()
+                    .map(|t| FilterValue::String(t.as_str().into()))
+                    .collect(),
+            )
+        };
+        match key {
+            "name" => name.into(),
+            "tags" => tuple(tags),
+            "groups" => tuple(&self.groups),
+            _ => key
+                .strip_prefix("labels.")
+                .and_then(|label| {
+                    labels
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(label))
+                        .map(|(_, v)| json_to_filter_value(v))
+                })
+                .unwrap_or(FilterValue::Null),
+        }
+    }
+
+    /// The host's or cluster's own part of the template context.
+    fn identity_json(&self) -> serde_json::Value {
+        let mut host = serde_json::Map::new();
+        host.insert("id".into(), serde_json::Value::String(self.host.id.clone()));
+        if let Some(kind) = self.cluster_kind {
+            host.insert("kind".into(), serde_json::Value::String(kind.to_string()));
+        }
+        host.insert(
+            "labels".into(),
+            serde_json::Value::Object(self.host.labels.clone().into_iter().collect()),
+        );
+        host.insert(
+            "groups".into(),
+            serde_json::Value::Array(
+                self.groups
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+        host.insert("facts".into(), self.facts.clone());
+        serde_json::Value::Object(host)
     }
 }
 
@@ -642,32 +742,16 @@ impl Filterable for HostContext {
             };
         }
         if let Some(rest) = lower.strip_prefix("workload.") {
-            let Some(w) = &self.workload else {
-                return FilterValue::Null;
+            return match &self.workload {
+                Some(w) => self.unit_value(rest, &w.name, &w.labels, &w.tags),
+                None => FilterValue::Null,
             };
-            return match rest {
-                "name" => w.name.as_str().into(),
-                "tags" => FilterValue::Tuple(
-                    w.tags
-                        .iter()
-                        .map(|t| FilterValue::String(t.as_str().into()))
-                        .collect(),
-                ),
-                "groups" => FilterValue::Tuple(
-                    self.groups
-                        .iter()
-                        .map(|g| FilterValue::String(g.as_str().into()))
-                        .collect(),
-                ),
-                _ => rest
-                    .strip_prefix("labels.")
-                    .and_then(|label| {
-                        w.labels
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(label))
-                            .map(|(_, v)| json_to_filter_value(v))
-                    })
-                    .unwrap_or(FilterValue::Null),
+        }
+        if let Some(rest) = lower.strip_prefix("stack.") {
+            return match &self.stack {
+                Some(s) if rest == "runner" => s.runner.as_str().into(),
+                Some(s) => self.unit_value(rest, &s.name, &s.labels, &s.tags),
+                None => FilterValue::Null,
             };
         }
         if lower.starts_with("host.") || lower.starts_with("cluster.") {
@@ -985,6 +1069,12 @@ mod tests {
         false,
         true
     )]
+    #[case(
+        "host.labels.a == 1 || stack.labels.tier == \"infra\"",
+        true,
+        false,
+        false
+    )]
     fn selector_namespaces_are_read_from_the_text(
         #[case] raw: &str,
         #[case] host: bool,
@@ -996,7 +1086,8 @@ mod tests {
             Namespaces {
                 host,
                 cluster,
-                workload
+                workload,
+                stack: raw.contains("stack."),
             }
         );
     }
