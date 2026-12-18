@@ -36,6 +36,7 @@ fn search(route: &Route) -> Option<Search> {
         Route::Hosts => Some(words("Search hosts", "Search hosts, labels, groups")),
         Route::Workloads => Some(words("Search workloads", "Search workloads, clusters")),
         Route::Clusters => Some(words("Search clusters", "Search clusters, labels, groups")),
+        Route::Stacks => Some(words("Search stacks", "Search stacks, runners, tags")),
         Route::Audit => Some(Search {
             param: "filter",
             label: "Filter the audit log",

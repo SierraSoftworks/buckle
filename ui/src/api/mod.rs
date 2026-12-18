@@ -23,8 +23,8 @@ use buckle_api::{
     ActionRequest, ActionStarted, ApproveRequest, AuditEntry, ContinueRequest, CreateTarget,
     CsrfToken, ErrorBody, ExecutorSpec, Fleet, HostDetail, HostPatch, HostPreview, HostSummary,
     JoinOptions, JoinRequest, JoinTicket, Me, Page, PlanGroup, RejectRequest, RevisionSummary,
-    RolloutDetail, RolloutRuns, RolloutSummary, RunReport, RunSummary, StartActionRollout,
-    StartRollout, UpgradeRequest,
+    RolloutDetail, RolloutRuns, RolloutSummary, RunReport, RunSummary, StackDetail, StackList,
+    StartActionRollout, StartRollout, UnlockStack, UpgradeRequest,
 };
 use gloo_net::http::{Request, RequestBuilder, Response};
 use serde::Serialize;
@@ -483,6 +483,37 @@ pub async fn create_target(request: &CreateTarget) -> Result<HostSummary, ApiErr
 /// inside it.
 pub async fn target_executor(id: &str) -> Result<ExecutorSpec, ApiError> {
     get(&format!("/targets/{}/executor", enc(id))).await
+}
+
+// ------------------------------------------------------------------ stacks
+
+/// The Terraform stacks and their runners. A server predating them has none.
+pub async fn stacks() -> Result<StackList, ApiError> {
+    demo!(demo_store::stacks());
+    match get("/stacks").await {
+        Err(ApiError::NotFound(_)) => Ok(StackList::default()),
+        r => r,
+    }
+}
+
+pub async fn stack(name: &str) -> Result<StackDetail, ApiError> {
+    demo!(demo_store::stack(name));
+    get(&format!("/stacks/{}", enc(name))).await
+}
+
+/// Takes the lock of stack `name` away from the run that holds it;
+/// `reason` goes into the audit log.
+pub async fn unlock_stack(name: &str, reason: String) -> Result<StackDetail, ApiError> {
+    demo!(demo_store::unlock_stack(name, &reason));
+    write(
+        Method::Post,
+        &format!("/stacks/{}/unlock", enc(name)),
+        Some(&UnlockStack {
+            reason,
+            confirm: name.to_owned(),
+        }),
+    )
+    .await
 }
 
 // ------------------------------------------------------------------ joining hosts

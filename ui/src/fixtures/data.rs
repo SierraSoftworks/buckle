@@ -651,6 +651,10 @@ pub fn active_rollout(now: DateTime<Utc>) -> RolloutDetail {
     az.error =
         Some("No plan yet: the agent has been offline since before the rollout started.".into());
     cloud_hosts.push(az);
+    // The one stack that changes, held for what it replaces and deletes.
+    let mut dns = super::stacks::dns_row(entry("stack:dns", "cloud", 1, S::Planned, None, now, 28));
+    dns.needs_approval = true;
+    cloud_hosts.push(dns);
     let cloud = phase(
         "cloud",
         PhaseState::AwaitingApproval,
@@ -1100,7 +1104,12 @@ fn timeline(now: DateTime<Utc>) -> Vec<RolloutEvent> {
 
 /// A step of the demo plans: `diff` with its summary for a change, `None`
 /// for a step that is already in line.
-fn step(module: &str, kind: &str, key: &str, diff: Option<(DiffKind, &str)>) -> StepView {
+pub(super) fn step(
+    module: &str,
+    kind: &str,
+    key: &str,
+    diff: Option<(DiffKind, &str)>,
+) -> StepView {
     StepView {
         kind: kind.into(),
         key: key.into(),
@@ -1349,10 +1358,13 @@ pub fn fleet_plan() -> FleetPlan {
             let has = |m: &str| plan.modules.iter().any(|x| x.module == m);
             let (grey, nomad) = (has("cleanup"), has("nomad"));
             let workloads = g.digest == PLAN_WORKLOADS;
+            let stack = g.digest == super::stacks::PLAN_DNS;
             g.hosts.iter().map(move |h| FleetHost {
                 host: h.clone(),
                 plan: Some(if workloads {
                     workload_plan(h)
+                } else if stack {
+                    super::stacks::dns_plan()
                 } else {
                     plan_doc(h, &g.digest, grey, nomad)
                 }),
@@ -1408,6 +1420,14 @@ pub fn plans() -> Vec<PlanGroup> {
             removals: 0,
             destructive: false,
             plan: Some(workload_plan("home-nomad")),
+        },
+        PlanGroup {
+            digest: super::stacks::PLAN_DNS.into(),
+            hosts: vec!["stack:dns".into()],
+            changes: 5,
+            removals: 0,
+            destructive: true,
+            plan: Some(super::stacks::dns_plan()),
         },
     ]
 }
@@ -2852,6 +2872,33 @@ pub fn host_detail(host: &HostSummary, now: DateTime<Utc>) -> HostDetail {
         executors: vec![],
         actions: demo_actions(host, pending),
         paused_units,
+    }
+}
+
+/// A stack as a target, which has checks, drift and runs like any other.
+pub(super) fn stack_record(
+    summary: HostSummary,
+    health_results: Vec<HealthResultDto>,
+    drift: Vec<DriftItem>,
+    now: DateTime<Utc>,
+) -> HostDetail {
+    let recent_runs = super::runs::summaries(&summary, now);
+    HostDetail {
+        latest_run: recent_runs
+            .first()
+            .map(|r| super::runs::report_for(&summary.id, r, now)),
+        recent_runs,
+        health_checks: host_checks(&health_results, &summary.id),
+        health_results,
+        drift,
+        summary,
+        facts: json!({}),
+        facts_at: None,
+        resources: vec![],
+        workloads: vec![],
+        executors: vec![],
+        actions: vec![],
+        paused_units: vec![],
     }
 }
 

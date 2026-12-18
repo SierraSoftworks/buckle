@@ -2,10 +2,11 @@
 //! rounded block coloured by its rollout state and health, the gate before
 //! each stage drawn as a barrier, and the bake countdown on the stage header.
 //! Hover or focus a block for its target's card; press it to open the target
-//! (its page, or wherever `on_pick` shows it). A stage's hosts come first;
-//! each cluster's workloads follow in a section under the cluster's name, as
-//! round blocks: hollow while a workload waits for an earlier step, a need or
-//! its cluster's steward.
+//! (its page, or wherever `on_pick` shows it). A stage's hosts come first,
+//! as squares; its Terraform stacks follow as round blocks, then each
+//! cluster's workloads in a section under the cluster's name, as diamonds.
+//! A block is hollow while it waits for an earlier step, a need, its runner
+//! or its cluster's steward.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -264,7 +265,7 @@ pub fn pipeline(props: &PipelineProps) -> Html {
             </div>
             { card.unwrap_or_default() }
             if props.legend {
-                { legend(units().any(|h| h.kind != TargetKind::Host), units().any(|h| h.removal)) }
+                { legend(units().any(|h| !matches!(h.kind, TargetKind::Host | TargetKind::Stack)), units().any(|h| h.kind == TargetKind::Stack), units().any(|h| h.removal)) }
             }
             if !p.duplicates.is_empty() {
                 <p class="pipeline__note muted">
@@ -275,7 +276,7 @@ pub fn pipeline(props: &PipelineProps) -> Html {
     }
 }
 
-fn legend(has_cluster: bool, has_removal: bool) -> Html {
+fn legend(has_cluster: bool, has_stack: bool, has_removal: bool) -> Html {
     let item = |class: Classes, label: &'static str| {
         html! {
             <li class="legend__item">
@@ -289,9 +290,10 @@ fn legend(has_cluster: bool, has_removal: bool) -> Html {
             { item(classes!("block--healthy", "block--regressed"), "health failing") }
             { item(classes!("block--planned", "block--needs-approval"), "needs approval") }
             { item(classes!("block--failed", "block--attention"), "needs attention") }
-            if has_cluster {
-                { item(classes!("block--healthy", "block--cluster"), "workload") }
-                { item(classes!("block--planned", "block--cluster", "block--waiting"), "waiting (need, limit, steward)") }
+            if has_stack { { item(classes!("block--healthy", "block--stack"), "stack") } }
+            if has_cluster { { item(classes!("block--healthy", "block--cluster"), "workload") } }
+            if has_cluster || has_stack {
+                { item(classes!("block--planned", "block--cluster", "block--waiting"), "waiting (need, limit, steward, runner)") }
             }
             if has_removal {
                 { item(classes!("block--planned", "block--cluster", "block--removal"), "removing") }
@@ -413,6 +415,14 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
             if !stage.targets.is_empty() {
                 <div class="stage__blocks" style={style.clone()} role="list">
                     { for stage.targets.iter().map(|h| block(h, props, on_pick)) }
+                </div>
+            }
+            if !stage.stacks.is_empty() {
+                <div class="stage__cluster" data-testid="stage-stacks">
+                    <RouteLink to={Route::Stacks} classes={classes!("stage__cluster-label")}>{ "Stacks" }</RouteLink>
+                    <div class="stage__blocks" style={style.clone()} role="list" aria-label="Stacks">
+                        { for stage.stacks.iter().map(|h| block(h, props, on_pick)) }
+                    </div>
                 </div>
             }
             { for stage.clusters.iter().map(|c| html! {

@@ -196,6 +196,21 @@
     white-space: nowrap;
   }
 
+  // A stack's resource: its address, then how it changes under it.
+  &--stack &__resource {
+    max-width: calc(100% - 6.5rem);
+  }
+
+  &--stack &__does {
+    order: 2;
+    flex-basis: 100%;
+    margin-left: 1.55rem;
+
+    &:empty {
+      display: none;
+    }
+  }
+
   &__toggle {
     display: inline-flex;
     align-self: center;

@@ -15,7 +15,7 @@ use super::run::{
 };
 use super::tone::{Tone, host_error_headline, host_error_tone};
 use super::units;
-use super::words::column;
+use super::words::{column, summary};
 
 /// One module of a target, as its card lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,7 +273,14 @@ fn planned(plan: &FleetPlan, target: &str) -> Vec<Line> {
                 .iter()
                 .filter(|s| s.changed_hosts().any(|h| h == target))
                 .count();
-            line(&m.module, changes(steps))
+            // A stack's own plan is all it has: said by what it does.
+            let own = units::stack_target(&m.module) == target;
+            let note = if own {
+                summary(&m.module, Some(m), &[], false, 0)
+            } else {
+                changes(steps)
+            };
+            line(&m.module, note)
         })
         .collect();
     let mut gone: Vec<(&str, usize)> = Vec::new();

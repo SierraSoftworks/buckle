@@ -38,8 +38,9 @@ const NAV: &[NavItem] = &[
     ),
     ("Schedules", yi::ALARM_CLOCK, Route::Schedules),
     ("Hosts", yi::SERVER, Route::Hosts),
-    ("Workloads", yi::LAYERS, Route::Workloads),
+    ("Workloads", icons::WORKLOAD, Route::Workloads),
     ("Clusters", yi::WAYPOINTS, Route::Clusters),
+    ("Stacks", yi::LAYERS, Route::Stacks),
     ("Audit", yi::SCROLL_TEXT, Route::Audit),
 ];
 
@@ -52,6 +53,7 @@ fn section(route: &Route) -> Route {
         Route::Host { .. } => Route::Hosts,
         Route::Cluster { .. } => Route::Clusters,
         Route::Workload { .. } => Route::Workloads,
+        Route::Stack { .. } => Route::Stacks,
         Route::Schedule { .. } => Route::Schedules,
         other => other.clone(),
     }

@@ -17,7 +17,7 @@ describe("the rollout pipeline", () => {
     const blocks = page.locator(".pipeline .stage .block");
     await blocks.first().waitFor();
     const units = await blocks.evaluateAll((els) => els.map((e) => [e.dataset.host, e.dataset.workload ?? ""].join("/")));
-    assert.equal(units.length, 31, "the rollout targets 25 hosts and 6 workloads");
+    assert.equal(units.length, 32, "the rollout targets 25 hosts, 6 workloads and a stack");
     assert.equal(new Set(units).size, units.length, "no unit is drawn twice");
     // Stage membership: each host appears under one data-stage only.
     const byStage = await page.locator(".stage").evaluateAll((stages) =>
@@ -30,7 +30,7 @@ describe("the rollout pipeline", () => {
     const states = new Set(await blocks.evaluateAll((els) => els.map((e) => e.dataset.state)));
     for (const s of STATES) assert.ok(states.has(s), `a ${s} block`);
     // A large stage wraps onto rows.
-    const cloud = page.locator('.stage[data-stage="cloud"] .stage__blocks');
+    const cloud = page.locator('.stage[data-stage="cloud"] .stage__blocks').first();
     assert.equal(await cloud.evaluate((el) => getComputedStyle(el).getPropertyValue("--per-row").trim()), "5");
     await close();
   });
@@ -236,18 +236,18 @@ describe("approving a phase", () => {
     const dialog = page.getByRole("alertdialog", { name: "Approve cloud of rollout #42" });
     await dialog.waitFor();
     const summary = await dialog.getByTestId("approval-summary").textContent();
-    assert.match(summary, /12 hosts/);
-    assert.match(summary, /4 destructive steps \(3 removals\)/);
+    assert.match(summary, /12 hosts and 1 stack/);
+    assert.match(summary, /6 destructive steps, including 3 removals/);
     assert.match(summary, /5b1c9e02 e07aa341/);
     assert.match(await dialog.getByTestId("approval-warnings").textContent(), /apt\.package\[grey-agent\]/);
-    const approve = dialog.getByRole("button", { name: "Approve 12 hosts" });
+    const approve = dialog.getByRole("button", { name: "Approve 12 hosts and 1 stack" });
     assert.ok(await approve.isDisabled(), "approval waits for the destructive steps to be acknowledged");
-    await dialog.getByRole("checkbox", { name: /I have reviewed the 4 destructive steps/ }).check();
+    await dialog.getByRole("checkbox", { name: /I have reviewed the 6 destructive steps/ }).check();
     assert.ok(await approve.isEnabled());
     await dialog.getByRole("textbox", { name: /Note/ }).fill("grey is retired; reviewed with bob");
     await approve.click();
 
-    await page.getByRole("status").filter({ hasText: "Approved cloud: 2 plans bound." }).waitFor();
+    await page.getByRole("status").filter({ hasText: "Approved cloud: 3 plans bound." }).waitFor();
     await dialog.waitFor({ state: "detached" });
     await eventually(async () => {
       const gate = page.locator('.pipeline__step:has(.stage[data-stage="cloud"]) .gate');

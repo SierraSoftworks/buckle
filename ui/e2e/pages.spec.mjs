@@ -63,8 +63,8 @@ describe("every page renders in demo mode", () => {
     const dialog = page.getByRole("alertdialog", { name: "Approve cloud of rollout #42" });
     assert.match(await dialog.getByTestId("approval-summary").textContent(), /12 hosts/);
     await dialog.getByRole("checkbox", { name: /I have reviewed/ }).check();
-    await dialog.getByRole("button", { name: "Approve 12 hosts" }).click();
-    await page.getByRole("status").filter({ hasText: "Approved cloud: 2 plans bound." }).waitFor();
+    await dialog.getByRole("button", { name: "Approve 12 hosts and 1 stack" }).click();
+    await page.getByRole("status").filter({ hasText: "Approved cloud: 3 plans bound." }).waitFor();
     await decide(page, "Pause");
     await page.getByRole("alertdialog", { name: "Pause rollout #42" }).getByRole("button", { name: "Pause rollout" }).click();
     // Paused with a failed host: retrying it is the face, resuming past

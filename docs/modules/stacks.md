@@ -130,6 +130,18 @@ comes back starts with no state.
 Every `watch.drift` the runner plans the stack as it was last applied. A difference is shown on the
 stack and nothing is corrected; a re-apply does that, once its plan is approved.
 
+## In the UI
+
+**Stacks** lists each stack with the one thing to know about it: awaiting approval, locked, drifted
+or in sync. Below them are the runners, with what keeps a host from running stacks.
+
+<Screenshot name="stacks-list" alt="The Stacks page: each stack with its status, resources and last apply, and the runners below" />
+
+A stack's own page shows its outputs with what reads each one, its resources by module, its state's
+versions and its runs. What drifted, and a rollout's plan for it, are told there too.
+
+<Screenshot name="stacks-stack" alt="A stack's page: its runner, state and lock beside its outputs, and its resources by module" />
+
 ## State
 
 A stack's state is kept by the server, in the [bucket or directory](../agent/server.md#stacks) its
@@ -147,8 +159,8 @@ server.yaml names. A runner fetches it for one run at a time and hands back ever
 ### Unlocking by hand
 
 A runner that is gone for good never hands its lock back. An admin can take it away with
-`POST /api/v1/stacks/NAME/unlock` and a body of `{"reason": …, "confirm": "NAME"}`; the reason goes
-into the audit log.
+**Unlock…** on the stack's page, or `POST /api/v1/stacks/NAME/unlock` and a body of
+`{"reason": …, "confirm": "NAME"}`; the reason goes into the audit log.
 
 - **Make sure the run is over first.** If it still goes on, a second one can create the same
   resources twice.

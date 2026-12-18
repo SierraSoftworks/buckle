@@ -42,9 +42,9 @@ a new rollout of the revision the fleet is already on, to correct drift or redo 
 ## 2. Watch the pipeline
 
 Every targeted agent sends a plan, then each phase applies in waves of `parallel` hosts. The
-pipeline shows each phase as a stage: its hosts first as square blocks, then a section per cluster
-(headed by the cluster's name) with each workload as a round block, wrapping inside the stage. A
-unit is coloured by its state, also when its plan changes nothing (the stage counts those); one
+pipeline shows each phase as a stage: its hosts first as square blocks, then its Terraform
+[stacks](../modules/stacks.md) as round ones, then a section per cluster (headed by the cluster's
+name) with each workload as a diamond, wrapping inside the stage. A unit is coloured by its state, also when its plan changes nothing (the stage counts those); one
 waiting for an earlier step, a need or its cluster's steward is hollow and says what it waits for on hover. An approval gate sits before each
 stage that needs one: approved, needs approval, or waiting. The health check between stages is
 drawn only when it holds the rollout (paused).
@@ -169,12 +169,13 @@ agent. Upgrade the fleet's agents one revision before the first such `needs`.
 ## 3. Review and approve
 
 A phase with `approval: required` (or `if_destructive`, when a plan removes or deletes something)
-waits at its gate. The rollout's **Changes** section lists the modules and workloads it changes, each
+waits at its gate. The rollout's **Changes** section lists the modules, workloads and stacks it changes, each
 with how far it is and what it waits on. Open one to see:
 
 - **What changes**: each resource it changes, with its diff, and what the plan warns of. A failure
   comes first, with what it stops and a **Retry**. Where a template put a host value that differs per
-  host, it reads as a placeholder such as `«fact:host.id»`; hover it for the hosts' values.
+  host, it reads as a placeholder such as `«fact:host.id»`; hover it for the hosts' values. A stack
+  lists the resources it creates, updates, replaces and deletes, by address.
 - **Progress**: how far each target is through those changes. Targets that stand alike share a row.
 - **In the pipeline**: its targets stand out from the rest.
 
@@ -190,9 +191,12 @@ Secrets never appear in a plan: a rotated secret shows as a token such as
 
 Approve from the **Approve…** button at the top right of the rollout, or the split button of the
 overview's latest rollout card. It is disabled until every phase before it has finished, so an
-approval is never given blind. The dialog names the hosts, the destructive steps, the plan's
+approval is never given blind. The dialog names the hosts, workloads and stacks, the destructive steps, the plan's
 warnings, the hosts without a plan yet and the plan digests it binds; destructive steps must be acknowledged first, and the note goes
 into the audit log.
+
+A stack can also be approved alone, with **Approve…** where its plan is open under **Changes**; the
+rest of its phase goes on waiting.
 
 <Screenshot name="rollout-approve" alt="The approval dialog with its summary, destructive-step acknowledgement and audit note" />
 

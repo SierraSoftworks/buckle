@@ -2,12 +2,12 @@
 //! the rollout and its own actions.
 
 use buckle_api::{
-    HostRolloutState, HostSummary, PlanGroup, RolloutDetail, RolloutHost, RolloutPhase,
+    HostRolloutState, HostSummary, PlanGroup, RolloutDetail, RolloutHost, RolloutPhase, TargetKind,
 };
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 
-use super::{Ask, baking, failed, finished_state, tone_of_event};
+use super::{Ask, Scope, baking, earlier_running, failed, finished_state, tone_of_event};
 use crate::components::plan::body as plan_body;
 use crate::components::unit_card::unit_head;
 use crate::components::{
@@ -55,6 +55,20 @@ fn can_replan(s: HostRolloutState) -> bool {
     )
 }
 
+/// The approval of `h` by itself, where it waits for one that can be given:
+/// a stack's plan is its own, and is approved without the rest of its phase.
+pub(super) fn approvable_alone(d: &RolloutDetail, h: &RolloutHost) -> Option<Scope> {
+    let phase = d.phases.iter().find(|p| p.name == h.phase)?;
+    let waits = h.kind == TargetKind::Stack
+        && h.needs_approval
+        && h.plan_digest.is_some()
+        && h.state == HostRolloutState::Planned;
+    (waits && earlier_running(d, phase).is_empty()).then(|| Scope {
+        phase: h.phase.clone(),
+        target: Some(units::key(h)),
+    })
+}
+
 /// A target's own actions in a rollout, the most likely first (the split
 /// button's face): retry what failed, continue past its failed checks,
 /// expedite its bake (or all of its phase's), or redeploy one already done,
@@ -75,6 +89,9 @@ pub(super) fn target_menu(
     };
     let host = || units::key(h);
     let mut items = Vec::new();
+    if let Some(scope) = approvable_alone(d, h) {
+        items.push(item("Approve…", Ask::Approve(scope)));
+    }
     if can_replan(h.state) {
         let label = format!("{}…", replan_label(h.state, h.plan_digest.is_some()));
         items.push(item(&label, Ask::Host("retry", host())));

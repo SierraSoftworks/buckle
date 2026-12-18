@@ -383,7 +383,7 @@ pub fn areas(d: &RolloutDetail, runs: &Runs, wanting: &[&str]) -> Areas {
                     HostRolloutState::Pending | HostRolloutState::PlanPending
                 )
         })
-        .map(|(_, k)| k.clone())
+        .map(|(_, k)| units::stack_name(k).to_owned())
         .collect();
     Areas {
         list,

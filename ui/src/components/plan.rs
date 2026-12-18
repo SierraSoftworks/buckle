@@ -66,6 +66,8 @@ pub fn plan_group(props: &PlanGroupProps) -> Html {
 pub enum Mark {
     Create,
     Modify,
+    /// Deleted and made again, as a stack's resource can be.
+    Replace,
     Remove,
     /// A removal that only forgets the record.
     Forget,
@@ -79,6 +81,7 @@ impl Mark {
             (StepOutcome::NoOp, _) => Mark::Unchanged,
             (StepOutcome::Blocked, _) => Mark::Blocked,
             (_, Some(DiffKind::Create)) => Mark::Create,
+            (_, Some(DiffKind::Replace)) => Mark::Replace,
             (_, Some(DiffKind::Delete)) => Mark::Remove,
             _ => Mark::Modify,
         }
@@ -88,6 +91,7 @@ impl Mark {
         match self {
             Mark::Create => ("create", "creates", icons::create()),
             Mark::Modify => ("modify", "modifies", icons::modify()),
+            Mark::Replace => ("replace", "replaces", icons::replace()),
             Mark::Remove => ("remove", "removes", icons::remove()),
             Mark::Forget => ("forget", "forgets", icons::remove()),
             Mark::Blocked => ("blocked", "blocked", icons::blocked()),

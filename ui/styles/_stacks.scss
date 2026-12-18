@@ -1,0 +1,190 @@
+// A Terraform stack's page: its outputs, its resources by module and the
+// report of a run.
+@use 'tokens' as *;
+
+// `name = value`, the values in line; the link at the end of a row says that
+// something reads it.
+.outputs {
+  display: grid;
+  grid-template-columns: max-content max-content minmax(0, 1fr) 24px;
+  gap: 0.5rem 0.65rem;
+  margin: 0;
+  font-family: var(--yi-font-mono);
+  font-size: 0.8125rem;
+  line-height: 1.6;
+
+  &__row {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+    align-items: start;
+  }
+
+  &__name {
+    font-weight: 500;
+  }
+
+  &__eq {
+    color: var(--yi-fg-subtle);
+  }
+
+  &__value {
+    min-width: 0;
+    margin: 0;
+    overflow-wrap: anywhere;
+
+    pre {
+      margin: 0;
+      font: inherit;
+      white-space: pre-wrap;
+    }
+
+    .secret {
+      font-family: var(--yi-font-body);
+    }
+  }
+
+  &__unknown {
+    padding: 0 0.35em;
+    border: 1px dashed var(--yi-line-strong);
+    border-radius: var(--yi-radius-sm);
+    color: var(--yi-fg-muted);
+    font-style: italic;
+  }
+
+  &__link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 22px;
+    border-radius: var(--yi-radius-sm);
+    color: var(--yi-fg-muted);
+
+    &:hover {
+      background: var(--yi-tone-2);
+      color: var(--yi-fg);
+    }
+  }
+
+  &__readers {
+    display: grid;
+    gap: 0.15rem;
+    margin: 0.25rem 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  @media (max-width: 560px) {
+    grid-template-columns: max-content minmax(0, 1fr) 24px;
+
+    // The value goes under its name.
+    &__value {
+      grid-row: 2;
+      grid-column: 1 / 3;
+      padding-left: 1rem;
+    }
+
+    .tip {
+      grid-column: 3;
+    }
+  }
+}
+
+.stack-module {
+  border-top: 1px solid var(--yi-line);
+
+  &:first-child {
+    border-top: 0;
+  }
+
+  &__head {
+    display: grid;
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 2fr) 20px;
+    gap: 0.25rem 1rem;
+    align-items: baseline;
+    width: 100%;
+    padding: 0.6rem 0.75rem;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    font-size: 0.84rem;
+    text-align: start;
+    cursor: pointer;
+
+    &:hover {
+      background: var(--yi-tone-1);
+    }
+
+    &:focus-visible {
+      @include focus-ring;
+    }
+
+    span {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+  }
+
+  &__chevron {
+    display: inline-flex;
+    align-self: center;
+    color: var(--yi-fg-subtle);
+
+    .icon {
+      width: 13px;
+      height: 13px;
+    }
+
+    [aria-expanded='true'] > & .icon {
+      rotate: 90deg;
+    }
+  }
+
+  &__resources {
+    margin: 0 0 0.6rem;
+    padding: 0 0.75rem 0 1.5rem;
+    list-style: none;
+
+    li {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0.15rem 0.65rem;
+      padding: 0.4rem 0;
+      border-top: 1px solid var(--yi-line);
+      font-size: 0.8125rem;
+    }
+
+    .mono {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+  }
+
+  @media (max-width: 560px) {
+    &__head {
+      grid-template-columns: minmax(0, 1fr) 20px;
+
+      .muted {
+        grid-row: 2;
+        grid-column: 1 / -1;
+      }
+    }
+  }
+}
+
+// What stands over a stack's page, apart from the columns under it.
+.stack-page > .grid--host {
+  margin-top: 1rem;
+}
+
+// On a phone the table scrolls, rather than its names wrap at every dash.
+.stack-name {
+  min-width: 11rem;
+}
+
+.stack-run {
+  margin-top: 1rem;
+}

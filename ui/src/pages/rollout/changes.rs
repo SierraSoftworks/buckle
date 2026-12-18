@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use yew::prelude::*;
 
-use super::target::TargetPane;
+use super::target::{TargetPane, approvable_alone};
 use super::{Ask, failed};
 use crate::components::diff::FactExemplars;
 use crate::components::plan::{Mark as Change, mark as change_mark};
@@ -31,7 +31,7 @@ use crate::logic::format::count;
 use crate::logic::limits;
 use crate::logic::tone::{Tone, rollout_finished};
 use crate::logic::units;
-use crate::logic::words::step_does;
+use crate::logic::words::{address, step_does, verb};
 
 /// What the section shows, kept in the URL so that a link shows what its
 /// sender saw. An area named here is picked out in the pipeline.
@@ -189,6 +189,19 @@ fn area_pane(props: &ChangesProps, a: &Area, phases: &Phases) -> Html {
             })
         })
     };
+    let approve = props
+        .detail
+        .phases
+        .iter()
+        .flat_map(|p| &p.hosts)
+        .filter(|h| props.admin && a.on(&units::key(h)).is_some())
+        .find_map(|h| approvable_alone(&props.detail, h))
+        .map(|scope| {
+            let on_ask = props.on_ask.clone();
+            let onclick =
+                Callback::from(move |_: MouseEvent| on_ask.emit(Ask::Approve(scope.clone())));
+            html! { <Button small=true {onclick}>{ "Approve…" }</Button> }
+        });
     let head = html! {
         <div class="areas__head">
             <h3 data-testid="area-name">{ a.name.clone() }</h3>
@@ -197,6 +210,7 @@ fn area_pane(props: &ChangesProps, a: &Area, phases: &Phases) -> Html {
                 <Segmented label="Show" testid="area-view" value={if by_target { "progress" } else { "changes" }}
                     options={vec![("changes".into(), "What changes".into()), ("progress".into(), "Progress".into())]} on_change={on_view} />
             }
+            { approve.unwrap_or_default() }
         </div>
     };
     let problems = problems(&props.detail, &props.runs, a);
@@ -332,6 +346,7 @@ fn what_changes(props: &ChangesProps, a: &Area, problems: &[Problem], phases: &P
         .collect::<Vec<_>>();
     html! { <>
         { for plan.map(|f| warnings(f, &a.name)).unwrap_or_default().into_iter().map(warning) }
+        { lost(&steps) }
         if !leaves.is_empty() {
             <p class="areas__why">{ format!("Left the configuration of {}: this removes its job there.", listed(&leaves)) }</p>
         }
@@ -366,6 +381,39 @@ fn what_changes(props: &ChangesProps, a: &Area, problems: &[Problem], phases: &P
             <p class="muted small">{ "Planned ahead of what it waits on. Applied only if its real plan keeps these resources and actions; otherwise it asks for approval again." }</p>
         }
     </> }
+}
+
+/// What a stack's plan takes away, which no rollback brings back.
+fn lost(steps: &[&FleetStep]) -> Html {
+    let of = |diff: DiffKind| {
+        steps
+            .iter()
+            .filter(|s| address(&s.kind, &s.key).is_some())
+            .filter(|s| {
+                s.variants
+                    .iter()
+                    .any(|v| v.value.diff == Some(diff) && v.value.destructive)
+            })
+            .count()
+    };
+    let is = |n: usize| if n == 1 { "is" } else { "are" };
+    let said = match (of(DiffKind::Replace), of(DiffKind::Delete)) {
+        (0, 0) => return html! {},
+        (r, 0) => format!("{} {} replaced.", count(r, "resource", "resources"), is(r)),
+        (0, d) => format!("{} {} deleted.", count(d, "resource", "resources"), is(d)),
+        (r, d) => format!(
+            "{} {} replaced and {d} {} deleted.",
+            count(r, "resource", "resources"),
+            is(r),
+            is(d)
+        ),
+    };
+    html! {
+        <Note kind={NoteKind::Warn} testid="stack-lost">
+            <strong>{ said }</strong>
+            { " A rollback leaves stacks as they are, so it does not undo this." }
+        </Note>
+    }
 }
 
 fn removal(r: &RemovalView, scope: Html) -> Html {
@@ -445,14 +493,21 @@ fn change_row(props: &ChangeRowProps) -> Html {
             }
         })
     };
+    // An address names its type, and is long: what happens to it is said in
+    // place of the type, and how on a line of its own.
+    let stack = address(&s.kind, &s.key).is_some();
+    let kind = match chosen.diff {
+        Some(d) if stack => verb(d).to_owned(),
+        _ => s.kind.clone(),
+    };
     html! {
-        <li class="change" data-resource={s.resource()}>
+        <li class={classes!("change", stack.then_some("change--stack"))} data-resource={s.resource()}>
             <div class={classes!("change__row", more.then_some("change__row--opens"))} onclick={on_row}>
                 { change_mark(Change::of(chosen)) }
                 <span class="change__resource">{ secret_text(&s.key) }</span>
-                <span class="change__kind">{ s.kind.clone() }</span>
+                <span class="change__kind">{ kind }</span>
                 <span class="change__does">{ secret_text(&step_does(chosen)) }</span>
-                if chosen.destructive && chosen.diff != Some(DiffKind::Delete) {
+                if chosen.destructive && !matches!(chosen.diff, Some(DiffKind::Delete | DiffKind::Replace)) {
                     <Badge tone={Tone::Danger}>{ icons::alert() }{ "destructive" }</Badge>
                 }
                 if chosen.always_runs { <Badge tone={Tone::Warn}>{ "always runs" }</Badge> }

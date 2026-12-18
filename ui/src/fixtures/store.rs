@@ -20,7 +20,7 @@ use buckle_api::{
 };
 use chrono::Utc;
 
-use super::{data, flag};
+use super::{data, flag, stacks};
 use crate::api::ApiError;
 use crate::logic::live;
 
@@ -29,6 +29,7 @@ pub(super) struct State {
     /// Cluster targets, listed beside the hosts.
     pub clusters: Vec<HostSummary>,
     pub details: Vec<HostDetail>,
+    pub stacks: Vec<buckle_api::StackDetail>,
     pub rollouts: Vec<RolloutDetail>,
     /// One-off action runs, newest first.
     pub action_runs: Vec<buckle_api::ActionRun>,
@@ -51,10 +52,15 @@ impl State {
         let empty = flag("empty").is_some();
         let hosts = if empty { vec![] } else { data::hosts(now) };
         let clusters = if empty { vec![] } else { data::clusters(now) };
+        let stacks = if empty { vec![] } else { stacks::stacks(now) };
+        let records = stacks
+            .iter()
+            .filter_map(|d| Some(stacks::record(d, clusters.first()?, now)));
         let details = hosts
             .iter()
             .chain(clusters.iter())
             .map(|h| data::host_detail(h, now))
+            .chain(records)
             .collect();
         let mut rollouts = if empty { vec![] } else { data::rollouts(now) };
         if flag("awaiting").is_some()
@@ -71,6 +77,7 @@ impl State {
             hosts,
             clusters,
             details,
+            stacks,
             rollouts,
             action_runs: if empty {
                 vec![]
@@ -195,8 +202,11 @@ fn attention_of(s: &State) -> buckle_api::attention::AttentionList {
         .iter()
         .flat_map(|d| d.paused_units.iter().cloned())
         .collect();
+    let stacks: Vec<buckle_api::StackSummary> =
+        stacks_of(s).into_iter().map(|d| d.summary).collect();
     let items = build(
         &AttentionInputs {
+            stacks: &stacks,
             paused: &paused,
             hosts: &s.hosts,
             clusters: &s.clusters,
@@ -377,6 +387,12 @@ pub fn rollout_runs(id: &str) -> Result<buckle_api::RolloutRuns, ApiError> {
 pub fn patch_host(id: &str, patch: &HostPatch) -> Result<HostSummary, ApiError> {
     admin()?;
     with(|s| {
+        if let Some(name) = id.strip_prefix("stack:") {
+            if let Some(notes) = &patch.notes {
+                stack_mut(s, name)?.summary.notes = notes.clone();
+            }
+            return stack_changed(s, name);
+        }
         let host = s
             .hosts
             .iter_mut()
@@ -667,6 +683,16 @@ pub fn check_drift(id: &str, workload: Option<&str>) -> Result<HostSummary, ApiE
             );
             return Ok(s.host_changed(id).expect("the host exists"));
         }
+        if let Some(name) = id.strip_prefix("stack:") {
+            stack_mut(s, name)?.summary.drift_at = Some(now);
+            s.record(
+                &actor(),
+                "target.drift.check",
+                id,
+                format!("{} asked {scope} to check for drift", actor()),
+            );
+            return stack_changed(s, name);
+        }
         let cluster = s
             .clusters
             .iter_mut()
@@ -688,6 +714,78 @@ pub fn check_drift(id: &str, workload: Option<&str>) -> Result<HostSummary, ApiE
         });
         Ok(cluster)
     })
+}
+
+/// The stacks, each with its part in the rollout in progress.
+fn stacks_of(s: &State) -> Vec<buckle_api::StackDetail> {
+    let active = s
+        .rollouts
+        .iter()
+        .find(|r| crate::logic::tone::rollout_active(r.summary.state));
+    s.stacks
+        .iter()
+        .map(|d| stacks::in_rollout(d.clone(), active))
+        .collect()
+}
+
+fn stack_mut<'a>(
+    s: &'a mut State,
+    name: &str,
+) -> Result<&'a mut buckle_api::StackDetail, ApiError> {
+    s.stacks
+        .iter_mut()
+        .find(|d| d.summary.name == name)
+        .ok_or_else(|| ApiError::NotFound(format!("No stack '{name}'.")))
+}
+
+/// Brings the target's record in line with its stack, and says so.
+fn stack_changed(s: &mut State, name: &str) -> Result<HostSummary, ApiError> {
+    let stack = stack_mut(s, name)?.summary.clone();
+    let id = crate::logic::units::stack_target(name);
+    let record = s
+        .details
+        .iter_mut()
+        .find(|d| d.summary.id == id)
+        .ok_or_else(|| ApiError::NotFound(format!("No stack '{name}'.")))?;
+    record.summary.notes = stack.notes;
+    record.summary.drift_at = stack.drift_at;
+    let target = record.summary.clone();
+    s.outbox
+        .push(LiveEvent::StackChanged { stack: name.into() });
+    Ok(target)
+}
+
+pub fn stacks() -> Result<buckle_api::StackList, ApiError> {
+    with(|s| Ok(stacks::list(&stacks_of(s))))
+}
+
+pub fn stack(name: &str) -> Result<buckle_api::StackDetail, ApiError> {
+    with(|s| {
+        stacks_of(s)
+            .into_iter()
+            .find(|d| d.summary.name == name)
+            .ok_or_else(|| ApiError::NotFound(format!("No stack '{name}'.")))
+    })
+}
+
+pub fn unlock_stack(name: &str, reason: &str) -> Result<buckle_api::StackDetail, ApiError> {
+    admin()?;
+    with(|s| {
+        let held = stack_mut(s, name)?.summary.lock.take();
+        let Some(held) = held else {
+            return Err(ApiError::Conflict(format!("{name} is not locked.")));
+        };
+        stack_mut(s, name)?.summary.waiting = None;
+        let (id, who) = (crate::logic::units::stack_target(name), actor());
+        s.record(
+            &who,
+            "stack.unlock",
+            &id,
+            format!("{who} took {name}'s lock from {}: {reason}", held.host),
+        );
+        stack_changed(s, name).map(|_| ())
+    })?;
+    stack(name)
 }
 
 pub fn upgrade_host(id: &str, version: Option<&str>) -> Result<HostSummary, ApiError> {
@@ -1152,6 +1250,10 @@ pub fn approve(id: &str, request: &ApproveRequest) -> Result<RolloutDetail, ApiE
         }
         let mut covered = 0;
         for h in &mut phase.hosts {
+            let key = crate::logic::units::key(h);
+            if request.target.as_ref().is_some_and(|t| *t != key) {
+                continue;
+            }
             if h.plan_digest
                 .as_ref()
                 .is_some_and(|d| request.plan_digests.contains(d))
@@ -1168,13 +1270,15 @@ pub fn approve(id: &str, request: &ApproveRequest) -> Result<RolloutDetail, ApiE
         }
         phase.approved_by = Some(actor());
         phase.approved_at = Some(Utc::now());
-        if phase.state == PhaseState::AwaitingApproval {
+        if phase.state == PhaseState::AwaitingApproval
+            && phase.hosts.iter().all(|h| !h.needs_approval)
+        {
             phase.state = PhaseState::Pending;
         }
         let name = phase.name.clone();
         let changed: Vec<_> = phase.hosts.clone();
         let message = format!(
-            "Approved {} for {covered} hosts.",
+            "Approved {} for {covered} targets.",
             crate::logic::format::count(request.plan_digests.len(), "plan", "plans")
         );
         detail

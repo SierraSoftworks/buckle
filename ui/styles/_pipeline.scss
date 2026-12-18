@@ -97,7 +97,7 @@
     max-width: calc(var(--per-row, 4) * (var(--bk-block) + var(--bk-block-gap)));
   }
 
-  // A cluster's workloads, below the stage's hosts.
+  // The stage's stacks or a cluster's workloads, below its hosts.
   &__cluster {
     display: flex;
     flex-direction: column;
@@ -325,9 +325,24 @@
     opacity: 0.5;
   }
 
-  // A cluster: a virtual node, round so it never reads as a host.
-  &--cluster {
+  // A Terraform stack, round so it never reads as a host.
+  &--stack {
     border-radius: 50%;
+  }
+
+  // A workload (or a cluster): a diamond about as wide as a host's square.
+  &--cluster {
+    --turn: 45deg;
+    --size: 0.8;
+
+    border-radius: 3px;
+    transform: rotate(var(--turn)) scale(var(--size));
+
+    &:hover,
+    &:focus-visible,
+    &.block--selected {
+      transform: rotate(var(--turn)) scale(0.95);
+    }
   }
 
   // Held for an earlier stage or an executor: hollow, whatever it planned.

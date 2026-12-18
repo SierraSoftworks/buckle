@@ -36,7 +36,7 @@ pub fn attention_bell() -> Html {
     };
     html! {
         <NotificationPanel title="Needs attention" {label} count={groups.len() as u32} tone={worst.yi()}
-            description={html! { "Unhealthy hosts, checks and workloads, registrations, offline agents, version skew, stale plans, paused rollouts, skipped schedules, refused identities and failing webhooks" }}
+            description={html! { "Unhealthy hosts, checks and workloads, registrations, offline agents, version skew, stale plans, paused rollouts, skipped schedules, stuck or drifted stacks, refused identities and failing webhooks" }}
             empty={html! { "Every host and workload is healthy, and every agent registered, connected, current and on a plan its phase approved." }}
             attrs={attrs! { "data-testid" => "attention-bell" }}>
             { for groups.into_iter().map(|(subject, items)| {
@@ -102,7 +102,8 @@ fn route(s: &AttentionSubject) -> Option<Route> {
         SubjectKind::Cluster => Route::Cluster { id },
         SubjectKind::Rollout => Route::Rollout { id },
         SubjectKind::Schedule => Route::Schedule { name: id },
-        SubjectKind::Webhook | SubjectKind::Stack => return None,
+        SubjectKind::Stack => Route::Stack { name: id },
+        SubjectKind::Webhook => return None,
     })
 }
 

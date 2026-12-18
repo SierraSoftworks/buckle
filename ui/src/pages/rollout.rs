@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use buckle_api::{
     ApproveRequest, ContinueRequest, HostRolloutState, PlanGroup, RolloutDetail, RolloutEvent,
-    RolloutHost, RolloutPhase, RolloutState,
+    RolloutHost, RolloutPhase, RolloutState, TargetKind,
 };
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
@@ -33,7 +33,7 @@ use crate::logic::fleet_plan::{fleet_tally, unit_label};
 use crate::logic::format::{count, relative, rollout_label, short, since, timestamp};
 use crate::logic::live::{apply_fleet, apply_rollout, rollout_refetch_at};
 use crate::logic::pipeline::{self, GateKind, GateState, layout};
-use crate::logic::plan::{ApprovalScope, approval_scope};
+use crate::logic::plan::approval_scope;
 use crate::logic::tone::{Tone, rollout_finished, rollout_state_label, rollout_state_tone};
 use crate::logic::units;
 use crate::store::use_live;
@@ -46,12 +46,62 @@ pub struct Props {
     pub id: String,
 }
 
+/// What an approval is for: a phase, or one target of it alone.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Scope {
+    pub phase: String,
+    pub target: Option<String>,
+}
+
+impl Scope {
+    pub fn phase(phase: &str) -> Self {
+        Scope {
+            phase: phase.to_owned(),
+            target: None,
+        }
+    }
+
+    /// The approval `phase` wants: of the whole of it, or where all that
+    /// waits is one stack, of that stack.
+    fn wanted(phase: &RolloutPhase) -> Self {
+        let mut waiting = phase
+            .hosts
+            .iter()
+            .filter(|h| h.needs_approval && !finished_state(h.state) && !under_way(h.state));
+        let target = match (waiting.next(), waiting.next()) {
+            (Some(h), None) if h.kind == TargetKind::Stack => Some(units::key(h)),
+            _ => None,
+        };
+        Scope {
+            phase: phase.name.clone(),
+            target,
+        }
+    }
+
+    /// The target's name, else the phase's.
+    fn name(&self) -> &str {
+        match &self.target {
+            Some(t) => units::stack_name(t),
+            None => &self.phase,
+        }
+    }
+
+    /// The hosts of `phase` it is about.
+    fn hosts<'a>(&self, phase: &'a RolloutPhase) -> Vec<&'a RolloutHost> {
+        let mut hosts = approval_hosts(phase);
+        if let Some(t) = &self.target {
+            hosts.retain(|h| units::key(h) == *t);
+        }
+        hosts
+    }
+}
+
 /// The decision an open dialog is asking about.
 #[derive(Clone, PartialEq)]
 pub(crate) enum Ask {
-    Approve(String),
-    /// Confirmed: the phase and exactly the digests the dialog showed.
-    Bind(String, Vec<String>),
+    Approve(Scope),
+    /// Confirmed: what for, and exactly the digests the dialog showed.
+    Bind(Scope, Vec<String>),
     Reject,
     /// A rollout action (the API's), or `skip-phase`: resuming past failures.
     Action(&'static str),
@@ -315,10 +365,12 @@ pub fn rollout_page(props: &Props) -> Html {
             } else {
                 let all = || d.phases.iter().flat_map(|p| &p.hosts);
                 let workloads = all().filter(|h| units::is_placement(h)).count();
-                let clusters = all().filter(|h| h.kind == buckle_api::TargetKind::Cluster && h.workload.is_none()).count();
-                let hosts = all().count() - workloads - clusters;
+                let clusters = all().filter(|h| h.kind == TargetKind::Cluster && h.workload.is_none()).count();
+                let stacks = all().filter(|h| h.kind == TargetKind::Stack).count();
+                let hosts = all().count() - workloads - clusters - stacks;
                 let mut parts = vec![count(hosts, "host", "hosts")];
                 if workloads > 0 { parts.push(count(workloads, "workload", "workloads")); }
+                if stacks > 0 { parts.push(count(stacks, "stack", "stacks")); }
                 if clusters > 0 { parts.push(count(clusters, "cluster", "clusters")); }
                 let unchanged = all().filter(|h| units::unchanged(h)).count();
                 let mut line = format!("{} in {} stages · {}/{} done", parts.join(", "), d.phases.len(), s.hosts_done, s.hosts_total);
@@ -444,19 +496,20 @@ pub(crate) fn use_rollout_actions(id: String, set: Callback<RolloutDetail>) -> R
             wasm_bindgen_futures::spawn_local(async move {
                 let (result, done): (Result<RolloutDetail, ApiError>, String) = match &what {
                     Ask::Approve(_) => return,
-                    Ask::Bind(phase, digests) => (
+                    Ask::Bind(scope, digests) => (
                         api::approve(
                             &id,
                             &ApproveRequest {
-                                phase: phase.clone(),
+                                phase: scope.phase.clone(),
                                 plan_digests: digests.clone(),
-                                target: None,
+                                target: scope.target.clone(),
                                 note,
                             },
                         )
                         .await,
                         format!(
-                            "Approved {phase}: {} bound.",
+                            "Approved {}: {} bound.",
+                            scope.name(),
                             count(digests.len(), "plan", "plans")
                         ),
                     ),
@@ -608,7 +661,7 @@ pub(crate) fn use_approval_wanted(active: Option<String>, target: String) -> Opt
 
 fn ask_for(d: &Decision) -> Ask {
     match d {
-        Decision::Approve(phase) => Ask::Approve(phase.clone()),
+        Decision::Approve(phase) => Ask::Approve(Scope::phase(phase)),
         Decision::Reject => Ask::Reject,
         Decision::Pause => Ask::Action("pause"),
         Decision::Resume => Ask::Action("resume"),
@@ -698,8 +751,11 @@ fn failing_baselines(hosts: &[&RolloutHost]) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn scope_of(phase: &RolloutPhase, plans: &[PlanGroup]) -> ApprovalScope {
-    approval_scope(&approval_hosts(phase), plans)
+/// Whether there is a plan an approval of `scope` would bind.
+fn has_plans(scope: &Scope, phase: &RolloutPhase, plans: &[PlanGroup]) -> bool {
+    !approval_scope(&scope.hosts(phase), plans)
+        .digests
+        .is_empty()
 }
 
 /// The phases before `phase` that have not finished: an approval gate keeps
@@ -740,24 +796,25 @@ pub(crate) fn phase_approvable(
     phase: &RolloutPhase,
     plans: &[PlanGroup],
 ) -> bool {
-    why_not_approvable(d, phase, plans).is_none()
+    why_not_approvable(d, phase, &Scope::phase(&phase.name), plans).is_none()
 }
 
 /// Why `phase` cannot be approved yet, or `None` when it can.
 fn why_not_approvable(
     d: &RolloutDetail,
     phase: &RolloutPhase,
+    scope: &Scope,
     plans: &[PlanGroup],
 ) -> Option<String> {
     let running = earlier_running(d, phase);
     if !running.is_empty() {
         Some(format!(
             "{} can be approved once {} {} finished.",
-            phase.name,
+            scope.name(),
             running.join(", "),
             if running.len() == 1 { "has" } else { "have" }
         ))
-    } else if scope_of(phase, plans).digests.is_empty() {
+    } else if !has_plans(scope, phase, plans) {
         Some("No plans to approve yet.".to_string())
     } else {
         None
@@ -772,16 +829,18 @@ fn approve_button(
     plans: &[PlanGroup],
     open: &Callback<Ask>,
 ) -> Html {
-    let why_not = why_not_approvable(d, phase, plans);
+    let scope = Scope::wanted(phase);
+    let why_not = why_not_approvable(d, phase, &scope, plans);
     let title = why_not
         .clone()
-        .unwrap_or_else(|| format!("Review what {} binds and approve it", phase.name));
-    let (open, name) = (open.clone(), phase.name.clone());
+        .unwrap_or_else(|| format!("Review what {} binds and approve it", scope.name()));
+    let label = format!("Approve {}…", scope.name());
+    let open = open.clone();
     html! {
         <span {title} data-testid="approve-phase">
             <Button kind={Kind::Primary} disabled={why_not.is_some()}
-                onclick={Callback::from(move |_: MouseEvent| open.emit(Ask::Approve(name.clone())))}>
-                { format!("Approve {}…", phase.name) }
+                onclick={Callback::from(move |_: MouseEvent| open.emit(Ask::Approve(scope.clone())))}>
+                { label }
             </Button>
         </span>
     }
@@ -808,17 +867,18 @@ fn reveal_changes() {
 /// What the rollout wants of its operator, for its status line.
 fn approval_wanted(d: &RolloutDetail, phase: &RolloutPhase, plans: &[PlanGroup]) -> String {
     let running = earlier_running(d, phase);
+    let scope = Scope::wanted(phase);
+    let name = scope.name();
     if !running.is_empty() {
         let is = if running.len() == 1 { "is" } else { "are" };
         format!(
-            "{} needs approval once {} {is} done",
-            phase.name,
+            "{name} needs approval once {} {is} done",
             running.join(", ")
         )
-    } else if scope_of(phase, plans).digests.is_empty() {
-        format!("{} needs approval once it has planned", phase.name)
+    } else if !has_plans(&scope, phase, plans) {
+        format!("{name} needs approval once it has planned")
     } else {
-        format!("{} needs approval", phase.name)
+        format!("{name} needs approval")
     }
 }
 
@@ -855,46 +915,68 @@ fn dialog(
     let name = rollout_label(&d.summary.id);
     match ask {
         Ask::Bind(..) => html! {},
-        Ask::Approve(phase_name) => {
-            let Some(phase) = d.phases.iter().find(|p| &p.name == phase_name) else {
+        Ask::Approve(what) => {
+            let Some(phase) = d.phases.iter().find(|p| p.name == what.phase) else {
                 return html! {};
             };
-            let scope = scope_of(phase, plans);
+            let concerned = what.hosts(phase);
+            let scope = approval_scope(&concerned, plans);
             // What is sent is what this dialog shows: if the plans change
             // while it is open, it redraws with the new digests.
             let confirm = {
-                let (run, bind) = (
-                    run.clone(),
-                    Ask::Bind(phase_name.clone(), scope.digests.clone()),
-                );
+                let (run, bind) = (run.clone(), Ask::Bind(what.clone(), scope.digests.clone()));
                 Callback::from(move |note: String| run.emit((bind.clone(), note)))
             };
-            let hosts = scope.hosts.len();
-            let failing = failing_baselines(&approval_hosts(phase));
+            let covered: Vec<&RolloutHost> = concerned
+                .iter()
+                .copied()
+                .filter(|h| scope.hosts.contains(&units::key(h)))
+                .collect();
+            let targets = units::tally(&covered, "", false);
+            let phase_name = &phase.name;
+            let (confirm_label, approves) = match &what.target {
+                Some(_) => (
+                    format!("Approve {}", what.name()),
+                    format!("This approves the plan of {} in {phase_name}.", what.name()),
+                ),
+                None => (
+                    format!("Approve {targets}"),
+                    format!(
+                        "This approves {} on {targets} in {phase_name}.",
+                        count(scope.digests.len(), "distinct plan", "distinct plans")
+                    ),
+                ),
+            };
+            let names: Vec<String> = scope.hosts.iter().map(|t| unit_label(t)).collect();
+            let failing = failing_baselines(&concerned);
             let warnings = plan_warnings(scope.groups.iter().filter_map(|i| plans.get(*i)));
+            // A stack has none: what it deletes is in its plan.
+            let removals = match scope.removals {
+                0 => String::new(),
+                n => format!(", including {}", count(n, "removal", "removals")),
+            };
             let ack = (scope.destructive > 0).then(|| {
                 AttrValue::from(format!(
-                    "I have reviewed the {} destructive {}, including {}.",
+                    "I have reviewed the {} destructive {}{}.",
                     scope.destructive,
                     if scope.destructive == 1 {
                         "step"
                     } else {
                         "steps"
                     },
-                    count(scope.removals, "removal", "removals"),
+                    removals,
                 ))
             });
             html! {
-                <Confirm title={format!("Approve {phase_name} of rollout {name}")}
-                    confirm_label={format!("Approve {}", count(hosts, "host", "hosts"))}
+                <Confirm title={format!("Approve {} of rollout {name}", what.name())} {confirm_label}
                     acknowledge={ack} note=true note_placeholder="Why this is safe to go ahead"
                     {busy} {error} on_confirm={confirm} on_cancel={close.clone()}>
-                    <p>{ format!("This approves {} on {} in {phase_name}.", count(scope.digests.len(), "distinct plan", "distinct plans"), count(hosts, "host", "hosts")) }</p>
+                    <p>{ approves }</p>
                     <ul class="confirm__facts" data-testid="approval-summary">
-                        <li><strong>{ hosts }</strong>{ " hosts: " }<span class="mono">{ scope.hosts.join(", ") }</span></li>
-                        <li><strong>{ scope.changes }</strong>{ " changes across the distinct plans" }</li>
+                        <li><strong>{ targets }</strong>{ ": " }<span class="mono">{ names.join(", ") }</span></li>
+                        <li><strong>{ scope.changes }</strong>{ if scope.digests.len() == 1 { " changes" } else { " changes across the distinct plans" } }</li>
                         <li class={classes!((scope.destructive > 0).then_some("text-danger"))}>
-                            <strong>{ scope.destructive }</strong>{ " destructive steps (" }{ count(scope.removals, "removal", "removals") }{ ")" }
+                            <strong>{ scope.destructive }</strong>{ if scope.destructive == 1 { " destructive step" } else { " destructive steps" } }{ removals.clone() }
                         </li>
                         <li>{ "Binds digests " }{ for scope.digests.iter().map(|g| html! { <code class="mono">{ format!("{} ", short(g)) }</code> }) }</li>
                     </ul>
@@ -916,7 +998,7 @@ fn dialog(
                     if !scope.without_plan.is_empty() {
                         <p class="muted">{ format!("Not covered (no plan yet): {}.", scope.without_plan.join(", ")) }</p>
                     }
-                    <p class="muted small">{ "The approval binds these digests: an agent refuses to apply any other plan, and a host whose plan changes asks again." }</p>
+                    <p class="muted small">{ "The approval binds these digests: an agent refuses to apply any other plan, and a target whose plan changes asks again." }</p>
                 </Confirm>
             }
         }
@@ -1127,7 +1209,7 @@ mod tests {
     fn an_approval_binds_unchanged_plans() {
         for hosts in [&[("a", 0), ("b", 0)][..], &[("a", 0), ("b", 2)]] {
             let p = phase(hosts);
-            let scope = scope_of(&p, &plans(&p));
+            let scope = approval_scope(&approval_hosts(&p), &plans(&p));
             assert_eq!(
                 scope.digests.len(),
                 hosts.len(),
@@ -1153,10 +1235,26 @@ mod tests {
         p.hosts[0].baseline_failing = vec!["web/http".into()];
         p.hosts[1].state = HostRolloutState::Baking;
         p.hosts[1].needs_approval = true;
-        let scope = scope_of(&p, &plans(&p));
+        let scope = approval_scope(&approval_hosts(&p), &plans(&p));
         assert_eq!(scope.hosts, vec!["a".to_string()]);
         let failing = failing_baselines(&approval_hosts(&p));
         assert_eq!(failing.len(), 1);
         assert!(failing[0].contains('a') && failing[0].contains("web/http"));
+    }
+
+    /// One stack is approved by itself where nothing else waits for it,
+    /// whatever else its phase holds.
+    #[test]
+    fn a_lone_waiting_stack_is_approved_alone() {
+        for (others_wait, want) in [(false, "dns"), (true, "p")] {
+            let mut p = phase(&[("a", 1), ("stack:dns", 1)]);
+            p.name = "p".into();
+            p.hosts[0].needs_approval = others_wait;
+            p.hosts[1].kind = TargetKind::Stack;
+            p.hosts[1].needs_approval = true;
+            let scope = Scope::wanted(&p);
+            assert_eq!(scope.name(), want);
+            assert_eq!(scope.hosts(&p).len(), if others_wait { 2 } else { 1 });
+        }
     }
 }

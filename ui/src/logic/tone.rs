@@ -121,14 +121,17 @@ pub struct BlockLook {
 pub fn block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook {
     let mut classes = vec!["block", host_state_class(entry.state)];
     let mut label = host_state_label(entry.state).to_string();
-    // A workload (or an old-style cluster row) is round, so it never reads
-    // as a host.
+    // A workload (or an old-style cluster row) is a diamond and a stack is
+    // round, so neither reads as a host.
     if super::units::is_placement(entry) {
         classes.push("block--cluster");
         label = format!("workload, {label}");
     } else if entry.kind == buckle_api::TargetKind::Cluster {
         classes.push("block--cluster");
         label = format!("cluster, {label}");
+    } else if entry.kind == buckle_api::TargetKind::Stack {
+        classes.push("block--stack");
+        label = format!("stack, {label}");
     }
     // Nothing to change: drawn by its state like any other (an unchanged
     // unit that is up to date reads healthy), and said so for readers.
