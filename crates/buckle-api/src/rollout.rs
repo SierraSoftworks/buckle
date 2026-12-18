@@ -513,6 +513,120 @@ pub struct RolloutDetail {
     pub limits: Vec<RolloutLimit>,
 }
 
+/// `GET /api/v1/rollouts/{id}/runs`: how far each target got through what
+/// the rollout changes on it, module by module and step by step. Targets
+/// that have not started are left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolloutRuns {
+    pub targets: Vec<TargetRun>,
+}
+
+/// One target's run in a rollout, across its attempts: the current one, with
+/// what earlier ones applied folded in, as [`crate::PlanView::absorb`] does
+/// for its plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetRun {
+    /// The host, or `cluster/workload` ([`crate::placement_key`]).
+    pub target: String,
+    /// The run without what a progress view has no use for: steps already in
+    /// place, output and health readings.
+    /// `GET /rollouts/{id}/hosts/{host}/report` has the whole of it.
+    pub report: crate::RunReport,
+    /// Modules an earlier attempt applied and the current one had nothing
+    /// left to change in, with that attempt's number.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub earlier: std::collections::BTreeMap<String, u32>,
+}
+
+impl TargetRun {
+    pub fn new(target: String, mut report: crate::RunReport) -> Self {
+        trim(&mut report);
+        Self {
+            target,
+            report,
+            earlier: Default::default(),
+        }
+    }
+
+    /// Folds in the run of attempt `number`, which came before this one and
+    /// every attempt absorbed so far.
+    pub fn absorb(&mut self, number: u32, mut attempt: crate::RunReport) {
+        use crate::{ModuleState, StepState};
+        trim(&mut attempt);
+        for before in attempt.modules {
+            let applied = before.state == ModuleState::Applied;
+            let idle = |m: &crate::ModuleReport| {
+                m.steps.is_empty()
+                    && m.handlers.is_empty()
+                    && matches!(
+                        m.state,
+                        ModuleState::Pending | ModuleState::Unchanged | ModuleState::NotStarted
+                    )
+            };
+            match self
+                .report
+                .modules
+                .iter_mut()
+                .find(|m| m.name == before.name)
+            {
+                Some(now) if idle(now) => {
+                    if applied {
+                        self.earlier.insert(before.name.clone(), number);
+                        *now = before;
+                    }
+                }
+                Some(now) => {
+                    for (steps, earlier) in [
+                        (&mut now.steps, before.steps),
+                        (&mut now.handlers, before.handlers),
+                    ] {
+                        let done = earlier
+                            .into_iter()
+                            .filter(|s| s.state == StepState::Changed);
+                        for (at, step) in done.enumerate() {
+                            if !steps.iter().any(|s| s.id == step.id) {
+                                steps.insert(at.min(steps.len()), step);
+                            }
+                        }
+                    }
+                }
+                None if applied => {
+                    self.earlier.insert(before.name.clone(), number);
+                    self.report.modules.push(before);
+                }
+                None => {}
+            }
+        }
+        for removal in attempt.removals {
+            if removal.state == StepState::Changed
+                && !self
+                    .report
+                    .removals
+                    .iter()
+                    .any(|r| r.resource == removal.resource)
+            {
+                self.report.removals.push(removal);
+            }
+        }
+        self.report.recount();
+    }
+}
+
+/// Leaves only what a run changes or stumbled on.
+fn trim(report: &mut crate::RunReport) {
+    use crate::StepState;
+    for m in &mut report.modules {
+        m.health.clear();
+        m.steps.retain(|s| {
+            s.diff.is_some() || !matches!(s.state, StepState::Pending | StepState::Unchanged)
+        });
+        for s in m.steps.iter_mut().chain(&mut m.handlers) {
+            s.output = None;
+        }
+    }
+    report.recount();
+}
+
 /// Which layer a [`RolloutLimit`] is declared on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -693,4 +807,94 @@ pub struct AuditEntryRef {
     pub at: DateTime<Utc>,
     pub action: String,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ModuleState, RunReport, StepState};
+    use serde_json::json;
+
+    /// A report of `(module, state, [(step, state, changes something)])`.
+    fn report(modules: &[(&str, &str, &[(&str, &str, bool)])]) -> RunReport {
+        serde_json::from_value(json!({
+            "id": "r", "host": "pi-1", "revision": "a", "plan_digest": "d", "state": "running",
+            "updated_at": "2026-12-18T00:00:00Z",
+            "counts": {"modules": crate::ModuleCounts::default(), "steps": crate::StepCounts::default()},
+            "modules": modules.iter().map(|(name, state, steps)| json!({
+                "name": name, "state": state,
+                "steps": steps.iter().map(|(id, state, change)| json!({
+                    "id": id, "kind": "file.copy", "summary": "", "state": state,
+                    "diff": change.then_some("update"), "output": "noise",
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    fn states<'a>(t: &'a TargetRun, module: &str) -> (ModuleState, Vec<(&'a str, StepState)>) {
+        let m = t.report.modules.iter().find(|m| m.name == module).unwrap();
+        let steps = m.steps.iter().map(|s| (s.id.as_str(), s.state)).collect();
+        (m.state, steps)
+    }
+
+    #[test]
+    fn a_target_run_keeps_only_what_it_changes() {
+        let t = TargetRun::new(
+            "pi-1".into(),
+            report(&[(
+                "nomad",
+                "running",
+                &[
+                    ("a", "unchanged", false),
+                    ("b", "pending", true),
+                    ("c", "blocked", false),
+                ],
+            )]),
+        );
+        let (_, steps) = states(&t, "nomad");
+        assert_eq!(
+            steps,
+            vec![("b", StepState::Pending), ("c", StepState::Blocked)]
+        );
+        assert!(t.report.modules[0].steps.iter().all(|s| s.output.is_none()));
+    }
+
+    #[test]
+    fn a_retry_keeps_what_the_attempt_before_it_applied() {
+        let mut t = TargetRun::new(
+            "pi-1".into(),
+            report(&[
+                ("common", "unchanged", &[("x", "unchanged", false)]),
+                ("nomad", "running", &[("b", "running", true)]),
+            ]),
+        );
+        t.absorb(
+            1,
+            report(&[
+                ("common", "applied", &[("x", "changed", true)]),
+                (
+                    "nomad",
+                    "failed",
+                    &[("a", "changed", true), ("b", "failed", true)],
+                ),
+                ("late", "not_started", &[("y", "not_run", true)]),
+            ]),
+        );
+        assert_eq!(
+            states(&t, "common"),
+            (ModuleState::Applied, vec![("x", StepState::Changed)])
+        );
+        assert_eq!(
+            states(&t, "nomad"),
+            (
+                ModuleState::Running,
+                vec![("a", StepState::Changed), ("b", StepState::Running)]
+            ),
+            "the current attempt's own step wins"
+        );
+        assert_eq!(t.earlier.get("common"), Some(&1));
+        assert_eq!(t.earlier.len(), 1);
+        assert!(!t.report.modules.iter().any(|m| m.name == "late"));
+    }
 }
