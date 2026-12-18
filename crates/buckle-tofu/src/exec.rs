@@ -50,6 +50,8 @@ pub(crate) struct Invocation<'a> {
     pub dir: &'a Path,
     pub home: PathBuf,
     pub env: &'a BTreeMap<String, String>,
+    /// Only Unix can run it as someone else.
+    #[cfg_attr(not(unix), expect(dead_code))]
     pub user: Option<User>,
     pub timeout: Duration,
     pub cancel: &'a CancellationToken,
