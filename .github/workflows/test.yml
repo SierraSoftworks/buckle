@@ -104,6 +104,10 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         name: Start a k3s server
         run: sudo --preserve-env=GITHUB_ENV,RUNNER_TEMP scripts/k3s-dev-server.sh
+      # Stacks run with a real OpenTofu (crates/buckle-tofu/tests), likewise.
+      - if: matrix.os == 'ubuntu-latest'
+        name: Fetch OpenTofu
+        run: scripts/opentofu.sh
       - run: cargo test --workspace --no-fail-fast
       - if: failure() && matrix.os == 'ubuntu-latest'
         name: Nomad agent log

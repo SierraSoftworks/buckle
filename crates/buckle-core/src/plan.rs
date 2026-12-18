@@ -113,6 +113,14 @@ pub enum Diff {
     Delete {
         summary: String,
     },
+    /// Destroyed and made anew, because what changes cannot be changed in
+    /// place (a Terraform resource).
+    Replace {
+        summary: String,
+        /// As in [`Diff::Update`]: what the new one differs in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unified: Option<Redacted<String>>,
+    },
     /// Nothing to diff, e.g. "run `nomad node eligibility -enable`".
     Opaque {
         summary: String,
@@ -125,12 +133,13 @@ impl Diff {
             Diff::Create { summary, .. }
             | Diff::Update { summary, .. }
             | Diff::Delete { summary }
+            | Diff::Replace { summary, .. }
             | Diff::Opaque { summary } => summary,
         }
     }
 
     pub fn is_destructive(&self) -> bool {
-        matches!(self, Diff::Delete { .. })
+        matches!(self, Diff::Delete { .. } | Diff::Replace { .. })
     }
 
     /// Builds a unified diff of two redacted texts.
@@ -248,6 +257,7 @@ impl<'a> ModuleIntent<'a> {
                     Diff::Create { .. } => "create",
                     Diff::Update { .. } => "update",
                     Diff::Delete { .. } => "delete",
+                    Diff::Replace { .. } => "replace",
                     Diff::Opaque { .. } => "run",
                 },
             }

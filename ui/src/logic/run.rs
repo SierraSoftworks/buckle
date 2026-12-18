@@ -250,6 +250,7 @@ pub fn module_tally(m: &ModuleReport) -> Tally {
         match (s.diff, s.state) {
             (Some(buckle_api::DiffKind::Create), _) => one.create = 1,
             (Some(buckle_api::DiffKind::Delete), _) => one.remove = 1,
+            (Some(buckle_api::DiffKind::Replace), _) => (one.create, one.remove) = (1, 1),
             (Some(_), _) | (None, StepState::Changed) => one.modify = 1,
             (None, _) => {}
         }

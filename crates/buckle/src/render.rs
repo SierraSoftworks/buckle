@@ -164,7 +164,11 @@ fn render_step(out: &mut String, step: &Step) {
     let (marker, summary) = match &step.planned {
         Planned::NoOp => ("✓", "no change".to_owned()),
         Planned::Change { diff } => (
-            if diff.is_destructive() { "−" } else { "~" },
+            match diff {
+                Diff::Replace { .. } => "±",
+                _ if diff.is_destructive() => "−",
+                _ => "~",
+            },
             diff.summary().to_owned(),
         ),
         Planned::Blocked { reason } => ("!", format!("blocked: {reason}")),
@@ -192,6 +196,10 @@ fn render_step(out: &mut String, step: &Step) {
     if let Planned::Change { diff } = &step.planned {
         match diff {
             Diff::Update {
+                unified: Some(text),
+                ..
+            }
+            | Diff::Replace {
                 unified: Some(text),
                 ..
             } => {

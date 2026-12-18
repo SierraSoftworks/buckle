@@ -22,6 +22,7 @@ mod graph;
 pub mod loader;
 pub mod maintenance;
 mod planner;
+mod stack_inputs;
 pub mod stacks;
 pub mod targets;
 pub mod task_actions;
@@ -33,7 +34,8 @@ mod tests;
 
 pub use context::{host_labels, layer_vars_over, merged_labels, render_vars};
 pub use planner::action_step_key;
-pub use stacks::{LoadedStack, stack_context};
+pub use stack_inputs::{StackInputs, hcl_string};
+pub use stacks::{LoadedStack, Variable, VariableForm, stack_context};
 pub use targets::{selected_workloads, validate_targets};
 pub use validate::{
     HostSummary, ValidationIssue, ValidationReport, cluster_context, host_context,
@@ -101,6 +103,12 @@ impl Revision {
     /// The stack with this name, if the revision has one.
     pub fn stack(&self, name: &str) -> Option<&LoadedStack> {
         self.stacks.iter().find(|s| s.config.name == name)
+    }
+
+    /// The declared secret stacks' state and plans are encrypted with.
+    pub fn state_key(&self) -> Option<&str> {
+        let stacks = self.fleet.fleet.stacks.as_ref()?;
+        Some(stacks.state_key.as_str())
     }
 
     /// Whether a stack declares the output as sensitive.

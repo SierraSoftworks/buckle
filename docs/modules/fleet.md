@@ -290,10 +290,15 @@ fleet:
     azure:
       hosts: 'host.id == "az-1"'
       env: { ARM_USE_MSI: "true" }            # the host's own managed identity
+  stacks:
+    state_key: STACK_STATE_KEY                # the secret state is encrypted with
 ```
 
-- **OpenTofu comes from the host**: Buckle does not ship it. Install it with a module on the hosts
-  a runner selects, and name that module in the runner's `needs`.
+- **OpenTofu comes from the host**: Buckle does not ship it. Install 1.10 or later with a module on
+  the hosts a runner selects, and name that module in the runner's `needs`.
+- **`stacks.state_key` is required** once the repository has a stack. The runner encrypts every
+  state and plan with that [secret](./secrets.md) (at least 16 characters) before it leaves the
+  host. Keep a copy elsewhere: without it, no state can be read again.
 - **`env` is shared**: every stack on the runner gets it, under the stack's own. It is where a
   provider is told to use the host's identity, or where a secret all its stacks share goes.
 

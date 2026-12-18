@@ -192,7 +192,7 @@ fn yaml_key(key: &serde_yaml::Value) -> String {
 }
 
 /// Collects the template strings inside a JSON value.
-fn template_strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+pub(super) fn template_strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
     match value {
         serde_json::Value::String(s) if Templater::needs_render(s) => out.push(s),
         serde_json::Value::Array(items) => items.iter().for_each(|v| template_strings(v, out)),
