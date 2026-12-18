@@ -81,6 +81,20 @@ pub trait Runner: Send + Sync + 'static {
         modules: Option<&[String]>,
     ) -> buckle_core::Result<HealthReport>;
 
+    /// Runs the health checks of a Terraform stack from this host.
+    async fn stack_health(
+        &self,
+        _revision: Arc<Revision>,
+        _ctx: &RunContext,
+        stack: &str,
+        _scope: HealthScope,
+    ) -> buckle_core::Result<HealthReport> {
+        Err(buckle_core::error::system(
+            format!("This agent cannot check the stack {stack}."),
+            &["Upgrade the agent."],
+        ))
+    }
+
     /// Plans `action` of `module` in `revision`. Pure.
     async fn plan_action(
         &self,
@@ -239,6 +253,16 @@ impl Runner for EngineRunner {
         modules: Option<&[String]>,
     ) -> buckle_core::Result<HealthReport> {
         Engine::health(&self.inputs(revision, ctx)?, scope, modules).await
+    }
+
+    async fn stack_health(
+        &self,
+        revision: Arc<Revision>,
+        ctx: &RunContext,
+        stack: &str,
+        scope: HealthScope,
+    ) -> buckle_core::Result<HealthReport> {
+        Engine::stack_health(&self.inputs(revision, ctx)?, stack, scope).await
     }
 
     async fn plan_action(

@@ -14,6 +14,7 @@ pub mod backend;
 mod diagnostics;
 mod encryption;
 mod exec;
+mod facts;
 mod outputs;
 mod plan;
 mod session;
@@ -21,7 +22,6 @@ mod tofu;
 mod workdir;
 
 pub use backend::StateStore;
-pub use outputs::Outputs;
 pub use session::{Applied, Planned, Session, Settings};
-pub use tofu::{MINIMUM, Tofu};
+pub use tofu::Tofu;
 pub use workdir::sweep;

@@ -39,8 +39,9 @@ pub use stacks::{LoadedStack, Variable, VariableForm, stack_context};
 pub use targets::{selected_workloads, validate_targets};
 pub use validate::{
     HostSummary, ValidationIssue, ValidationReport, cluster_context, host_context,
-    placement_context, reads_unknown_facts, secret_names_for_cluster, secret_names_for_host,
-    validate, validate_host, validate_with_facts, with_groups,
+    outputs_for_cluster, outputs_for_host, placement_context, reads_unknown_facts,
+    secret_names_for_cluster, secret_names_for_host, validate, validate_host, validate_with_facts,
+    with_groups,
 };
 
 use crate::error::ErrorReport;
@@ -854,5 +855,14 @@ impl Engine {
         modules: Option<&[String]>,
     ) -> crate::Result<HealthReport> {
         checks::run_scope(inputs, scope, modules).await
+    }
+
+    /// Runs the health checks of a Terraform stack once, from this host.
+    pub async fn stack_health(
+        inputs: &Inputs,
+        stack: &str,
+        scope: HealthScope,
+    ) -> crate::Result<HealthReport> {
+        checks::run_stack(inputs, stack, scope).await
     }
 }

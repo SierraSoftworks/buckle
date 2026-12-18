@@ -38,6 +38,7 @@ pub use field::SecretField;
 pub use redact::redact_known;
 
 use crate::model::SecretRef;
+use crate::stacks::StackOutputs;
 use hmac::{Hmac, KeyInit, Mac};
 use indexmap::IndexMap;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
@@ -325,10 +326,19 @@ impl PartialEq for Secret {
 /// assert!(!json.contains("hunter2"));
 /// assert!(!format!("{store:?}").contains("hunter2"));
 /// ```
+///
+/// Beside the secrets it carries the plain outputs of the Terraform stacks
+/// the target reads: a target is given both together, and a sensitive output
+/// is one of the secrets ([`crate::stacks::OutputRef::secret_name`]).
 #[derive(Clone, Default, Debug)]
 pub struct SecretStore {
     secrets: IndexMap<String, Secret>,
+    outputs: StackOutputs,
 }
+
+/// What [`SecretStore::export`] calls the stack outputs. No secret can have
+/// this name: a declared one has no dots, and an output's ends in its key.
+const OUTPUTS: &str = "stacks.*";
 
 impl Serialize for SecretStore {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -357,6 +367,28 @@ impl SecretStore {
         self.secrets.get(name)
     }
 
+    /// The stack outputs templates read as `stacks.NAME.outputs.KEY`.
+    pub fn outputs(&self) -> &StackOutputs {
+        &self.outputs
+    }
+
+    pub fn outputs_mut(&mut self) -> &mut StackOutputs {
+        &mut self.outputs
+    }
+
+    pub fn with_outputs(mut self, outputs: StackOutputs) -> Self {
+        self.outputs = outputs;
+        self
+    }
+
+    /// Adds what `other` holds; where both have a name, `other`'s value stays.
+    pub fn extend(&mut self, other: &SecretStore) {
+        for secret in other.iter() {
+            self.insert(secret.clone());
+        }
+        self.outputs.extend(&other.outputs);
+    }
+
     /// Whether a secret with this name is present.
     pub fn contains(&self, name: &str) -> bool {
         self.secrets.contains_key(name)
@@ -382,7 +414,8 @@ impl SecretStore {
         self.secrets.is_empty()
     }
 
-    /// Opens every secret for transport: `(name, fingerprint, value bytes)`.
+    /// Opens every secret for transport: `(name, fingerprint, value bytes)`,
+    /// and after them the stack outputs, as one more entry.
     ///
     /// Used by the server when assigning secrets to a host (the result goes
     /// straight into the assignment message) and by the agent when caching
@@ -411,7 +444,30 @@ impl SecretStore {
                     s.reveal(sink.witness()).as_bytes().to_vec(),
                 )
             })
+            .chain(self.export_outputs())
             .collect()
+    }
+
+    fn export_outputs(&self) -> Option<(String, Fingerprint, Vec<u8>)> {
+        if self.outputs.is_empty() {
+            return None;
+        }
+        let json = serde_json::to_string(&self.outputs).ok()?;
+        // They are no secret: the fingerprint is only there for the format.
+        let fingerprint = InstallKey::from_bytes([0; 32]).fingerprint(&json);
+        Some((OUTPUTS.to_owned(), fingerprint, json.into_bytes()))
+    }
+
+    /// Takes one entry of [`SecretStore::export`] if it is the outputs.
+    fn import_outputs(&mut self, name: &str, value: &str) -> bool {
+        if name != OUTPUTS {
+            return false;
+        }
+        match serde_json::from_str(value) {
+            Ok(outputs) => self.outputs = outputs,
+            Err(error) => tracing::warn!(%error, "ignoring stack outputs that cannot be read"),
+        }
+        true
     }
 
     /// Seals transported values, fingerprinting them with `key`. Use this
@@ -428,7 +484,9 @@ impl SecretStore {
         let mut store = SecretStore::new();
         for (name, bytes) in items {
             let value = utf8_value(&name, bytes)?;
-            store.insert(Secret::new(name, value, key));
+            if !store.import_outputs(&name, &value) {
+                store.insert(Secret::new(name, value, key));
+            }
         }
         Ok(store)
     }
@@ -445,7 +503,9 @@ impl SecretStore {
         let mut store = SecretStore::new();
         for (name, fingerprint, bytes) in items {
             let value = utf8_value(&name, bytes)?;
-            store.insert(Secret::with_fingerprint(name, fingerprint, value));
+            if !store.import_outputs(&name, &value) {
+                store.insert(Secret::with_fingerprint(name, fingerprint, value));
+            }
         }
         Ok(store)
     }

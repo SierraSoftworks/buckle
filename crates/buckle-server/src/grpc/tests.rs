@@ -2740,7 +2740,7 @@ async fn a_stack_is_opened_by_its_runner_only(
 
 #[tokio::test]
 async fn a_run_saves_a_stacks_state_while_it_holds_the_lock() {
-    use buckle_proto::v1::StackOperation as Operation;
+    use buckle_proto::v1::{CloseStackRequest, StackOperation as Operation};
     let (s, token) = stack_host(&[], &[("role", "runner")]).await;
     let mut client = stacks_client(&s).await;
     let opener = client.clone();
@@ -2779,7 +2779,13 @@ async fn a_run_saves_a_stacks_state_while_it_holds_the_lock() {
         .await;
     assert!(unrelated.is_err());
     let closed = client
-        .close_stack(with_token(stack_run("dns", "a1"), &token))
+        .close_stack(with_token(
+            CloseStackRequest {
+                run: Some(stack_run("dns", "a1")),
+                outputs: None,
+            },
+            &token,
+        ))
         .await
         .unwrap();
     assert!(closed.into_inner().stored);

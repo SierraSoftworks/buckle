@@ -145,7 +145,8 @@ pub async fn run_with(
     let secrets = secrets::ServerSecrets::new(
         &config.secrets,
         buckle_core::secrets::InstallKey::from_bytes(key),
-    );
+    )
+    .with_outputs(config.data_dir.join("stacks/outputs"));
     let revisions = Arc::new(source::cache::RevisionCache::new(&config.data_dir));
     let events = events::EventBus::default();
     let sessions = Arc::new(rollout::Sessions::new());

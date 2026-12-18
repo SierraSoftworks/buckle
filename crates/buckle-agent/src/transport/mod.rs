@@ -16,6 +16,7 @@ pub mod tls;
 use crate::stacks::{StackOperation, StackRun};
 use async_trait::async_trait;
 use buckle_core::plan::RevisionId;
+use buckle_core::secrets::SecretStore;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -276,6 +277,8 @@ pub enum Instruction {
         /// With `target`: the one workload placement the following
         /// instructions concern; `None` for the whole cluster.
         workload: Option<String>,
+        /// For a stack: plan to remove everything it manages.
+        destroy: bool,
     },
     /// Plan the revision and report the plan.
     RequestPlan {
@@ -390,11 +393,20 @@ pub enum Instruction {
         applied_revision: Option<RevisionId>,
         /// How often the lane reads the cluster unprompted.
         watch: WatchConfig,
+        /// How long until the next drift check, when not a whole interval.
+        drift_in: Option<std::time::Duration>,
     },
     /// This agent no longer stewards the cluster target: its lane finishes
     /// what it is running and stops.
     Release {
         /// The cluster target.
+        target: String,
+        /// Why, for the log.
+        reason: String,
+    },
+    /// End the run of the stack `target` as soon as that leaves nothing
+    /// half-done.
+    Interrupt {
         target: String,
         /// Why, for the log.
         reason: String,
@@ -606,9 +618,14 @@ pub trait Transport: Send + Sync + 'static {
         Err(no_stacks())
     }
 
-    /// Releases the run's lock. Returns whether the state's store has all
-    /// the run saved.
-    async fn close_stack(&self, _run: &StackRun) -> buckle_core::Result<bool> {
+    /// Releases the run's lock. `outputs` is what the stack publishes from
+    /// now on, if an apply got that far. Returns whether the state's store
+    /// has all the run saved.
+    async fn close_stack(
+        &self,
+        _run: &StackRun,
+        _outputs: Option<&SecretStore>,
+    ) -> buckle_core::Result<bool> {
         Err(no_stacks())
     }
 }

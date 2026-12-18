@@ -9135,6 +9135,7 @@ impl Controller {
             secrets: Some(secrets),
             tree_digest: tree_digest.unwrap_or_default(),
             cluster,
+            destroy: false,
         })))
     }
 }
@@ -9528,6 +9529,7 @@ impl Controller {
                 applied_revision: applied,
                 watch,
                 until: Some(timestamp(until)),
+                drift_in: None,
             })),
         )
     }

@@ -5,11 +5,12 @@ use super::service::{ChunkStream, FleetService, chunks, internal};
 use crate::stacks::{Fault, Holder, StateError, States};
 use crate::store::NewAudit;
 use buckle_core::error::ErrorReport;
+use buckle_core::secrets::{Fingerprint, SecretStore};
 use buckle_core::selectors::HostContext;
 use buckle_core::{Digest, engine::Revision};
 use buckle_proto::v1::{
-    ClosedStack, OpenStackRequest, OpenedStack, StackOperation, StackRun, StackStateKept,
-    StackStatePart,
+    CloseStackRequest, ClosedStack, OpenStackRequest, OpenedStack, SecretBundle, StackOperation,
+    StackRun, StackStateKept, StackStatePart,
 };
 use std::sync::Arc;
 use tonic::{Request, Response, Status, Streaming};
@@ -46,6 +47,16 @@ fn holder(host: String, run: &StackRun) -> Holder {
         host,
         run: run.run_id.clone(),
     }
+}
+
+/// What a runner sent of a stack's outputs.
+fn published(bundle: SecretBundle) -> buckle_core::Result<SecretStore> {
+    let values = bundle
+        .secrets
+        .into_iter()
+        .map(|s| Ok((s.name, Fingerprint::parse(&s.fingerprint)?, s.value)))
+        .collect::<buckle_core::Result<Vec<_>>>()?;
+    SecretStore::import_fingerprinted(values)
 }
 
 impl FleetService {
@@ -165,12 +176,12 @@ impl FleetService {
                 .await;
             }
         }
-        let mut names = revision
+        let (mut names, reads) = revision
             .stack(&run.stack)
-            .map(|s| s.secret_names(&revision))
+            .map(|s| (s.secret_names(&revision), s.reads()))
             .unwrap_or_default();
         crate::secrets::ServerSecrets::cap(&revision, &trusted, &mut names);
-        let secrets = self.secrets.bundle(&revision, &names).await;
+        let secrets = self.secrets.bundle(&revision, &names, &reads).await;
         tracing::info!(buckle.host = %host, buckle.stack = %run.stack, run = %run.run_id, ?operation, secrets = secrets.secrets.len(), "a stack was opened");
         Ok(Response::new(OpenedStack {
             secrets: Some(secrets),
@@ -231,12 +242,24 @@ impl FleetService {
 
     pub(super) async fn close_stack_run(
         &self,
-        request: Request<StackRun>,
+        request: Request<CloseStackRequest>,
     ) -> Result<Response<ClosedStack>, Status> {
         let host = self.caller(&request).await?;
-        let run = request.into_inner();
+        let request = request.into_inner();
+        let run = request.run.unwrap_or_default();
         let states = self.states()?;
         let by = holder(host, &run);
+        // A run whose lock was taken away has nothing to say about the stack
+        // any more; one that asks again has had its outputs taken already.
+        if let Some(outputs) = request.outputs
+            && states.held_by(&run.stack, &by).await.is_ok()
+        {
+            let outputs = published(outputs).map_err(internal)?;
+            self.secrets
+                .outputs
+                .save(&run.stack, &outputs)
+                .map_err(internal)?;
+        }
         let stored = states.unlock(&run.stack, &by).await.map_err(refused)?;
         Ok(Response::new(ClosedStack { stored }))
     }

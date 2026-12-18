@@ -13,6 +13,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+/// The oldest OpenTofu a stack runs with; what `buckle-tofu`'s tests cover
+/// has been checked against it.
+pub const MINIMUM_OPENTOFU: semver::Version = semver::Version::new(1, 10, 0);
+
+/// The OpenTofu a host has by its `facts`, or what it lacks to run a stack.
+pub fn opentofu(facts: &serde_json::Value) -> Result<semver::Version, String> {
+    let version = facts
+        .pointer("/opentofu/version")
+        .and_then(|v| v.as_str())
+        .and_then(|v| semver::Version::parse(v).ok())
+        .ok_or("has no OpenTofu")?;
+    if version < MINIMUM_OPENTOFU {
+        return Err(format!(
+            "has OpenTofu {version}, and stacks need {MINIMUM_OPENTOFU} or later"
+        ));
+    }
+    Ok(version)
+}
+
 /// One output of a stack.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +50,21 @@ impl StackOutputs {
     /// Records what `stack` published, replacing anything it had before.
     pub fn insert(&mut self, stack: impl Into<String>, outputs: IndexMap<String, StackOutput>) {
         self.0.insert(stack.into(), outputs);
+    }
+
+    /// Adds what `other` holds, one output at a time: a target may be given
+    /// only the outputs it reads.
+    pub fn extend(&mut self, other: &StackOutputs) {
+        for (stack, outputs) in &other.0 {
+            let known = self.0.entry(stack.clone()).or_default();
+            known.extend(outputs.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+    }
+
+    /// Whether the stack published the output.
+    pub fn contains(&self, output: &OutputRef) -> bool {
+        self.stack(&output.stack)
+            .is_some_and(|o| o.contains_key(&output.output))
     }
 
     /// The outputs of `stack`; `None` when it has never applied.
@@ -68,6 +102,19 @@ impl OutputRef {
         self.to_string()
     }
 }
+
+/// What the server and a runner call the stack as a target: what a `needs`
+/// entry for it says.
+pub fn target(stack: &str) -> String {
+    format!("{TARGET}{stack}")
+}
+
+/// The stack a target is, when it is one.
+pub fn of_target(target: &str) -> Option<&str> {
+    target.strip_prefix(TARGET)
+}
+
+const TARGET: &str = "stack:";
 
 impl std::fmt::Display for OutputRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -170,5 +217,21 @@ mod tests {
         let text = "# the stacks here are plates\n{{ vars.x }}";
         assert!(output_references(text).is_empty());
         assert_eq!(output_reference_problem(&Templater::new(), text), None);
+    }
+
+    #[rstest]
+    #[case::none(serde_json::json!({ "opentofu": null }), Err("has no OpenTofu"))]
+    #[case::not_reported(serde_json::json!({}), Err("has no OpenTofu"))]
+    #[case::old(serde_json::json!({ "opentofu": { "version": "1.9.4" } }), Err("need 1.10.0"))]
+    #[case::enough(serde_json::json!({ "opentofu": { "version": "1.10.0" } }), Ok(()))]
+    fn a_host_runs_stacks_with_the_opentofu_it_reports(
+        #[case] facts: serde_json::Value,
+        #[case] expected: Result<(), &str>,
+    ) {
+        match (opentofu(&facts), expected) {
+            (Ok(_), Ok(())) => {}
+            (Err(why), Err(part)) => assert!(why.contains(part), "{why}"),
+            (got, _) => panic!("{got:?}"),
+        }
     }
 }

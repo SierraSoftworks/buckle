@@ -5,7 +5,7 @@ use crate::backend::{self, Backend, StateStore};
 use crate::diagnostics::{Diagnostic, Line};
 use crate::encryption;
 use crate::exec::{self, End, Exit, Invocation};
-use crate::outputs::{self, Outputs};
+use crate::outputs;
 use crate::plan::{Shown, TofuPlan};
 use crate::tofu::Tofu;
 use crate::workdir::WorkDir;
@@ -69,8 +69,9 @@ impl Planned {
 pub struct Applied {
     pub outcome: ModuleOutcome,
     pub error: Option<buckle_core::Error>,
-    /// What the stack publishes, once all of it applied.
-    pub outputs: Option<Outputs>,
+    /// What the stack publishes, once all of it applied: its outputs, and
+    /// the values of the sensitive ones.
+    pub outputs: Option<SecretStore>,
 }
 
 /// One run: the stack's files in a private directory, OpenTofu's backend,
@@ -282,7 +283,7 @@ impl Session {
     }
 
     /// The outputs in the state, as of the last apply.
-    pub async fn outputs(&self) -> buckle_core::Result<Outputs> {
+    pub async fn outputs(&self) -> buckle_core::Result<SecretStore> {
         let json = self.print(&["output", "-json"]).await?;
         outputs::parse(self.stack()?, &json, &self.redactor, &self.fingerprints)
             .ok_or_else(|| self.unreadable("outputs"))

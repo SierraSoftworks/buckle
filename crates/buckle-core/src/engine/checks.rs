@@ -161,6 +161,30 @@ pub(super) async fn run_settled(
     }
 }
 
+/// `Engine::stack_health`: the checks of a stack, run on this host, once.
+pub(super) async fn run_stack(
+    inputs: &Inputs,
+    stack: &str,
+    scope: HealthScope,
+) -> crate::Result<HealthReport> {
+    let stack = inputs.revision.stack(stack).ok_or_else(|| {
+        crate::error::user(
+            format!("There is no stack named '{stack}' in this configuration."),
+            &["Check the stack's name."],
+        )
+    })?;
+    let planner = Planner::from_inputs(inputs, &inputs.revision)?;
+    let ctx = stack.context(&inputs.revision, inputs.secrets.clone())?;
+    let checks = ModuleChecks {
+        module: &stack.config.name,
+        decls: &stack.config.health,
+        ctx: &Arc::new(ctx),
+        source: &stack.source,
+    };
+    let results = run_once(&planner, &checks).await;
+    Ok(HealthReport { scope, results })
+}
+
 /// `Engine::health`: the checks of the named modules (or every module selected
 /// on this host), once, with the given scope.
 pub(super) async fn run_scope(

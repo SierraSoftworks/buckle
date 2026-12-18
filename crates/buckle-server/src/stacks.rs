@@ -8,8 +8,10 @@
 
 mod locks;
 mod objects;
+mod outputs;
 mod states;
 
 pub use locks::{Holder, Lock};
 pub use objects::{Disk, Object, Objects, S3};
+pub use outputs::Published;
 pub use states::{Fault, StateError, States, Version};

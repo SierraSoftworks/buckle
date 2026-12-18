@@ -1031,6 +1031,21 @@
       "shape": null
     },
     {
+      "description": "The OpenTofu that Terraform stacks run with on this host (null when there is none).",
+      "details": null,
+      "fields": [],
+      "kind": "opentofu",
+      "locks": [],
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "removal_caution": false,
+      "removal_default": null,
+      "shape": null
+    },
+    {
       "description": "Operating system: family, id, codename, version, pretty_name and kernel.",
       "details": null,
       "fields": [],

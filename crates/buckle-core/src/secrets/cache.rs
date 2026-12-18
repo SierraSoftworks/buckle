@@ -263,6 +263,29 @@ mod tests {
     }
 
     #[test]
+    fn stack_outputs_travel_with_the_secrets() {
+        use crate::stacks::{OutputRef, StackOutput, StackOutputs};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.cbor");
+        let output = |v: &str| StackOutput::Value(serde_json::json!(v));
+        let mut given = StackOutputs::default();
+        given.insert("dns", [("zone".to_owned(), output("z1"))].into());
+        let held = store().with_outputs(given);
+        SecretCache::save(&path, &held, &key(), &TransportSink).unwrap();
+        let mut back = SecretCache::load(&path, &key()).unwrap().unwrap();
+        assert_eq!(back.outputs(), held.outputs());
+        assert_eq!(back.names().collect::<Vec<_>>(), ["a", "b"]);
+
+        // A target that comes to read another output is given that alone.
+        let mut more = StackOutputs::default();
+        more.insert("dns", [("ns".to_owned(), output("n1"))].into());
+        back.extend(&SecretStore::new().with_outputs(more));
+        for name in ["zone", "ns"] {
+            assert!(back.outputs().contains(&OutputRef::new("dns", name)));
+        }
+    }
+
+    #[test]
     fn round_trips_names_fingerprints_and_values() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("secrets.cbor");

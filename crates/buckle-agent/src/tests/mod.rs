@@ -12,6 +12,7 @@ mod lanes;
 mod local;
 mod reboot;
 mod scenarios;
+mod stacks;
 
 use crate::config::AgentConfig;
 use crate::session::{Agent, AgentOptions};

@@ -119,6 +119,11 @@ impl Facts {
         }
     }
 
+    /// Has `name` collected again the next time, however recent it is.
+    pub fn expire(&mut self, name: &str) {
+        self.collected_at.remove(name);
+    }
+
     /// Records that `name` failed to collect: its last good value (if any) is
     /// kept and it is marked stale. Its collection time is left alone, so it is
     /// retried on the next collection.

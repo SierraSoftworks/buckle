@@ -6,7 +6,6 @@ use super::{Revision, layer_vars_over, render_vars};
 use crate::secrets::sinks::Witness;
 use crate::secrets::{Rendered, SecretStore, Sensitive};
 use crate::selectors::{HostContext, Vars};
-use crate::stacks::StackOutputs;
 use crate::template::Templater;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -25,30 +24,21 @@ pub struct StackInputs {
 
 impl LoadedStack {
     /// Renders the stack's `vars` and `env`, and its runner's `env`. They
-    /// read `secrets`, the `outputs` of applied stacks, `stack.*` and the
+    /// read `secrets`, the outputs of applied stacks, `stack.*` and the
     /// fleet's variables (`vars.*`), but not one another.
     pub fn inputs(
         &self,
         revision: &Revision,
         secrets: Arc<SecretStore>,
-        outputs: Arc<StackOutputs>,
     ) -> crate::Result<StackInputs> {
         let templater = Templater::new();
-        let ctx = stack_context(revision, &self.config)
-            .with_secrets(secrets)
-            .with_stacks(outputs);
+        let ctx = self.context(revision, secrets)?;
         let runner = revision.fleet.fleet.runners.get(&self.config.runner);
         let env: BTreeMap<&String, &String> = runner
             .into_iter()
             .flat_map(|r| &r.env)
             .chain(&self.config.env)
             .collect();
-        let texts = stack_strings(&self.config)
-            .into_iter()
-            .map(|(_, s)| s)
-            .chain(env.values().map(|s| s.as_str()));
-        let vars = self.fleet_vars(revision, &templater, &ctx, texts)?;
-        let ctx = ctx.with_vars(vars);
 
         let mut out = StackInputs::default();
         for (name, value) in &self.config.vars {
@@ -71,6 +61,26 @@ impl LoadedStack {
             out.env.insert(name.clone(), rendered);
         }
         Ok(out)
+    }
+
+    /// What the stack's templates read, its health checks' included.
+    pub(super) fn context(
+        &self,
+        revision: &Revision,
+        secrets: Arc<SecretStore>,
+    ) -> crate::Result<HostContext> {
+        let ctx = stack_context(revision, &self.config).with_secrets(secrets);
+        let runner = revision.fleet.fleet.runners.get(&self.config.runner);
+        let texts = stack_strings(&self.config)
+            .into_iter()
+            .map(|(_, s)| s)
+            .chain(
+                runner
+                    .into_iter()
+                    .flat_map(|r| r.env.values().map(String::as_str)),
+            );
+        let vars = self.fleet_vars(revision, &Templater::new(), &ctx, texts)?;
+        Ok(ctx.with_vars(vars))
     }
 
     fn failed(&self, e: crate::Error, what: &str) -> crate::Error {
@@ -261,7 +271,7 @@ mod tests {
     use crate::engine::loader::load_dir;
     use crate::plan::RevisionId;
     use crate::secrets::{InstallKey, Secret};
-    use crate::stacks::StackOutput;
+    use crate::stacks::{StackOutput, StackOutputs};
     use indexmap::IndexMap;
     use rstest::rstest;
     use serde_json::json;
@@ -310,7 +320,7 @@ mod tests {
         revision
             .stack("site")
             .unwrap()
-            .inputs(&revision, Arc::new(secrets), Arc::new(outputs))
+            .inputs(&revision, Arc::new(secrets.with_outputs(outputs)))
     }
 
     fn reveal(value: &Rendered) -> &str {

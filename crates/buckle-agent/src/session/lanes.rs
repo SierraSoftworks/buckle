@@ -36,7 +36,7 @@ use tracing::Instrument;
 const BLOCKING_WAIT: Duration = Duration::from_secs(50);
 /// How long the lane waits after a change (or an instruction) before
 /// reading health, so a burst of events is read once.
-const SETTLE: Duration = Duration::from_secs(2);
+pub(super) const SETTLE: Duration = Duration::from_secs(2);
 /// How long a watcher waits before retrying after the cluster did not answer.
 const RETRY: Duration = Duration::from_secs(15);
 /// How often a Kubernetes watch re-lists when the credential never expires
@@ -59,6 +59,8 @@ pub(super) enum LaneOp {
     /// An operator asked for a drift pass now: the whole cluster, or one
     /// workload's placement.
     CheckDrift { workload: Option<String> },
+    /// End the stack run under way as soon as that leaves nothing half-done.
+    Interrupt { reason: String },
 }
 
 /// What a lease says.
@@ -66,16 +68,19 @@ pub(super) struct LeaseTerms {
     pub cluster: Option<WireCluster>,
     pub applied: Option<RevisionId>,
     pub watch: WatchConfig,
+    pub drift_in: Option<Duration>,
 }
 
-struct LaneHandle {
-    tx: mpsc::UnboundedSender<LaneOp>,
-    busy: Arc<AtomicUsize>,
-    queued: Arc<AtomicUsize>,
-    task: tokio::task::JoinHandle<()>,
+pub(super) struct LaneHandle {
+    pub tx: mpsc::UnboundedSender<LaneOp>,
+    /// Operations running, and instructions waiting to.
+    pub busy: Arc<AtomicUsize>,
+    pub queued: Arc<AtomicUsize>,
+    pub task: tokio::task::JoinHandle<()>,
 }
 
-/// The lanes of the cluster targets this agent speaks for, by cluster.
+/// The lanes of the targets this agent speaks for, by target: clusters, and
+/// the Terraform stacks it runs ([`super::stacks`]).
 #[derive(Default)]
 pub(super) struct Lanes {
     lanes: Mutex<HashMap<String, LaneHandle>>,
@@ -104,12 +109,16 @@ impl Lanes {
             lanes.remove(target);
         }
         if !lanes.contains_key(target) {
-            if matches!(op, LaneOp::Release { .. } | LaneOp::CheckDrift { .. }) {
-                tracing::warn!(%target, "not checking drift: this agent does not steward the cluster");
+            if !matches!(op, LaneOp::Instruction { .. } | LaneOp::Lease(_)) {
+                tracing::debug!(%target, "this agent does not speak for the target");
                 return;
             }
-            tracing::info!(%target, "opening a lane for the cluster");
-            lanes.insert(target.to_owned(), Lane::open(shared.clone(), target));
+            tracing::info!(%target, "opening a lane for the target");
+            let lane = match buckle_core::stacks::of_target(target) {
+                Some(stack) => super::stacks::Lane::open(shared.clone(), stack),
+                None => Lane::open(shared.clone(), target),
+            };
+            lanes.insert(target.to_owned(), lane);
         }
         let lane = &lanes[target];
         if matches!(op, LaneOp::Instruction { .. }) {
@@ -143,7 +152,7 @@ impl Lanes {
 }
 
 /// Whether `instruction` is a bake: health sampled until a window ends.
-fn is_bake(instruction: &Instruction) -> bool {
+pub(super) fn is_bake(instruction: &Instruction) -> bool {
     matches!(
         instruction,
         Instruction::RunHealth {
@@ -156,20 +165,20 @@ fn is_bake(instruction: &Instruction) -> bool {
 
 /// Whether `instruction` for `target` may start: the agent is not stopping,
 /// and the session that asked for it (`generation`) is the current one.
-fn may_start(
+pub(super) fn may_start(
     shared: &Shared,
     target: &str,
     instruction: &Instruction,
     generation: Option<u64>,
 ) -> bool {
     if shared.stopping.load(Ordering::SeqCst) || shared.stop.is_cancelled() {
-        tracing::info!(%target, "not starting a cluster operation: the agent is stopping");
+        tracing::info!(%target, "not starting an operation: the agent is stopping");
         return false;
     }
     if let Some(generation) = generation
         && generation != shared.generation.load(Ordering::SeqCst)
     {
-        tracing::debug!(%target, instruction = ?std::mem::discriminant(instruction), "skipping a cluster operation queued by a session that has ended");
+        tracing::debug!(%target, instruction = ?std::mem::discriminant(instruction), "skipping an operation queued by a session that has ended");
         return false;
     }
     true
@@ -177,7 +186,7 @@ fn may_start(
 
 /// Takes one off a counter when dropped (an operation that ends or is
 /// aborted).
-struct Decrement(Arc<AtomicUsize>);
+pub(super) struct Decrement(pub Arc<AtomicUsize>);
 
 impl Drop for Decrement {
     fn drop(&mut self) {
@@ -327,6 +336,7 @@ impl Lane {
                     Some(LaneOp::Instruction { instruction, generation }) => {
                         self.route(instruction, generation).await;
                     }
+                    Some(LaneOp::Interrupt { .. }) => {}
                 },
                 Some(done) = self.done.recv() => self.after(done).await,
                 event = async {

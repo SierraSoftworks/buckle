@@ -127,6 +127,14 @@ the `PATH`.
 
 `version` and `running`; `null` unless `docker` is on the `PATH`.
 
+## opentofu
+
+<KindReference registry="facts" kind="opentofu" />
+
+`version` and `path` of the OpenTofu the host would run [stacks](../modules/stacks.md) with, or
+`null` when it has none. The server gives a stack only to hosts of its runner with a version it can
+use.
+
 ## script
 
 <KindReference registry="facts" kind="script" />
