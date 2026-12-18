@@ -1,0 +1,243 @@
+//! What a runner asks for around a run of a stack: its secrets and lock,
+//! and its state read and kept.
+
+use super::service::{ChunkStream, FleetService, chunks, internal};
+use crate::stacks::{Fault, Holder, StateError, States};
+use crate::store::NewAudit;
+use buckle_core::error::ErrorReport;
+use buckle_core::selectors::HostContext;
+use buckle_core::{Digest, engine::Revision};
+use buckle_proto::v1::{
+    ClosedStack, OpenStackRequest, OpenedStack, StackOperation, StackRun, StackStateKept,
+    StackStatePart,
+};
+use std::sync::Arc;
+use tonic::{Request, Response, Status, Streaming};
+
+/// The largest state taken from a runner.
+const MAX_STATE: usize = 256 * 1024 * 1024;
+
+/// How the lock's operations read to operators.
+const APPLY: &str = "apply";
+const IMPORT: &str = "import";
+
+/// An error with its causes and advice in one text: the runner shows it as
+/// its own.
+fn refused(error: StateError) -> Status {
+    let code = match error.fault {
+        Fault::Unavailable => tonic::Code::Unavailable,
+        Fault::Blocked => tonic::Code::FailedPrecondition,
+        Fault::Internal => tonic::Code::Internal,
+    };
+    let report = ErrorReport::of(&error.error);
+    let mut text = report.message;
+    if !report.causes.is_empty() {
+        text.push_str(&format!(" ({})", report.causes.join(": ")));
+    }
+    for advice in report.advice {
+        text.push(' ');
+        text.push_str(&advice);
+    }
+    Status::new(code, text)
+}
+
+fn holder(host: String, run: &StackRun) -> Holder {
+    Holder {
+        host,
+        run: run.run_id.clone(),
+    }
+}
+
+impl FleetService {
+    fn states(&self) -> Result<&States, Status> {
+        self.stacks.as_ref().ok_or_else(|| {
+            refused(StateError::blocked(
+                "The Buckle server has nowhere to keep the state of stacks.",
+                &["Set `stacks.state` in server.yaml: a bucket, or `store: disk`."],
+            ))
+        })
+    }
+
+    /// The revision a run is of, once `host` may work on its stack: the
+    /// runner's selector takes the host's trust context, so nothing an agent
+    /// says about itself makes it a runner. Refusals are audited.
+    async fn runner(
+        &self,
+        host: &str,
+        run: &StackRun,
+    ) -> Result<(Arc<Revision>, HostContext), Status> {
+        if run.run_id.is_empty() {
+            return Err(Status::invalid_argument("name the run"));
+        }
+        let (h, asked) = (host.to_owned(), run.revision.clone());
+        let (record, stable) = self
+            .store
+            .call(move |db| {
+                Ok((
+                    db.hosts().get(&h)?,
+                    db.kv().get(crate::store::kv::keys::STABLE_REVISION)?,
+                ))
+            })
+            .await
+            .map_err(internal)?;
+        let revision = Some(asked)
+            .filter(|r| !r.is_empty())
+            .or(stable)
+            .ok_or_else(|| Status::failed_precondition("the fleet has no stable revision"))?;
+        self.entitled_to(host, &revision).await?;
+        let record = record.ok_or_else(|| Status::unauthenticated("unknown host"))?;
+        let loaded = self
+            .revisions
+            .load(&revision)
+            .await
+            .map_err(|_| Status::not_found("no such revision"))?;
+        let trusted = crate::fleet::trust_context(&record, &loaded.fleet);
+        let reason = match loaded.stack(&run.stack) {
+            None => format!("revision {revision} has no stack {}", run.stack),
+            Some(stack) => {
+                let runner = &stack.config.runner;
+                match loaded.fleet.fleet.runners.get(runner) {
+                    Some(decl) if trusted.matches(&decl.hosts) => return Ok((loaded, trusted)),
+                    _ => format!("the runner {runner} does not select the host"),
+                }
+            }
+        };
+        tracing::warn!(buckle.host = %host, buckle.stack = %run.stack, reason, "a stack was refused");
+        self.audit_entry(NewAudit {
+            at: self.now(),
+            actor: host.to_owned(),
+            action: "stack.denied".into(),
+            outcome: "denied".into(),
+            subject: Some(run.stack.clone()),
+            message: format!("{host} was refused the stack {}: {reason}", run.stack),
+            detail: Some(serde_json::json!({ "revision": revision })),
+            trace_id: None,
+        })
+        .await;
+        Err(Status::permission_denied(reason))
+    }
+
+    pub(super) async fn open_stack_run(
+        &self,
+        request: Request<OpenStackRequest>,
+    ) -> Result<Response<OpenedStack>, Status> {
+        let host = self.caller(&request).await?;
+        let request = request.into_inner();
+        let operation = request.operation();
+        let (run, user) = (request.run.unwrap_or_default(), request.user);
+        let states = self.states()?;
+        let (revision, trusted) = self.runner(&host, &run).await?;
+        let lock = match operation {
+            StackOperation::Unspecified => {
+                return Err(Status::invalid_argument("name the operation"));
+            }
+            StackOperation::Plan => None,
+            StackOperation::Apply => Some(APPLY),
+            StackOperation::Import => Some(IMPORT),
+        };
+        if let Some(operation) = lock {
+            // The state is written to the same place at the end, so a store
+            // that cannot be read now is no place to begin. An import may
+            // be there to mend a state that cannot be read.
+            if operation == APPLY {
+                states.read(&run.stack).await.map_err(refused)?;
+            }
+            let by = holder(host.clone(), &run);
+            states
+                .lock(&run.stack, &by, operation, self.now())
+                .await
+                .map_err(refused)?;
+            if operation == IMPORT {
+                self.audit_entry(NewAudit {
+                    at: self.now(),
+                    actor: host.clone(),
+                    action: "stack.import".into(),
+                    outcome: "ok".into(),
+                    subject: Some(run.stack.clone()),
+                    message: format!(
+                        "{} on {host} began to import a state into {}",
+                        if user.is_empty() { "somebody" } else { &user },
+                        run.stack
+                    ),
+                    detail: None,
+                    trace_id: None,
+                })
+                .await;
+            }
+        }
+        let mut names = revision
+            .stack(&run.stack)
+            .map(|s| s.secret_names(&revision))
+            .unwrap_or_default();
+        crate::secrets::ServerSecrets::cap(&revision, &trusted, &mut names);
+        let secrets = self.secrets.bundle(&revision, &names).await;
+        tracing::info!(buckle.host = %host, buckle.stack = %run.stack, run = %run.run_id, ?operation, secrets = secrets.secrets.len(), "a stack was opened");
+        Ok(Response::new(OpenedStack {
+            secrets: Some(secrets),
+        }))
+    }
+
+    pub(super) async fn read_state(
+        &self,
+        request: Request<StackRun>,
+    ) -> Result<Response<ChunkStream>, Status> {
+        let host = self.caller(&request).await?;
+        let run = request.into_inner();
+        let states = self.states()?;
+        self.runner(&host, &run).await?;
+        let state = states.read(&run.stack).await.map_err(refused)?;
+        let (bytes, digest) =
+            state.map_or_else(Default::default, |(version, bytes)| (bytes, version.digest));
+        Ok(Response::new(chunks(&bytes, digest)))
+    }
+
+    /// The lock is what allows a write: a run that got it may save what it
+    /// did, even if the stack or the runner changed since.
+    pub(super) async fn write_state(
+        &self,
+        request: Request<Streaming<StackStatePart>>,
+    ) -> Result<Response<StackStateKept>, Status> {
+        let host = self.caller(&request).await?;
+        let mut parts = request.into_inner();
+        let mut run: Option<(StackRun, bool)> = None;
+        let (mut state, mut digest) = (Vec::new(), String::new());
+        while let Some(part) = parts.message().await? {
+            if let Some(first) = part.run {
+                run = Some((first, part.replace));
+            }
+            if state.len() + part.data.len() > MAX_STATE {
+                return Err(Status::resource_exhausted("the state is too large"));
+            }
+            state.extend_from_slice(&part.data);
+            if !part.digest.is_empty() {
+                digest = part.digest;
+            }
+        }
+        let (run, replace) = run.ok_or_else(|| Status::invalid_argument("name the run"))?;
+        if Digest::of(&state).as_str() != digest {
+            return Err(Status::data_loss("the state did not arrive whole"));
+        }
+        let states = self.states()?;
+        let by = holder(host, &run);
+        let lock = states.held_by(&run.stack, &by).await.map_err(refused)?;
+        let replace = replace && lock.operation == IMPORT;
+        states
+            .write(&run.stack, state, replace)
+            .await
+            .map_err(refused)?;
+        let stored = states.flush(&run.stack).await.is_ok();
+        Ok(Response::new(StackStateKept { stored }))
+    }
+
+    pub(super) async fn close_stack_run(
+        &self,
+        request: Request<StackRun>,
+    ) -> Result<Response<ClosedStack>, Status> {
+        let host = self.caller(&request).await?;
+        let run = request.into_inner();
+        let states = self.states()?;
+        let by = holder(host, &run);
+        let stored = states.unlock(&run.stack, &by).await.map_err(refused)?;
+        Ok(Response::new(ClosedStack { stored }))
+    }
+}

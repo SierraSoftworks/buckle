@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use buckle_agent::config::AgentConfig;
 use buckle_agent::runner::EngineRunner;
 use buckle_agent::session::{Agent, AgentOptions};
+use buckle_agent::stacks::{StackOperation, StackRun};
 use buckle_agent::store::{AgentState, Store};
 use buckle_agent::transport::grpc::GrpcTransport;
 use buckle_agent::transport::{Hello, Report, RevisionSource, Session, Transport, WireSecret};
@@ -40,6 +41,9 @@ pub struct AgentSpec {
     pub bootstrap_token: String,
     /// The state directory's name under the test directory (default: the id).
     pub state: Option<String>,
+    /// The OpenTofu it runs stacks with; it then serves its local socket,
+    /// too ([`AgentView::socket`]).
+    pub opentofu: Option<PathBuf>,
 }
 
 impl AgentSpec {
@@ -54,6 +58,7 @@ impl AgentSpec {
             drift_correct: true,
             bootstrap_token: crate::server::BOOTSTRAP_TOKEN.to_owned(),
             state: None,
+            opentofu: None,
         }
     }
 
@@ -79,6 +84,12 @@ impl AgentSpec {
     /// Presents `token` instead of the server's bootstrap token.
     pub fn bootstrap_token(mut self, token: &str) -> Self {
         self.bootstrap_token = token.to_owned();
+        self
+    }
+
+    /// Runs stacks with the OpenTofu at `path`, and serves the local socket.
+    pub fn opentofu(mut self, path: &Path) -> Self {
+        self.opentofu = Some(path.to_owned());
         self
     }
 
@@ -147,6 +158,32 @@ impl Transport for Recording {
     ) -> buckle_core::Result<Vec<WireSecret>> {
         self.inner.fetch_secrets(revision, names).await
     }
+
+    async fn open_stack(
+        &self,
+        run: &StackRun,
+        operation: StackOperation,
+        user: &str,
+    ) -> buckle_core::Result<Vec<WireSecret>> {
+        self.inner.open_stack(run, operation, user).await
+    }
+
+    async fn read_stack_state(&self, run: &StackRun) -> buckle_core::Result<Option<Vec<u8>>> {
+        self.inner.read_stack_state(run).await
+    }
+
+    async fn write_stack_state(
+        &self,
+        run: &StackRun,
+        replace: bool,
+        state: Vec<u8>,
+    ) -> buckle_core::Result<bool> {
+        self.inner.write_stack_state(run, replace, state).await
+    }
+
+    async fn close_stack(&self, run: &StackRun) -> buckle_core::Result<bool> {
+        self.inner.close_stack(run).await
+    }
 }
 
 /// Never upgrades.
@@ -187,6 +224,11 @@ impl AgentView {
     /// watchdog, unreported local rollbacks).
     pub fn agent_state(&self) -> AgentState {
         Store::new(&self.state_dir).load_agent_state()
+    }
+
+    /// Where the agent serves local runs, if it runs stacks.
+    pub fn socket(&self) -> PathBuf {
+        self.state_dir.join("agent.sock")
     }
 
     /// The per-host token the agent stored after enrolment.
@@ -280,9 +322,13 @@ impl RunningAgent {
             shutdown_grace: Duration::from_secs(5),
             welcome_timeout: Duration::from_secs(10),
             reboot_ack_grace: Duration::from_secs(5),
+            opentofu: spec.opentofu.clone(),
         };
-        let agent = Agent::new(config, transport, runner, Arc::new(NoUpdates), options)
+        let mut agent = Agent::new(config, transport, runner, Arc::new(NoUpdates), options)
             .expect("the agent starts");
+        if spec.opentofu.is_some() {
+            agent = agent.with_local_socket(state_dir.join("agent.sock"), None);
+        }
         let cancel = CancellationToken::new();
         let task = tokio::spawn(agent.run(cancel.clone()));
         let view = AgentView {

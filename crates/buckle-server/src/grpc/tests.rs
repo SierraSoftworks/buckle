@@ -127,7 +127,16 @@ async fn server_full(
     let sessions = Arc::new(Sessions::new());
     let revisions = Arc::new(RevisionCache::new(data.path()));
     let clock = Arc::new(TokioClock::new());
-    let secrets = ServerSecrets::new(&Default::default(), InstallKey::from_bytes([1; 32]));
+    let from_files = crate::config::SecretsConfig {
+        providers: crate::config::ProvidersConfig {
+            file: Some(crate::config::FileProviderConfig {
+                root: Some(data.path().join("secrets")),
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let secrets = ServerSecrets::new(&from_files, InstallKey::from_bytes([1; 32]));
     let events = EventBus::default();
     let cancel = CancellationToken::new();
     let (controller, _task) = crate::rollout::spawn(
@@ -144,6 +153,15 @@ async fn server_full(
         cancel.clone(),
     )
     .await
+    .unwrap();
+    let stacks = crate::stacks::States::from_config(
+        &crate::config::StacksConfig {
+            state: Some(crate::config::StateStoreConfig::Disk {}),
+        },
+        store.clone(),
+        data.path(),
+    )
+    .unwrap()
     .unwrap();
     let joins = Arc::new(crate::join::Joins::default());
     let upgrades = Arc::new(crate::upgrades::AgentUpgrades::new(
@@ -180,6 +198,7 @@ async fn server_full(
         ),
         workload: Default::default(),
         node_ops: node_ops.clone(),
+        stacks: Some(stacks.clone()),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1682,7 +1701,7 @@ async fn identity_host_reporting(
     labels: &[(&str, &str)],
 ) -> (Server, String) {
     let s = server(Registration::Auto, None, vec![AgentAuth::Token]).await;
-    cluster_host(s, "pi-1", "boot", reported, labels).await
+    enrolled_host(s, "pi-1", "boot", CLUSTERS, reported, labels).await
 }
 
 /// A host the tailnet names `tail-1` (see [`FakeWhois`]), with `labels`, on
@@ -1690,13 +1709,15 @@ async fn identity_host_reporting(
 async fn tailnet_host(labels: &[(&str, &str)]) -> (Server, String) {
     let whois = Some(FakeWhois::tagged("tag:buckle"));
     let s = server(Registration::Auto, whois, vec![AgentAuth::Tailscale]).await;
-    cluster_host(s, "tail-1", "", &[], labels).await
+    enrolled_host(s, "tail-1", "", CLUSTERS, &[], labels).await
 }
 
-async fn cluster_host(
+/// An active host on the fleet that `buckle_yaml` declares.
+async fn enrolled_host(
     s: Server,
     host: &'static str,
     token: &str,
+    buckle_yaml: &str,
     reported: &[(&str, &str)],
     labels: &[(&str, &str)],
 ) -> (Server, String) {
@@ -1709,7 +1730,7 @@ async fn cluster_host(
     }
     let (_tx, _stream, reply) = open(s.addr, first).await;
     let token = expect_welcome(reply).issued_token;
-    build_revision_with(&s, "abc", CLUSTERS).await;
+    build_revision_with(&s, "abc", buckle_yaml).await;
     let labels: std::collections::BTreeMap<String, String> = labels
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -2567,4 +2588,216 @@ async fn an_untrusted_peer_cannot_forward_an_address(#[case] trusted: &[&str]) {
         Err(_) => false,
     };
     assert!(!welcomed, "the header is not read from an untrusted peer");
+}
+
+const STACKS: &str = r#"version: 2
+fleet:
+  labels:
+    reserved: [role]
+  runners:
+    home: { hosts: 'host.labels.role == "runner"' }
+  stacks: { state_key: STATE }
+secrets:
+  STATE: { file: state }
+  TOKEN: { file: token }
+  OTHER: { file: other }
+"#;
+
+/// A host on a fleet whose stack `dns` runs on hosts with the role `runner`.
+async fn stack_host(reported: &[(&str, &str)], labels: &[(&str, &str)]) -> (Server, String) {
+    let s = server(Registration::Auto, None, vec![AgentAuth::Token]).await;
+    let secrets = s.data.path().join("secrets");
+    let stack = s.data.path().join("tree-abc/stacks/dns");
+    for dir in [&secrets, &stack] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for name in ["state", "token", "other"] {
+        std::fs::write(secrets.join(name), format!("{name}-value")).unwrap();
+    }
+    std::fs::write(
+        stack.join("stack.yaml"),
+        "name: dns\nrunner: home\nenv: { CF: '{{ secrets.TOKEN }}' }\n",
+    )
+    .unwrap();
+    std::fs::write(stack.join("main.tf"), "locals {}\n").unwrap();
+    enrolled_host(s, "pi-1", "boot", STACKS, reported, labels).await
+}
+
+async fn stacks_client(s: &Server) -> FleetClient<tonic::transport::Channel> {
+    FleetClient::connect(format!("http://{}", s.addr))
+        .await
+        .unwrap()
+}
+
+fn with_token<T>(message: T, token: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request
+        .metadata_mut()
+        .insert(buckle_proto::TOKEN_METADATA_KEY, token.parse().unwrap());
+    request
+}
+
+fn stack_run(stack: &str, run: &str) -> buckle_proto::v1::StackRun {
+    buckle_proto::v1::StackRun {
+        stack: stack.into(),
+        run_id: run.into(),
+        ..Default::default()
+    }
+}
+
+fn opening(
+    stack: &str,
+    run: &str,
+    operation: buckle_proto::v1::StackOperation,
+) -> buckle_proto::v1::OpenStackRequest {
+    buckle_proto::v1::OpenStackRequest {
+        run: Some(stack_run(stack, run)),
+        operation: operation as i32,
+        ..Default::default()
+    }
+}
+
+/// A state in two parts.
+fn state_parts(
+    run: &str,
+    serial: u64,
+    replace: bool,
+) -> impl futures::Stream<Item = buckle_proto::v1::StackStatePart> + use<> {
+    let state = serde_json::json!({
+        "serial": serial, "lineage": format!("l{serial}"), "encrypted_data": "x",
+    });
+    let state = state.to_string().into_bytes();
+    let (head, tail) = state.split_at(5);
+    futures::stream::iter([
+        buckle_proto::v1::StackStatePart {
+            run: Some(stack_run("dns", run)),
+            replace,
+            data: head.to_vec(),
+            ..Default::default()
+        },
+        buckle_proto::v1::StackStatePart {
+            data: tail.to_vec(),
+            digest: buckle_core::Digest::of(&state).to_string(),
+            ..Default::default()
+        },
+    ])
+}
+
+/// Only a host the runner selects gets a stack's secrets, by what the server
+/// knows of it, and only those the stack references.
+#[rstest::rstest]
+#[case::runner(&[], &[("role", "runner")], "dns", tonic::Code::Ok)]
+#[case::outsider(&[], &[("role", "server")], "dns", tonic::Code::PermissionDenied)]
+#[case::says_so_itself(&[("role", "runner")], &[], "dns", tonic::Code::PermissionDenied)]
+#[case::unknown_stack(&[], &[("role", "runner")], "web", tonic::Code::PermissionDenied)]
+#[tokio::test]
+async fn a_stack_is_opened_by_its_runner_only(
+    #[case] reported: &[(&str, &str)],
+    #[case] labels: &[(&str, &str)],
+    #[case] stack: &str,
+    #[case] expected: tonic::Code,
+) {
+    use buckle_proto::v1::StackOperation;
+    let (s, token) = stack_host(reported, labels).await;
+    let mut client = stacks_client(&s).await;
+    let request = with_token(opening(stack, "r1", StackOperation::Plan), &token);
+    match client.open_stack(request).await {
+        Ok(opened) => {
+            assert_eq!(expected, tonic::Code::Ok);
+            let mut names: Vec<String> = opened
+                .into_inner()
+                .secrets
+                .unwrap()
+                .secrets
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            names.sort();
+            assert_eq!(names, ["STATE", "TOKEN"]);
+        }
+        Err(status) => {
+            assert_eq!(status.code(), expected);
+            let read = with_token(stack_run(stack, "r1"), &token);
+            assert_eq!(
+                client.read_stack_state(read).await.unwrap_err().code(),
+                expected
+            );
+            let denied = s
+                .store
+                .call(move |db| {
+                    let entries = db.audit().list(&crate::store::AuditFilter {
+                        limit: 100,
+                        ..Default::default()
+                    })?;
+                    Ok(entries.0.into_iter().any(|e| e.action == "stack.denied"))
+                })
+                .await
+                .unwrap();
+            assert!(denied, "a refusal is on the record");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_run_saves_a_stacks_state_while_it_holds_the_lock() {
+    use buckle_proto::v1::StackOperation as Operation;
+    let (s, token) = stack_host(&[], &[("role", "runner")]).await;
+    let mut client = stacks_client(&s).await;
+    let opener = client.clone();
+    let open = async |run: &str, operation| {
+        opener
+            .clone()
+            .open_stack(with_token(opening("dns", run, operation), &token))
+            .await
+    };
+    // A plan holds nothing, so it saves nothing.
+    open("plan", Operation::Plan).await.unwrap();
+    let unlocked = client
+        .write_stack_state(with_token(state_parts("plan", 1, false), &token))
+        .await;
+    assert_eq!(
+        unlocked.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+
+    open("a1", Operation::Apply).await.unwrap();
+    let busy = open("a2", Operation::Apply).await.unwrap_err();
+    assert!(busy.message().contains("locked"), "{busy}");
+    assert!(
+        busy.message().contains("unlock the stack"),
+        "the runner gets the advice, too"
+    );
+
+    let kept = client
+        .write_stack_state(with_token(state_parts("a1", 1, false), &token))
+        .await
+        .unwrap();
+    assert!(kept.into_inner().stored);
+    // An apply never replaces a state by an unrelated one, whatever it asks.
+    let unrelated = client
+        .write_stack_state(with_token(state_parts("a1", 2, true), &token))
+        .await;
+    assert!(unrelated.is_err());
+    let closed = client
+        .close_stack(with_token(stack_run("dns", "a1"), &token))
+        .await
+        .unwrap();
+    assert!(closed.into_inner().stored);
+
+    open("i1", Operation::Import).await.unwrap();
+    client
+        .write_stack_state(with_token(state_parts("i1", 2, true), &token))
+        .await
+        .unwrap();
+    let mut chunks = client
+        .read_stack_state(with_token(stack_run("dns", "plan"), &token))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut state = Vec::new();
+    while let Some(chunk) = chunks.message().await.unwrap() {
+        state.extend(chunk.data);
+    }
+    let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
+    assert_eq!(state["serial"], 2);
 }

@@ -14,9 +14,10 @@ use crate::store::{HealthEventRecord, NewAudit, NewHost, RunRecord, Store};
 use buckle_api::{Connection as LinkState, HealthSummary, HostStatus, LiveEvent, RevisionStatus};
 use buckle_proto::v1::fleet_server::{Fleet, FleetServer};
 use buckle_proto::v1::{
-    Ack, AgentMessage, Chunk, FetchBlobRequest, FetchRevisionRequest, FetchSecretsRequest, Hello,
-    IssueIdentityRequest, IssuedIdentity, Rejected, SecretBundle, ServerMessage, Welcome,
-    agent_message, server_message,
+    Ack, AgentMessage, Chunk, ClosedStack, FetchBlobRequest, FetchRevisionRequest,
+    FetchSecretsRequest, Hello, IssueIdentityRequest, IssuedIdentity, OpenStackRequest,
+    OpenedStack, Rejected, SecretBundle, ServerMessage, StackRun, StackStateKept, StackStatePart,
+    Welcome, agent_message, server_message,
 };
 use futures::{Stream, StreamExt};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,7 +31,7 @@ use tonic::{Request, Response, Status, Streaming};
 const CHUNK: usize = 1024 * 1024;
 
 type ServerStream = Pin<Box<dyn Stream<Item = Result<ServerMessage, Status>> + Send>>;
-type ChunkStream = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
+pub(super) type ChunkStream = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
 
 /// Shared state of the gRPC front.
 #[derive(Clone)]
@@ -57,6 +58,9 @@ pub struct FleetService {
     pub workload: Arc<crate::workload::WorkloadTrust>,
     /// Node operations waiting for a steward's answer.
     pub node_ops: Arc<crate::node_ops::NodeOps>,
+    /// The state of Terraform stacks; `None` when server.yaml does not say
+    /// where to keep it.
+    pub stacks: Option<crate::stacks::States>,
 }
 
 /// How long a host's node operation waits for the steward's answer.
@@ -157,13 +161,13 @@ fn rejected(reason: impl Into<String>, retry: bool) -> ServerStream {
 /// it after its next Welcome).
 const DURABLE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn internal(e: buckle_core::Error) -> Status {
+pub(super) fn internal(e: buckle_core::Error) -> Status {
     tracing::error!(error = %e, "a gRPC request failed");
     Status::internal("the server could not complete the request")
 }
 
 impl FleetService {
-    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+    pub(super) fn now(&self) -> chrono::DateTime<chrono::Utc> {
         self.clock.now()
     }
 
@@ -238,7 +242,7 @@ impl FleetService {
         .await
     }
 
-    async fn audit_entry(&self, entry: NewAudit) {
+    pub(super) async fn audit_entry(&self, entry: NewAudit) {
         if let Ok(e) = self.store.call(move |db| db.audit().add(&entry)).await {
             self.events.publish(LiveEvent::Audit {
                 entry: buckle_api::AuditEntryRef {
@@ -898,7 +902,7 @@ impl FleetService {
             .flatten()
     }
 
-    async fn caller<T>(&self, request: &Request<T>) -> Result<String, Status> {
+    pub(super) async fn caller<T>(&self, request: &Request<T>) -> Result<String, Status> {
         if self.uses(AgentAuth::Tailscale)
             && let (Some(peer), Some(whois)) = (Peer::of(request).addr, &self.whois)
             && whois.covers(&peer)
@@ -973,7 +977,7 @@ impl FleetService {
     }
 
     /// Checks that `host` may fetch `revision` and that it is valid.
-    async fn entitled_to(&self, host: &str, revision: &str) -> Result<(), Status> {
+    pub(super) async fn entitled_to(&self, host: &str, revision: &str) -> Result<(), Status> {
         if !self.entitled(host).await?.contains(revision) {
             return Err(Status::permission_denied(
                 "the revision is not assigned to this host",
@@ -1988,6 +1992,11 @@ async fn file_chunks(path: std::path::PathBuf, digest: String) -> Result<ChunkSt
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|_| Status::not_found("the content is not available on this server"))?;
+    Ok(chunks(&bytes, digest))
+}
+
+/// `bytes` as a stream of chunks, of which there is always one.
+pub(super) fn chunks(bytes: &[u8], digest: String) -> ChunkStream {
     let total = bytes.len() as u64;
     let mut chunks: Vec<Chunk> = bytes
         .chunks(CHUNK)
@@ -2004,7 +2013,7 @@ async fn file_chunks(path: std::path::PathBuf, digest: String) -> Result<ChunkSt
     if let Some(last) = chunks.last_mut() {
         last.digest = digest;
     }
-    Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+    Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)))
 }
 
 #[tonic::async_trait]
@@ -2012,6 +2021,35 @@ impl Fleet for FleetService {
     type SessionStream = ServerStream;
     type FetchRevisionStream = ChunkStream;
     type FetchBlobStream = ChunkStream;
+    type ReadStackStateStream = ChunkStream;
+
+    async fn open_stack(
+        &self,
+        request: Request<OpenStackRequest>,
+    ) -> Result<Response<OpenedStack>, Status> {
+        self.open_stack_run(request).await
+    }
+
+    async fn read_stack_state(
+        &self,
+        request: Request<StackRun>,
+    ) -> Result<Response<Self::ReadStackStateStream>, Status> {
+        self.read_state(request).await
+    }
+
+    async fn write_stack_state(
+        &self,
+        request: Request<Streaming<StackStatePart>>,
+    ) -> Result<Response<StackStateKept>, Status> {
+        self.write_state(request).await
+    }
+
+    async fn close_stack(
+        &self,
+        request: Request<StackRun>,
+    ) -> Result<Response<ClosedStack>, Status> {
+        self.close_stack_run(request).await
+    }
 
     async fn session(
         &self,

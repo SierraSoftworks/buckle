@@ -8,6 +8,7 @@
 //! * [`runner`] — the seam to the engine ([`runner::EngineRunner`]).
 //! * [`local`] — the socket `buckle plan|health|status` reach the running
 //!   agent through.
+//! * [`stacks`] — runs of Terraform stacks: their lock and state on the server.
 //! * [`install`] and [`update`] — `buckle up` and self-update.
 
 pub mod backoff;
@@ -21,6 +22,7 @@ pub mod local;
 pub mod runner;
 pub mod session;
 pub mod sink;
+pub mod stacks;
 pub mod store;
 pub mod transport;
 pub mod update;

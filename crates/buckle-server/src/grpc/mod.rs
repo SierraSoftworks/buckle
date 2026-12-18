@@ -5,6 +5,7 @@ pub mod auth;
 pub mod guard;
 pub mod proxy;
 mod service;
+mod stacks;
 pub mod tls;
 
 pub use auth::{LocalApiWhois, Whois, WhoisIdentity};

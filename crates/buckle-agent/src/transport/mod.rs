@@ -13,6 +13,7 @@ pub mod grpc;
 pub mod local;
 pub mod tls;
 
+use crate::stacks::{StackOperation, StackRun};
 use async_trait::async_trait;
 use buckle_core::plan::RevisionId;
 use indexmap::IndexMap;
@@ -576,6 +577,47 @@ pub trait Transport: Send + Sync + 'static {
             &["Run `cluster.node` tasks on an agent enrolled with a Buckle server."],
         ))
     }
+
+    /// Begins a run of a stack: its secrets and, for anything but a plan,
+    /// its lock. As with every call about a stack, a user error is the
+    /// server's refusal, and after a system error trying again may work.
+    async fn open_stack(
+        &self,
+        _run: &StackRun,
+        _operation: StackOperation,
+        _user: &str,
+    ) -> buckle_core::Result<Vec<WireSecret>> {
+        Err(no_stacks())
+    }
+
+    /// The stack's newest state, encrypted; `None` when it has none.
+    async fn read_stack_state(&self, _run: &StackRun) -> buckle_core::Result<Option<Vec<u8>>> {
+        Err(no_stacks())
+    }
+
+    /// Hands over a new state. With `replace` it may be unrelated to the
+    /// current one. Returns whether the state's store has it already.
+    async fn write_stack_state(
+        &self,
+        _run: &StackRun,
+        _replace: bool,
+        _state: Vec<u8>,
+    ) -> buckle_core::Result<bool> {
+        Err(no_stacks())
+    }
+
+    /// Releases the run's lock. Returns whether the state's store has all
+    /// the run saved.
+    async fn close_stack(&self, _run: &StackRun) -> buckle_core::Result<bool> {
+        Err(no_stacks())
+    }
+}
+
+fn no_stacks() -> buckle_core::Error {
+    buckle_core::error::user(
+        "There is no Buckle server to keep the state of stacks.",
+        &["Run stacks on an agent enrolled with a Buckle server."],
+    )
 }
 
 /// Agent → control plane messages, transport-neutral. The gRPC transport

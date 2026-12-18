@@ -80,6 +80,12 @@ impl Fleet {
         self
     }
 
+    /// Sets any file of the repository.
+    pub fn repo_file(mut self, path: &str, content: impl Into<String>) -> Self {
+        self.files.insert(PathBuf::from(path), content.into());
+        self
+    }
+
     /// Removes a module and its files.
     pub fn without_module(mut self, name: &str) -> Self {
         let prefix = Path::new("modules").join(name);

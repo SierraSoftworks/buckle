@@ -33,6 +33,22 @@ service Fleet {
   // server checks the request, picks the pool a join is for, and hands it
   // to the cluster's steward.
   rpc NodeOperation(NodeOperationRequest) returns (NodeOperationResult);
+
+  // A runner begins to work on a Terraform stack: it gets the secrets the
+  // stack references and, for anything that may change the stack, the
+  // stack's lock. Granted only to hosts the stack's runner selects.
+  rpc OpenStack(OpenStackRequest) returns (OpenedStack);
+
+  // The stack's newest state, as the runner that wrote it encrypted it. The
+  // first chunk's `total` is 0 when the stack has none.
+  rpc ReadStackState(StackRun) returns (stream Chunk);
+
+  // Keeps a new state, encrypted, for the run that holds the lock. Once
+  // this answers, the state survives a crash of the server.
+  rpc WriteStackState(stream StackStatePart) returns (StackStateKept);
+
+  // Ends the run's hold of the stack's lock.
+  rpc CloseStack(StackRun) returns (ClosedStack);
 }
 
 // ---------------------------------------------------------------- agent → server
@@ -737,6 +753,57 @@ message FetchRevisionRequest {
 
 message FetchBlobRequest {
   string digest = 1;
+}
+
+// One run of one stack.
+message StackRun {
+  string stack = 1;
+  // The revision that declares the stack; empty: the fleet's stable one.
+  string revision = 2;
+  // Names the run, and is the lock's owner together with the host.
+  string run_id = 3;
+}
+
+enum StackOperation {
+  STACK_OPERATION_UNSPECIFIED = 0;
+  // Reads only, and takes no lock.
+  STACK_OPERATION_PLAN = 1;
+  STACK_OPERATION_APPLY = 2;
+  // Replaces the state by one kept elsewhere.
+  STACK_OPERATION_IMPORT = 3;
+}
+
+message OpenStackRequest {
+  StackRun run = 1;
+  StackOperation operation = 2;
+  // Who on the host asked for it, when somebody did.
+  string user = 3;
+}
+
+message OpenedStack {
+  SecretBundle secrets = 1;
+}
+
+message StackStatePart {
+  // On the first part.
+  StackRun run = 1;
+  // On the first part: the state may be of other infrastructure than, or
+  // older than, the stack's current one.
+  bool replace = 2;
+  bytes data = 3;
+  // Digest of the whole state, on the last part.
+  string digest = 4;
+}
+
+message StackStateKept {
+  // Whether the state's store has it, too; the server keeps sending it.
+  bool stored = 1;
+}
+
+message ClosedStack {
+  // Whether the state's store has all the run saved. The server keeps the
+  // lock until it does.
+  bool stored = 1;
 }
 
 message Chunk {

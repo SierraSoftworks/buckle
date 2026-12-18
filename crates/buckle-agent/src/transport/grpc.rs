@@ -15,6 +15,7 @@ use super::convert::{hello_to_proto, instruction_from_proto, report_to_proto};
 use super::{Hello, Instruction, Report, RevisionSource, Session, Transport, WireSecret};
 use crate::bundle::{MAX_BUNDLE_BYTES, digests_match, verify_digest};
 use crate::config::AgentConfig;
+use crate::stacks::{StackOperation, StackRun};
 use crate::store::Store;
 use async_trait::async_trait;
 use buckle_core::plan::RevisionId;
@@ -514,6 +515,147 @@ impl Transport for GrpcTransport {
             audience: issued.audience,
             id: issued.id,
         })
+    }
+
+    async fn open_stack(
+        &self,
+        run: &StackRun,
+        operation: StackOperation,
+        user: &str,
+    ) -> buckle_core::Result<Vec<WireSecret>> {
+        let token = self.token();
+        let message = pb::OpenStackRequest {
+            run: Some(stack_run(run)),
+            operation: match operation {
+                StackOperation::Plan => pb::StackOperation::Plan,
+                StackOperation::Apply => pb::StackOperation::Apply,
+                StackOperation::Import => pb::StackOperation::Import,
+            } as i32,
+            user: user.to_owned(),
+        };
+        let opened = self
+            .client()
+            .open_stack(self.request(message, token.as_deref()))
+            .await
+            .map_err(|s| stack_error(s, run))?
+            .into_inner();
+        Ok(super::convert::secrets_from_proto(opened.secrets))
+    }
+
+    async fn read_stack_state(&self, run: &StackRun) -> buckle_core::Result<Option<Vec<u8>>> {
+        let token = self.token();
+        let mut parts = self
+            .client()
+            .read_stack_state(self.request(stack_run(run), token.as_deref()))
+            .await
+            .map_err(|s| stack_error(s, run))?
+            .into_inner();
+        let (mut state, mut digest) = (Vec::new(), String::new());
+        while let Some(part) = parts.message().await.map_err(|s| stack_error(s, run))? {
+            state.extend(part.data);
+            if !part.digest.is_empty() {
+                digest = part.digest;
+            }
+        }
+        if state.is_empty() && digest.is_empty() {
+            return Ok(None);
+        }
+        // A state cut short must not read as a stack with less in it.
+        if !digests_match(&digest, buckle_core::Digest::of(&state).as_str()) {
+            return Err(buckle_core::error::system(
+                format!("The state of {} did not arrive whole.", run.stack),
+                &["Try again."],
+            ));
+        }
+        Ok(Some(state))
+    }
+
+    async fn write_stack_state(
+        &self,
+        run: &StackRun,
+        replace: bool,
+        state: Vec<u8>,
+    ) -> buckle_core::Result<bool> {
+        let token = self.token();
+        let digest = buckle_core::Digest::of(&state).to_string();
+        let mut parts: Vec<pb::StackStatePart> = state
+            .chunks(STATE_PART)
+            .map(|data| pb::StackStatePart {
+                data: data.to_vec(),
+                ..Default::default()
+            })
+            .collect();
+        if parts.is_empty() {
+            parts.push(Default::default());
+        }
+        parts[0].run = Some(stack_run(run));
+        parts[0].replace = replace;
+        if let Some(last) = parts.last_mut() {
+            last.digest = digest;
+        }
+        let kept = self
+            .client()
+            .write_stack_state(self.request(futures::stream::iter(parts), token.as_deref()))
+            .await
+            .map_err(|s| stack_error(s, run))?
+            .into_inner();
+        Ok(kept.stored)
+    }
+
+    async fn close_stack(&self, run: &StackRun) -> buckle_core::Result<bool> {
+        let token = self.token();
+        let closed = self
+            .client()
+            .close_stack(self.request(stack_run(run), token.as_deref()))
+            .await
+            .map_err(|s| stack_error(s, run))?
+            .into_inner();
+        Ok(closed.stored)
+    }
+}
+
+/// How much of a state one message carries.
+const STATE_PART: usize = 1024 * 1024;
+
+fn stack_run(run: &StackRun) -> pb::StackRun {
+    pb::StackRun {
+        stack: run.stack.clone(),
+        revision: run.revision.0.clone(),
+        run_id: run.run_id.clone(),
+    }
+}
+
+/// The server's answer about a stack: a user error when it refused, a system
+/// error when it may answer otherwise next time.
+fn stack_error(status: tonic::Status, run: &StackRun) -> buckle_core::Error {
+    use tonic::Code;
+    let stack = &run.stack;
+    match status.code() {
+        // The server says all there is to say, advice included.
+        Code::FailedPrecondition => buckle_core::error::user(status.message().to_owned(), &[]),
+        Code::PermissionDenied | Code::NotFound => buckle_core::error::wrap_user(
+            status,
+            format!("The server does not let this host work on the stack {stack}."),
+            &[
+                "Check the stack's `runner` and that runner's `hosts` in buckle.yaml, which reads only `host.id`, verified tags and reserved labels.",
+            ],
+        ),
+        Code::Unimplemented => buckle_core::error::user(
+            "The Buckle server predates stacks.",
+            &["Upgrade the Buckle server."],
+        ),
+        Code::Unauthenticated | Code::InvalidArgument | Code::ResourceExhausted => {
+            buckle_core::error::wrap_user(
+                status,
+                format!("The server refused a request about the stack {stack}."),
+                &["Check the server's logs for details."],
+            )
+        }
+        _ => buckle_core::error::wrap_system(
+            status,
+            format!("The server could not answer about the stack {stack}."),
+            &["Check that the server is running and that it reaches the store of its state."],
+        ),
     }
 }
 

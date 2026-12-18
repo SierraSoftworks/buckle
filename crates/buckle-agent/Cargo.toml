@@ -17,6 +17,7 @@ testing = []
 buckle-core.workspace = true
 buckle-nomad.workspace = true
 buckle-kube.workspace = true
+buckle-tofu.workspace = true
 buckle-proto.workspace = true
 async-trait.workspace = true
 chrono.workspace = true

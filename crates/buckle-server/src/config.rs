@@ -26,6 +26,8 @@ pub struct ServerConfig {
     pub identity: IdentityConfig,
     #[serde(default)]
     pub notifications: NotificationsConfig,
+    #[serde(default)]
+    pub stacks: StacksConfig,
 }
 
 impl ServerConfig {
@@ -96,6 +98,7 @@ impl ServerConfig {
             ));
         }
         self.notifications.validate()?;
+        self.stacks.validate()?;
         if let Some(template) = &self.telemetry.trace_url_template
             && !template.contains(TRACE_ID_PLACEHOLDER)
         {
@@ -319,6 +322,96 @@ impl std::fmt::Debug for WebhookConfig {
             .field("url", &redact_url(&self.url))
             .field("secret", &"***")
             .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+/// `stacks`: where the server keeps what Terraform stacks need.
+///
+/// ```yaml
+/// stacks:
+///   state:
+///     store: s3
+///     endpoint: https://s3.eu-central-003.backblazeb2.com
+///     region: eu-central-003
+///     bucket: buckle-state
+///     access_key_id: "${{ env.STATE_KEY_ID }}"
+///     secret_access_key: "${{ env.STATE_KEY }}"
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StacksConfig {
+    /// Without it the server runs no stacks: a stack's state cannot be made
+    /// again, so where it goes is never a guess.
+    #[serde(default)]
+    pub state: Option<StateStoreConfig>,
+}
+
+impl StacksConfig {
+    fn validate(&self) -> buckle_core::Result<()> {
+        let Some(StateStoreConfig::S3(s3)) = &self.state else {
+            return Ok(());
+        };
+        for (key, value) in [
+            ("endpoint", &s3.endpoint),
+            ("region", &s3.region),
+            ("bucket", &s3.bucket),
+            ("access_key_id", &s3.access_key_id),
+            ("secret_access_key", &s3.secret_access_key),
+        ] {
+            if value.trim().is_empty() {
+                return Err(buckle_core::error::user(
+                    format!("`stacks.state.{key}` is empty."),
+                    &["Set it as your S3 provider gives it."],
+                ));
+            }
+        }
+        crate::stacks::S3::new(s3).map(|_| ())
+    }
+}
+
+/// `stacks.state`: where stacks' (encrypted) state is kept.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "store", rename_all = "lowercase", deny_unknown_fields)]
+pub enum StateStoreConfig {
+    /// In the server's data directory, which then holds the only copy.
+    Disk {},
+    /// In an S3-compatible bucket.
+    S3(S3StoreConfig),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3StoreConfig {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    /// Goes before every key.
+    #[serde(default)]
+    pub prefix: String,
+    /// Whether the bucket is in the URL's path or in its host name.
+    #[serde(default = "S3StoreConfig::default_path_style")]
+    pub path_style: bool,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+}
+
+impl S3StoreConfig {
+    fn default_path_style() -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for S3StoreConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3StoreConfig")
+            .field("endpoint", &redact_url(&self.endpoint))
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("path_style", &self.path_style)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"***")
             .finish()
     }
 }
@@ -1131,6 +1224,38 @@ secrets:
     file: { root: /secrets }
     env: {}
 "#;
+
+    const S3: &str = "store: s3, endpoint: 'https://s3.example.com', region: r, bucket: b, access_key_id: id, secret_access_key: '${{ env.GIT_TOKEN }}'";
+
+    #[test]
+    fn state_goes_to_a_bucket_or_the_disk_once_it_is_said_where() {
+        let state = |yaml: &str| {
+            with_env(&format!("{EXAMPLE}stacks: {{ state: {{ {yaml} }} }}\n"))
+                .unwrap()
+                .stacks
+                .state
+        };
+        assert!(with_env(EXAMPLE).unwrap().stacks.state.is_none());
+        assert!(matches!(
+            state("store: disk"),
+            Some(StateStoreConfig::Disk {})
+        ));
+        let Some(StateStoreConfig::S3(s3)) = state(S3) else {
+            panic!("an S3 store");
+        };
+        assert!(s3.path_style);
+        assert!(!format!("{s3:?}").contains(&s3.secret_access_key));
+    }
+
+    #[rstest]
+    #[case::no_store("bucket: b")]
+    #[case::unknown_store("store: ftp")]
+    #[case::unknown_key("store: disk, bucket: b")]
+    #[case::empty_bucket(&S3.replace("bucket: b", "bucket: ''"))]
+    #[case::endpoint_is_no_url(&S3.replace("https://", ""))]
+    fn a_state_store_that_cannot_work_is_a_start_up_error(#[case] yaml: &str) {
+        assert!(with_env(&format!("{EXAMPLE}stacks: {{ state: {{ {yaml} }} }}\n")).is_err());
+    }
 
     fn with_env(text: &str) -> buckle_core::Result<ServerConfig> {
         let mut value: serde_yaml::Value = serde_yaml::from_str(text).unwrap();

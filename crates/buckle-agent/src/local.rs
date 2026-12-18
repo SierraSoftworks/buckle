@@ -9,7 +9,8 @@
 //!   is only ever of the revision already applied (a drift fix), from root,
 //!   while the fleet allows it.
 //! * Plans arrive redacted and health reports scrubbed: secret values never
-//!   cross the socket.
+//!   cross the socket, but for the Terraform state root imports or exports
+//!   ([`PlainState`]).
 //!
 //! [`client::Client`] is the command line's end; the agent serves the other
 //! (`server`, Unix only for now).
@@ -79,6 +80,26 @@ pub enum Request {
         /// Reboot when the run asks for it.
         reboot: bool,
     },
+    /// Import a state kept elsewhere into a Terraform stack, or export the
+    /// stack's.
+    StackState {
+        stack: String,
+        /// The state to import; `None` exports.
+        import: Option<PlainState>,
+        /// Take the place of a state the stack already has.
+        replace: bool,
+    },
+}
+
+/// A Terraform state as Terraform writes it. It may hold secrets, so it is
+/// never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PlainState(pub Vec<u8>);
+
+impl std::fmt::Debug for PlainState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PlainState({} bytes)", self.0.len())
+    }
 }
 
 impl Request {
@@ -88,6 +109,10 @@ impl Request {
             Request::Plan { .. } => "plan",
             Request::Health { .. } => "health",
             Request::Apply { .. } => "apply",
+            Request::StackState {
+                import: Some(_), ..
+            } => "stack state push",
+            Request::StackState { import: None, .. } => "stack state pull",
         }
     }
 
@@ -95,6 +120,8 @@ impl Request {
         match self {
             Request::Plan { revision, .. } | Request::Health { revision, .. } => *revision,
             Request::Apply { .. } => Choice::Applied,
+            // A stack's state is there before its first rollout is over.
+            Request::StackState { .. } => Choice::Assigned,
         }
     }
 }
@@ -130,6 +157,8 @@ pub enum Event {
         /// The run asked for a reboot and the agent is about to reboot.
         rebooting: bool,
     },
+    /// The state of the stack a caller asked for.
+    StackState(PlainState),
     Done {
         /// The exit code the command ends with.
         exit_code: i32,

@@ -8,6 +8,7 @@
 //! * [`source`] — the Git / directory watchers that build revisions.
 //! * [`rollout`] — the persisted rollout controller, driving hosts through a
 //!   [`rollout::HostLink`] with time from a [`clock::Clock`].
+//! * [`stacks`] — the state of Terraform stacks, and who may write it.
 //! * [`grpc`] — the agent-facing `Fleet` service (token and Tailscale auth).
 //! * [`web`] — the operator API, SSE, OIDC sign-in and the embedded UI.
 
@@ -27,6 +28,7 @@ pub mod rollout;
 pub mod schedules;
 pub mod secrets;
 pub mod source;
+pub mod stacks;
 pub mod store;
 pub mod targets;
 pub mod upgrades;
@@ -285,6 +287,11 @@ pub async fn run_with(
             .clone()
             .unwrap_or_else(|| VERSION.to_owned()),
     ));
+    let stacks = stacks::States::from_config(&config.stacks, store.clone(), &config.data_dir)?;
+    if let Some(stacks) = &stacks {
+        tracing::info!(store = %stacks.describe(), "keeping the state of stacks");
+        tasks.push(tokio::spawn(stacks.clone().run(cancel.clone())));
+    }
     let notify_clock = clock.clone();
     let fleet = grpc::FleetService {
         store: store.clone(),
@@ -303,6 +310,7 @@ pub async fn run_with(
         identity: issuer.clone(),
         workload: Default::default(),
         node_ops: Default::default(),
+        stacks,
     };
     let grpc_listener = tokio::net::TcpListener::bind(&config.listen.grpc)
         .await

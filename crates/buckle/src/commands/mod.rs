@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod install;
 pub mod local;
 pub mod server;
+pub mod stack;
 pub mod update;
 pub mod via_agent;
 #[cfg(windows)]
@@ -45,6 +46,8 @@ pub enum Command {
     Health(local::HealthArgs),
     /// Print the facts collected about this host as JSON.
     Facts(local::FactsArgs),
+    /// Move the state of a Terraform stack, on a host that runs it.
+    Stack(stack::StackArgs),
     /// Validate a configuration directory without touching the host.
     Validate(local::ValidateArgs),
     /// Run the long-lived agent.
@@ -92,6 +95,7 @@ pub async fn run(cli: Cli) -> buckle_core::Result<i32> {
         Command::Status(args) => local::status(args).await,
         Command::Health(args) => local::health(args).await,
         Command::Facts(args) => local::facts(args).await,
+        Command::Stack(args) => stack::run(args).await,
         Command::Validate(args) => local::validate(args).await,
         Command::Agent(args) => agent::run(args).await,
         Command::Server(args) => server::run(args).await,
