@@ -89,6 +89,15 @@ telemetry:
 identity:
   issuer: https://buckle.example.ts.net
   ttl: 15m
+
+stacks:
+  state:
+    store: s3                       # s3 | disk
+    endpoint: https://s3.eu-central-003.backblazeb2.com
+    region: eu-central-003
+    bucket: example-stacks
+    access_key_id: "${{ env.STACKS_KEY_ID }}"
+    secret_access_key: "${{ env.STACKS_KEY }}"
 ```
 
 ### listen
@@ -432,6 +441,26 @@ binds to it. Its tokens have the target as `aud` and `target`, and the cluster a
 An executor on a cluster node finds the API server and its CA in the node's kubeconfig
 (`KUBECONFIG`, `/etc/rancher/k3s/k3s.yaml`, `~/.kube/config`), so `api` may be left out; with
 `identity: local` it uses that kubeconfig's own credentials instead (root's on a k3s server).
+
+### stacks
+
+Where the state of the fleet's [stacks](../modules/stacks.md#state) is kept. Without `stacks.state`
+the server runs none: a state cannot be made again, so where it goes is never a guess.
+
+| Key | Default | Description |
+|---|---|---|
+| `state.store` | **required** | `s3` keeps it in a bucket (Backblaze B2, Garage, AWS); `disk` under `stacks/` in `data_dir`, which then has to be backed up. |
+| `state.endpoint`, `state.region`, `state.bucket` | **required** for `s3` | The bucket, as the provider gives it. |
+| `state.access_key_id`, `state.secret_access_key` | **required** for `s3` | A key that may list, read and write the bucket. It never needs to delete. |
+| `state.prefix` | | Goes before every object's name, for a bucket shared with something else. |
+| `state.path_style` | `true` | `false` puts the bucket in the host name instead of the path. |
+
+- **The lock is the server's**, not the bucket's, so any S3 service will do. Point only one Buckle
+  server at a prefix.
+- **An unreachable bucket loses nothing**: a new state is on the server's disk before the runner
+  is told it is safe, and is uploaded when the bucket answers. The stack stays locked until then.
+- **States arrive encrypted** with a key only the runners get, so the bucket's owner cannot read
+  them.
 
 ### notifications
 

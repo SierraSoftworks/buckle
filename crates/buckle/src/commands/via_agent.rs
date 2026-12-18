@@ -14,7 +14,7 @@
 use super::local::OutputFormat;
 use crate::render;
 use buckle_agent::local::client::Client;
-use buckle_agent::local::{Choice, Event, Request, Status};
+use buckle_agent::local::{Choice, Event, PlainState, Request, Status};
 use buckle_core::engine::{ApplyEvent, ApplyOutcome};
 use buckle_core::error::{ErrorKind, ErrorReport};
 use buckle_core::health::HealthReport;
@@ -182,6 +182,7 @@ struct Ran {
     health: Option<HealthReport>,
     /// An apply's outcome, and whether the agent reboots the host for it.
     outcome: Option<(ApplyOutcome, bool)>,
+    stack_state: Option<PlainState>,
     exit_code: i32,
 }
 
@@ -303,6 +304,7 @@ async fn run(
                 }
                 ran.outcome = Some((*outcome, rebooting));
             }
+            Some(Event::StackState(state)) => ran.stack_state = Some(state),
             Some(Event::Done { exit_code, error }) => {
                 return match error {
                     Some(error) => Err(error_from(error)),
@@ -454,6 +456,27 @@ fn applied(ran: &Ran, waived: &[String], out: &mut dyn Write) {
                 };
             }
         }
+    }
+}
+
+/// Imports `state` into a stack, or without one returns the stack's.
+pub(crate) async fn stack_state(
+    agent: &AgentArgs,
+    stack: String,
+    import: Option<Vec<u8>>,
+    replace: bool,
+    notes: &mut dyn Write,
+) -> buckle_core::Result<Option<Vec<u8>>> {
+    let exports = import.is_none();
+    let request = Request::StackState {
+        stack,
+        import: import.map(PlainState),
+        replace,
+    };
+    let ran = run(agent, false, request, notes, None).await?;
+    match ran.stack_state {
+        None if exports => Err(no_result("the state")),
+        state => Ok(state.map(|s| s.0)),
     }
 }
 

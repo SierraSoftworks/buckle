@@ -205,6 +205,7 @@ type ServerStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 impl Fleet for FakeFleet {
     type SessionStream = ServerStream<pb::ServerMessage>;
     type FetchRevisionStream = ServerStream<pb::Chunk>;
+    type ReadStackStateStream = Self::FetchBlobStream;
     type FetchBlobStream = ServerStream<pb::Chunk>;
 
     async fn session(
@@ -371,5 +372,33 @@ impl Fleet for FakeFleet {
             },
             ..Default::default()
         }))
+    }
+
+    async fn open_stack(
+        &self,
+        _: Request<pb::OpenStackRequest>,
+    ) -> Result<Response<pb::OpenedStack>, Status> {
+        Err(Status::unimplemented("no stacks in the fake server"))
+    }
+
+    async fn read_stack_state(
+        &self,
+        _: Request<pb::StackRun>,
+    ) -> Result<Response<Self::ReadStackStateStream>, Status> {
+        Err(Status::unimplemented("no stacks in the fake server"))
+    }
+
+    async fn write_stack_state(
+        &self,
+        _: Request<tonic::Streaming<pb::StackStatePart>>,
+    ) -> Result<Response<pb::StackStateKept>, Status> {
+        Err(Status::unimplemented("no stacks in the fake server"))
+    }
+
+    async fn close_stack(
+        &self,
+        _: Request<pb::StackRun>,
+    ) -> Result<Response<pb::ClosedStack>, Status> {
+        Err(Status::unimplemented("no stacks in the fake server"))
     }
 }

@@ -5,13 +5,16 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 use super::{Op, Shared, WeakQueue};
-use crate::local::{Actor, Choice, Event, Request, Status};
-use crate::transport::{ApplyPolicy, LocalOrigin, Report};
+use crate::local::{Actor, Choice, Event, PlainState, Request, Status};
+use crate::stacks::{RunState, StackOperation, StackRun};
+use crate::transport::{ApplyPolicy, LocalOrigin, Report, WireSecret};
 use buckle_core::engine::{ApplyEvent, Revision};
 use buckle_core::error::ErrorReport;
 use buckle_core::health::HealthScope;
 use buckle_core::plan::RevisionId;
+use buckle_core::secrets::sinks::{Sink, TransportSink};
 use buckle_core::state::StateStore;
+use buckle_tofu::StateStore as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
@@ -48,8 +51,8 @@ fn agent_uid() -> u32 {
 }
 
 /// Why `actor` may not ask for `request`, when they may not. Whoever
-/// reaches the socket may plan and check health; changing the host takes
-/// root (or the user the agent itself runs as, who holds everything the
+/// reaches the socket may plan and check health; handling a stack's state
+/// takes root, and changing the host root (or the user the agent itself runs as, who holds everything the
 /// agent does) and a fleet that allows it.
 fn refusal(
     request: &Request,
@@ -57,19 +60,23 @@ fn refusal(
     agent_uid: u32,
     policy: ApplyPolicy,
 ) -> Option<ErrorReport> {
-    if !matches!(request, Request::Apply { .. }) {
-        return None;
-    }
+    let what = match request {
+        Request::Plan { .. } | Request::Health { .. } => return None,
+        Request::Apply { .. } => "apply on this host",
+        Request::StackState { .. } => "handle the state of stacks, which may hold secrets",
+    };
     if actor.uid != 0 && actor.uid != agent_uid {
         return Some(
-            ErrorReport::user(format!(
-                "Only root may apply on this host, and you are {}.",
-                actor.user
-            ))
-            .with_advice(["Run the command with sudo."]),
+            ErrorReport::user(format!("Only root may {what}, and you are {}.", actor.user))
+                .with_advice(["Run the command with sudo."]),
         );
     }
-    policy_refusal(policy)
+    match request {
+        Request::Apply { .. } => policy_refusal(policy),
+        // It changes nothing on the host, and the server decides whether the
+        // host may touch the stack.
+        _ => None,
+    }
 }
 
 /// Why the fleet's `policy` keeps a host from being changed from its own
@@ -427,6 +434,117 @@ impl Shared {
                 )
                 .await
             }
+            Request::StackState {
+                stack,
+                import,
+                replace,
+            } => {
+                self.local_stack_state(run, &rev, stack, import.as_ref(), *replace)
+                    .await
+            }
+        }
+    }
+
+    /// Imports or exports a stack's state. OpenTofu encrypts and decrypts it
+    /// here, so the server only ever sees ciphertext.
+    async fn local_stack_state(
+        &self,
+        run: &LocalRun,
+        rev: &Revision,
+        stack: &str,
+        import: Option<&PlainState>,
+        replace: bool,
+    ) -> buckle_core::Result<i32> {
+        if rev.stack(stack).is_none() {
+            return Err(buckle_core::error::user(
+                format!("Revision {} has no stack {stack}.", rev.id.short()),
+                &[
+                    "Check the name. A stack that is new has to be on the branch the server watches, and its rollout to have begun.",
+                ],
+            ));
+        }
+        let stack_run = StackRun {
+            stack: stack.to_owned(),
+            revision: rev.id.clone(),
+            run_id: run.id.clone(),
+        };
+        // Before the lock is taken.
+        let tofu = match &self.options.opentofu {
+            Some(path) => buckle_tofu::Tofu::at(path).await?,
+            None => buckle_tofu::Tofu::find().await?,
+        };
+        let operation = match import {
+            Some(_) => StackOperation::Import,
+            None => StackOperation::Plan,
+        };
+        if import.is_some() && !replace {
+            let (_, current) = self
+                .stacks
+                .open(stack_run.clone(), StackOperation::Plan, false, "")
+                .await?;
+            if current.read().await?.is_some() {
+                return Err(buckle_core::error::user(
+                    format!("The stack {stack} already has a state."),
+                    &[
+                        "To put this one in its place, pass --replace. The state it has now is kept in the state's store.",
+                    ],
+                ));
+            }
+        }
+        let (secrets, state) = self
+            .stacks
+            .open(stack_run, operation, replace, &run.actor.user)
+            .await?;
+        let moved = self
+            .move_state(rev, tofu, &secrets, state.clone(), import)
+            .await;
+        // Whatever happened, the lock goes back.
+        let closed = state.close().await;
+        if let Some(state) = moved? {
+            run.tell(Event::StackState(state));
+        }
+        closed?;
+        Ok(0)
+    }
+
+    async fn move_state(
+        &self,
+        rev: &Revision,
+        tofu: buckle_tofu::Tofu,
+        secrets: &[WireSecret],
+        state: Arc<RunState>,
+        import: Option<&PlainState>,
+    ) -> buckle_core::Result<Option<PlainState>> {
+        let secrets = Arc::new(self.import_secrets(secrets));
+        let state_key = rev.state_key().and_then(|name| secrets.get(name)).cloned();
+        let state_key = state_key.ok_or_else(|| {
+            buckle_core::error::user(
+                "The server did not send the secret that the state of stacks is encrypted with.",
+                &["Check that the secret `fleet.stacks.state_key` names has a value on the server, and that its `hosts` select this host."],
+            )
+        })?;
+        if import.is_none() && state.read().await?.is_none() {
+            return Err(buckle_core::error::user(
+                "The stack has no state yet.",
+                &["It gets one from its first apply, or from `buckle stack state push`."],
+            ));
+        }
+        let session = buckle_tofu::Session::state_only(buckle_tofu::Settings {
+            tofu,
+            secrets,
+            state_key,
+            state,
+            base: self.stacks.workspace()?,
+            cancel: Default::default(),
+        })
+        .await?;
+        match import {
+            Some(state) => session.push(&state.0).await.map(|()| None),
+            None => {
+                let state = session.pull().await?;
+                let text = state.expose(TransportSink.witness());
+                Ok(Some(PlainState(text.clone().into_bytes())))
+            }
         }
     }
 
@@ -549,11 +667,21 @@ mod tests {
         }
     }
 
+    fn pull() -> Request {
+        Request::StackState {
+            stack: "dns".into(),
+            import: None,
+            replace: false,
+        }
+    }
+
     #[rstest]
     #[case::anyone_plans(plan(), 1000, ApplyPolicy::Allowed, None)]
     #[case::planning_ignores_the_policy(plan(), 1000, ApplyPolicy::Off, None)]
     #[case::root_applies(apply(), 0, ApplyPolicy::Allowed, None)]
     #[case::the_agent_s_user_applies(apply(), AGENT, ApplyPolicy::Allowed, None)]
+    #[case::root_moves_state(pull(), 0, ApplyPolicy::Off, None)]
+    #[case::others_do_not_see_state(pull(), 1000, ApplyPolicy::Allowed, Some("Only root"))]
     #[case::others_do_not(apply(), 1000, ApplyPolicy::Allowed, Some("Only root"))]
     #[case::nobody_does_when_the_fleet_says_no(
         apply(),

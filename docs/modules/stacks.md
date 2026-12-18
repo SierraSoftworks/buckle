@@ -23,8 +23,8 @@ several stacks share live in `terraform/` and are used by path
 (`source = "../../terraform/record"`).
 
 ::: warning Status
-This version of Buckle loads and validates stacks, but does not plan or apply them yet: nothing
-waits for a stack, and its outputs have no value. Agents older than the version that added
+This version of Buckle loads and validates stacks and keeps their [state](#state), but does not
+plan or apply them yet: nothing waits for a stack, and its outputs have no value. Agents older than the version that added
 `fleet.runners` cannot read a `buckle.yaml` that declares it, so upgrade them first.
 :::
 
@@ -79,3 +79,39 @@ vars:
   which have no single reader.
 - **Sensitive outputs are secrets**: one declared `sensitive = true` may be used only where
   [`secrets`](./secrets.md) may, and shows as a fingerprint in plans.
+
+## State
+
+A stack's state is kept by the server, in the [bucket or directory](../agent/server.md#stacks) its
+server.yaml names. A runner fetches it for one run at a time and hands back every change.
+
+- **Encrypted on the runner**, with the secret
+  [`fleet.stacks.state_key`](./fleet.md#runners) names, before it leaves the host. The server
+  refuses a state that is not.
+- **One writer**: the server holds a lock for the whole run. A runner that loses its connection
+  keeps what OpenTofu wrote on its own disk and hands it over when it returns, and the stack stays
+  locked until then.
+- **Every version is kept** as an object of its own, never overwritten. A state older than the
+  newest one, or one with another history, is refused.
+
+### stack state push
+
+<CliCommand command="stack state push" />
+
+Gives a stack that already exists elsewhere its state, so Buckle carries on with the same
+resources. Run it as root on a host the stack's runner selects, once the stack is in the applied
+revision:
+
+```sh
+terraform state pull | sudo buckle stack state push grey-site -
+```
+
+The stack must not have a state yet; `--replace` puts this one in its place (the old one stays in
+the store). The import is in the audit log as `stack.import`, with who ran it.
+
+### stack state pull
+
+<CliCommand command="stack state pull" />
+
+Prints the state decrypted, to inspect it or to take the stack back out of Buckle. It holds
+whatever secrets the providers put in it, so it takes root and goes to standard output only.

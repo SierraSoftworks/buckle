@@ -31,6 +31,7 @@ notify.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+rusty-s3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

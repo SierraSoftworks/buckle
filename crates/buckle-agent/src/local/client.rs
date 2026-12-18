@@ -130,6 +130,20 @@ impl Client {
                     })
                     .await
             }
+            Request::StackState {
+                stack,
+                import,
+                replace,
+            } => {
+                self.inner
+                    .stack_state(pb::LocalStackStateRequest {
+                        stack,
+                        import: import.map(|state| state.0),
+                        replace,
+                        no_wait,
+                    })
+                    .await
+            }
         }
         .map_err(refused)?;
         Ok(Events {

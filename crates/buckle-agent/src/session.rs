@@ -85,6 +85,8 @@ pub struct AgentOptions {
     /// that announced a reboot before rebooting anyway (60 s). The result is
     /// durable: it is re-sent after the reboot.
     pub reboot_ack_grace: Duration,
+    /// The OpenTofu stacks run with; by default the one the host has.
+    pub opentofu: Option<std::path::PathBuf>,
 }
 
 impl Default for AgentOptions {
@@ -101,6 +103,7 @@ impl Default for AgentOptions {
             shutdown_grace: Duration::from_secs(60),
             welcome_timeout: Duration::from_secs(30),
             reboot_ack_grace: Duration::from_secs(60),
+            opentofu: None,
         }
     }
 }
@@ -328,6 +331,8 @@ struct Shared {
     acked: Notify,
     /// Runs the cluster targets this host executes for.
     executor: crate::cluster::Executor,
+    /// The runs of Terraform stacks on this host.
+    stacks: crate::stacks::Stacks,
     /// Cluster credentials tasks ask for (`command.run` `identity`).
     credentials: Arc<crate::identity::Credentials>,
     /// One lane per cluster target this agent speaks for, beside the host's
@@ -526,9 +531,12 @@ impl Agent {
         });
         let executor =
             crate::cluster::Executor::new(transport.clone(), Arc::new(crate::cluster::Network));
+        let stacks = crate::stacks::Stacks::new(&config.state_dir, transport.clone());
+        stacks.sweep();
         Ok(Self {
             shared: Arc::new(Shared {
                 executor,
+                stacks,
                 credentials: Arc::new(crate::identity::Credentials::new(
                     transport.clone(),
                     reqwest::Client::new(),
@@ -1205,6 +1213,9 @@ impl Shared {
         for report in pending {
             self.sink.send(report).await;
         }
+        // Runs of stacks that ended with an earlier session or agent.
+        let stacks = self.stacks.clone();
+        tokio::spawn(async move { stacks.recover().await });
         queue.push(Op::Facts { force_report: true }, None);
     }
 

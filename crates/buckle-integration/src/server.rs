@@ -73,6 +73,7 @@ impl TestServer {
              source: {{ path: {source} }}\n\
              agents:\n  auth: [token]\n  bootstrap_token: {BOOTSTRAP_TOKEN}\n  registration: {registration}\n  minimum_agent_version: \"2.0.0-dev\"\n  disconnect_timeout: {timeout}ms\n\
              web: {{ admin_acl: 'true' }}\n\
+             stacks: {{ state: {{ store: disk }} }}\n\
              secrets: {{ providers: {{ file: {{ root: {secrets} }} }} }}\n",
             data = quoted(&paths.data),
             source = quoted(&paths.source),

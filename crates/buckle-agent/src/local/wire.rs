@@ -1,7 +1,7 @@
 //! The local protocol's messages to and from the types either end works
 //! with. Structured documents travel as JSON, as they do to the server.
 
-use super::{Choice, Event, Request, Status};
+use super::{Choice, Event, PlainState, Request, Status};
 use crate::transport::convert::error_detail_to_proto;
 use buckle_core::error::{ErrorKind, ErrorReport};
 use buckle_core::plan::RevisionId;
@@ -87,6 +87,14 @@ pub(super) fn apply_request(r: pb::LocalApplyRequest) -> Request {
     }
 }
 
+pub(super) fn stack_state_request(r: pb::LocalStackStateRequest) -> Request {
+    Request::StackState {
+        stack: r.stack,
+        import: r.import.map(PlainState),
+        replace: r.replace,
+    }
+}
+
 pub(super) fn event_to_proto(event: &Event) -> pb::LocalEvent {
     use pb::local_event::Event as E;
     let event = match event {
@@ -117,6 +125,9 @@ pub(super) fn event_to_proto(event: &Event) -> pb::LocalEvent {
         Event::Outcome { outcome, rebooting } => E::Outcome(pb::LocalOutcome {
             outcome_json: json(outcome),
             rebooting: *rebooting,
+        }),
+        Event::StackState(state) => E::StackState(pb::LocalStackState {
+            state: state.0.clone(),
         }),
         Event::Done { exit_code, error } => E::Done(pb::LocalDone {
             exit_code: *exit_code,
@@ -152,6 +163,7 @@ pub(super) fn event_from_proto(event: pb::LocalEvent) -> buckle_core::Result<Opt
             outcome: Box::new(parse("an apply's outcome", &o.outcome_json)?),
             rebooting: o.rebooting,
         },
+        Some(E::StackState(s)) => Event::StackState(PlainState(s.state)),
         Some(E::Done(d)) => Event::Done {
             exit_code: d.exit_code,
             error: d.error.as_ref().map(error_detail_from_proto),

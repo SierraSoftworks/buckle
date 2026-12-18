@@ -15,5 +15,7 @@ mod local_rollback;
 mod phased;
 mod reports;
 mod secrets;
+#[cfg(unix)]
+mod stacks;
 mod staleness;
 mod suspend;

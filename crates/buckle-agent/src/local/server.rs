@@ -164,6 +164,7 @@ impl pb::local_agent_server::LocalAgent for Service {
     type PlanStream = Events;
     type HealthStream = Events;
     type ApplyStream = Events;
+    type StackStateStream = Events;
 
     async fn plan(
         &self,
@@ -195,6 +196,18 @@ impl pb::local_agent_server::LocalAgent for Service {
         let request = request.into_inner();
         let no_wait = request.no_wait;
         Ok(self.run(wire::apply_request(request), actor, no_wait).await)
+    }
+
+    async fn stack_state(
+        &self,
+        request: tonic::Request<pb::LocalStackStateRequest>,
+    ) -> Result<tonic::Response<Events>, tonic::Status> {
+        let actor = actor(&request)?;
+        let request = request.into_inner();
+        let no_wait = request.no_wait;
+        Ok(self
+            .run(wire::stack_state_request(request), actor, no_wait)
+            .await)
     }
 
     async fn status(

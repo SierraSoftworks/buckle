@@ -529,6 +529,108 @@
         "usage": "buckle facts [OPTIONS]"
       },
       {
+        "about": "Print the stack's state, decrypted. It may hold secrets",
+        "args": [
+          {
+            "default": null,
+            "env": null,
+            "flag": "<NAME>",
+            "help": "The stack",
+            "options": [],
+            "repeatable": false,
+            "required": true,
+            "short": null,
+            "value": null
+          },
+          {
+            "default": "/etc/buckle/agent.yaml",
+            "env": "BUCKLE_AGENT_CONFIG",
+            "flag": "--agent-config",
+            "help": "The agent's configuration, read for where its socket is",
+            "options": [],
+            "repeatable": false,
+            "required": false,
+            "short": null,
+            "value": "FILE"
+          },
+          {
+            "default": null,
+            "env": "BUCKLE_AGENT_SOCKET",
+            "flag": "--socket",
+            "help": "The agent's socket, when it is not the one agent.yaml names",
+            "options": [],
+            "repeatable": false,
+            "required": false,
+            "short": null,
+            "value": "PATH"
+          }
+        ],
+        "path": "stack state pull",
+        "usage": "buckle stack state pull [OPTIONS] <NAME>"
+      },
+      {
+        "about": "Give the stack a state that was kept elsewhere until now (Terraform Cloud, a local file). Buckle encrypts it",
+        "args": [
+          {
+            "default": null,
+            "env": null,
+            "flag": "<NAME>",
+            "help": "The stack",
+            "options": [],
+            "repeatable": false,
+            "required": true,
+            "short": null,
+            "value": null
+          },
+          {
+            "default": null,
+            "env": null,
+            "flag": "<FILE>",
+            "help": "The state file, as `terraform state pull` prints it; `-` for stdin",
+            "options": [],
+            "repeatable": false,
+            "required": true,
+            "short": null,
+            "value": null
+          },
+          {
+            "default": null,
+            "env": null,
+            "flag": "--replace",
+            "help": "Take the place of a state the stack already has",
+            "options": [],
+            "repeatable": false,
+            "required": false,
+            "short": null,
+            "value": null
+          },
+          {
+            "default": "/etc/buckle/agent.yaml",
+            "env": "BUCKLE_AGENT_CONFIG",
+            "flag": "--agent-config",
+            "help": "The agent's configuration, read for where its socket is",
+            "options": [],
+            "repeatable": false,
+            "required": false,
+            "short": null,
+            "value": "FILE"
+          },
+          {
+            "default": null,
+            "env": "BUCKLE_AGENT_SOCKET",
+            "flag": "--socket",
+            "help": "The agent's socket, when it is not the one agent.yaml names",
+            "options": [],
+            "repeatable": false,
+            "required": false,
+            "short": null,
+            "value": "PATH"
+          }
+        ],
+        "path": "stack state push",
+        "usage": "buckle stack state push [OPTIONS] <NAME> <FILE>"
+      },
+      {
         "about": "Validate a configuration directory without touching the host",
         "args": [
           {
