@@ -123,7 +123,14 @@ fn module(
             .count() as u32,
         error: None,
         steps,
-        handlers,
+        // Named by their module and handler, as the server names them.
+        handlers: handlers
+            .into_iter()
+            .map(|h| StepReport {
+                id: format!("{name}:{}", h.kind.rsplit('.').next().unwrap_or(&h.kind)),
+                ..h
+            })
+            .collect(),
         health: vec![],
     }
 }
@@ -361,6 +368,7 @@ const TEMPLATE: (&str, &str, &str) = (
     "/etc/nomad.d/nomad.hcl",
     "3 lines changed (rotates «secret:nomad_server@b21c»)",
 );
+const CLIENT: (&str, &str, &str) = ("file.template", "/etc/nomad.d/client.hcl", "1 line changed");
 const UNIT: (&str, &str, &str) = (
     "systemd.unit",
     "nomad",
@@ -377,7 +385,7 @@ const OTEL_UNIT: (&str, &str, &str) = (
     "otel-ebpf-profiler",
     "enable and start otel-ebpf-profiler.service",
 );
-const REMOVAL: &str = "nomad/file.copy[/etc/nomad.d/client.hcl]";
+const REMOVAL: &str = "nomad/file.copy[/etc/nomad.d/server.hcl]";
 
 fn id((kind, key, _): (&str, &str, &str)) -> String {
     format!("{kind}[{key}]")
@@ -412,6 +420,7 @@ fn live(start: DateTime<Utc>, now: DateTime<Utc>) -> RunReport {
                 None,
                 0,
             ),
+            step(CLIENT.0, CLIENT.1, CLIENT.2, StepState::Pending, None, 0),
             step(UNIT.0, UNIT.1, UNIT.2, StepState::Pending, None, 0),
         ],
         vec![handler(
@@ -436,7 +445,7 @@ fn live(start: DateTime<Utc>, now: DateTime<Utc>) -> RunReport {
         vec![RemovalReport {
             resource: REMOVAL.into(),
             kind: "file.copy".into(),
-            summary: "delete /etc/nomad.d/client.hcl (merged into nomad.hcl)".into(),
+            summary: "delete /etc/nomad.d/server.hcl (merged into nomad.hcl)".into(),
             state: StepState::Pending,
             caution: false,
             error: None,
@@ -481,23 +490,28 @@ pub fn live_frame(frame: usize, report: &mut RunReport) -> Vec<RunProgress> {
                 StepState::Changed,
                 Some("rendered; nomad config validate passed"),
             ),
-            to(p(Some("nomad"), Some(id(UNIT))), StepState::Running, None),
+            to(p(Some("nomad"), Some(id(CLIENT))), StepState::Running, None),
         ],
         1 => vec![
+            to(
+                p(Some("nomad"), Some(id(CLIENT))),
+                StepState::Changed,
+                Some("rendered"),
+            ),
             to(
                 p(Some("nomad"), Some(id(UNIT))),
                 StepState::Unchanged,
                 Some("enabled and running"),
             ),
             to(
-                p(Some("nomad"), Some(id(RESTART))),
+                p(Some("nomad"), Some("nomad:restart".into())),
                 StepState::Running,
                 None,
             ),
         ],
         2 => vec![
             to(
-                p(Some("nomad"), Some(id(RESTART))),
+                p(Some("nomad"), Some("nomad:restart".into())),
                 StepState::Changed,
                 Some("restarted nomad.service; active after 2.1s"),
             ),
@@ -547,7 +561,7 @@ pub fn live_frame(frame: usize, report: &mut RunReport) -> Vec<RunProgress> {
             let mut done = to(
                 p(None, Some(REMOVAL.into())),
                 StepState::Changed,
-                Some("deleted /etc/nomad.d/client.hcl"),
+                Some("deleted /etc/nomad.d/server.hcl"),
             );
             done.run_state = RunState::Succeeded;
             vec![done]
@@ -577,6 +591,14 @@ fn clean(host: &str, start: DateTime<Utc>, now: DateTime<Utc>) -> RunReport {
                 StepState::Changed,
                 Some("rendered; nomad config validate passed"),
                 1_150,
+            ),
+            step(
+                CLIENT.0,
+                CLIENT.1,
+                CLIENT.2,
+                StepState::Changed,
+                Some("rendered"),
+                940,
             ),
             step(
                 UNIT.0,
@@ -710,6 +732,7 @@ fn failed(start: DateTime<Utc>, now: DateTime<Utc>) -> RunReport {
                     41_300,
                 ),
                 template,
+                step(CLIENT.0, CLIENT.1, CLIENT.2, StepState::NotRun, None, 0),
                 step(UNIT.0, UNIT.1, UNIT.2, StepState::NotRun, None, 0),
             ],
             vec![handler(
@@ -825,6 +848,14 @@ fn local_rollback(start: DateTime<Utc>, now: DateTime<Utc>) -> RunReport {
                     StepState::RolledBack,
                     Some("restored the stable revision's content"),
                     1_100,
+                ),
+                step(
+                    CLIENT.0,
+                    CLIENT.1,
+                    CLIENT.2,
+                    StepState::RolledBack,
+                    Some("restored the stable revision's content"),
+                    900,
                 ),
                 step(
                     UNIT.0,

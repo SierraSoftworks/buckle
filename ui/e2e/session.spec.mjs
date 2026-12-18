@@ -86,7 +86,7 @@ describe("session", () => {
     const { page, close } = await open("/rollouts/42", { flags: "auth=off&role=viewer&awaiting" });
     await page.getByText("no sign-in", { exact: true }).waitFor();
     await page.getByText("read only", { exact: true }).waitFor();
-    await page.getByText("Approving needs an administrator (admin_acl).").waitFor();
+    await page.getByTitle("Approving needs an administrator (admin_acl).").waitFor();
     assert.equal(await page.getByRole("button", { name: "Approve cloud…" }).count(), 0);
     await close();
   });

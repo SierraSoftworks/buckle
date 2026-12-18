@@ -83,6 +83,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/schedules/{name}", web::get().to(schedule))
             .route("/rollouts/{id}", web::get().to(rollout))
             .route("/rollouts/{id}/plans", web::get().to(rollout_plans))
+            .route("/rollouts/{id}/runs", web::get().to(rollout_runs))
             .route(
                 "/rollouts/{id}/hosts/{host}/report",
                 web::get().to(rollout_host_report),
@@ -2239,6 +2240,51 @@ async fn rollout_host_report(
 async fn rollout_plans(state: Data, _: Authenticated, path: web::Path<String>) -> ApiResult {
     let id = resolve_rollout(&state, path.into_inner()).await?;
     Ok(HttpResponse::Ok().json(rollout_detail(&state, &id).await?.plans))
+}
+
+/// Every target's run in the rollout, trimmed to what it changes and with its
+/// earlier attempts folded in.
+async fn rollout_runs(state: Data, _: Authenticated, path: web::Path<String>) -> ApiResult {
+    let id = resolve_rollout(&state, path.into_inner()).await?;
+    let rows = state
+        .store
+        .call(move |db| {
+            let ids = db.runs().ids_for_rollout(&id)?;
+            let mut out = Vec::new();
+            for h in db.rollouts().hosts(&id)? {
+                // The current plan's run, once it has one, then those of the
+                // plans before it, newest first.
+                let mut runs = Vec::new();
+                for (attempt, digest) in std::iter::once((None, h.plan_digest.as_deref())).chain(
+                    h.runtime
+                        .earlier
+                        .iter()
+                        .rev()
+                        .map(|a| (Some(a.attempt), Some(a.digest.as_str()))),
+                ) {
+                    let run = match digest.and_then(|d| ids.of_plan(&h.host, d)) {
+                        Some(run) => db.runs().get(&h.host, &run)?,
+                        None => None,
+                    };
+                    let run = match run {
+                        Some(run) => {
+                            let events = db.runs().events(&run.id)?;
+                            Some((run, events))
+                        }
+                        None => None,
+                    };
+                    runs.push((attempt, run));
+                }
+                out.push((h, runs));
+            }
+            Ok(out)
+        })
+        .await?;
+    let targets = rows
+        .into_iter()
+        .filter_map(|(h, runs)| crate::views::target_run(&h, runs))
+        .collect();
+    Ok(HttpResponse::Ok().json(buckle_api::RolloutRuns { targets }))
 }
 
 async fn rollout_approve(

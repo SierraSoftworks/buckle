@@ -169,7 +169,8 @@ pub fn note(n: &ModuleNote, glyph: &str, class: &str, scope: Html) -> Html {
     }
 }
 
-fn body(plan: &PlanView) -> Html {
+/// A target's plan, module by module.
+pub fn body(plan: &PlanView) -> Html {
     // Warnings are banners like every other note, above the modules.
     let warnings = (!plan.warnings.is_empty()).then(|| {
         html! { { for plan.warnings.iter().map(|w| html! {

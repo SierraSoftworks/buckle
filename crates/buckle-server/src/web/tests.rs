@@ -2946,6 +2946,20 @@ async fn run_reports_are_served_per_host_and_per_rollout_host() {
     let m = live.modules.iter().find(|m| m.name == module).unwrap();
     assert_eq!(m.state, buckle_api::ModuleState::Running);
 
+    // Every target that started, in one answer.
+    let runs: buckle_api::RolloutRuns =
+        test::read_body_json(test::call_service(&app, get("/api/v1/rollouts/7/runs".into())).await)
+            .await;
+    assert_eq!(runs.targets.len(), 1, "pi-2 has not started");
+    assert_eq!(runs.targets[0].target, "pi-1");
+    assert_eq!(runs.targets[0].report.id, run_id);
+    let m = runs.targets[0]
+        .report
+        .modules
+        .iter()
+        .find(|m| m.name == module);
+    assert_eq!(m.unwrap().state, buckle_api::ModuleState::Running);
+
     let by_host: buckle_api::RunReport = test::read_body_json(
         test::call_service(&app, get(format!("/api/v1/hosts/pi-1/runs/{run_id}"))).await,
     )

@@ -1,9 +1,7 @@
 //! Reading a rollout's fleet-wide plan: which hosts a line applies to, and
 //! what a module changes on how many of them.
 
-use std::collections::BTreeSet;
-
-use buckle_api::{DiffKind, FleetModule, FleetPlan, FleetStep, StepOutcome, StepView};
+use buckle_api::{DiffKind, FleetPlan, StepOutcome, StepView};
 
 use super::format::count;
 
@@ -28,10 +26,6 @@ impl From<buckle_api::ChangeCounts> for Tally {
 }
 
 impl Tally {
-    pub fn is_empty(&self) -> bool {
-        *self == Tally::default()
-    }
-
     /// One step's contribution; a step already in place counts for nothing.
     pub fn of_step(s: &StepView) -> Tally {
         let mut t = Tally::default();
@@ -52,20 +46,6 @@ impl Tally {
             .fold(Tally::default(), Tally::sum)
     }
 
-    /// A resource across hosts counts once for each kind of change its
-    /// versions make (created on some hosts and modified on others is both).
-    pub fn of_fleet_step(s: &FleetStep) -> Tally {
-        s.variants
-            .iter()
-            .map(|v| Tally::of_step(&v.value))
-            .fold(Tally::default(), |a, b| Tally {
-                create: a.create.max(b.create),
-                modify: a.modify.max(b.modify),
-                remove: a.remove.max(b.remove),
-                blocked: a.blocked.max(b.blocked),
-            })
-    }
-
     pub fn sum(self, o: Tally) -> Tally {
         Tally {
             create: self.create + o.create,
@@ -76,55 +56,10 @@ impl Tally {
     }
 }
 
-/// A fleet module as its collapsed heading summarises it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ModuleSummary {
-    pub tally: Tally,
-    /// Hosts the module changes something on, sorted.
-    pub changed: Vec<String>,
-    pub handlers: usize,
-}
-
-impl ModuleSummary {
-    /// A module with nothing to apply anywhere is left out of the plan.
-    pub fn has_changes(&self) -> bool {
-        !self.tally.is_empty() || self.handlers > 0
-    }
-}
-
-pub fn summarise(m: &FleetModule) -> ModuleSummary {
-    let changed: BTreeSet<&String> = m
-        .steps
-        .iter()
-        .flat_map(FleetStep::changed_hosts)
-        .chain(m.handlers.iter().flat_map(|h| h.hosts.iter()))
-        .collect();
-    ModuleSummary {
-        tally: m
-            .steps
-            .iter()
-            .map(Tally::of_fleet_step)
-            .fold(Tally::default(), Tally::sum),
-        changed: changed.into_iter().cloned().collect(),
-        handlers: m.handlers.len(),
-    }
-}
-
 /// What a rollout changes across its fleet: each resource counted once
 /// however many hosts it is on ([`FleetPlan::changes`]).
 pub fn fleet_tally(f: &FleetPlan) -> Tally {
     f.changes().into()
-}
-
-/// How many of the `total` targets under review a block changes, for
-/// targets named `noun` (`("host", "hosts")`): `all 12 hosts changed`, or
-/// `4 changed · 8 unchanged`.
-pub fn targets_changed(total: usize, changed: usize, (one, many): (&str, &str)) -> String {
-    match (total, changed) {
-        (1, 1) => format!("1 {one} changed"),
-        (t, c) if c >= t => format!("all {t} {many} changed"),
-        (t, c) => format!("{c} changed · {} unchanged", t - c),
-    }
 }
 
 /// A rollout's phases in order, each with its hosts: a plan across phases
@@ -250,21 +185,7 @@ mod tests {
         }
     }
 
-    fn fleet_step(variants: &[(&[&str], StepOutcome, Option<DiffKind>)]) -> FleetStep {
-        FleetStep {
-            variants: variants
-                .iter()
-                .map(|(hosts, o, d)| Shared {
-                    hosts: names(hosts),
-                    value: step(*o, *d),
-                })
-                .collect(),
-            ..FleetStep::default()
-        }
-    }
-
     use StepOutcome::*;
-    use buckle_api::{HandlerView, Shared};
 
     #[test]
     fn a_step_tallies_by_what_it_does() {
@@ -317,64 +238,6 @@ mod tests {
                 "{outcome:?} {diff:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_module_counts_each_resource_once_per_kind_and_the_hosts_it_changes() {
-        let m = FleetModule {
-            module: "nomad".into(),
-            hosts: names(&["a", "b", "c", "d"]),
-            steps: vec![
-                fleet_step(&[
-                    (&["a"], Change, Some(DiffKind::Create)),
-                    (&["b"], Change, Some(DiffKind::Update)),
-                    (&["c"], Change, Some(DiffKind::Update)),
-                ]),
-                fleet_step(&[(&["b"], Change, Some(DiffKind::Delete))]),
-                FleetStep {
-                    unchanged: names(&["a", "b", "c", "d"]),
-                    ..FleetStep::default()
-                },
-            ],
-            ..FleetModule::default()
-        };
-        let s = summarise(&m);
-        assert_eq!(
-            s.tally,
-            Tally {
-                create: 1,
-                modify: 1,
-                remove: 1,
-                blocked: 0
-            }
-        );
-        assert_eq!(s.changed, names(&["a", "b", "c"]));
-        assert!(s.has_changes());
-    }
-
-    #[test]
-    fn a_module_changes_nothing_unless_a_step_or_handler_does() {
-        let mut m = FleetModule {
-            steps: vec![FleetStep {
-                unchanged: names(&["a"]),
-                ..FleetStep::default()
-            }],
-            ..FleetModule::default()
-        };
-        assert!(!summarise(&m).has_changes());
-        m.handlers = vec![Shared {
-            hosts: names(&["a"]),
-            value: HandlerView::default(),
-        }];
-        assert!(summarise(&m).has_changes());
-    }
-
-    #[test]
-    fn targets_changed_reads_as_all_or_changed_against_unchanged() {
-        let hosts = ("host", "hosts");
-        assert_eq!(targets_changed(5, 5, hosts), "all 5 hosts changed");
-        assert_eq!(targets_changed(5, 2, hosts), "2 changed · 3 unchanged");
-        assert_eq!(targets_changed(1, 1, hosts), "1 host changed");
     }
 
     #[test]

@@ -1,0 +1,404 @@
+// What a rollout changes, side by side: its areas (modules, workloads) in a
+// list, and beside it the one that is open, or a target.
+@use 'tokens' as *;
+
+.areas {
+  display: grid;
+  grid-template-columns: minmax(230px, 300px) minmax(0, 1fr);
+  overflow: clip;
+  border: 1px solid var(--yi-line);
+  border-radius: var(--yi-radius-card);
+
+  &--empty {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  // Stays in view beside a long pane, and scrolls on its own.
+  &__menu {
+    position: sticky;
+    top: var(--yi-app-shell-bar-height);
+    align-self: start;
+    box-sizing: border-box;
+    max-height: calc(100vh - var(--yi-app-shell-bar-height));
+    padding: 6px;
+    overflow-y: auto;
+    list-style: none;
+  }
+
+  &__pane {
+    scroll-margin-top: calc(var(--yi-app-shell-bar-height) + 1rem);
+    min-width: 0;
+    min-height: 26rem;
+    padding: 1.1rem 1.4rem 1.4rem;
+    border-left: 1px solid var(--yi-line);
+  }
+
+  &--empty &__pane {
+    min-height: 0;
+    border-left: 0;
+  }
+
+  &__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.25rem 0.75rem;
+    margin-bottom: 0.75rem;
+
+    h3 {
+      margin: 0;
+      font-family: var(--yi-font-body);
+      font-size: var(--yi-text-xl);
+      font-weight: 600;
+    }
+
+    p {
+      margin: 0;
+    }
+
+    .yi-segmented {
+      margin-left: auto;
+    }
+  }
+
+  &__why {
+    max-width: 62ch;
+  }
+
+  &__back {
+    margin: 0 0 0.75rem;
+  }
+
+  &__foot {
+    margin: 0.75rem 0 0;
+    color: var(--yi-fg-subtle);
+    font-size: 0.8125rem;
+
+    p {
+      margin: 0.2rem 0;
+    }
+  }
+}
+
+.area {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0 0.6rem;
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  border: 0;
+  border-radius: var(--yi-radius-control);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--yi-tone-2);
+  }
+
+  &:focus-visible {
+    @include focus-ring;
+    outline-offset: -2px;
+  }
+
+  &--open,
+  &--open:hover {
+    background: var(--yi-tone-1);
+  }
+
+  &__name {
+    overflow: hidden;
+    font-weight: 600;
+    text-overflow: ellipsis;
+  }
+
+  &__count {
+    color: var(--yi-fg-subtle);
+    font-size: 0.8125rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  &__meter {
+    grid-column: 1 / -1;
+    height: 4px;
+    margin: 0.3rem 0 0.25rem;
+  }
+
+  &__status {
+    grid-column: 1 / -1;
+    color: var(--tone);
+    font-size: 0.8125rem;
+
+    &.tone-neutral {
+      color: var(--yi-fg-subtle);
+    }
+  }
+}
+
+// What an area changes, a line for each resource with its diff under it.
+.change-list {
+  margin: 0.5rem 0;
+  list-style: none;
+}
+
+.change {
+  border-top: 1px solid var(--yi-line);
+
+  &:first-child {
+    border-top: 0;
+  }
+
+  &__row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.15rem 0.6rem;
+    padding: 0.45rem 0;
+    font-size: 0.84rem;
+
+    &--opens {
+      cursor: pointer;
+    }
+  }
+
+  // A long key or summary (a whole command line) wraps anywhere rather than
+  // push the line's end off the edge.
+  &__resource,
+  &__does {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  &__resource {
+    font-family: var(--yi-font-mono);
+    font-size: 0.8125rem;
+  }
+
+  &__kind {
+    color: var(--yi-fg-subtle);
+    font-size: 0.75rem;
+  }
+
+  &__does {
+    color: var(--yi-fg-muted);
+  }
+
+  // Which of the area's targets the line is for.
+  &__scope {
+    padding: 0 0.4rem;
+    border: 1px solid var(--yi-line-strong);
+    border-radius: var(--yi-radius-sm);
+    color: var(--yi-fg-muted);
+    font-size: 0.72rem;
+    line-height: 1.6;
+    white-space: nowrap;
+  }
+
+  &__toggle {
+    display: inline-flex;
+    align-self: center;
+    margin-left: auto;
+    padding: 0.2rem;
+    border: 0;
+    border-radius: var(--yi-radius-sm);
+    background: none;
+    color: var(--yi-fg-subtle);
+    cursor: pointer;
+
+    &:focus-visible {
+      @include focus-ring;
+    }
+
+    .icon {
+      width: 13px;
+      height: 13px;
+      transition: rotate var(--yi-duration-fast) var(--yi-ease);
+    }
+
+    &--open .icon {
+      rotate: 90deg;
+    }
+  }
+
+  &__row--opens:hover &__toggle {
+    color: var(--yi-fg);
+  }
+
+  &__detail {
+    margin: 0 0 0.75rem 1.55rem;
+  }
+}
+
+// How far each target is through an area's steps.
+.area-progress {
+  overflow-x: auto;
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.84rem;
+  }
+
+  th,
+  td {
+    padding: 0.5rem;
+    text-align: center;
+    vertical-align: middle;
+  }
+
+  thead th {
+    padding-block: 0.25rem;
+    color: var(--yi-fg-subtle);
+    font-size: 0.75rem;
+    font-weight: 500;
+  }
+
+  tbody th,
+  tbody td {
+    border-top: 1px solid var(--yi-line);
+    font-weight: inherit;
+  }
+
+  th:first-child {
+    padding-left: 0;
+    text-align: start;
+  }
+
+  th:last-child,
+  td:last-child {
+    padding-left: 1.4rem;
+    text-align: start;
+  }
+
+  td:last-child {
+    color: var(--tone);
+
+    &.tone-neutral {
+      color: var(--yi-fg-muted);
+    }
+  }
+
+  .standing {
+    vertical-align: middle;
+  }
+
+  &__names {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.1rem 0.75rem;
+  }
+
+  summary {
+    cursor: pointer;
+  }
+}
+
+// A button that reads as a link.
+.link-button {
+  padding: 0.1rem 0;
+  border: 0;
+  background: none;
+  color: var(--yi-fg);
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  text-decoration-color: var(--yi-line-strong);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  cursor: pointer;
+
+  &.mono {
+    font-family: var(--yi-font-mono);
+    font-size: 0.8125rem;
+  }
+
+  &:hover {
+    color: var(--yi-accent-text);
+    text-decoration-color: currentColor;
+  }
+
+  &:focus-visible {
+    @include focus-ring;
+  }
+}
+
+// One target in the pane: its way through the rollout, and its run.
+.target-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+
+  // Wraps a long error or run step rather than growing the pane.
+  contain: inline-size;
+
+  &__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1rem;
+
+    > .unit-card__head {
+      flex: 1 1 18rem;
+    }
+  }
+
+  &__why {
+    margin: 0;
+
+    &.tone-warn,
+    &.tone-danger {
+      color: var(--tone);
+    }
+  }
+
+  // The subhead with, when it was planned again, which attempt's run shows.
+  &__run-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1rem;
+    margin-bottom: 0.5rem;
+
+    .subhead {
+      margin: 0;
+    }
+  }
+}
+
+.confirm__warning {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: $narrow) {
+  .areas {
+    grid-template-columns: minmax(0, 1fr);
+
+    &__menu {
+      position: static;
+      max-height: 45vh;
+      border-bottom: 1px solid var(--yi-line);
+    }
+
+    &__pane {
+      min-height: 0;
+      padding: 0.9rem;
+      border-left: 0;
+    }
+
+    &__head .yi-segmented {
+      margin-left: 0;
+    }
+  }
+
+  .change__detail {
+    margin-left: 0;
+  }
+}
+
+// What the rollout waits for, beside its state.
+.approval-wanted {
+  color: var(--tone);
+}

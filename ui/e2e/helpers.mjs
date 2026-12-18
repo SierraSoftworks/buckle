@@ -76,6 +76,19 @@ export async function heading(page) {
   return (await h1.first().textContent()).trim();
 }
 
+/** The card of a pipeline block that is hovered or focused, by its target's name. */
+export const card = (page, name) => page.getByTestId("unit-card").and(page.getByRole("group", { name, exact: true }));
+
+/** Opens host `name` below the pipeline from its block, with the pointer moved off it. */
+export async function openTarget(page, name) {
+  await page.locator(`.block[data-host="${name}"]:not([data-workload])`).click();
+  const target = page.locator(`[data-testid="rollout-target"][data-target="${name}"]`);
+  await target.waitFor();
+  await page.mouse.move(0, 0);
+  await page.getByTestId("unit-card").waitFor({ state: "detached" });
+  return target;
+}
+
 /** The rollout controls' split button (the first, where a page has two). */
 function controls(page) {
   return page.getByTestId("rollout-controls").first();

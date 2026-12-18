@@ -497,6 +497,7 @@ session cookie or behind the same ACLs. Useful endpoints:
 | `GET /api/v1/fleet` | Every host with its status, health and applied revision. |
 | `GET /api/v1/attention` | What needs attention, worst first, as webhooks are told it (see [notifications](#notifications)). |
 | `GET /api/v1/rollouts`, `GET /api/v1/rollouts/{id}` | Rollouts with their phases, hosts and timeline. |
+| `GET /api/v1/rollouts/{id}/runs` | How far each target of a rollout is through its run, retries folded into one. |
 | `POST /api/v1/rollouts/{id}/approve` and `…/pause`, `…/resume`, `…/retry`, `…/expedite`, `…/rollback`, `…/abort` | Rollout decisions (admin, CSRF-protected, audited). |
 | `POST /api/v1/rollouts/{id}/hosts/{host}/retry`, `…/expedite`, `…/force`, `…/skip`, `…/continue` | Host decisions within a rollout (admin, CSRF-protected, audited). |
 | `POST /api/v1/rollouts/{id}/phases/{phase}/expedite` | End the bake of every baking host in one phase (admin, CSRF-protected, audited). |

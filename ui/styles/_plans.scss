@@ -204,27 +204,6 @@
   }
 }
 
-// Which hosts a fleet-wide plan line applies to.
-.scope {
-  display: inline-flex;
-  flex: none;
-  padding: 0 0.4rem;
-  border-radius: 999px;
-  font-size: 0.72rem;
-  line-height: 1.6;
-  white-space: nowrap;
-
-  &--all {
-    background: var(--yi-ok-soft);
-    color: var(--yi-ok);
-  }
-
-  &--subset {
-    background: var(--yi-warn-soft);
-    color: var(--yi-warn);
-  }
-}
-
 // A host-specific value in a fleet-wide plan, with sample values on hover.
 .fact {
   display: inline-flex;
@@ -245,10 +224,6 @@
     height: 11px;
     margin-right: 0.2rem;
     color: var(--yi-info);
-  }
-
-  &--legend {
-    cursor: default;
   }
 
   &__pop {
@@ -282,10 +257,6 @@
   &__host {
     color: var(--yi-fg-muted);
   }
-}
-
-.fleet-plan__intro {
-  margin: 0 0 0.4rem;
 }
 
 .steps {
@@ -334,11 +305,6 @@
   &__detail {
     flex-basis: 100%;
     padding-left: 1.4rem;
-  }
-
-  &__variants {
-    flex-basis: 100%;
-    margin: 0.2rem 0 0 1.4rem;
   }
 
   &__preview {
@@ -426,10 +392,4 @@
       color: var(--yi-fg-muted);
     }
   }
-}
-
-// The approve button in the plans panel's head keeps its tooltip while
-// disabled (a disabled button gets no pointer events).
-.approval__button {
-  display: inline-flex;
 }

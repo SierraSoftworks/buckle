@@ -687,6 +687,71 @@ pub fn pending_report(
     run_report(&run, Some(plan), &[], None, &[])
 }
 
+/// A run of a rollout row with its events, if it has started, and which of
+/// the row's earlier attempts it was (`None` for the current plan's).
+pub type AttemptRun = (Option<u32>, Option<(RunRecord, Vec<RunEvent>)>);
+
+/// A rollout row's run across its attempts: `runs` holds the current plan's
+/// run first (no attempt number), then those of the plans it applied before,
+/// newest first, each with its events. `None` before the row's first run.
+pub fn target_run(
+    row: &crate::store::RolloutHostRecord,
+    runs: Vec<AttemptRun>,
+) -> Option<buckle_api::TargetRun> {
+    use serde::Deserialize as _;
+    if runs.iter().all(|(_, run)| run.is_none()) {
+        return None;
+    }
+    let read = |plan: Option<&serde_json::Value>| {
+        plan.filter(|p| !p.is_null())
+            .and_then(|p| Plan::deserialize(p).ok())
+    };
+    let report = |run: &RunRecord, events: &[RunEvent], plan: Option<&Plan>| {
+        let outcome: Option<ApplyOutcome> = run
+            .outcome_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok());
+        run_report(run, plan, events, outcome.as_ref(), &[])
+    };
+    let mut out: Option<buckle_api::TargetRun> = None;
+    for (attempt, run) in runs {
+        let Some(attempt) = attempt else {
+            let plan = read(row.plan.as_ref());
+            let report = match (&run, &plan) {
+                (Some((run, events)), _) => report(run, events, plan.as_ref()),
+                // Planned again and not started since.
+                (None, Some(plan)) => pending_report(
+                    &row.host,
+                    &row.runtime.revision,
+                    Some(&row.rollout),
+                    plan,
+                    row.updated_at,
+                ),
+                (None, None) => continue,
+            };
+            let key = crate::rollout::view::row_key(row);
+            out = Some(buckle_api::TargetRun::new(key, report));
+            continue;
+        };
+        let Some((run, events)) = run else { continue };
+        let plan = row
+            .runtime
+            .earlier
+            .iter()
+            .find(|a| a.attempt == attempt)
+            .and_then(|a| read(a.plan.as_ref()));
+        let report = report(&run, &events, plan.as_ref());
+        match &mut out {
+            Some(t) => t.absorb(attempt, report),
+            None => {
+                let key = crate::rollout::view::row_key(row);
+                out = Some(buckle_api::TargetRun::new(key, report));
+            }
+        }
+    }
+    out
+}
+
 /// The live progress update for one stored event of `run`.
 pub fn progress(run: &RunRecord, event: &ApplyEvent, at: DateTime<Utc>) -> RunProgress {
     let mut p = RunProgress {

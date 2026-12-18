@@ -108,7 +108,7 @@ pub fn overview() -> Html {
                 <Panel title="Fleet" class="overview__fleet"
                     subtitle="Every host on the latest rollout's stages: its state in that rollout, with its current health and connection">
                     { match &rollout_live {
-                        Some(d) => html! { <Pipeline detail={fleet_map(d, &f.hosts, &f.clusters)} hosts={hosts.clone()} {now} /> },
+                        Some(d) => html! { <Pipeline detail={fleet_map(d, &f.hosts, &f.clusters)} hosts={hosts.clone()} legend=true {now} /> },
                         None if waiting => html! { <Loading /> },
                         None => html! { <Empty title="No stages yet" message="The fleet is laid out on a rollout's stages once the first rollout starts." /> },
                     } }

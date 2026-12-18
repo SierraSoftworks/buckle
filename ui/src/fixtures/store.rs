@@ -345,6 +345,35 @@ pub fn rollout_host_report(id: &str, host: &str) -> Result<RunReport, ApiError> 
     host_run(buckle_api::split_placement_key(host).0, &run)
 }
 
+/// Every target's run, a retried one with what its first attempt applied:
+/// in the demo, everything but nomad, which it failed at.
+pub fn rollout_runs(id: &str) -> Result<buckle_api::RolloutRuns, ApiError> {
+    let hosts: Vec<_> = with(|s| {
+        s.rollout_mut(id)
+            .map(|r| r.phases.iter().flat_map(|p| p.hosts.clone()).collect())
+    })?;
+    let targets = hosts
+        .iter()
+        .filter_map(|h| {
+            let key = crate::logic::units::key(h);
+            let mut report = rollout_host_report(id, &key).ok()?;
+            if h.earlier.is_empty() {
+                return Some(buckle_api::TargetRun::new(key, report));
+            }
+            let first = report.clone();
+            for m in report.modules.iter_mut().filter(|m| m.name != "nomad") {
+                m.state = buckle_api::ModuleState::Unchanged;
+                m.steps.clear();
+                m.handlers.clear();
+            }
+            let mut run = buckle_api::TargetRun::new(key, report);
+            run.absorb(1, first);
+            Some(run)
+        })
+        .collect();
+    Ok(buckle_api::RolloutRuns { targets })
+}
+
 pub fn patch_host(id: &str, patch: &HostPatch) -> Result<HostSummary, ApiError> {
     admin()?;
     with(|s| {

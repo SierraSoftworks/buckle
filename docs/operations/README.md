@@ -28,8 +28,8 @@ with the decision it is waiting on at its top right.
 <Screenshot name="overview-rollout" alt="The latest rollout card, with its name, commit, state, changes and the Approve split button" />
 
 **Fleet** draws every host once, as a block in the stage of the latest rollout it belongs to, and
-the hosts outside that rollout last. A block's colour is its state; hover it for the host and click
-it to open the host.
+the hosts outside that rollout last. A block's colour is its state; hover it for where the
+host stands and why, and click it to open the host.
 
 <Screenshot name="overview-fleet" alt="The fleet map: one block per host, grouped by rollout stage" />
 

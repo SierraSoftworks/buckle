@@ -3,6 +3,10 @@
 @use 'tokens' as *;
 
 .pipeline {
+  // Its card lies over what follows, and under the app bar.
+  position: relative;
+  z-index: 1;
+
   &__track {
     display: flex;
     flex-wrap: wrap;
@@ -21,13 +25,16 @@
     font-size: 0.8rem;
   }
 
-  &--compact {
-    --bk-block: 14px;
-    --bk-block-gap: 3px;
-
-    .stage__meta ~ .stage__meta {
-      display: none;
-    }
+  // The card of the target whose block is hovered, beside its stage.
+  &__card {
+    position: absolute;
+    z-index: 30;
+    width: min(348px, 100%);
+    padding: 0.75rem 0.875rem;
+    border: 1px solid var(--yi-line-strong);
+    border-radius: var(--yi-radius-control);
+    background: var(--yi-surface);
+    box-shadow: var(--yi-shadow-overlay);
   }
 }
 
@@ -44,6 +51,11 @@
   &--virtual {
     border-style: dashed;
     background: transparent;
+  }
+
+  // No gate stands before it, but it keeps a gate's distance.
+  &--outside {
+    margin-left: 34px;
   }
 
   &__head {
@@ -215,7 +227,14 @@
   border-radius: 4px;
   background: var(--yi-neutral-soft);
   text-decoration: none;
-  transition: transform var(--yi-duration-fast) var(--yi-ease);
+  transition:
+    transform var(--yi-duration-fast) var(--yi-ease),
+    opacity var(--yi-duration-fast) var(--yi-ease);
+
+  // Where it is a button.
+  appearance: none;
+  padding: 0;
+  cursor: pointer;
 
   &:hover,
   &:focus-visible {
@@ -338,8 +357,22 @@
     border-color: transparent var(--yi-warn) transparent transparent;
   }
 
+  // Another target than those picked out.
+  &--dim {
+    opacity: 0.25;
+  }
+
+  // The target shown below.
+  &--selected {
+    outline: 2px solid var(--yi-focus);
+    outline-offset: 2px;
+    transform: scale(1.18);
+    z-index: 5;
+  }
+
   &--legend {
     --bk-block: 12px;
+    cursor: default;
     display: inline-block;
     animation: none;
 
@@ -347,71 +380,163 @@
       transform: none;
     }
   }
+}
 
-  &__tip {
-    position: absolute;
-    left: 50%;
-    bottom: calc(100% + 8px);
-    z-index: 20;
-    display: none;
-    flex-direction: column;
-    gap: 0.1rem;
-    width: max-content;
-    max-width: min(280px, 70vw);
-    padding: 0.5rem 0.65rem;
-    border: 1px solid var(--yi-line-strong);
-    border-radius: var(--yi-radius-control);
-    background: var(--yi-surface);
-    box-shadow: var(--yi-shadow-overlay);
-    color: var(--yi-fg);
-    font-size: 0.78rem;
-    line-height: 1.4;
-    transform: translateX(-50%) scale(0.85);
-    pointer-events: none;
+// The block's fill pulses, not its opacity, which says whether it is picked
+// out.
+@keyframes bake {
+  50% {
+    background-color: color-mix(in srgb, var(--yi-active) 55%, transparent);
+  }
+}
+
+// Where a step or module stands, as an icon in its tone.
+.standing {
+  display: inline-flex;
+  align-self: center;
+  color: var(--tone);
+
+  &.tone-neutral {
+    color: var(--yi-fg-subtle);
   }
 
-  &:hover &__tip,
-  &:focus-visible &__tip {
+  .icon {
+    width: 14px;
+    height: 14px;
+  }
+}
+
+// A target's card: where it stands and why, and how far it is.
+.unit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+
+  p {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  &__head {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem 0.5rem;
   }
 
   &__name {
     font-family: var(--yi-font-mono);
-    font-size: 0.85rem;
+    font-size: 0.9375rem;
+    font-weight: 600;
   }
 
-  &__state {
-    color: var(--yi-fg-muted);
+  &__open {
+    margin-left: auto;
   }
 
-  // A tooltip carries the headline only, and at most a few lines of it.
-  &__error,
-  &__note {
+  // The gist: the whole error is a press away.
+  &__why {
     display: -webkit-box;
     overflow: hidden;
     -webkit-box-orient: vertical;
-    -webkit-line-clamp: 3;
+    -webkit-line-clamp: 4;
+
+    &[class*="tone-"] {
+      color: var(--tone);
+    }
   }
 
-  &__error {
-    color: var(--yi-danger);
+  &__modules {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    gap: 0.25rem 0.5rem;
+    list-style: none;
+
+    li {
+      display: grid;
+      grid-column: 1 / -1;
+      grid-template-columns: subgrid;
+      align-items: baseline;
+    }
+
+    .standing {
+      align-self: start;
+      margin-top: 0.15rem;
+    }
+
+    li.small {
+      display: block;
+    }
+
+    .muted {
+      overflow-wrap: anywhere;
+    }
   }
 
-  &__note {
-    color: var(--yi-fg-muted);
+  &__time {
+    color: var(--yi-fg-subtle);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
-  &__activity {
-    color: var(--yi-active);
-    overflow-wrap: anywhere;
+  &__foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
   }
 }
 
-// The block's own fill pulses, not its opacity: an opacity animation would
-// carry its popover (a child) along with it.
-@keyframes bake {
-  50% {
-    background-color: color-mix(in srgb, var(--yi-active) 55%, transparent);
+// The states a target went through, by how long it was in each.
+.life {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+
+  &__bar {
+    display: flex;
+    gap: 1px;
+    height: 20px;
+    overflow: hidden;
+    border-radius: 4px;
+    background: var(--yi-tone-1);
+  }
+
+  &__seg {
+    flex-basis: 0;
+    min-width: 3px;
+    overflow: hidden;
+    background: color-mix(in srgb, var(--tone) 16%, transparent);
+    box-shadow: inset 0 2px 0 var(--tone);
+    color: var(--tone);
+    font-size: 0.6875rem;
+    line-height: 20px;
+    text-align: center;
+    white-space: nowrap;
+
+    // Where it ended up.
+    &--end {
+      flex: 0 0 6px;
+      background: var(--tone);
+    }
+
+    // A bake or a reboot still to go.
+    &--left {
+      border-radius: 0 4px 4px 0;
+      background: none;
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--yi-active) 50%, transparent);
+      opacity: 0.7;
+    }
+  }
+
+  &__axis {
+    display: flex;
+    justify-content: space-between;
+    color: var(--yi-fg-subtle);
+    font-family: var(--yi-font-mono);
+    font-size: 0.6875rem;
   }
 }
 
@@ -457,51 +582,14 @@
   }
 }
 
-// Module and workload limits under the pipeline: what each has in flight
-// against its own `parallel`, what queues behind it and what failed on it.
-.limits {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem 0.6rem;
-  margin: 0.9rem 0 0;
-  padding: 0.75rem 0 0;
-  border-top: 1px solid var(--yi-line);
-  list-style: none;
-}
-
-.limit {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.25rem 0.55rem;
-  padding: 0.3rem 0.6rem;
-  border: 1px solid var(--yi-line);
-  border-radius: 6px;
-  font-size: 0.82rem;
-
-  &--stopped {
-    border-color: var(--yi-danger);
-  }
-
-  &__meter {
-    width: 64px;
-  }
-
-  &__usage {
-    color: var(--yi-fg-muted);
-    font-variant-numeric: tabular-nums;
-  }
-
-  &__failures {
-    flex-basis: 100%;
-    color: var(--tone);
-  }
-}
-
 @media (max-width: $narrow) {
   .pipeline__track,
   .pipeline__step {
     flex-direction: column;
+  }
+
+  .stage--outside {
+    margin-left: 0;
   }
 
   .gate {

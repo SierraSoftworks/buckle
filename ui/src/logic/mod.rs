@@ -4,7 +4,9 @@
 //! so all of it is tested with a plain `cargo test` on the host target.
 
 pub mod actions;
+pub mod areas;
 pub mod blueprint;
+pub mod card;
 pub mod clusters;
 pub mod controls;
 pub mod diff;
@@ -28,4 +30,5 @@ pub mod ticker;
 pub mod timeline;
 pub mod tone;
 pub mod units;
+pub mod words;
 pub mod workloads;
