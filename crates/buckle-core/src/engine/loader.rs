@@ -3,11 +3,22 @@
 
 use super::{LoadedModule, LoadedWorkload, Revision};
 use crate::error::HumanizableResult;
-use crate::model::{FleetConfig, ModuleConfig, ScheduleDecl, WorkloadConfig};
+use crate::model::{FleetConfig, ModuleConfig, ScheduleDecl, StackConfig, WorkloadConfig};
 use crate::plan::RevisionId;
 use crate::task::DirSource;
 use std::path::Path;
 use std::sync::Arc;
+
+/// The file that pins a Terraform root module's providers.
+pub const LOCK_FILE: &str = ".terraform.lock.hcl";
+
+/// Whether a file or directory of this name travels in a revision's bundle:
+/// hidden ones (`.git`, `.terraform`, editor swap files) do not, except the
+/// lock file a stack's provider versions are pinned by. The server packs a
+/// repository by this rule and the agent a local directory.
+pub fn bundled(name: &str) -> bool {
+    !name.starts_with('.') || name == LOCK_FILE
+}
 
 /// A path as operators see it in errors: relative to the revision root, with `/`
 /// separators on every platform, so messages never carry the server's temp layout.
@@ -19,7 +30,8 @@ fn shown(root: &Path, path: &Path) -> String {
 }
 
 /// Reads `buckle.yaml`, every `modules/*/module.yaml`,
-/// `workloads/*/workload.yaml` and `schedules/*.yaml`, and the `vars` files.
+/// `workloads/*/workload.yaml`, `stacks/*/stack.yaml` and `schedules/*.yaml`,
+/// and the `vars` files.
 pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
     let fleet_path = root.join("buckle.yaml");
     let fleet_yaml = std::fs::read_to_string(&fleet_path).map_err(|e| {
@@ -174,6 +186,46 @@ pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
         }
     }
 
+    let mut stacks = Vec::new();
+    let mut unloaded_stacks = Vec::new();
+    let stacks_dir = root.join("stacks");
+    if stacks_dir.is_dir() {
+        let mut entries: Vec<_> = std::fs::read_dir(&stacks_dir)
+            .to_human_error()?
+            .filter_map(|e| e.ok())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !entry.path().is_dir() || name.starts_with('.') {
+                continue;
+            }
+            let stack_yaml = entry.path().join("stack.yaml");
+            if !stack_yaml.is_file() {
+                unloaded_stacks.push(name);
+                continue;
+            }
+            let yaml = std::fs::read_to_string(&stack_yaml).to_human_error()?;
+            let config = StackConfig::parse(&yaml).map_err(|e| {
+                crate::error::wrap_user(
+                    e,
+                    format!("The stack at {} is invalid.", shown(root, &stack_yaml)),
+                    &["Fix the stack.yaml and run `buckle validate` again."],
+                )
+            })?;
+            if config.name != name {
+                return Err(crate::error::user(
+                    format!(
+                        "The stack in directory '{name}' is named '{}'; the two must match.",
+                        config.name
+                    ),
+                    &["Rename the directory or the stack so that they agree."],
+                ));
+            }
+            stacks.push(super::stacks::load(root, config));
+        }
+    }
+
     let mut schedules = indexmap::IndexMap::new();
     let schedules_dir = root.join("schedules");
     if schedules_dir.is_dir() {
@@ -256,11 +308,13 @@ pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
         var_files,
         unloaded,
         unloaded_workloads,
+        stacks,
+        unloaded_stacks,
         schedules,
     })
 }
 
-fn walk(root: &Path) -> Vec<std::path::PathBuf> {
+pub(super) fn walk(root: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {

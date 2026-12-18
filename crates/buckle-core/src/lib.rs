@@ -4,7 +4,8 @@
 //! The crate is organised around a few contracts that the rest of Buckle
 //! builds on:
 //!
-//! * [`model`] — the on-disk configuration (`buckle.yaml`, `module.yaml`).
+//! * [`model`] — the on-disk configuration (`buckle.yaml`, `module.yaml`,
+//!   `workload.yaml`, `stack.yaml`).
 //! * [`task::Task`], [`facts::FactProvider`], [`health::HealthCheck`] — the
 //!   pluggable kinds, registered with [`register_task!`], [`register_facts!`]
 //!   and [`register_health!`].
@@ -31,6 +32,7 @@ pub mod platform;
 pub mod reboot;
 pub mod secrets;
 pub mod selectors;
+pub mod stacks;
 pub mod state;
 pub mod system;
 pub mod task;

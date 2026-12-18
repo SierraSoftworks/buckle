@@ -1,14 +1,14 @@
 //! Deterministic revision tarballs: sorted entries, zeroed times and owners,
 //! so the same tree always produces the same digest.
 
+use buckle_core::engine::loader::bundled;
 use buckle_core::error::HumanizableResult;
 use buckle_core::{Digest, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Every regular file under `root` (relative paths, sorted), skipping
-/// entries whose name starts with `.` (`.git`, editor swap files), as the
-/// agent's bundle packer does.
+/// Every regular file under `root` that belongs in a bundle
+/// ([`bundled`]), as relative paths, sorted.
 pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut stack = vec![PathBuf::new()];
@@ -17,7 +17,7 @@ pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
         for entry in std::fs::read_dir(&dir).to_human_error()? {
             let entry = entry.to_human_error()?;
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with('.') {
+            if !bundled(&name.to_string_lossy()) {
                 continue;
             }
             let path = rel.join(&name);
@@ -113,6 +113,9 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("modules/a/files")).unwrap();
         std::fs::write(dir.path().join("modules/a/module.yaml"), "name: a\n").unwrap();
         std::fs::write(dir.path().join("modules/a/files/x.j2"), "hi").unwrap();
+        std::fs::create_dir_all(dir.path().join("stacks/a/.terraform")).unwrap();
+        std::fs::write(dir.path().join("stacks/a/.terraform/x"), "x").unwrap();
+        std::fs::write(dir.path().join("stacks/a/.terraform.lock.hcl"), "lock").unwrap();
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
         std::fs::write(dir.path().join(".git/HEAD"), "ref").unwrap();
         let a = build(dir.path()).unwrap();
@@ -130,5 +133,7 @@ mod tests {
             "hi"
         );
         assert!(!target.join(".git").exists());
+        assert!(target.join("stacks/a/.terraform.lock.hcl").exists());
+        assert!(!target.join("stacks/a/.terraform").exists());
     }
 }

@@ -52,7 +52,7 @@ fn visible_entries(dir: &Path) -> buckle_core::Result<Vec<PathBuf>> {
         for entry in std::fs::read_dir(&current).to_human_error()? {
             let entry = entry.to_human_error()?;
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with('.') {
+            if !buckle_core::engine::loader::bundled(&name.to_string_lossy()) {
                 continue;
             }
             let path = entry.path();
@@ -69,8 +69,8 @@ fn visible_entries(dir: &Path) -> buckle_core::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Digest of a directory tree's visible files (names starting with `.` are
-/// ignored, so `.git` and editor swap files do not count): stable across
+/// Digest of a directory tree's bundled files (`.git`, editor swap files and
+/// other hidden ones do not count): stable across
 /// machines and independent of timestamps.
 pub fn tree_digest(dir: &Path) -> buckle_core::Result<String> {
     let mut hasher = Sha256::new();
@@ -225,6 +225,7 @@ mod tests {
         std::fs::write(dir.path().join("modules/motd/module.yaml"), "name: motd\n").expect("write");
         std::fs::create_dir_all(dir.path().join(".git")).expect("mkdir");
         std::fs::write(dir.path().join(".git/HEAD"), "ref").expect("write");
+        std::fs::write(dir.path().join(".terraform.lock.hcl"), "lock").expect("write");
         dir
     }
 
@@ -240,6 +241,7 @@ mod tests {
             "name: motd\n"
         );
         assert!(!dest.join(".git").exists());
+        assert!(dest.join(".terraform.lock.hcl").exists());
         let leftovers: Vec<_> = std::fs::read_dir(out.path().join("revisions"))
             .expect("list")
             .filter_map(|e| e.ok())

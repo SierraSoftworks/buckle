@@ -42,13 +42,14 @@ double quotes inside them survive.
 | `host.facts.*` | [Facts](../agent/facts.md), flattened to dotted keys. Lists can be tested with `contains` but not indexed. `host.facts.tailscale.tags` is the server's verified copy for agents connected over Tailscale. |
 | `cluster.id`, `cluster.kind`, `cluster.labels.*`, `cluster.groups` | The [cluster target](./fleet.md#clusters) being evaluated (`kind` is `nomad` or `kubernetes`), in a [workload](./workloads.md)'s `when` and in groups and phases written for clusters; for a placement, its hosting cluster. |
 | `workload.name`, `workload.labels.*`, `workload.tags`, `workload.groups` | The [placement](../operations/rollouts.md#placements) being evaluated: a workload on a cluster, in groups and rollout phases. Never in a `when`, which runs before any placement exists. |
+| `stack.name`, `stack.runner`, `stack.labels.*`, `stack.tags`, `stack.groups` | The Terraform [stack](./stacks.md) being evaluated, in groups and rollout phases. |
 | `vars.*` | The host's variables (scalars and lists). |
 | `secrets.NAME` | A secret, comparable but never printable; `secrets.NAME.present` and `secrets.NAME.fingerprint` for "is it set" and "did it rotate". |
 | `task.kind`, `task.id`, `task.tags`, `module.name`, `module.tags` | The task being evaluated, for `--select`. |
 
 ### Trust selectors
 
-A cluster's `executors`, an identity's `hosts` and a secret's `hosts` decide what a host is handed,
+A cluster's `executors`, a runner's `hosts`, an identity's `hosts` and a secret's `hosts` decide what a host is handed,
 so they read only `host.id`, `host.facts.tailscale.tags` (as verified by the server), reserved
 `host.labels.*` and the groups built from those alone; every other key is `null` there. See
 [Trust](./fleet.md#trust).
@@ -57,12 +58,13 @@ so they read only `host.id`, `host.facts.tailscale.tags` (as verified by the ser
 
 A selector is evaluated against one kind of target at a time, and the namespace it names says
 which: a selector over `host.*` is simply false for a cluster or a placement, one over `cluster.*`
-is false for a host, and one over `workload.*` matches placements only. A selector that names
+is false for a host, one over `workload.*` matches placements only and one over `stack.*` stacks
+only. A selector that names
 none of them (`true`, `vars.x == 1`) applies to every kind. So a module's `when` must not read
 `cluster.*` and a workload's must not read `host.*` or `workload.*`; `buckle validate` rejects
-either, and warns about a group that mixes `host.*` with the other two.
+either, and warns about a group that mixes `host.*`, `stack.*` and the cluster's two.
 
-A rollout phase may hold hosts and placements together by joining a selector for each with `||`:
+A rollout phase may hold hosts, placements and stacks together by joining a selector for each with `||`:
 every target reads its own half, the other namespaces being null.
 
 ```yaml
@@ -89,7 +91,8 @@ Task fields are templated only when they contain `{{` or `{%`, so plain values c
 
 A rendered field takes the type its schema declares, so `'{{ vars.swap_mb }}'` reaches `swap.file`
 as the number `512`. A template can read `host.id`, `host.labels`, `host.groups`, `host.facts`
-and `vars`; templates (`.j2` files) can also read `secrets`.
+and `vars`, and the [outputs](./stacks.md#outputs) of stacks as `stacks.NAME.outputs.KEY`; templates
+(`.j2` files) can also read `secrets`.
 
 ```jinja2
 {# modules/nomad/files/nomad.hcl.j2 #}

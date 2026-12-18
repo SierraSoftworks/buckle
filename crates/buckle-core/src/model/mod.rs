@@ -1,5 +1,5 @@
-//! The configuration model: `buckle.yaml` (fleet), `module.yaml` (module)
-//! and `workload.yaml` (workload).
+//! The configuration model: `buckle.yaml` (fleet), `module.yaml` (module),
+//! `workload.yaml` (workload) and `stack.yaml` (Terraform stack).
 //!
 //! Everything here is plain data with serde derives. Selectors are
 //! [`filt_rs::Filter`]s; string fields that may contain `{{ }}` are kept as raw
@@ -8,6 +8,7 @@
 mod action_decl;
 mod cluster;
 mod schedule;
+mod stack;
 mod task_decl;
 mod workload;
 
@@ -17,6 +18,7 @@ pub use cluster::{
     DrainPolicy, NodeMaintenance, PoolChoice, trust_problem, yaml_scalar_text,
 };
 pub use schedule::{Parsed as ParsedSchedule, ScheduleApproval, ScheduleDecl};
+pub use stack::{RunnerDecl, StackApproval, StackConfig, StackRemoval, StackTimeouts, StackWatch};
 pub use task_decl::{RetryPolicy, TaskDecl};
 pub use workload::{
     DispatchSpec, IMPLICIT_ACTIONS, ImplicitAction, Items, Layer, Need, PolicyAttach,
@@ -103,12 +105,15 @@ impl FleetConfig {
 #[serde(deny_unknown_fields)]
 pub struct FleetSection {
     /// Derived groups: name → selector over a target's labels and facts
-    /// (`host.*` for hosts, `cluster.*` for clusters).
+    /// (`host.*` for hosts, `cluster.*` for clusters, `stack.*` for stacks).
     #[serde(default)]
     pub groups: IndexMap<String, Filter>,
     /// The clusters this repository declares as targets, by name.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub clusters: IndexMap<String, ClusterDecl>,
+    /// The runners stacks name: which hosts may run Terraform, by name.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub runners: IndexMap<String, RunnerDecl>,
     #[serde(default, skip_serializing_if = "LabelsSection::is_empty")]
     pub labels: LabelsSection,
     /// Identities hosts may ask the server for beyond cluster credentials,
@@ -653,7 +658,9 @@ impl ModuleConfig {
             .into_iter()
             .filter_map(|n| match n {
                 Need::Module(name) => Some(name),
-                Need::Workload(_) | Need::Placement { .. } | Need::Group(_) => None,
+                Need::Workload(_) | Need::Placement { .. } | Need::Group(_) | Need::Stack(_) => {
+                    None
+                }
             })
             .collect()
     }

@@ -201,7 +201,7 @@ them) and reports the modules each would select.
 $ buckle validate --config ./fleet --facts fixtures/pi.json --facts fixtures/cloud.json
 host pi (fixtures/pi.json): groups pis, nomad-clients; selected packages, swap, sysctl, tailscale, firewall, ssh, terminal, users, nomad, docker
 host cloud (fixtures/cloud.json): groups cloud, nomad-clients; selected packages, sysctl, tailscale, firewall, ssh, terminal, users, nomad, docker
-12 modules in ./fleet: 0 errors, 0 warnings
+12 modules, 4 workloads, 0 stacks in ./fleet: 0 errors, 0 warnings
 ```
 
 Run it in CI on every change to the configuration repository: the server only checks that a

@@ -154,6 +154,12 @@ impl Templater {
         let trace = ctx.emitted.as_ref().filter(|_| mode != RenderMode::Real);
         let touched = view.touched.clone();
         let missing = view.missing.clone();
+        let stacks = StacksView {
+            outputs: ctx.stacks.clone(),
+            secrets: view.clone(),
+            missing: Default::default(),
+        };
+        let unpublished = stacks.missing.clone();
         // The JSON context (host, vars, module, task) plus the secrets object.
         let mut map: std::collections::BTreeMap<String, Value> = match ctx.template_json() {
             serde_json::Value::Object(obj) => obj
@@ -163,6 +169,7 @@ impl Templater {
             _ => Default::default(),
         };
         map.insert("secrets".into(), Value::from_object(view));
+        map.insert("stacks".into(), Value::from_object(stacks));
         let context = Value::from(minijinja::value::Serde(map));
         let rendered = self.env.render_str(source, context.clone());
         if let (Ok(plain), Some(trace)) = (&rendered, trace) {
@@ -178,7 +185,16 @@ impl Templater {
                 // would include secret values: scrub through the secrets module.
                 let err = crate::secrets::redact::template_error(e, &ctx.secrets);
                 let missing = missing.lock().map(|m| m.clone()).unwrap_or_default();
-                if !missing.is_empty() {
+                let unpublished = unpublished.lock().map(|m| m.clone()).unwrap_or_default();
+                if let Some(output) = unpublished.first() {
+                    crate::error::wrap_user(
+                        err,
+                        format!("The template reads `{output}`, which the stack has not published."),
+                        &[
+                            "A stack publishes its outputs when it applies: roll it out first, or check that its .tf files declare the output.",
+                        ],
+                    )
+                } else if !missing.is_empty() {
                     let names = missing
                         .iter()
                         .map(|n| format!("'{n}'"))
@@ -617,8 +633,63 @@ fn shown(groups: &[Vec<Line<'_>>], renders: &[Lines<'_>]) -> Option<String> {
     changed.then_some(out)
 }
 
-/// The `secrets` template variable.
+/// The `stacks` template variable: `stacks.NAME.outputs.KEY`.
+#[derive(Debug, Clone)]
+struct StacksView {
+    outputs: Arc<crate::stacks::StackOutputs>,
+    /// Holds the values of sensitive outputs.
+    secrets: SecretsView,
+    /// What the template asked for that no stack has published.
+    missing: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Object for StacksView {
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        let view = StackView {
+            stacks: self.clone(),
+            stack: key.as_str()?.to_owned(),
+        };
+        Some(Value::from_pairs([("outputs", Value::from_object(view))]))
+    }
+}
+
+/// One stack's `outputs`.
 #[derive(Debug)]
+struct StackView {
+    stacks: Arc<StacksView>,
+    stack: String,
+}
+
+impl Object for StackView {
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        use crate::stacks::{OutputRef, StackOutput};
+        let output = OutputRef::new(&self.stack, key.as_str()?);
+        let secrets = &self.stacks.secrets;
+        let found = self.stacks.outputs.stack(&self.stack);
+        let value = match found.and_then(|o| o.get(&output.output)) {
+            Some(StackOutput::Value(v)) => Some(Value::from(minijinja::value::Serde(v.clone()))),
+            Some(StackOutput::Sensitive) => {
+                secrets.store.get(&output.secret_name()).map(|secret| {
+                    Value::from_object(SecretValue {
+                        secret: secret.clone(),
+                        mode: secrets.mode,
+                        touched: secrets.touched.clone(),
+                    })
+                })
+            }
+            None => None,
+        };
+        if value.is_none()
+            && let Ok(mut missing) = self.stacks.missing.lock()
+        {
+            missing.push(output.to_string());
+        }
+        value
+    }
+}
+
+/// The `secrets` template variable.
+#[derive(Debug, Clone)]
 struct SecretsView {
     store: Arc<SecretStore>,
     mode: RenderMode,
@@ -920,6 +991,52 @@ mod tests {
                 .render_plain("{{ secrets.nope }}", &ctx())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn stack_outputs_render_and_sensitive_ones_stay_secret() {
+        use crate::stacks::{OutputRef, StackOutput, StackOutputs};
+        let mut ctx = ctx();
+        let mut outputs = StackOutputs::default();
+        outputs.insert(
+            "grey-site",
+            indexmap::IndexMap::from([
+                (
+                    "zones".to_owned(),
+                    StackOutput::Value(serde_json::json!({ "example.com": "z1" })),
+                ),
+                ("token".to_owned(), StackOutput::Sensitive),
+            ]),
+        );
+        let mut secrets = (*ctx.secrets).clone();
+        secrets.insert(Secret::new(
+            OutputRef::new("grey-site", "token").secret_name(),
+            "hunter2".into(),
+            &InstallKey::from_bytes([1; 32]),
+        ));
+        ctx.secrets = Arc::new(secrets);
+        let ctx = ctx.with_stacks(Arc::new(outputs));
+        let t = Templater::new();
+
+        let zone = "{{ stacks['grey-site'].outputs.zones['example.com'] }}";
+        assert_eq!(t.render_plain(zone, &ctx).unwrap(), "z1");
+
+        let token = "{{ stacks['grey-site'].outputs.token }}";
+        assert!(t.render_plain(token, &ctx).is_err());
+        let redacted = t.render_redacted(token, &ctx).unwrap();
+        assert!(!redacted.to_string().contains("hunter2"));
+        assert!(matches!(
+            t.render_sensitive(token, &ctx).unwrap(),
+            crate::secrets::Rendered::Sensitive(_)
+        ));
+    }
+
+    #[rstest]
+    #[case::never_applied("{{ stacks.dns.outputs.zone }}")]
+    #[case::part_of_one("{{ stacks.dns.outputs.zone.id }}")]
+    fn an_unpublished_output_is_named_in_the_error(#[case] tpl: &str) {
+        let err = Templater::new().render_plain(tpl, &ctx()).unwrap_err();
+        assert!(err.message().contains("stacks.dns.outputs.zone"), "{err}");
     }
 
     #[test]

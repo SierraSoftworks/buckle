@@ -64,15 +64,16 @@ and so is every module whose `when` reads `host.groups`: those modules are left 
 fact arrives, rather than treated as unselected and removed.
 
 A group may also be written over `cluster.*`, in which case it is a group of
-[clusters](#clusters). A selector names one of the two namespaces: a `host.*` group is never true
-for a cluster, and a `cluster.*` group never for a host.
+[clusters](#clusters), or over `stack.*` for a group of [stacks](./stacks.md). A selector names
+one of these namespaces: a `host.*` group is never true for a cluster, and a `cluster.*` group
+never for a host.
 
 ## Trust
 
 A label an agent reports and a fact it collects are that host's own word. They are fine for
 choosing what a host converges to, and not for deciding what it is handed: a compromised host
 could report its way into a cluster credential or a secret. So the selectors that hand something
-out (a cluster's `executors` and `pools`, an identity's `hosts`, a secret's `hosts`) are *trust selectors*,
+out (a cluster's `executors` and `pools`, a runner's `hosts`, an identity's `hosts`, a secret's `hosts`) are *trust selectors*,
 and read only what the server itself established:
 
 | Key | Established by |
@@ -273,6 +274,28 @@ Declared clusters appear on the UI's Clusters page and under `GET /api/v1/target
 spec and seed labels following the repository. Operators can also create clusters that are not in
 the repository with `POST /api/v1/targets` (`kind: cluster`), and pause, relabel or forget those
 through the same routes as hosts.
+
+## Runners
+
+`fleet.runners` names the hosts that may plan and apply Terraform [stacks](./stacks.md), which
+says which of them hold the credentials to change the infrastructure:
+
+```yaml
+fleet:
+  runners:
+    home:
+      hosts: 'host.labels.zone == "home"'     # a trust selector: who may run the stacks
+      parallel: 2                             # stacks at once (default 1)
+      needs: ['module:opentofu']              # what every stack on it waits for
+    azure:
+      hosts: 'host.id == "az-1"'
+      env: { ARM_USE_MSI: "true" }            # the host's own managed identity
+```
+
+- **OpenTofu comes from the host**: Buckle does not ship it. Install it with a module on the hosts
+  a runner selects, and name that module in the runner's `needs`.
+- **`env` is shared**: every stack on the runner gets it, under the stack's own. It is where a
+  provider is told to use the host's identity, or where a secret all its stacks share goes.
 
 ## Identities
 

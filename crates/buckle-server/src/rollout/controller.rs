@@ -5487,7 +5487,7 @@ impl Controller {
             .filter_map(|key| live.revision.module(key.strip_prefix("module:")?))
             .flat_map(|m| m.config.needs())
             .find(|need| match need {
-                Need::Group(_) => true,
+                Need::Group(_) | Need::Stack(_) => true,
                 Need::Module(n) => !h.runtime.runs.contains(&format!("module:{n}")),
                 Need::Workload(_) | Need::Placement { .. } => false,
             })

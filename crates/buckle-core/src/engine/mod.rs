@@ -22,6 +22,7 @@ mod graph;
 pub mod loader;
 pub mod maintenance;
 mod planner;
+pub mod stacks;
 pub mod targets;
 pub mod task_actions;
 pub mod trust;
@@ -32,6 +33,7 @@ mod tests;
 
 pub use context::{host_labels, layer_vars_over, merged_labels, render_vars};
 pub use planner::action_step_key;
+pub use stacks::{LoadedStack, stack_context};
 pub use targets::{selected_workloads, validate_targets};
 pub use validate::{
     HostSummary, ValidationIssue, ValidationReport, cluster_context, host_context,
@@ -57,8 +59,8 @@ use std::sync::Arc;
 /// The most of a step's [`StepOutcome::output`] a run keeps: its tail.
 pub const OUTPUT_LIMIT: usize = 64 * 1024;
 
-/// A loaded revision: the fleet config plus every module and workload and
-/// their files.
+/// A loaded revision: the fleet config plus every module, workload and
+/// stack and their files.
 #[derive(Debug)]
 pub struct Revision {
     pub id: RevisionId,
@@ -76,6 +78,11 @@ pub struct Revision {
     pub unloaded: Vec<String>,
     /// Directories under `workloads/` that have no `workload.yaml`.
     pub unloaded_workloads: Vec<String>,
+    /// The Terraform stacks under `stacks/`, which the server hands to a
+    /// host of their runner.
+    pub stacks: Vec<LoadedStack>,
+    /// Directories under `stacks/` that have no `stack.yaml`.
+    pub unloaded_stacks: Vec<String>,
     /// `schedules/<name>.yaml`: actions rolled out on a schedule, by name.
     pub schedules: indexmap::IndexMap<String, crate::model::ScheduleDecl>,
 }
@@ -89,6 +96,19 @@ impl Revision {
     /// The workload with this name, if the revision has one.
     pub fn workload(&self, name: &str) -> Option<&LoadedWorkload> {
         self.workloads.iter().find(|w| w.config.name == name)
+    }
+
+    /// The stack with this name, if the revision has one.
+    pub fn stack(&self, name: &str) -> Option<&LoadedStack> {
+        self.stacks.iter().find(|s| s.config.name == name)
+    }
+
+    /// Whether a stack declares the output as sensitive.
+    pub fn output_is_sensitive(&self, output: &crate::stacks::OutputRef) -> bool {
+        self.stack(&output.stack)
+            .and_then(|s| s.declared.outputs.get(&output.output))
+            .copied()
+            .unwrap_or(false)
     }
 }
 

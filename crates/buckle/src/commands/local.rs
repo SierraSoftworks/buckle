@@ -714,8 +714,10 @@ pub(crate) async fn validate_to(
     }
     let _ = writeln!(
         out,
-        "{} modules in {}: {} error{}, {} warning{}",
+        "{} modules, {} workloads, {} stacks in {}: {} error{}, {} warning{}",
         revision.modules.len(),
+        revision.workloads.len(),
+        revision.stacks.len(),
         args.config.display(),
         report.errors.len(),
         if report.errors.len() == 1 { "" } else { "s" },
