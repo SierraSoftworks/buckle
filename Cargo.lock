@@ -6338,7 +6338,7 @@ dependencies = [
 [[package]]
 name = "tracing-batteries"
 version = "0.1.0"
-source = "git+https://github.com/sierrasoftworks/tracing-batteries-rs.git#974968a7b9e90d3f78e266949d3d85b24d7e9b62"
+source = "git+https://github.com/sierrasoftworks/tracing-batteries-rs.git#963c088b217be319be8874f88eb78f8630707121"
 dependencies = [
  "opentelemetry",
  "opentelemetry-appender-tracing",
