@@ -6,7 +6,7 @@
 
 use buckle_api::{
     ClusterSpec, ClusterStatus, Deploying, HostCheck, HostDetail, HostRolloutState, ModuleState,
-    PausedUnit, RolloutHost, RolloutPhase, RunProgress, RunReport, StepState, TargetKind,
+    PausedUnit, RolloutHost, RunProgress, RunReport, StepState, TargetKind,
 };
 use chrono::{DateTime, Utc};
 
@@ -282,7 +282,7 @@ impl Waiting {
 
 /// What `entry` waits for, when it has not started: what the server holds
 /// it for, else (a cluster) an executor.
-pub fn waiting(_phase: &RolloutPhase, entry: &RolloutHost) -> Option<Waiting> {
+pub fn waiting(entry: &RolloutHost) -> Option<Waiting> {
     if !matches!(
         entry.state,
         HostRolloutState::Pending | HostRolloutState::PlanPending | HostRolloutState::Planned
@@ -586,7 +586,7 @@ mod tests {
             );
             cluster.executor = executor.map(Into::into);
             cluster.waiting = wait.clone();
-            let mut phase: RolloutPhase = serde_json::from_value(serde_json::json!({
+            let mut phase: buckle_api::RolloutPhase = serde_json::from_value(serde_json::json!({
                 "name": "home", "state": "running", "parallel": "1", "approval": "auto",
                 "bake_seconds": 0, "max_failures": "0", "virtual_stage": false, "hosts": [],
             }))
@@ -595,13 +595,13 @@ mod tests {
                 entry("pi-1", 0, HostRolloutState::Applying, TargetKind::Host),
                 cluster.clone(),
             ];
-            assert_eq!(waiting(&phase, &cluster), expected, "{wait:?} {executor:?}");
+            assert_eq!(waiting(&cluster), expected, "{wait:?} {executor:?}");
             let applying = RolloutHost {
                 state: HostRolloutState::Applying,
                 ..cluster
             };
             assert_eq!(
-                waiting(&phase, &applying),
+                waiting(&applying),
                 None,
                 "a target under way waits for nothing"
             );

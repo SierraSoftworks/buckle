@@ -23,8 +23,8 @@ use buckle_api::{
     ActionRequest, ActionStarted, ApproveRequest, AuditEntry, ContinueRequest, CreateTarget,
     CsrfToken, ErrorBody, ExecutorSpec, Fleet, HostDetail, HostPatch, HostPreview, HostSummary,
     JoinOptions, JoinRequest, JoinTicket, Me, Page, PlanGroup, RejectRequest, RevisionSummary,
-    RolloutDetail, RolloutSummary, RunReport, RunSummary, StartActionRollout, StartRollout,
-    UpgradeRequest,
+    RolloutDetail, RolloutRuns, RolloutSummary, RunReport, RunSummary, StartActionRollout,
+    StartRollout, UpgradeRequest,
 };
 use gloo_net::http::{Request, RequestBuilder, Response};
 use serde::Serialize;
@@ -656,6 +656,12 @@ fn unit_url(id: &str, host: &str, tail: &str) -> String {
 pub async fn rollout_host_report(id: &str, host: &str) -> Result<RunReport, ApiError> {
     demo!(demo_store::rollout_host_report(id, host));
     get(&unit_url(id, host, "report")).await
+}
+
+/// `GET /rollouts/{id}/runs`: how far every target got, step by step.
+pub async fn rollout_runs(id: &str) -> Result<RolloutRuns, ApiError> {
+    demo!(demo_store::rollout_runs(id));
+    get(&format!("/rollouts/{}/runs", enc(id))).await
 }
 
 /// Retries a host with the named failing checks waived for this rollout.

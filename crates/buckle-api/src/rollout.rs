@@ -815,8 +815,11 @@ mod tests {
     use crate::{ModuleState, RunReport, StepState};
     use serde_json::json;
 
-    /// A report of `(module, state, [(step, state, changes something)])`.
-    fn report(modules: &[(&str, &str, &[(&str, &str, bool)])]) -> RunReport {
+    /// A step's id, state and whether it changed something.
+    type Step = (&'static str, &'static str, bool);
+
+    /// A report of `(module, state, steps)`.
+    fn report(modules: &[(&str, &str, &[Step])]) -> RunReport {
         serde_json::from_value(json!({
             "id": "r", "host": "pi-1", "revision": "a", "plan_digest": "d", "state": "running",
             "updated_at": "2026-12-18T00:00:00Z",

@@ -8,14 +8,15 @@
 use std::future::Future;
 use std::rc::Rc;
 
-use buckle_api::{LiveEvent, RunReport};
+use buckle_api::{LiveEvent, RolloutRuns, RunReport};
 use chrono::{DateTime, Utc};
 use gloo_timers::callback::{Interval, Timeout};
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
 
 use crate::api::{self, ApiError};
-use crate::logic::run::{Applied, RefetchPolicy, Watch, follow, refetch_key};
+use crate::logic::areas::Runs;
+use crate::logic::run::{Applied, RefetchPolicy, Watch, follow, follow_runs, refetch_key};
 use crate::store::use_live;
 
 /// The state of one fetched resource.
@@ -305,6 +306,80 @@ pub fn use_run_report(source: Option<RunSource>, seed: Option<RunReport>) -> Run
         error: error.cloned(),
         reload: fetch.reload.clone(),
     }
+}
+
+/// A rollout's runs, held from one fetch to the next and brought up to date
+/// in place: there is one for every target, too many to copy per update.
+struct HeldRuns {
+    fetched: Rc<(u64, RolloutRuns)>,
+    rollout: String,
+    /// The live store's sequence number `runs` reflects updates up to.
+    seq: u64,
+    runs: Rc<Runs>,
+    /// The first thing an update asked about that the runs do not hold.
+    question: Option<String>,
+}
+
+/// Every target's run in rollout `id`, fetched once (as `named`, the URL's
+/// name for it) and kept current by the updates that follow.
+#[hook]
+pub fn use_rollout_runs(named: String, id: String) -> Rc<Runs> {
+    let live = use_live();
+    let fetch = use_fetch(named, |id| async move { api::rollout_runs(&id).await });
+    let held = use_mut_ref(|| None::<HeldRuns>);
+    let (runs, question) = {
+        let mut held = held.borrow_mut();
+        if let Some(data) = &fetch.data
+            && !held
+                .as_ref()
+                .is_some_and(|h| Rc::ptr_eq(&h.fetched, data) && h.rollout == id)
+        {
+            *held = Some(HeldRuns {
+                fetched: data.clone(),
+                rollout: id.clone(),
+                seq: data.0,
+                runs: Rc::new(
+                    data.1
+                        .targets
+                        .iter()
+                        .map(|t| (t.target.clone(), t.clone()))
+                        .collect(),
+                ),
+                question: None,
+            });
+        }
+        match held.as_mut() {
+            Some(h) => {
+                for event in live.log.since(h.seq).into_iter().flatten() {
+                    if let LiveEvent::RunProgress { progress } = &*event
+                        && progress.rollout_id.as_deref() == Some(id.as_str())
+                    {
+                        let asked = follow_runs(Rc::make_mut(&mut h.runs), &id, progress);
+                        h.question = h.question.take().or(asked);
+                    }
+                }
+                h.seq = live.log.seq;
+                (h.runs.clone(), h.question.clone())
+            }
+            None => Default::default(),
+        }
+    };
+    // As for one run's report, with a moment for a burst (a phase opening)
+    // to settle, since the answer is every run.
+    let policy = use_mut_ref(RefetchPolicy::default);
+    {
+        let reload = fetch.reload.clone();
+        let at = fetch.data.as_ref().map(|d| d.0);
+        use_effect_with(
+            (at, question, fetch.loading),
+            move |(_, question, loading)| {
+                let wait = policy.borrow_mut().next(question.as_deref(), *loading);
+                let timer = wait.map(|ms| Timeout::new(ms.max(750), move || reload.emit(())));
+                move || drop(timer)
+            },
+        );
+    }
+    runs
 }
 
 /// The current time, ticking every `secs` seconds.

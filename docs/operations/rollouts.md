@@ -127,10 +127,9 @@ Targets under no limit take the slots a limited module cannot use. Where several
 one with the longest chain of dependents goes first, then the one whose limit has the longest
 queue. A target whose plan changes nothing counts against no limit.
 
-While a limit is in use, has targets queued or has a failure charged to it, the rollout page
-lists it under the pipeline: how many of its places are in flight, how many a failed target
-holds, how many targets queue behind it, and what failed against its `max_failures` (outlined
-red once that stops its other targets). `GET /api/v1/rollouts/{id}` carries the same as `limits`.
+While a limit is in use, has targets queued or has a failure charged to it, the module or workload
+says so under **Changes** on the rollout page: how many of its places are in flight, how many a
+failed target holds and how many targets queue behind it. `GET /api/v1/rollouts/{id}` carries the same as `limits`.
 
 **Failures.** A failed target keeps its place in its limits, blocks what needs it, and by default
 stops further targets that run the module or workload that failed (`max_failures: 0`). Raise
@@ -169,28 +168,29 @@ agent. Upgrade the fleet's agents one revision before the first such `needs`.
 ## 3. Review and approve
 
 A phase with `approval: required` (or `if_destructive`, when a plan removes or deletes something)
-waits at its gate. The rollout's **Plans** panel shows what every phase will do in one view, with
-an **Approve** button for the next phase that wants an approval in its head:
+waits at its gate. The rollout's **Changes** section lists the modules and workloads it changes, each
+with how far it is and what it waits on. Open one to see:
 
-- **Notes**: what that approval leaves out (hosts without a plan yet) and each of the plan's
-  warnings. A phase is approved only once every phase before it has finished, so an approval is
-  never given blind; until then its button is disabled and a note says what it waits on.
-- **Combined** (the default): one entry per module or workload, with the phases (or hosts) it
-  changes; hover for the hosts by phase. Where a template put a host value that differs per host,
-  it reads as a placeholder such as `«fact:host.id»`; hover it for the hosts' values.
-- **By target**: targets with identical plans grouped together by phase, destructive steps
-  flagged.
+- **What changes**: each resource it changes, with its diff, and what the plan warns of. A failure
+  comes first, with what it stops and a **Retry**. Where a template put a host value that differs per
+  host, it reads as a placeholder such as `«fact:host.id»`; hover it for the hosts' values.
+- **Progress**: how far each target is through those changes. Targets that stand alike share a row.
+- **In the pipeline**: its targets stand out from the rest.
 
-The toggle between the two sits in the panel's head.
+<Screenshot name="rollout-changes" alt="The Changes section: the modules and workloads that change with their progress, and beside them the open one with its failure and diffs" />
 
-<Screenshot name="rollout-approval" alt="The Plans panel: its Approve button, the approval's notes and a banner per warning, then the plan across every phase by module" />
+Hover a block in the pipeline for one target: why it stands where it does, how far it is through what
+it changes, and its actions. Click it to open its timeline and run report under **Changes**.
+
+<Screenshot name="rollout-card" alt="A failed host's card beside its stage in the pipeline: the error, what to fix, its modules and its actions" />
 
 Secrets never appear in a plan: a rotated secret shows as a token such as
 `«secret:nomad_server@3f9a»`, and a template that uses it as the lines it changes.
 
-Approve from the Plans panel's **Approve…** button, or the split button at the top right of the
-rollout (or of the overview's latest rollout card). The dialog names the hosts, the destructive
-steps and the plan digests it binds; destructive steps must be acknowledged first, and the note goes
+Approve from the **Approve…** button at the top right of the rollout, or the split button of the
+overview's latest rollout card. It is disabled until every phase before it has finished, so an
+approval is never given blind. The dialog names the hosts, the destructive steps, the plan's
+warnings, the hosts without a plan yet and the plan digests it binds; destructive steps must be acknowledged first, and the note goes
 into the audit log.
 
 <Screenshot name="rollout-approve" alt="The approval dialog with its summary, destructive-step acknowledgement and audit note" />
@@ -226,9 +226,8 @@ bake: 15m   # a run that changed nomad bakes for 15m
 A failing required check is followed through `settle` either way. So a phase whose targets all come
 out unchanged moves on at once, low-risk changes move through a phase as fast as `parallel`
 allows, and risky modules hold their slots as long as they need while the phase's window soaks the
-whole phase. **Skip bake** on a phase ends its window as well as its rows' bakes. Expand a row under **Targets** for its timeline through
-the rollout and its run report. **Targets** lists what changes by default; **All** in its head adds
-the unchanged hosts and workloads (`?targets=all` in the link keeps that view).
+whole phase. **Expedite all…** in the menu of a baking target ends its phase's window as well as the
+phase's bakes.
 
 ### Draining nodes
 

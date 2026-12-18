@@ -97,6 +97,9 @@ pub fn secret_text(text: &str) -> Html {
 #[derive(Properties, PartialEq)]
 pub struct DiffProps {
     pub unified: AttrValue,
+    /// The lines alone, where what they come to is said beside them.
+    #[prop_or_default]
+    pub bare: bool,
 }
 
 #[function_component(DiffView)]
@@ -105,8 +108,10 @@ pub fn diff_view(props: &DiffProps) -> Html {
     let (added, removed) = stats(&props.unified);
     html! {
         <div class="diff">
+            if !props.bare {
             <p class="diff__stats small"><span class="text-ok">{ format!("+{added}") }</span>{ " " }<span class="text-danger">{ format!("−{removed}") }</span></p>
-            if !rotated.is_empty() {
+            }
+            if !props.bare && !rotated.is_empty() {
                 <p class="diff__note">
                     { super::icons::key() }
                     { format!("Rotates {}: the fingerprint of the value changes, the value itself is never shown.", rotated.join(", ")) }

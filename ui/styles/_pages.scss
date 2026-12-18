@@ -584,34 +584,6 @@
   }
 }
 
-// A host's details under its row. Its content never sets the table's width
-// (a long error or run step would scroll the whole table sideways): it
-// takes the row's width and wraps, or scrolls on its own.
-.host-row {
-  contain: inline-size;
-
-  &__ticker {
-    margin-top: 0.25rem;
-  }
-
-  &__run {
-    margin-top: 0.75rem;
-  }
-
-  // The subhead with, when it was planned again, which attempt's run shows.
-  &__run-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.5rem 1rem;
-    margin-bottom: 0.5rem;
-
-    .subhead {
-      margin: 0;
-    }
-  }
-}
-
 // A host's way through a rollout: state segments on a bar, its events as
 // markers in lanes above it, each with the whole event in a popover.
 .ticker {
@@ -1108,7 +1080,7 @@
 // A card or row scrolled to by its anchor clears the sticky app bar.
 .panel[id],
 tr[id] {
-  scroll-margin-top: calc(var(--bar-h) + 1rem);
+  scroll-margin-top: calc(var(--yi-app-shell-bar-height) + 1rem);
 }
 
 .workload-summary {

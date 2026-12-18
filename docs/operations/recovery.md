@@ -13,15 +13,16 @@ decision below takes a note, which is kept in the audit log.
 
 ## A failed host
 
-A failed host is red in the pipeline. Expand its row under **Targets** for what failed, why, and what
-to do about it, followed by its timeline and run report. The button at the top right of the error acts at
+A failed host is red in the pipeline. Click it for what failed, why, and what to do about it,
+followed by its timeline and run report. The button at the top right of the error acts at
 once: **Retry** when the host failed past its plan (it plans and applies again), **Re-plan** when its
 planning failed; **Retry all** retries every failed host of the rollout. A host whose own rollback also
 failed is marked **needs attention**: it is on a mix of revisions until someone acts.
 
-<Screenshot name="rollout-failed-host" alt="A failed host's row: the error chain, what to fix, and the Retry button at its top right" />
+<Screenshot name="rollout-failed-host" alt="A failed host: the error chain, what to fix, and the Retry button at its top right" />
 
-Every host decision is also in the **⋮** menu on the host's row.
+Every host decision is also in the menu at the host's top right, and on the card its block shows on
+hover.
 
 | Action | What it does | Use it when |
 |---|---|---|
@@ -51,7 +52,7 @@ rollout carries on in the same phase once its failures are cleared.
 |---|---|
 | **Retry** | Re-plans and re-applies every failed host. Also in the menu of a running rollout. |
 | **Skip this phase…** | Accepts the failed hosts as failures and moves on to the next phase; they stay failed until retried. Shown as **Resume** when nothing failed. |
-| **Expedite…** | Counts every baking host as baked now, except those with a failing check. Each stage heading in the Targets card offers the same for that stage's hosts. |
+| **Expedite…** | Counts every baking host as baked now, except those with a failing check. The menu of a baking host offers the same for its phase. |
 | **Roll back…** | Applies the previous stable revision to every host this rollout updated, newest phase first. |
 | **Abort…** | Stops the rollout where it is, with its state recorded. Hosts already updated keep the new revision. |
 | **Reject…** | Only at an approval gate: ends the rollout with a reason; nothing in the waiting phase is applied. |

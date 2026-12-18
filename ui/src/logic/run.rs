@@ -2,14 +2,13 @@
 //! run, module and step state, which modules open by default, how long
 //! things took, and what a host is doing right now.
 
-use std::collections::BTreeMap;
-
 use buckle_api::{
     LiveEvent, ModuleReport, ModuleState, RunProgress, RunReport, RunState, RunSummary, StepReport,
     StepState,
 };
 use chrono::{DateTime, Utc};
 
+use super::areas::Runs;
 use super::fleet_plan::Tally;
 use super::live::EventLog;
 use super::tone::Tone;
@@ -705,232 +704,77 @@ pub fn activity(r: &RunReport) -> Option<Activity> {
     })
 }
 
-/// What a host's run says while it is on no step yet: it has its plan but
-/// the agent has not started applying it.
-pub fn waiting(r: &RunReport) -> Option<&'static str> {
-    (r.state == RunState::Pending).then_some(WAITING_TO_START)
-}
-
 /// A run the host has been given but has not started.
 pub const WAITING_TO_START: &str = "waiting for the agent to start";
 
-/// What a host is doing after an update, from the updates alone (for a host
-/// whose report is not held): a step or module starting is what it is on, a
-/// step's progress says how far it got, and it finishing leaves the rest.
-pub fn track(current: Option<Activity>, p: &RunProgress) -> Option<Activity> {
-    if run_finished(p.run_state) {
+/// What a target is doing, for its block: the step it is on, or that its
+/// agent has yet to start on the plan it was handed.
+pub fn doing(r: &RunReport) -> Option<String> {
+    match activity(r) {
+        Some(a) => Some(a.describe()),
+        None => (r.state == RunState::Pending).then(|| WAITING_TO_START.to_owned()),
+    }
+}
+
+/// Applies an update to the rollout's run it is of. What the runs cannot
+/// take is returned as a question ([`refetch_key`]), to fetch them again
+/// for: a run they lack (a target just started, or was retried), a module
+/// planned on the way, or a step that did something. They hold no step that
+/// changes nothing, so one of those is let pass.
+pub fn follow_runs(runs: &mut Runs, rollout: &str, p: &RunProgress) -> Option<String> {
+    if p.rollout_id.as_deref() != Some(rollout) {
         return None;
     }
-    let Some(module) = &p.module else {
-        return current;
+    let Some(run) = runs.values_mut().find(|r| r.report.id == p.run_id) else {
+        return Some(refetch_key(None, p));
     };
-    match (&p.step, p.step_state, p.module_state) {
-        (Some(step), Some(StepState::Running), _) => Some(Activity {
-            module: module.clone(),
-            step: Some(step.clone()),
-            progress: None,
-        }),
-        // A progress update: no state of its own.
-        (Some(step), None, None) => Some(Activity {
-            module: module.clone(),
-            step: Some(step.clone()),
-            progress: p.result.clone(),
-        }),
-        (Some(step), Some(state), _) if state != StepState::Pending => current.map(|a| {
-            if a.module == *module && a.step.as_deref() == Some(step) {
-                Activity {
-                    module: a.module,
-                    step: None,
-                    progress: None,
-                }
-            } else {
-                a
-            }
-        }),
-        (None, _, Some(ModuleState::Running)) => Some(Activity {
-            module: module.clone(),
+    if apply_progress(&mut run.report, p) == Applied::Refetch {
+        let module = run
+            .report
+            .modules
+            .iter()
+            .find(|m| Some(&m.name) == p.module.as_ref());
+        let started = p.step_state == Some(StepState::Running);
+        let passing = p.step.is_some()
+            && (started
+                || matches!(
+                    p.step_state,
+                    None | Some(StepState::Pending | StepState::Unchanged)
+                ));
+        let Some(module) = module.filter(|_| passing) else {
+            return Some(refetch_key(Some(&run.report), p));
+        };
+        // The step says its module started, as it would have for one held.
+        let starts = started && module.state == ModuleState::Pending;
+        let rest = RunProgress {
+            module_state: p.module_state.or(starts.then_some(ModuleState::Running)),
             step: None,
-            progress: None,
-        }),
-        (None, _, Some(_)) => current.filter(|a| a.module != *module),
-        _ => current,
+            step_state: None,
+            result: None,
+            error: None,
+            ..p.clone()
+        };
+        apply_progress(&mut run.report, &rest);
     }
-}
-
-/// One applying host's report, held by a rollout page and kept current in
-/// place by the updates that follow it.
-#[derive(Debug, Clone, PartialEq)]
-struct Held {
-    host: String,
-    /// The live store's sequence number the report reflects updates up to.
-    seq: u64,
-    report: RunReport,
-    /// What the host is doing: from the report while it can take the
-    /// updates, from the updates alone when one names something it lacks.
-    now: Option<Activity>,
-}
-
-/// What the hosts of a rollout are doing, for their blocks: the report of
-/// each applying host, fetched once and then kept current by the updates
-/// (applied in place, never copied), and the updates alone for a host whose
-/// report is not held. A report that cannot take an update (a module it
-/// lacks) is not fetched again: the updates carry on from there.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct RolloutActivity {
-    rollout: String,
-    epoch: u64,
-    /// The last update looked at for the hosts not held.
-    seq: u64,
-    held: Vec<Held>,
-    /// Hosts known only from their updates.
-    loose: Vec<(String, Option<Activity>)>,
-    /// Hosts whose report is being fetched.
-    asking: Vec<String>,
-    /// Hosts the server had no report for: not asked again while they apply.
-    unanswered: Vec<String>,
-}
-
-impl RolloutActivity {
-    /// Brings everything up to the log's newest update. A rollout or an
-    /// epoch (a reconnection, a lag) of its own starts over; hosts that are
-    /// no longer applying are let go; a report whose updates were dropped
-    /// from the log is let go too, to be fetched again.
-    pub fn sync(&mut self, rollout: &str, epoch: u64, applying: &[String], log: &EventLog) {
-        if self.rollout != rollout || self.epoch != epoch {
-            *self = Self {
-                rollout: rollout.to_string(),
-                epoch,
-                seq: log.seq,
-                ..Self::default()
-            };
-        }
-        self.held.retain(|h| applying.contains(&h.host));
-        self.loose.retain(|(h, _)| applying.contains(h));
-        self.unanswered.retain(|h| applying.contains(h));
-        let rollout = &self.rollout;
-        self.held.retain_mut(|h| {
-            let Some(events) = log.since(h.seq) else {
-                return false;
-            };
-            for event in events {
-                // A placement (`cluster/workload`) shares its cluster's
-                // updates with the cluster's other placements: its own are
-                // those of its run.
-                let (target, workload) = buckle_api::split_placement_key(&h.host);
-                if let LiveEvent::RunProgress { progress: p } = &*event
-                    && p.host == target
-                    && (workload.is_none() || p.run_id == h.report.id)
-                    && p.rollout_id.as_deref() == Some(rollout.as_str())
-                {
-                    h.now = match apply_progress(&mut h.report, p) {
-                        Applied::Changed => activity(&h.report),
-                        _ => track(h.now.take(), p),
-                    };
-                }
-            }
-            h.seq = log.seq;
-            true
-        });
-        match log.since(self.seq) {
-            None => self.loose.clear(),
-            Some(events) => {
-                for event in events {
-                    let LiveEvent::RunProgress { progress: p } = &*event else {
-                        continue;
-                    };
-                    if p.rollout_id.as_deref() != Some(rollout.as_str())
-                        || !applying.contains(&p.host)
-                        || self.held.iter().any(|h| h.host == p.host)
-                    {
-                        continue;
-                    }
-                    match self.loose.iter_mut().find(|(h, _)| *h == p.host) {
-                        Some((_, now)) => *now = track(now.take(), p),
-                        None => self.loose.push((p.host.clone(), track(None, p))),
-                    }
-                }
-            }
-        }
-        self.seq = log.seq;
+    // A module applied by an earlier attempt that turns out to have more to
+    // do stands as this attempt has it.
+    if let Some(name) = &p.module
+        && run.earlier.contains_key(name)
+        && !matches!(
+            p.module_state,
+            None | Some(ModuleState::Pending | ModuleState::Running | ModuleState::Unchanged)
+        )
+    {
+        run.earlier.remove(name);
     }
-
-    /// The applying hosts to fetch a report for, at most `max` in all held
-    /// or being fetched: neither held, nor being fetched, nor known to have
-    /// none.
-    pub fn to_ask(&self, applying: &[String], max: usize) -> Vec<String> {
-        let room = max.saturating_sub(self.held.len() + self.asking.len());
-        applying
-            .iter()
-            .filter(|h| {
-                !self.held.iter().any(|x| x.host == **h)
-                    && !self.asking.contains(h)
-                    && !self.unanswered.contains(h)
-            })
-            .take(room)
-            .cloned()
-            .collect()
-    }
-
-    /// Notes that these hosts' reports are being fetched.
-    pub fn asking(&mut self, hosts: &[String]) {
-        self.asking.extend(hosts.iter().cloned());
-    }
-
-    /// Takes the answers to a fetch made at `seq` in `epoch`: the reports,
-    /// to be brought up to date by the next [`RolloutActivity::sync`], and
-    /// the hosts without one. Answers from an earlier epoch are dropped.
-    pub fn answered(
-        &mut self,
-        epoch: u64,
-        seq: u64,
-        answers: impl IntoIterator<Item = (String, Option<RunReport>)>,
-    ) {
-        for (host, report) in answers {
-            self.asking.retain(|h| *h != host);
-            if epoch != self.epoch {
-                continue;
-            }
-            match report {
-                Some(report) => {
-                    self.loose.retain(|(h, _)| *h != host);
-                    self.held.retain(|h| h.host != host);
-                    self.held.push(Held {
-                        now: activity(&report),
-                        host,
-                        seq,
-                        report,
-                    });
-                }
-                None if !self.unanswered.contains(&host) => self.unanswered.push(host),
-                None => {}
-            }
-        }
-    }
-
-    /// What each host is doing, described for its block
-    /// (`nomad › file.template[…]`), or that it has yet to start.
-    pub fn describe(&self) -> BTreeMap<String, String> {
-        self.held
-            .iter()
-            .filter_map(|h| {
-                let text = match &h.now {
-                    Some(a) => a.describe(),
-                    None => waiting(&h.report)?.to_string(),
-                };
-                Some((h.host.clone(), text))
-            })
-            .chain(
-                self.loose
-                    .iter()
-                    .filter_map(|(h, a)| a.as_ref().map(|a| (h.clone(), a.describe()))),
-            )
-            .collect()
-    }
+    None
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
     use buckle_api::{ErrorView, RunCounts};
 
     pub fn step(id: &str, state: StepState) -> StepReport {
@@ -1605,218 +1449,101 @@ pub(crate) mod tests {
             activity(&r).unwrap().describe(),
             "nomad › file.copy[b] · deploying: web 1/2 healthy"
         );
-        let mut p = progress(Some("nomad"), Some("file.copy[b]"));
-        p.result = Some("deploying: web 2/2 healthy".into());
-        let a = track(activity(&r), &p).unwrap();
-        assert_eq!(a.progress.as_deref(), Some("deploying: web 2/2 healthy"));
-        p.step_state = Some(StepState::Changed);
-        assert_eq!(
-            track(Some(a), &p).unwrap().progress,
-            None,
-            "a finished step's progress goes"
-        );
     }
 
-    #[test]
-    fn updates_alone_track_the_step_in_progress() {
-        let mut p = progress(Some("nomad"), Some("apt.package[nomad]"));
-        p.step_state = Some(StepState::Running);
-        let a = track(None, &p);
-        assert_eq!(a.as_ref().unwrap().describe(), "nomad › apt.package[nomad]");
-        p.step_state = Some(StepState::Changed);
-        let a = track(a, &p);
-        assert_eq!(a.as_ref().unwrap().describe(), "nomad");
-        let mut m = progress(Some("nomad"), None);
-        m.module_state = Some(ModuleState::Applied);
-        assert_eq!(track(a.clone(), &m), None);
-        let mut end = progress(None, None);
-        end.run_state = RunState::Succeeded;
-        assert_eq!(track(a, &end), None);
+    /// A rollout's runs, as its page holds them: `pi-1` on `live_report`,
+    /// without the steps that change nothing.
+    fn held() -> Runs {
+        let run = buckle_api::TargetRun::new("pi-1".into(), live_report());
+        BTreeMap::from([("pi-1".to_owned(), run)])
     }
 
-    fn update(
-        host: &str,
-        run: &str,
-        rollout: Option<&str>,
-        step: &str,
-        state: StepState,
-    ) -> LiveEvent {
-        LiveEvent::RunProgress {
-            progress: RunProgress {
-                host: host.into(),
-                run_id: run.into(),
-                rollout_id: rollout.map(Into::into),
-                step_state: Some(state),
-                ..progress(Some("nomad"), Some(step))
-            },
+    fn update(step: Option<&str>, state: Option<StepState>) -> RunProgress {
+        RunProgress {
+            rollout_id: Some("42".into()),
+            step_state: state,
+            ..progress(Some("nomad"), step)
         }
     }
 
-    fn hosts(list: &[&str]) -> Vec<String> {
-        list.iter().map(|h| h.to_string()).collect()
+    #[test]
+    fn a_rollouts_runs_follow_its_updates() {
+        let mut runs = held();
+        let done = update(Some("file.copy[b]"), Some(StepState::Changed));
+        assert_eq!(follow_runs(&mut runs, "42", &done), None);
+        let state = |runs: &Runs| runs["pi-1"].report.modules[1].state;
+        let end = RunProgress {
+            module_state: Some(ModuleState::Applied),
+            ..update(None, None)
+        };
+        assert_eq!(follow_runs(&mut runs, "41", &end), None);
+        assert_eq!(state(&runs), ModuleState::Running, "another rollout's");
+        assert_eq!(follow_runs(&mut runs, "42", &end), None);
+        assert_eq!(state(&runs), ModuleState::Applied);
     }
 
     #[test]
-    fn a_rollouts_hosts_report_what_they_are_doing() {
-        let mut log = EventLog::default();
-        let applying = hosts(&["pi-1", "pi-2", "pi-3", "pi-4"]);
-        let mut a = RolloutActivity::default();
-        a.sync("42", 0, &applying, &log);
-        assert_eq!(a.to_ask(&applying, 24), applying, "nothing held yet");
-        a.asking(&applying);
-        assert!(a.to_ask(&applying, 24).is_empty(), "being fetched");
+    fn a_rollouts_runs_are_fetched_again_for_what_they_lack() {
+        let other_run = RunProgress {
+            run_id: "run-2".into(),
+            ..update(Some("file.copy[b]"), Some(StepState::Running))
+        };
+        let other_module = RunProgress {
+            module: Some("late".into()),
+            ..update(None, None)
+        };
+        for (what, p, asks) in [
+            ("a run", other_run, true),
+            ("a module", other_module, true),
+            (
+                "a step that did something",
+                update(Some("x"), Some(StepState::Changed)),
+                true,
+            ),
+            (
+                "a step found in place",
+                update(Some("x"), Some(StepState::Unchanged)),
+                false,
+            ),
+            (
+                "a step starting",
+                update(Some("x"), Some(StepState::Running)),
+                false,
+            ),
+        ] {
+            let asked = follow_runs(&mut held(), "42", &p).is_some();
+            assert_eq!(asked, asks, "{what}");
+        }
+    }
 
-        // The fetch was made at sequence 0; updates arrive meanwhile.
-        log.push(update(
-            "pi-1",
-            "run-1",
-            Some("42"),
-            "file.copy[c]",
-            StepState::Running,
-        ));
-        log.push(update(
-            "pi-2",
-            "run-7",
-            Some("42"),
-            "apt.package[nomad]",
-            StepState::Running,
-        ));
-        log.push(update(
-            "pi-3",
-            "run-8",
-            Some("41"),
-            "apt.package[nomad]",
-            StepState::Running,
-        ));
-        log.push(update(
-            "pi-4",
-            "run-9",
-            None,
-            "apt.package[nomad]",
-            StepState::Running,
-        ));
-        a.sync("42", 0, &applying, &log);
-        a.answered(
-            0,
-            0,
-            [
-                ("pi-1".to_string(), Some(live_report())),
-                ("pi-2".to_string(), None),
-                ("pi-3".to_string(), None),
-                ("pi-4".to_string(), None),
-            ],
-        );
-        a.sync("42", 0, &applying, &log);
-        let map = a.describe();
-        // pi-1's report took the update made while it was fetched: two
-        // steps running, the first is named.
-        assert_eq!(map["pi-1"], "nomad › file.copy[b]");
-        // pi-2 has no report: its updates alone say what it does.
-        assert_eq!(map["pi-2"], "nomad › apt.package[nomad]");
-        assert!(!map.contains_key("pi-3"), "another rollout's run");
-        assert!(!map.contains_key("pi-4"), "a run outside any rollout");
-        // Nobody is asked about twice: held, or known to have no report.
-        assert!(a.to_ask(&applying, 24).is_empty());
-
-        // The held report is kept current in place.
-        log.push(update(
-            "pi-1",
-            "run-1",
-            Some("42"),
-            "file.copy[b]",
-            StepState::Changed,
-        ));
-        a.sync("42", 0, &applying, &log);
-        assert_eq!(a.describe()["pi-1"], "nomad › file.copy[c]");
-        // An update it cannot take (a step it lacks) is followed alone,
-        // without fetching it again.
-        log.push(update(
-            "pi-1",
-            "run-1",
-            Some("42"),
-            "file.copy[new]",
-            StepState::Running,
-        ));
-        a.sync("42", 0, &applying, &log);
-        assert_eq!(a.describe()["pi-1"], "nomad › file.copy[new]");
-        assert!(a.to_ask(&applying, 24).is_empty());
+    /// A step that changes nothing still says that its module started.
+    #[test]
+    fn a_passing_step_starts_its_module() {
+        let mut runs = held();
+        let run = runs.get_mut("pi-1").unwrap();
+        run.report.modules[1].state = ModuleState::Pending;
+        let p = update(Some("x"), Some(StepState::Running));
+        assert_eq!(follow_runs(&mut runs, "42", &p), None);
+        assert_eq!(runs["pi-1"].report.modules[1].state, ModuleState::Running);
     }
 
     /// A host handed its plan whose agent has not started on it says so,
     /// rather than reading "applying" with nothing under it.
     #[test]
     fn a_host_yet_to_start_says_so() {
-        let mut log = EventLog::default();
-        let applying = hosts(&["pi-1"]);
-        let mut a = RolloutActivity::default();
-        a.sync("42", 0, &applying, &log);
-        a.asking(&applying);
-        let mut pending = live_report();
-        pending.state = RunState::Pending;
-        for m in &mut pending.modules {
+        let mut r = live_report();
+        r.state = RunState::Pending;
+        for m in &mut r.modules {
             m.state = ModuleState::Pending;
             for s in &mut m.steps {
                 s.state = StepState::Pending;
             }
         }
-        pending.recount();
-        a.answered(0, 0, [("pi-1".to_string(), Some(pending))]);
-        a.sync("42", 0, &applying, &log);
-        assert_eq!(a.describe()["pi-1"], WAITING_TO_START);
-
-        // Once it starts, the step it is on replaces it.
-        let mut start = progress(Some("nomad"), Some("file.copy[b]"));
-        start.step_state = Some(StepState::Running);
-        log.push(LiveEvent::RunProgress { progress: start });
-        a.sync("42", 0, &applying, &log);
-        assert_eq!(a.describe()["pi-1"], "nomad › file.copy[b]");
-    }
-
-    #[test]
-    fn rollout_activity_lets_go_of_what_it_can_no_longer_vouch_for() {
-        let mut log = EventLog::default();
-        let applying = hosts(&["pi-1", "pi-2"]);
-        let mut a = RolloutActivity::default();
-        a.sync("42", 0, &applying, &log);
-        a.asking(&applying);
-        a.answered(
-            0,
-            0,
-            [
-                ("pi-1".to_string(), Some(live_report())),
-                ("pi-2".to_string(), None),
-            ],
-        );
-        a.sync("42", 0, &applying, &log);
-        assert_eq!(a.to_ask(&applying, 24), Vec::<String>::new());
+        assert_eq!(doing(&r).as_deref(), Some(WAITING_TO_START));
         assert_eq!(
-            a.to_ask(&hosts(&["pi-1", "pi-2", "pi-5"]), 1),
-            Vec::<String>::new(),
-            "one report held, at most one"
+            doing(&live_report()).as_deref(),
+            Some("nomad › file.copy[b]")
         );
-        assert_eq!(
-            a.to_ask(&hosts(&["pi-1", "pi-2", "pi-5"]), 24),
-            hosts(&["pi-5"])
-        );
-
-        // A host that stopped applying is let go, and asked about afresh if
-        // it applies again.
-        a.sync("42", 0, &hosts(&["pi-1"]), &log);
-        assert_eq!(a.to_ask(&applying, 24), hosts(&["pi-2"]));
-
-        // Updates dropped from the log: the report is fetched again.
-        for _ in 0..EventLog::CAPACITY + 1 {
-            log.push(update("pi-9", "run-0", Some("42"), "x", StepState::Running));
-        }
-        a.sync("42", 0, &applying, &log);
-        assert_eq!(a.to_ask(&applying, 24), applying);
-
-        // A new epoch starts over, and an answer from the old one is dropped.
-        a.asking(&applying);
-        a.sync("42", 1, &applying, &log);
-        a.answered(0, 0, [("pi-1".to_string(), Some(live_report()))]);
-        assert!(a.describe().is_empty());
-        assert_eq!(a.to_ask(&applying, 24), applying);
     }
 
     #[test]

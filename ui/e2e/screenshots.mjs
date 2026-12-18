@@ -40,6 +40,14 @@ async function openActions(page) {
   await c.getByRole("menu").waitFor();
 }
 
+/** The failed host, opened from its block with the pointer moved off it. */
+async function openFailed(page) {
+  await page.locator('.block[data-host="pi-5"]').click();
+  await page.mouse.move(0, 0);
+  await page.getByTestId("unit-card").waitFor({ state: "detached" });
+  return page.getByTestId("rollout-target");
+}
+
 // Each shot: the page, what to do there, and what to keep (one locator or
 // several, cropped to their union plus `pad` pixels of page around them).
 const SHOTS = [
@@ -135,7 +143,17 @@ const SHOTS = [
   },
   { name: "overview-suspended", path: "/", target: (p) => p.locator("#suspended") },
   { name: "rollout-pipeline", path: "/rollouts/42", target: (p) => panel(p, "Pipeline") },
-  { name: "rollout-approval", path: "/rollouts/42", target: (p) => p.locator("#plans") },
+  { name: "rollout-changes", path: "/rollouts/42", target: (p) => p.locator("#changes") },
+  {
+    name: "rollout-card",
+    path: "/rollouts/42",
+    setup: async (p) => {
+      await p.locator('.block[data-host="pi-5"]').hover();
+      await p.getByTestId("unit-card").waitFor();
+    },
+    target: (p) => [p.locator('.stage[data-stage="home"]'), p.getByTestId("unit-card")],
+    pad: 14,
+  },
   {
     name: "rollout-approve",
     path: "/rollouts/42",
@@ -157,23 +175,20 @@ const SHOTS = [
     name: "rollout-failed-host",
     path: "/rollouts/42",
     setup: async (p) => {
-      await p.getByRole("button", { name: "Details for pi-5" }).click();
+      await openFailed(p);
       await p.getByTestId("host-ticker").waitFor();
     },
-    target: (p) => [
-      p.locator("tr", { has: p.getByRole("link", { name: "pi-5", exact: true }) }),
-      // Down to its error, with the retry at its top right, above the run report.
-      p.locator(".host-row").getByTestId("error-block"),
-    ],
-    pad: 8,
+    // Down to its error, with the retry at its top right, above the run report.
+    target: (p) => [p.locator(".target-pane__head"), p.locator(".target-pane > .error-block")],
+    pad: 14,
   },
   {
     name: "rollout-waive",
     path: "/rollouts/42",
     setup: async (p) => {
-      const row = p.locator("tr", { has: p.getByRole("link", { name: "pi-5", exact: true }) });
-      await row.getByRole("button", { name: "More actions for pi-5" }).click();
-      await row.getByRole("menuitem", { name: "Continue with checks waived…" }).click();
+      const target = await openFailed(p);
+      await target.getByRole("button", { name: "More actions for pi-5" }).click();
+      await target.getByRole("menuitem", { name: "Continue with checks waived…" }).click();
       await dialog(p).getByRole("checkbox").check();
     },
     target: dialog,

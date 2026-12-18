@@ -687,12 +687,16 @@ pub fn pending_report(
     run_report(&run, Some(plan), &[], None, &[])
 }
 
+/// A run of a rollout row with its events, if it has started, and which of
+/// the row's earlier attempts it was (`None` for the current plan's).
+pub type AttemptRun = (Option<u32>, Option<(RunRecord, Vec<RunEvent>)>);
+
 /// A rollout row's run across its attempts: `runs` holds the current plan's
 /// run first (no attempt number), then those of the plans it applied before,
 /// newest first, each with its events. `None` before the row's first run.
 pub fn target_run(
     row: &crate::store::RolloutHostRecord,
-    runs: Vec<(Option<u32>, Option<(RunRecord, Vec<RunEvent>)>)>,
+    runs: Vec<AttemptRun>,
 ) -> Option<buckle_api::TargetRun> {
     use serde::Deserialize as _;
     if runs.iter().all(|(_, run)| run.is_none()) {

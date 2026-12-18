@@ -5,7 +5,7 @@
 //! host's run: applying from its start, baking from its end. A reboot is in
 //! the trail: rebooting from the run's result, baking once the host is back.
 
-use buckle_api::{HostRolloutState, RolloutEvent};
+use buckle_api::{HostRolloutState, RolloutDetail, RolloutEvent, RolloutHost, RunReport};
 use chrono::{DateTime, Duration, Utc};
 
 /// One state, held from `from` until `until`.
@@ -100,6 +100,28 @@ fn settled(state: HostRolloutState) -> bool {
     )
 }
 
+/// Target `h`'s way through the rollout, `run` being its run in it.
+pub fn of_target<'a>(
+    d: &'a RolloutDetail,
+    h: &RolloutHost,
+    run: Option<&RunReport>,
+    now: DateTime<Utc>,
+) -> Option<Ticker<'a>> {
+    ticker(Source {
+        events: d
+            .events
+            .iter()
+            .filter(|e| e.host.as_deref() == Some(h.host.as_str()) && e.workload == h.workload)
+            .collect(),
+        state: h.state,
+        run_started: run.and_then(|r| r.started_at),
+        run_finished: run.and_then(|r| r.finished_at),
+        bake_until: h.bake_until,
+        reboot_until: h.reboot.as_ref().map(|r| r.until),
+        now,
+    })
+}
+
 pub fn ticker(src: Source<'_>) -> Option<Ticker<'_>> {
     let mut events = src.events;
     events.sort_by_key(|e| e.at);
@@ -139,6 +161,18 @@ pub fn ticker(src: Source<'_>) -> Option<Ticker<'_>> {
                 ongoing: false,
             }),
             None if settled(state) => None,
+            // It settled with no event to say when (an agent that rolled
+            // back by itself): the last heard of it is the nearest there is.
+            None if settled(src.state) => Some(Segment {
+                state,
+                from,
+                until: events
+                    .last()
+                    .map(|e| e.at)
+                    .max(src.run_finished)
+                    .map_or(from, |at| at.max(from)),
+                ongoing: false,
+            }),
             None => Some(Segment {
                 state,
                 from,
@@ -319,6 +353,17 @@ mod tests {
         let t = ticker(src).unwrap();
         use HostRolloutState::*;
         assert_eq!(states(&t), vec![(Applying, 20, 90)]);
+    }
+
+    #[test]
+    fn a_rollback_no_event_tells_of_ends_with_its_run() {
+        let events = [ev(20, "rollout.host.applying")];
+        let src = Source {
+            run_finished: Some(at(80)),
+            ..source(&events, HostRolloutState::RolledBack)
+        };
+        let t = ticker(src).unwrap();
+        assert_eq!(states(&t), vec![(HostRolloutState::Applying, 20, 80)]);
     }
 
     #[test]

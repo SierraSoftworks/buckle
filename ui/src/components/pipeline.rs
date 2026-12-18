@@ -1,30 +1,38 @@
 //! The rollout pipeline (design §10, §12): stages as columns, every host a
 //! rounded block coloured by its rollout state and health, the gate before
 //! each stage drawn as a barrier, and the bake countdown on the stage header.
-//! Hover or focus a block for the host's name and detail; follow it to open
-//! the host. A stage's hosts come first; each cluster's workloads follow
-//! in a section under the cluster's name, as round blocks: hollow while a
-//! workload waits for an earlier step, a need or its cluster's steward,
-//! and saying which.
+//! Hover or focus a block for its target's card; press it to open the target
+//! (its page, or wherever `on_pick` shows it). A stage's hosts come first;
+//! each cluster's workloads follow in a section under the cluster's name, as
+//! round blocks: hollow while a workload waits for an earlier step, a need or
+//! its cluster's steward.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use buckle_api::{HostRolloutState, HostSummary, RolloutDetail, RolloutHost, TargetKind};
 use chrono::{DateTime, Utc};
+use gloo_timers::callback::Timeout;
+use wasm_bindgen::JsCast;
+use web_sys::{Element, HtmlElement};
 use yew::prelude::*;
 
 use super::countdown::Countdown;
 use super::icons;
 use super::link::RouteLink;
 use super::meter::{Meter, stage_segments};
+use super::split_button::MenuItem;
 use super::ui::Pill;
+use super::unit_card::{unit_card, unit_query};
 use crate::app::Route;
-use crate::logic::clusters::{Waiting, tally, waiting};
-use crate::logic::format::{config_duration, relative, short};
+use crate::logic::areas::Runs;
+use crate::logic::clusters::waiting;
+use crate::logic::format::config_duration;
 use crate::logic::pipeline::{Gate, GateKind, GateState, OUTSIDE_STAGE, Stage, layout};
+use crate::logic::run::doing;
 use crate::logic::tone::{
-    LEGEND, Tone, awaited_reboot, block_look, host_error_headline, host_error_tone,
-    host_state_class, host_state_label, outside_block_look, phase_state_label, phase_state_tone,
+    LEGEND, block_look, host_state_class, host_state_label, outside_block_look, phase_state_label,
+    phase_state_tone,
 };
 use crate::logic::units;
 
@@ -34,72 +42,199 @@ pub struct PipelineProps {
     /// The fleet's hosts, for each block's health and connection.
     #[prop_or_default]
     pub hosts: BTreeMap<String, HostSummary>,
-    /// Smaller blocks and no legend, for the Overview.
+    /// Every target's run, for how far it is on its card.
     #[prop_or_default]
-    pub compact: bool,
-    /// What each applying host is doing (`nomad › file.template[…]`), for
-    /// its block's tooltip.
+    pub runs: Rc<Runs>,
+    /// A key to the block colours below the stages.
     #[prop_or_default]
-    pub activity: BTreeMap<String, String>,
+    pub legend: bool,
+    /// The targets to pick out, by key: the others are dimmed.
+    #[prop_or_default]
+    pub highlight: Option<Vec<String>>,
+    #[prop_or_default]
+    pub selected: Option<AttrValue>,
+    /// Takes the key of a block that is pressed; without it a block is a
+    /// link to its target's page.
+    #[prop_or_default]
+    pub on_pick: Option<Callback<String>>,
+    /// A target's own actions, for its card.
+    #[prop_or_default]
+    pub actions: Option<Callback<RolloutHost, Vec<MenuItem>>>,
     pub now: DateTime<Utc>,
+}
+
+/// The card shown: whose, and where in the pipeline.
+#[derive(Debug, Clone, PartialEq)]
+struct Shown {
+    key: String,
+    left: i32,
+    top: i32,
+}
+
+/// A card's width, where the pipeline has room for it.
+const CARD_WIDTH: f64 = 348.0;
+/// Long enough to cross the blocks without each one's card following.
+const SHOW_MS: u32 = 140;
+/// Long enough to move from a block to its card.
+const HIDE_MS: u32 = 260;
+
+/// Places a block's card beside its stage, so that it does not cover the
+/// blocks around it: to the right, else to the left, else underneath.
+fn place(root: &HtmlElement, block: &Element, key: String) -> Option<Shown> {
+    let stage = block.closest(".stage").ok()??.get_bounding_client_rect();
+    let (r, b) = (
+        root.get_bounding_client_rect(),
+        block.get_bounding_client_rect(),
+    );
+    let width = CARD_WIDTH.min(r.width());
+    let (right, left) = (
+        stage.right() - r.left() + 8.0,
+        stage.left() - r.left() - width - 8.0,
+    );
+    let beside = if right + width <= r.width() {
+        Some(right)
+    } else {
+        (left >= 0.0).then_some(left)
+    };
+    let (left, top) = match beside {
+        Some(left) => (left, stage.top() - r.top()),
+        None => (
+            (b.left() - r.left() - 24.0).clamp(0.0, r.width() - width),
+            stage.bottom() - r.top() + 6.0,
+        ),
+    };
+    Some(Shown {
+        key,
+        left: left.round() as i32,
+        top: top.round() as i32,
+    })
+}
+
+/// What the pointer or the focus is on.
+enum On {
+    Block(Element, String),
+    Card,
+    Nothing,
+}
+
+fn on(target: Option<Element>) -> On {
+    let Some(el) = target else { return On::Nothing };
+    if el.closest(".pipeline__card").ok().flatten().is_some() {
+        return On::Card;
+    }
+    match el.closest(".block[data-host]").ok().flatten() {
+        Some(block) => {
+            let host = block.get_attribute("data-host").unwrap_or_default();
+            let key = match block.get_attribute("data-workload") {
+                Some(w) => buckle_api::placement_key(&host, Some(&w)),
+                None => host,
+            };
+            On::Block(block, key)
+        }
+        None => On::Nothing,
+    }
 }
 
 #[function_component(Pipeline)]
 pub fn pipeline(props: &PipelineProps) -> Html {
+    let root = use_node_ref();
+    let shown = use_state(|| None::<Shown>);
+    let timer = use_mut_ref(|| None::<Timeout>);
+    let hide_in = {
+        let (shown, timer) = (shown.clone(), timer.clone());
+        move |ms: u32| {
+            let shown = shown.clone();
+            *timer.borrow_mut() = Some(Timeout::new(ms, move || shown.set(None)));
+        }
+    };
+    let over = {
+        let (root, shown, timer, hide_in) =
+            (root.clone(), shown.clone(), timer.clone(), hide_in.clone());
+        Callback::from(move |target: Option<Element>| match on(target) {
+            On::Card => *timer.borrow_mut() = None,
+            On::Nothing => hide_in(HIDE_MS),
+            On::Block(_, key) if shown.as_ref().is_some_and(|s| s.key == key) => {
+                *timer.borrow_mut() = None
+            }
+            On::Block(block, key) => {
+                let (root, shown) = (root.clone(), shown.clone());
+                *timer.borrow_mut() = Some(Timeout::new(SHOW_MS, move || {
+                    if let Some(root) = root.cast::<HtmlElement>() {
+                        shown.set(place(&root, &block, key));
+                    }
+                }));
+            }
+        })
+    };
+    let onmouseover = over.reform(|e: MouseEvent| e.target_dyn_into::<Element>());
+    let onfocusin = over.reform(|e: FocusEvent| e.target_dyn_into::<Element>());
+    let onfocusout = {
+        let hide_in = hide_in.clone();
+        Callback::from(move |e: FocusEvent| {
+            let to = e
+                .related_target()
+                .and_then(|t| t.dyn_into::<Element>().ok());
+            if matches!(on(to), On::Nothing) {
+                hide_in(HIDE_MS);
+            }
+        })
+    };
+    let onmouseleave = {
+        let hide_in = hide_in.clone();
+        Callback::from(move |_: MouseEvent| hide_in(HIDE_MS))
+    };
+    let onkeydown = {
+        let (shown, timer) = (shown.clone(), timer.clone());
+        Callback::from(move |e: KeyboardEvent| {
+            if e.key() == "Escape" {
+                *timer.borrow_mut() = None;
+                shown.set(None);
+            }
+        })
+    };
+    // A block that is pressed shows its target where the page has it, in
+    // place of the card.
+    let on_pick = props.on_pick.clone().map(|pick| {
+        let (shown, timer) = (shown.clone(), timer.clone());
+        Callback::from(move |key: String| {
+            *timer.borrow_mut() = None;
+            shown.set(None);
+            pick.emit(key);
+        })
+    });
+
     let p = layout(&props.detail);
     let units = || props.detail.phases.iter().flat_map(|ph| &ph.hosts);
-    let has_cluster = units().any(|h| h.kind != TargetKind::Host);
-    let has_removal = units().any(|h| h.removal);
     let stages = p.stages.iter().enumerate().map(|(i, stage)| {
         html! {
             <div class="pipeline__step" role="listitem">
-                if stage.phase.name != OUTSIDE_STAGE { { gate(&stage.gate, i == 0, props.now) } }
-                { column(stage, props) }
+                if stage.phase.name != OUTSIDE_STAGE { { gate(&stage.gate, i == 0) } }
+                { column(stage, props, &on_pick) }
             </div>
         }
     });
+    let card = shown.as_ref().and_then(|s| {
+        let h = units().find(|h| units::key(h) == s.key)?;
+        let actions = props
+            .actions
+            .as_ref()
+            .map(|a| a.emit(h.clone()))
+            .unwrap_or_default();
+        Some(html! {
+            <div class="pipeline__card" role="group" aria-label={units::name(h).to_owned()} data-testid="unit-card"
+                key={s.key.clone()} style={format!("left: {}px; top: {}px", s.left, s.top)}>
+                { unit_card(&props.detail, h, props.hosts.get(&h.host), props.runs.get(&s.key), actions, props.now) }
+            </div>
+        })
+    });
     html! {
-        <div class={classes!("pipeline", props.compact.then_some("pipeline--compact"))}>
+        <div class="pipeline" ref={root} {onmouseover} {onmouseleave} {onfocusin} {onfocusout} {onkeydown}>
             <div class="pipeline__track" role="list" aria-label="Rollout stages">
                 { for stages }
             </div>
-            if !props.compact {
-                <ul class="legend" aria-label="Block colours">
-                    { for LEGEND.iter().map(|s| html! {
-                        <li class="legend__item">
-                            <span class={classes!("block", "block--legend", host_state_class(*s))} aria-hidden="true" />
-                            { host_state_label(*s) }
-                        </li>
-                    }) }
-                    <li class="legend__item">
-                        <span class="block block--legend block--healthy block--regressed" aria-hidden="true" />
-                        { "health failing" }
-                    </li>
-                    <li class="legend__item">
-                        <span class="block block--legend block--planned block--needs-approval" aria-hidden="true" />
-                        { "needs approval" }
-                    </li>
-                    <li class="legend__item">
-                        <span class="block block--legend block--failed block--attention" aria-hidden="true" />
-                        { "needs attention" }
-                    </li>
-                    if has_cluster {
-                        <li class="legend__item">
-                            <span class="block block--legend block--healthy block--cluster" aria-hidden="true" />
-                            { "workload" }
-                        </li>
-                        <li class="legend__item">
-                            <span class="block block--legend block--planned block--cluster block--waiting" aria-hidden="true" />
-                            { "waiting (need, limit, steward)" }
-                        </li>
-                    }
-                    if has_removal {
-                        <li class="legend__item">
-                            <span class="block block--legend block--planned block--cluster block--removal" aria-hidden="true" />
-                            { "removing" }
-                        </li>
-                    }
-                </ul>
+            { card.unwrap_or_default() }
+            if props.legend {
+                { legend(units().any(|h| h.kind != TargetKind::Host), units().any(|h| h.removal)) }
             }
             if !p.duplicates.is_empty() {
                 <p class="pipeline__note muted">
@@ -110,7 +245,32 @@ pub fn pipeline(props: &PipelineProps) -> Html {
     }
 }
 
-fn gate(gate: &Gate, first: bool, now: DateTime<Utc>) -> Html {
+fn legend(has_cluster: bool, has_removal: bool) -> Html {
+    let item = |class: Classes, label: &'static str| {
+        html! {
+            <li class="legend__item">
+                <span class={classes!("block", "block--legend", class)} aria-hidden="true" />{ label }
+            </li>
+        }
+    };
+    html! {
+        <ul class="legend" aria-label="Block colours">
+            { for LEGEND.iter().map(|s| item(classes!(host_state_class(*s)), host_state_label(*s))) }
+            { item(classes!("block--healthy", "block--regressed"), "health failing") }
+            { item(classes!("block--planned", "block--needs-approval"), "needs approval") }
+            { item(classes!("block--failed", "block--attention"), "needs attention") }
+            if has_cluster {
+                { item(classes!("block--healthy", "block--cluster"), "workload") }
+                { item(classes!("block--planned", "block--cluster", "block--waiting"), "waiting (need, limit, steward)") }
+            }
+            if has_removal {
+                { item(classes!("block--planned", "block--cluster", "block--removal"), "removing") }
+            }
+        </ul>
+    }
+}
+
+fn gate(gate: &Gate, first: bool) -> Html {
     // Only approvals are drawn as gates. The health check between stages is
     // implicit: it shows only when it holds the rollout (paused), otherwise
     // the stages are just spaced apart.
@@ -142,7 +302,6 @@ fn gate(gate: &Gate, first: bool, now: DateTime<Utc>) -> Html {
     if let Some(by) = &gate.approved_by {
         title.push_str(&format!(" · approved by {by}"));
     }
-    let _ = now;
     html! {
         <div class={classes!("gate", format!("gate--{state}"), (gate.kind == GateKind::Approval).then_some("gate--approval"), gate.closed().then_some("gate--closed"))}
             role="separator" aria-label={title.clone()} title={title}>
@@ -153,7 +312,7 @@ fn gate(gate: &Gate, first: bool, now: DateTime<Utc>) -> Html {
     }
 }
 
-fn column(stage: &Stage, props: &PipelineProps) -> Html {
+fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String>>) -> Html {
     let now = props.now;
     let phase = stage.phase;
     if phase.name == OUTSIDE_STAGE {
@@ -223,7 +382,7 @@ fn column(stage: &Stage, props: &PipelineProps) -> Html {
             }
             if !stage.targets.is_empty() {
                 <div class="stage__blocks" style={style.clone()} role="list">
-                    { for stage.targets.iter().map(|h| block(h, props.hosts.get(&h.host), props.activity.get(&h.host), waiting(phase, h), now)) }
+                    { for stage.targets.iter().map(|h| block(h, props, on_pick)) }
                 </div>
             }
             { for stage.clusters.iter().map(|c| html! {
@@ -232,7 +391,7 @@ fn column(stage: &Stage, props: &PipelineProps) -> Html {
                         { c.cluster.to_owned() }
                     </RouteLink>
                     <div class="stage__blocks" style={style.clone()} role="list" aria-label={format!("Workloads on {}", c.cluster)}>
-                        { for c.units.iter().map(|h| block(h, props.hosts.get(&h.host), props.activity.get(&units::key(h)), waiting(phase, h), now)) }
+                        { for c.units.iter().map(|h| block(h, props, on_pick)) }
                     </div>
                 </div>
             }) }
@@ -264,13 +423,7 @@ fn outside_column(stage: &Stage, props: &PipelineProps) -> Html {
                         <RouteLink to={Route::target(&h.host, h.kind)}
                             classes={classes!(look.classes.clone())}
                             label={format!("{}: {}", h.host, look.label)}
-                            data_host={h.host.clone()} data_state="outside">
-                            <span class="block__tip" aria-hidden="true">
-                                <strong class="block__name">{ h.host.clone() }</strong>
-                                <span class="block__state">{ look.label.clone() }</span>
-                                <span class="muted">{ format!("seen {}", relative(h.updated_at, props.now)) }</span>
-                            </span>
-                        </RouteLink>
+                            data_host={h.host.clone()} data_state="outside" />
                     }
                 }) }
             </div>
@@ -278,120 +431,40 @@ fn outside_column(stage: &Stage, props: &PipelineProps) -> Html {
     }
 }
 
-fn block(
-    entry: &RolloutHost,
-    host: Option<&HostSummary>,
-    activity: Option<&String>,
-    waits: Option<Waiting>,
-    now: DateTime<Utc>,
-) -> Html {
-    let mut look = block_look(entry, host);
-    let activity = activity.filter(|_| entry.state == HostRolloutState::Applying);
-    let mut detail: Vec<Html> = Vec::new();
-    // A workload names its cluster and who speaks for it; a cluster row how
-    // its workloads stand; a unit held for an earlier step (or a steward)
-    // says what for.
-    if let Some(c) = units::cluster(entry) {
-        detail.push(html! { <span>{ "on " }<span class="mono">{ c.to_owned() }</span></span> });
-        if let Some(e) = &entry.executor {
-            detail.push(html! { <span>{ "via " }<span class="mono">{ e.clone() }</span></span> });
-        }
-    } else if entry.kind == TargetKind::Cluster {
-        if let Some(e) = &entry.executor {
-            detail.push(html! { <span>{ "via " }<span class="mono">{ e.clone() }</span></span> });
-        }
-        if let Some(status) = host.and_then(|h| h.cluster_status.as_ref()) {
-            detail.push(html! { <span>{ tally(status).join(" · ") }</span> });
-        }
-    }
-    if let Some(w) = &waits {
+fn block(entry: &RolloutHost, props: &PipelineProps, on_pick: &Option<Callback<String>>) -> Html {
+    let key = units::key(entry);
+    let mut look = block_look(entry, props.hosts.get(&entry.host));
+    if let Some(w) = waiting(entry) {
         look.classes.push("block--waiting");
         look.label.push_str(&format!(", {}", w.describe()));
-        detail.push(html! { <span class="block__note">{ w.describe() }</span> });
     }
-    if let Some(now) = activity {
-        detail.push(html! { <span class="block__activity">{ "running " }<span class="mono">{ now.clone() }</span></span> });
+    let selected = props.selected.as_deref() == Some(key.as_str());
+    if selected {
+        look.classes.push("block--selected");
+    } else if props.highlight.as_ref().is_some_and(|h| !h.contains(&key)) {
+        look.classes.push("block--dim");
     }
-    if let Some(wave) = entry.wave {
-        detail.push(html! { <span>{ format!("wave {wave}") }</span> });
+    let doing = props
+        .runs
+        .get(&key)
+        .filter(|_| entry.state == HostRolloutState::Applying)
+        .and_then(|r| doing(&r.report));
+    let name = units::name(entry);
+    let label = match doing {
+        Some(now) => format!("{name}: {}, running {now}", look.label),
+        None => format!("{name}: {}", look.label),
+    };
+    let classes = classes!(look.classes);
+    let state = host_state_label(entry.state).replace(' ', "-");
+    match on_pick {
+        Some(pick) => html! {
+            <button type="button" class={classes} aria-label={label} aria-pressed={selected.to_string()}
+                onclick={pick.reform(move |_: MouseEvent| key.clone())}
+                data-host={entry.host.clone()} data-workload={entry.workload.clone()} data-state={state} />
+        },
+        None => html! {
+            <RouteLink to={Route::unit(entry)} query={unit_query(entry)} {classes} {label}
+                data_host={entry.host.clone()} data_workload={entry.workload.clone()} data_state={state} />
+        },
     }
-    if entry.removal {
-        detail.push(html! { <span>{ "removes the workload: it left the configuration" }</span> });
-    }
-    if units::unchanged(entry) {
-        detail.push(html! { <span class="muted">{ "plan changes nothing" }</span> });
-    } else if let Some(digest) = &entry.plan_digest {
-        detail.push(html! { <span class="mono">{ format!("plan {}", short(digest)) }</span> });
-    }
-    if let Some(until) = entry
-        .bake_until
-        .filter(|u| entry.state == HostRolloutState::Baking && *u > now)
-    {
-        let why = match entry.bake.as_ref().and_then(|b| b.module.as_deref()) {
-            Some(module) => format!("baking for {module}, "),
-            None => "baking, ".to_owned(),
-        };
-        detail.push(html! { <span>{ why }<Countdown {until} />{ " left" }</span> });
-    } else if entry.bake.as_ref().is_some_and(|b| b.unchanged) {
-        detail.push(html! { <span class="muted">{ "nothing changed, no bake" }</span> });
-    }
-    if let Some(reboot) = awaited_reboot(entry, now) {
-        let why = match reboot.requested_by.as_slice() {
-            [] => String::new(),
-            by => format!(" for {}", by.join(", ")),
-        };
-        let until = reboot.until;
-        detail.push(
-            html! { <span>{ format!("rebooting{why}, back within ") }<Countdown {until} /></span> },
-        );
-    }
-    if !entry.failed_checks.is_empty() {
-        detail
-            .push(html! { <span>{ format!("failed: {}", entry.failed_checks.join(", ")) }</span> });
-    }
-    if !entry.waived_checks.is_empty() {
-        detail
-            .push(html! { <span>{ format!("waived: {}", entry.waived_checks.join(", ")) }</span> });
-    }
-    if entry.needs_attention {
-        detail.push(html! { <span class="block__error">{ "needs attention: its own rollback failed" }</span> });
-    }
-    // The headline only: the full error, causes and advice are in the
-    // host's row and report.
-    if let Some(error) = host_error_headline(entry) {
-        let class = if host_error_tone(entry) == Tone::Danger {
-            "block__error"
-        } else {
-            "block__note"
-        };
-        detail.push(html! { <span class={class}>{ error }</span> });
-    }
-    detail.push(html! { <span class="muted">{ format!("updated {}", relative(entry.updated_at, now)) }</span> });
-
-    let name = units::name(entry).to_owned();
-    html! {
-        <RouteLink to={Route::unit(entry)}
-            query={unit_query(entry)}
-            classes={classes!(look.classes.clone())}
-            label={match activity {
-                Some(now) => format!("{name}: {}, running {now}", look.label),
-                None => format!("{name}: {}", look.label),
-            }}
-            data_host={entry.host.clone()}
-            data_workload={entry.workload.clone()}
-            data_state={host_state_label(entry.state).replace(' ', "-")}>
-            <span class="block__tip" aria-hidden="true">
-                <strong class="block__name">{ name }</strong>
-                <span class="block__state">{ look.label.clone() }</span>
-                { for detail }
-            </span>
-        </RouteLink>
-    }
-}
-
-/// A placement's link opens its workload at the cluster it runs on.
-pub(crate) fn unit_query(entry: &RolloutHost) -> Vec<(String, String)> {
-    units::cluster(entry)
-        .map(|c| vec![("cluster".to_owned(), c.to_owned())])
-        .unwrap_or_default()
 }

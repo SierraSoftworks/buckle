@@ -11,7 +11,6 @@ pub mod countdown;
 pub mod diff;
 pub mod environment;
 pub mod error_block;
-pub mod fleet_plan;
 pub mod host_card;
 pub mod icons;
 pub mod json_tree;
@@ -31,6 +30,7 @@ pub mod split_button;
 pub mod timeline;
 pub mod toast;
 pub mod ui;
+pub mod unit_card;
 
 pub use actions::{
     ActionsButton, action_items, drift_item, target_items, use_actions, use_drift_check,
@@ -42,7 +42,6 @@ pub use commit::{Commit, CommitCard};
 pub use countdown::Countdown;
 pub use diff::{DiffView, secret_text};
 pub use error_block::ErrorBlock;
-pub use fleet_plan::PlanViews;
 pub use host_card::{HostLink, host_state_pills};
 pub use json_tree::JsonTree;
 pub use link::RouteLink;
@@ -57,6 +56,4 @@ pub use run_report::RunReportView;
 pub use segmented::Segmented;
 pub use split_button::{MenuItem, SplitButton};
 pub use toast::{ToastHost, use_toast};
-pub use ui::{
-    Button, Empty, ErrorState, HoverTip, Kind, Loading, PageHead, Panel, Pill, Refresh, TraceLink,
-};
+pub use ui::{Button, Empty, ErrorState, Kind, Loading, PageHead, Panel, Pill, Refresh, TraceLink};

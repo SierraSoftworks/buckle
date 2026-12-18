@@ -2,7 +2,7 @@
 //! workload on one cluster, `host` naming the cluster). Rows are keyed,
 //! named and judged unchanged here so every view agrees.
 
-use buckle_api::{HostRolloutState, PlanGroup, RolloutHost, TargetKind};
+use buckle_api::{PlanGroup, RolloutHost, TargetKind};
 
 /// What identifies a unit within a rollout: the host, or `cluster/workload`.
 pub fn key(h: &RolloutHost) -> String {
@@ -22,17 +22,6 @@ pub fn name(h: &RolloutHost) -> &str {
 /// The cluster a placement runs on, `None` for a host or cluster row.
 pub fn cluster(h: &RolloutHost) -> Option<&str> {
     h.workload.as_ref().map(|_| h.host.as_str())
-}
-
-/// Whether the Targets card's Changed view lists the unit: anything not
-/// known to be a no-op, and a no-op that still went wrong.
-pub fn changed_view(h: &RolloutHost) -> bool {
-    !unchanged(h)
-        || h.needs_attention
-        || matches!(
-            h.state,
-            HostRolloutState::Failed | HostRolloutState::Held | HostRolloutState::RolledBack
-        )
 }
 
 /// Whether distinct plan `g` is the unit's: its digest, or the group lists
@@ -151,18 +140,5 @@ mod tests {
         assert!(unchanged(&unit("a", None, Some(0))));
         assert!(!unchanged(&unit("a", None, Some(2))));
         assert!(!unchanged(&unit("a", None, None)), "not planned yet");
-    }
-
-    #[test]
-    fn the_changed_view_keeps_no_ops_that_went_wrong() {
-        let mut quiet = unit("a", None, Some(0));
-        assert!(!changed_view(&quiet));
-        quiet.state = HostRolloutState::Failed;
-        assert!(changed_view(&quiet));
-        assert!(changed_view(&unit("b", None, Some(1))));
-        assert!(
-            changed_view(&unit("c", None, None)),
-            "unknown until planned"
-        );
     }
 }

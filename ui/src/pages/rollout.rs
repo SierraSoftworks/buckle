@@ -1,58 +1,50 @@
-//! Rollout detail (design §10–§12): the pipeline, the approval pane with
-//! deduplicated plans and their diffs, each host's lifecycle ticker and run
-//! report (live while it applies, with the module and step in progress on
-//! its block), and the operator decisions, offered to admins only. Every
+//! Rollout detail (design §10–§12): the pipeline, what the rollout changes
+//! area by area ([`changes`]) with each target's own way through it
+//! ([`target`]), and the operator decisions, offered to admins only. Every
 //! timeline counts from the rollout's start (`T+2m`).
 
-use std::collections::BTreeMap;
+mod changes;
+mod target;
 
-use crate::components::ui::Badge;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use buckle_api::{
-    ApproveRequest, ContinueRequest, HostRolloutState, HostSummary, PlanGroup, RolloutDetail,
-    RolloutEvent, RolloutHost, RolloutPhase, RolloutState,
+    ApproveRequest, ContinueRequest, HostRolloutState, PlanGroup, RolloutDetail, RolloutEvent,
+    RolloutHost, RolloutPhase, RolloutState,
 };
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
-
-use crate::components::ui::{Note, NoteKind};
+use yew_router::prelude::{use_location, use_navigator};
 
 use crate::api::{self, ApiError};
 use crate::app::{Route, use_auth};
-use crate::components::meter::{Segment, stage_segments};
 use crate::components::revision::RevisionAsk;
-use crate::components::ui::Copyable;
+use crate::components::ui::{Badge, Copyable, Note, NoteKind};
 use crate::components::{
-    Button, Changes, Commit, CommitCard, Confirm, Countdown, ErrorBlock, ErrorState, HostLink,
-    HoverTip, Kind, Loading, MenuItem, Meter, PageHead, Panel, Pill, Pipeline, PlanViews, Refresh,
-    RouteLink, RunReportView, Segmented, SplitButton, TraceLink, use_revision_actions, use_toast,
+    Button, Changes, Commit, CommitCard, Confirm, ErrorState, Kind, Loading, MenuItem, PageHead,
+    Panel, Pill, Pipeline, Refresh, RouteLink, SplitButton, TraceLink, secret_text,
+    use_revision_actions, use_toast,
 };
-use crate::hooks::{RunSource, use_debounced, use_fetch, use_live_value, use_now, use_run_report};
+use crate::hooks::{use_debounced, use_fetch, use_live_value, use_now, use_rollout_runs};
+use crate::logic::areas::areas;
 use crate::logic::controls::{Decision, Standing, decisions, reapplicable, replan_label};
-use crate::logic::fleet_plan::{Phases, fleet_tally};
+use crate::logic::fleet_plan::{fleet_tally, unit_label};
 use crate::logic::format::{count, relative, rollout_label, short, since, timestamp};
-use crate::logic::limits;
 use crate::logic::live::{apply_fleet, apply_rollout, rollout_refetch_at};
-use crate::logic::pipeline::{self, GateKind, GateState, host_checks, layout};
-use crate::logic::plan::{ApprovalScope, approval_scope, attempt_options, host_tally};
-use crate::logic::run::RolloutActivity;
-use crate::logic::ticker::{Source, Ticker, ticker};
-use crate::logic::tone::{
-    Tone, awaited_reboot, host_error_headline, host_error_tone, host_state_label, host_state_tone,
-    phase_state_label, phase_state_tone, rollout_finished, rollout_state_label, rollout_state_tone,
-};
+use crate::logic::pipeline::{self, GateKind, GateState, layout};
+use crate::logic::plan::{ApprovalScope, approval_scope};
+use crate::logic::tone::{Tone, rollout_finished, rollout_state_label, rollout_state_tone};
 use crate::logic::units;
 use crate::store::use_live;
-use serde::{Deserialize, Serialize};
-use yew_router::prelude::{use_location, use_navigator};
+
+use changes::{ChangesPane, Shown};
+use target::target_menu;
 
 #[derive(Properties, PartialEq)]
 pub struct Props {
     pub id: String,
 }
-
-/// The most reports held at once for the blocks' "in progress" detail: a
-/// phase applies a few hosts at a time, and the updates cover the rest.
-const MAX_ACTIVITY_REPORTS: usize = 24;
 
 /// The decision an open dialog is asking about.
 #[derive(Clone, PartialEq)]
@@ -69,37 +61,21 @@ pub(crate) enum Ask {
     Continue(String, Vec<String>),
 }
 
-/// The Targets card's view, kept in the URL so a link shows what its
-/// sender saw (`?targets=all`).
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-struct TargetsQuery {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    targets: Option<String>,
-}
-
 #[function_component(RolloutPage)]
 pub fn rollout_page(props: &Props) -> Html {
     let now = use_now(5);
     let auth = use_auth();
     let location = use_location();
-    let all_targets = location
-        .and_then(|l| l.query::<TargetsQuery>().ok())
-        .is_some_and(|q| q.targets.as_deref() == Some("all"));
-    let on_targets = {
+    // An address from elsewhere (`?targets=all`, of an earlier version) shows
+    // what a bare one does.
+    let shown = location
+        .and_then(|l| l.query::<Shown>().ok())
+        .unwrap_or_default();
+    let on_show = {
         let (navigator, id) = (use_navigator(), props.id.clone());
-        Callback::from(move |v: AttrValue| {
+        Callback::from(move |shown: Shown| {
             if let Some(n) = &navigator {
-                let route = Route::Rollout { id: id.clone() };
-                let _ = if v == "all" {
-                    n.replace_with_query(
-                        &route,
-                        &TargetsQuery {
-                            targets: Some("all".into()),
-                        },
-                    )
-                } else {
-                    n.replace_with_query(&route, &TargetsQuery::default())
-                };
+                let _ = n.replace_with_query(&Route::Rollout { id: id.clone() }, &shown);
             }
         })
     };
@@ -130,9 +106,10 @@ pub fn rollout_page(props: &Props) -> Html {
                     id: props.id.clone(),
                 }
             });
+        let shown = shown.clone();
         use_effect_with(canonical, move |route| {
             if let (Some(route), Some(n)) = (route, navigator) {
-                n.replace(route);
+                let _ = n.replace_with_query(route, &shown);
             }
             || ()
         });
@@ -179,58 +156,12 @@ pub fn rollout_page(props: &Props) -> Html {
     let fleet = use_live_value(&fleet, apply_fleet);
     // The rollout's commit as the revisions list has it (author, age).
     let revisions = use_fetch((), |_| async { api::revisions(0).await.map(|p| p.items) });
-    // What the applying hosts are doing, for their blocks: each one's
-    // report fetched once (all at the same time) and kept current by the
-    // run updates, or the updates alone while there is none.
-    let applying: Vec<String> = live
-        .as_ref()
-        .map(|d| {
-            let mut v: Vec<String> = d
-                .phases
-                .iter()
-                .flat_map(|p| &p.hosts)
-                .filter(|h| h.state == HostRolloutState::Applying)
-                .map(units::key)
-                .collect();
-            v.sort();
-            v
-        })
-        .unwrap_or_default();
-    let tracker = use_mut_ref(RolloutActivity::default);
-    let redraw = use_force_update();
-    let (activity, to_ask) = {
-        let mut t = tracker.borrow_mut();
-        t.sync(&id, store.epoch, &applying, &store.log);
-        (t.describe(), t.to_ask(&applying, MAX_ACTIVITY_REPORTS))
-    };
-    {
-        let (tracker, id) = (tracker.clone(), id.clone());
-        let (epoch, seq) = (store.epoch, store.log.seq);
-        use_effect_with(to_ask, move |hosts| {
-            if !hosts.is_empty() {
-                tracker.borrow_mut().asking(hosts);
-                let hosts = hosts.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let reports = futures::future::join_all(
-                        hosts.iter().map(|h| api::rollout_host_report(&id, h)),
-                    )
-                    .await;
-                    tracker.borrow_mut().answered(
-                        epoch,
-                        seq,
-                        hosts.into_iter().zip(reports.into_iter().map(Result::ok)),
-                    );
-                    redraw.force_update();
-                });
-            }
-            || ()
-        });
-    }
+    let runs = use_rollout_runs(props.id.clone(), id.clone());
+    // The area to open of itself: chosen once, so that the page does not
+    // move under its reader as the rollout does.
+    let first = use_mut_ref(|| None::<String>);
     let actions = use_rollout_actions(id.clone(), detail.set.clone());
     let revision_actions = use_revision_actions();
-    // The Plans card: Combined (the union) or By target (distinct plans).
-    let plans_view = use_state(|| AttrValue::from("combined"));
-
     let Some(d) = live else {
         return html! {
             <div class="page">
@@ -254,6 +185,9 @@ pub fn rollout_page(props: &Props) -> Html {
     let s = &d.summary;
     let admin = auth.is_admin();
     let finished = rollout_finished(s.state);
+    let pipeline = layout(&d);
+    let wanting = wanting_approval(&pipeline);
+    let next = next_approval(&wanting).filter(|_| !finished);
 
     let subtitle = html! { <>
         if let Some(a) = &s.action {
@@ -280,25 +214,73 @@ pub fn rollout_page(props: &Props) -> Html {
             if let Some(f) = &d.fleet { <Changes tally={fleet_tally(f)} /> }
             <span class="muted">{ format!("{} · started {}", s.triggered_by, relative(s.started_at, now)) }</span>
             if let Some(f) = s.finished_at { <span class="muted">{ format!("finished {}", relative(f, now)) }</span> }
+            if let Some(p) = next {
+                <span class="approval-wanted tone-info" data-testid="approval-wanted"
+                    title={(!admin).then_some("Approving needs an administrator (admin_acl).")}>{ approval_wanted(&d, p, &plan_groups) }</span>
+            }
             <TraceLink id={s.trace_id.clone()} url={s.trace_url.clone()} />
             if s.name.is_some() { <Copyable text={s.id.clone()} label={format!("{}…", short(&s.id))} /> }
         </div>
     </> };
 
-    let pipeline = layout(&d);
-    let wanting = wanting_approval(&pipeline);
-    // The head's approval is for the next phase wanting one, once the
-    // phases before it have finished.
-    let focused = next_approval(&wanting).filter(|p| phase_approvable(&d, p, &plan_groups));
-
     let head_actions = html! { <>
         <Refresh loading={detail.loading} reload={{ let (a, b) = (detail.reload.clone(), plans.reload.clone()); Callback::from(move |_| { a.emit(()); b.emit(()); }) }} />
-        if admin { { controls(&d, focused.map(|p| p.name.as_str()), &open) } }
+        if admin && let Some(p) = next { { approve_button(&d, p, &plan_groups, &open) } }
+        if admin { { controls(&d, None, &open) } }
         if admin { { reapply_control(&d.summary, revisions.value().map(|v| v.as_slice()).unwrap_or(&[]), &revision_actions.open) } }
     </> };
 
-    let approving: &[&RolloutPhase] = if finished { &[] } else { &wanting };
-    let plans_panel = plans_panel(approving, &d, &plan_groups, admin, &open, &plans_view);
+    // A link may name a target the rollout does not have.
+    let shown = Shown {
+        target: shown.target.filter(|t| {
+            d.phases
+                .iter()
+                .flat_map(|p| &p.hosts)
+                .any(|h| units::key(h) == *t)
+        }),
+        ..shown
+    };
+    let names: Vec<&str> = wanting.iter().map(|p| p.name.as_str()).collect();
+    let areas = Rc::new(areas(&d, &runs, &names));
+    let opened = shown
+        .area
+        .clone()
+        .filter(|a| areas.get(a).is_some())
+        .or_else(|| {
+            let mut first = first.borrow_mut();
+            if first.as_ref().is_none_or(|a| areas.get(a).is_none()) {
+                *first = areas.first().map(|a| a.name.clone());
+            }
+            first.clone()
+        });
+    // An area that was picked, or the target that was, stands out in the
+    // pipeline from what it does not concern.
+    let picked = shown
+        .area
+        .as_ref()
+        .filter(|_| shown.target.is_none())
+        .and_then(|a| areas.get(a));
+    let highlight = match &shown.target {
+        Some(t) => Some(vec![t.clone()]),
+        None => picked.map(|a| a.targets.iter().map(|(t, _)| t.clone()).collect()),
+    };
+    let on_pick = {
+        let (on_show, shown) = (on_show.clone(), shown.clone());
+        Callback::from(move |key: String| {
+            let same = shown.target.as_ref() == Some(&key);
+            if !same {
+                reveal_changes();
+            }
+            on_show.emit(Shown {
+                target: (!same).then_some(key),
+                ..shown.clone()
+            });
+        })
+    };
+    let target_actions = (admin && !finished).then(|| {
+        let (d, open) = (d.clone(), open.clone());
+        Callback::from(move |h: RolloutHost| target_menu(&d, &h, &open))
+    });
 
     let dialog = actions.dialog(&d, &plan_groups);
 
@@ -312,7 +294,7 @@ pub fn rollout_page(props: &Props) -> Html {
                         <span class="muted">{ if failed(&d).is_empty() {
                             " Resume, roll back or abort the rollout."
                         } else {
-                            " Retry what failed once its cause is fixed, act on each from its row's menu, or skip this phase, roll back or abort the rollout."
+                            " Retry what failed once its cause is fixed, act on each from its card in the pipeline, or skip this phase, roll back or abort the rollout."
                         } }</span>
                     }
                 </yewi::Banner>
@@ -323,7 +305,14 @@ pub fn rollout_page(props: &Props) -> Html {
                     { " of a newer revision superseded this one while it was queued, so it never started." }
                 </yewi::Banner>
             }
-            <Panel title="Pipeline" subtitle={{
+            <Panel title="Pipeline" subtitle={if let Some(t) = &shown.target {
+                format!("{}, selected below", unit_label(t))
+            } else if let Some(a) = picked {
+                match a.targets.len() {
+                    1 => format!("The target {} changes", a.name),
+                    n => format!("The {n} targets {} changes", a.name),
+                }
+            } else {
                 let all = || d.phases.iter().flat_map(|p| &p.hosts);
                 let workloads = all().filter(|h| units::is_placement(h)).count();
                 let clusters = all().filter(|h| h.kind == buckle_api::TargetKind::Cluster && h.workload.is_none()).count();
@@ -336,21 +325,12 @@ pub fn rollout_page(props: &Props) -> Html {
                 if unchanged > 0 { line.push_str(&format!(" · {unchanged} unchanged")); }
                 line
             }}>
-                <Pipeline detail={d.clone()} hosts={hosts.clone()} activity={activity.clone()} {now} />
-                { limits_strip(&d) }
+                <Pipeline detail={d.clone()} hosts={hosts.clone()} runs={runs.clone()} {highlight}
+                    selected={shown.target.clone().map(AttrValue::from)} {on_pick} actions={target_actions} {now} />
             </Panel>
-            { plans_panel }
-            <Panel title="Targets" subtitle={{
-                let all = || d.phases.iter().flat_map(|p| &p.hosts);
-                let unchanged = all().filter(|h| units::unchanged(h)).count();
-                format!("{} changed · {unchanged} unchanged · by stage; click a row for its way through this rollout", all().count() - unchanged)
-            }} actions={html! {
-                <Segmented label="Targets shown" testid="targets-view"
-                    value={if all_targets { "all" } else { "changed" }}
-                    options={vec![("changed".into(), "Changed".into()), ("all".into(), "All".into())]}
-                    on_change={on_targets} />
-            }}>
-                <HostTable detail={d.clone()} plans={plan_groups.clone()} admin={admin && !finished} on_ask={open.clone()} on_run={actions.now.clone()} {activity} {hosts} all={all_targets} {now} />
+            <Panel title="Changes" id="changes">
+                <ChangesPane detail={d.clone()} {areas} {runs} {hosts} plans={plan_groups.clone()} {shown} open={opened} {on_show}
+                    admin={admin && !finished} on_ask={open.clone()} on_run={actions.now.clone()} {now} />
             </Panel>
             <Panel title="Timeline" subtitle="Rollout and phase transitions">
                 { timeline(d.events.iter().filter(|e| e.host.is_none()).collect(), s.started_at) }
@@ -625,41 +605,6 @@ pub(crate) fn use_approval_wanted(active: Option<String>, target: String) -> Opt
         .then(|| d.summary.id.clone())
 }
 
-/// The rollout's module and workload limits that say something now: how
-/// much of each `parallel` is in use, what queues behind it, and a failure
-/// that stopped its other targets.
-fn limits_strip(d: &RolloutDetail) -> Html {
-    let lines = limits::lines(d);
-    if lines.is_empty() {
-        return html! {};
-    }
-    html! {
-        <ul class="limits" data-testid="rollout-limits" aria-label="Module and workload limits">
-            { for lines.into_iter().map(|l| {
-                let segments = vec![
-                    Segment::new(l.in_flight, Tone::Active, "in flight"),
-                    Segment::new(l.held, Tone::Danger, "held by a failure"),
-                ];
-                html! {
-                    <li class={classes!("limit", l.stopped().then_some("limit--stopped"))} data-testid={format!("limit-{}", l.name)} title={l.tip.clone()}>
-                        <span class="limit__name">
-                            <span class="muted">{ l.layer }</span>{ " " }
-                            <span class="strong mono">{ l.name.clone() }</span>
-                        </span>
-                        if let Some(places) = l.places {
-                            <Meter {segments} total={places} rest="free" class="limit__meter" />
-                        }
-                        <span class="limit__usage">{ l.usage.clone() }</span>
-                        if let Some((tone, text)) = &l.failures {
-                            <span class={classes!("limit__failures", tone.class())}>{ text.clone() }</span>
-                        }
-                    </li>
-                }
-            }) }
-        </ul>
-    }
-}
-
 fn ask_for(d: &Decision) -> Ask {
     match d {
         Decision::Approve(phase) => Ask::Approve(phase.clone()),
@@ -709,35 +654,6 @@ pub(crate) fn wanting_approval<'a>(pipeline: &pipeline::Pipeline<'a>) -> Vec<&'a
         })
         .map(|st| st.phase)
         .collect()
-}
-
-/// Whether an operator can force apply a host in this state: it is not
-/// planning, applying or baking right now.
-fn can_force_apply(s: HostRolloutState) -> bool {
-    matches!(
-        s,
-        HostRolloutState::Held
-            | HostRolloutState::Planned
-            | HostRolloutState::Failed
-            | HostRolloutState::Healthy
-            | HostRolloutState::Skipped
-            | HostRolloutState::Pending
-    )
-}
-
-/// Whether a host in this state can be re-planned: its plan is not applied
-/// yet (to plan, planned), or it failed, was held, skipped or missed its
-/// phase.
-fn can_replan(s: HostRolloutState) -> bool {
-    matches!(
-        s,
-        HostRolloutState::PlanPending
-            | HostRolloutState::Planned
-            | HostRolloutState::Failed
-            | HostRolloutState::Held
-            | HostRolloutState::Skipped
-            | HostRolloutState::Pending
-    )
 }
 
 fn finished_state(s: HostRolloutState) -> bool {
@@ -847,144 +763,79 @@ fn why_not_approvable(
     }
 }
 
-/// The rollout's plans as one view across every phase. The next phase
-/// wanting an approval puts its Approve button in the panel's head and its
-/// notes above the plans; the plans are reviewed together, approved phase by
-/// phase.
-fn plans_panel(
-    wanting: &[&RolloutPhase],
+/// The approval that `phase` wants, beside the rollout's other actions:
+/// disabled, and saying why, until it can be given.
+fn approve_button(
     d: &RolloutDetail,
+    phase: &RolloutPhase,
     plans: &[PlanGroup],
-    admin: bool,
     open: &Callback<Ask>,
-    view: &UseStateHandle<AttrValue>,
 ) -> Html {
-    if plans.is_empty() && wanting.is_empty() {
-        return html! {};
-    }
-    let phases = Phases(
-        d.phases
-            .iter()
-            .map(|p| (p.name.clone(), p.hosts.iter().map(units::key).collect()))
-            .collect(),
-    );
-    let clusters: Vec<String> = d
-        .phases
-        .iter()
-        .flat_map(|p| &p.hosts)
-        .filter(|h| h.kind != buckle_api::TargetKind::Host)
-        .map(units::key)
-        .collect();
-    let in_phases = d.phases.iter().filter(|p| !p.hosts.is_empty()).count();
-    let mut subtitle = format!(
-        "{} across {}",
-        count(plans.len(), "distinct plan", "distinct plans"),
-        count(in_phases, "phase", "phases")
-    );
-    if !wanting.is_empty() {
-        let names: Vec<&str> = wanting.iter().map(|p| p.name.as_str()).collect();
-        subtitle.push_str(&format!(" · approval wanted: {}", names.join(", ")));
-    }
-    let (approve, notes) = next_approval(wanting)
-        .map(|p| approval(p, d, plans, admin, open))
-        .unwrap_or_default();
-    // The toggle only where there is a union to switch from.
-    let union = d.fleet.as_ref().is_some_and(|f| !f.hosts.is_empty());
-    let by_plan = !union || **view == "by-target";
-    let actions = html! { <>
-        if union && !plans.is_empty() {
-            <Segmented label="Plans shown" testid="plans-view" value={(**view).clone()}
-                options={vec![("combined".into(), "Combined".into()), ("by-target".into(), "By target".into())]}
-                on_change={{ let view = view.clone(); Callback::from(move |v| view.set(v)) }} />
-        }
-        { approve }
-    </> };
+    let why_not = why_not_approvable(d, phase, plans);
+    let title = why_not
+        .clone()
+        .unwrap_or_else(|| format!("Review what {} binds and approve it", phase.name));
+    let (open, name) = (open.clone(), phase.name.clone());
     html! {
-        <Panel title="Plans" id="plans" {subtitle} {actions}
-            class={classes!((!wanting.is_empty()).then_some("panel--approval"))}>
-            { notes }
-            if !plans.is_empty() {
-                <PlanViews fleet={d.fleet.clone()} groups={plans.to_vec()} {phases}
-                    open_destructive={!wanting.is_empty()} clusters={clusters} {by_plan} />
-            }
-        </Panel>
+        <span {title} data-testid="approve-phase">
+            <Button kind={Kind::Primary} disabled={why_not.is_some()}
+                onclick={Callback::from(move |_: MouseEvent| open.emit(Ask::Approve(name.clone())))}>
+                { format!("Approve {}…", phase.name) }
+            </Button>
+        </span>
     }
 }
 
-/// One phase's approval: its button (for the panel's head, disabled until
-/// the phases before it finish) and its notes, on what it binds and leaves
-/// out.
-fn approval(
-    phase: &RolloutPhase,
-    d: &RolloutDetail,
-    plans: &[PlanGroup],
-    admin: bool,
-    open: &Callback<Ask>,
-) -> (Html, Html) {
-    let scope = scope_of(phase, plans);
+/// Brings what opened into view where little of it shows, so that a
+/// target picked in the pipeline is seen to open (on a phone, say).
+fn reveal_changes() {
+    let window = crate::util::window();
+    let height = window
+        .inner_height()
+        .ok()
+        .and_then(|h| h.as_f64())
+        .unwrap_or_default();
+    if let Some(el) = window
+        .document()
+        .and_then(|d| d.get_element_by_id("changes-pane"))
+        && height - el.get_bounding_client_rect().top() < 220.0
+    {
+        el.scroll_into_view();
+    }
+}
+
+/// What the rollout wants of its operator, for its status line.
+fn approval_wanted(d: &RolloutDetail, phase: &RolloutPhase, plans: &[PlanGroup]) -> String {
     let running = earlier_running(d, phase);
-    // A cluster, or a step after one, is planned once its stage opens, so it
-    // has no plan before then by design.
-    let (deferred, missing): (Vec<&String>, Vec<&String>) =
-        scope.without_plan.iter().partition(|name| {
-            phase.hosts.iter().any(|h| {
-                units::key(h) == **name && (h.kind != buckle_api::TargetKind::Host || h.step > 0)
-            })
-        });
-    let names = |v: &[&String]| v.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
-    let policy = match phase.approval.as_str() {
-        "if_destructive" => "if_destructive, and a plan here is destructive",
-        "required" => "required",
-        _ => "auto, but a target is held at a failing baseline",
-    };
-    let why_not = why_not_approvable(d, phase, plans);
-    let title = why_not.clone().unwrap_or_else(|| {
+    if !running.is_empty() {
+        let is = if running.len() == 1 { "is" } else { "are" };
         format!(
-            "Binds {} for {} (approval: {policy}). A host whose plan changes after approval asks again.",
-            count(scope.digests.len(), "plan digest", "plan digests"),
-            count(scope.hosts.len(), "host", "hosts")
+            "{} needs approval once {} {is} done",
+            phase.name,
+            running.join(", ")
         )
-    });
-    let button = if !admin {
-        html! { <span class="muted small">{ "Approving needs an administrator (admin_acl)." }</span> }
+    } else if scope_of(phase, plans).digests.is_empty() {
+        format!("{} needs approval once it has planned", phase.name)
     } else {
-        let (open, name) = (open.clone(), phase.name.clone());
-        html! {
-            <span class="approval__button" title={title} data-testid="approve-phase">
-                <Button kind={Kind::Primary} disabled={why_not.is_some()} label={format!("Approve phase {}…", phase.name)}
-                    onclick={Callback::from(move |_: MouseEvent| open.emit(Ask::Approve(name.clone())))}>
-                    { format!("Approve {}…", phase.name) }
-                </Button>
-            </span>
+        format!("{} needs approval", phase.name)
+    }
+}
+
+/// The most warnings an approval lists.
+const MAX_WARNINGS: usize = 5;
+
+/// What the plans an approval binds warn of, each said once.
+fn plan_warnings<'a>(plans: impl Iterator<Item = &'a PlanGroup>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in plans
+        .filter_map(|g| g.plan.as_ref())
+        .flat_map(|p| &p.warnings)
+    {
+        if !out.contains(w) {
+            out.push(w.clone());
         }
-    };
-    let notes = html! { <>
-        if !running.is_empty() {
-            <Note testid="approval-waits">
-                { format!("{} still running: {} can be approved once {} finished. Review its plans meanwhile.",
-                    running.join(", "), phase.name, if running.len() == 1 { "it has" } else { "they have" }) }
-            </Note>
-        }
-        if scope.groups.is_empty() {
-            if missing.is_empty() && !deferred.is_empty() {
-                <Note>{ format!("No plans for {} yet: {} plans when its stage opens; the phase can be approved once it has.", phase.name, names(&deferred)) }</Note>
-            } else {
-                <Note>{ format!("No plans for {} yet: plans arrive as the hosts answer; the phase can be approved once they have.", phase.name) }</Note>
-            }
-        }
-        if !missing.is_empty() {
-            <Note kind={NoteKind::Warn}>
-                { format!("{} in {} {} no plan yet ({}): not covered by its approval. A host that misses its wave moves to the stragglers stage.",
-                    count(missing.len(), "host", "hosts"), phase.name, if missing.len() == 1 { "has" } else { "have" }, names(&missing)) }
-            </Note>
-        }
-        if !deferred.is_empty() && !scope.groups.is_empty() {
-            <Note>
-                { format!("Planned when its stage opens, so not covered by the approval of {}: {}.", phase.name, names(&deferred)) }
-            </Note>
-        }
-    </> };
-    (button, notes)
+    }
+    out
 }
 
 fn dialog(
@@ -1019,6 +870,7 @@ fn dialog(
             };
             let hosts = scope.hosts.len();
             let failing = failing_baselines(&approval_hosts(phase));
+            let warnings = plan_warnings(scope.groups.iter().filter_map(|i| plans.get(*i)));
             let ack = (scope.destructive > 0).then(|| {
                 AttrValue::from(format!(
                     "I have reviewed the {} destructive {}, including {}.",
@@ -1054,6 +906,12 @@ fn dialog(
                                 if failing.len() == 1 { "it" } else { "them" }) }
                         </Note>
                     }
+                    if !warnings.is_empty() {
+                        <Note kind={NoteKind::Warn} testid="approval-warnings">
+                            { for warnings.iter().take(MAX_WARNINGS).map(|w| html! { <span class="confirm__warning">{ secret_text(w) }</span> }) }
+                            if warnings.len() > MAX_WARNINGS { <span class="muted">{ format!("and {} more", warnings.len() - MAX_WARNINGS) }</span> }
+                        </Note>
+                    }
                     if !scope.without_plan.is_empty() {
                         <p class="muted">{ format!("Not covered (no plan yet): {}.", scope.without_plan.join(", ")) }</p>
                     }
@@ -1082,7 +940,7 @@ fn dialog(
                     "Re-plans and re-applies {}; the same checks apply, and anything whose plan changed asks for approval again. A rollout paused on these failures carries on once they are cleared.",
                     units::tally(&failed, "failed", true)), None),
                 "skip-phase" => ("Skip this phase of", "Skip this phase", true, format!(
-                    "Accepts {} in {phase} as failures and carries on to the next phase without them. They stay failed in this rollout until retried from their rows.",
+                    "Accepts {} in {phase} as failures and carries on to the next phase without them. They stay failed in this rollout until each is retried.",
                     units::tally(&failed, "failed", false)), None),
                 "expedite" => ("Expedite", "Expedite rollout", true, format!(
                     "Counts {} as baked now, without waiting out the rest of the bake window. Anything whose checks are failing keeps baking.",
@@ -1229,539 +1087,6 @@ fn tone_of_event(kind: &str) -> Tone {
         Tone::Ok
     } else {
         Tone::Neutral
-    }
-}
-
-/// A host's lifecycle ticker: its states as segments of a bar, a dashed
-/// remainder for a bake or reboot still under way, and its events as markers above
-/// the bar, each with the whole event in a popover.
-fn ticker_view(t: &Ticker<'_>, t0: DateTime<Utc>, now: DateTime<Utc>) -> Html {
-    let segments = t.segments.iter().map(|seg| {
-        let (left, right) = (t.pct(seg.from), t.pct(seg.until));
-        let label = host_state_label(seg.state);
-        let span = format!("{label}: {} to {}", since(seg.from, t0), if seg.ongoing { "now".to_string() } else { since(seg.until, t0) });
-        html! {
-            <span class={classes!("ticker__seg", host_state_tone(seg.state).class(), seg.ongoing.then_some("ticker__seg--ongoing"))}
-                style={format!("left: {left:.2}%; width: {:.2}%", (right - left).max(0.4))}
-                data-state={label.replace(' ', "-")} title={span}>
-                <span class="ticker__label">{ label }</span>
-            </span>
-        }
-    });
-    let planned = t.planned.map(|(state, until)| {
-        let (left, right) = (t.pct(now), t.pct(until));
-        let title = match state {
-            HostRolloutState::Rebooting => format!("must be back by {}", since(until, t0)),
-            _ => format!("bake ends at {}", since(until, t0)),
-        };
-        html! {
-            <span class={classes!("ticker__seg", "ticker__seg--planned", host_state_tone(state).class())}
-                style={format!("left: {left:.2}%; width: {:.2}%", right - left)}
-                {title} />
-        }
-    });
-    let markers = t.markers.iter().map(|m| {
-        let e = m.event;
-        let at = t.pct(e.at);
-        // The popover opens away from the nearer edge, so it stays in view.
-        let side = if at < 35.0 { "start" } else if at > 65.0 { "end" } else { "middle" };
-        html! {
-            <span class={classes!("ticker__marker", format!("ticker__marker--{side}"), m.transition.is_some().then_some("ticker__marker--transition"), tone_of_event(&e.kind).class())}
-                style={format!("left: {at:.2}%; --lane: {}", m.lane)} tabindex="0" role="listitem"
-                data-kind={e.kind.clone()} aria-label={format!("{} at {}: {}", e.kind, since(e.at, t0), e.message)}>
-                <span class="ticker__pop" role="tooltip">
-                    <span class="ticker__pop-head">
-                        <span class="mono ticker__kind">{ e.kind.clone() }</span>
-                        <time class="mono muted" datetime={e.at.to_rfc3339()}>{ since(e.at, t0) }</time>
-                    </span>
-                    <span class="ticker__message">{ e.message.clone() }</span>
-                    <span class="muted small">
-                        { timestamp(e.at) }
-                        if let Some(p) = &e.phase { { format!(" · phase {p}") } }
-                        if let Some(a) = &e.actor { { format!(" · {a}") } }
-                    </span>
-                </span>
-            </span>
-        }
-    });
-    html! {
-        <div class="ticker" data-testid="host-ticker" style={format!("--lanes: {}", t.lanes().max(1))}>
-            <div class="ticker__markers" role="list" aria-label="Events">{ for markers }</div>
-            <div class="ticker__bar" aria-hidden="true">
-                { for segments }
-                { planned.unwrap_or_default() }
-            </div>
-            <div class="ticker__axis muted small">
-                <time class="mono" datetime={t.from.to_rfc3339()} title={timestamp(t.from)}>{ since(t.from, t0) }</time>
-                <time class="mono" datetime={t.until.to_rfc3339()} title={timestamp(t.until)}>{ since(t.until, t0) }</time>
-            </div>
-        </div>
-    }
-}
-
-/// A host's state pill's popover: how it stands on each check of its
-/// phase's health gate, and the headline of its error.
-fn health_tip(phase: &RolloutPhase, h: &RolloutHost) -> Html {
-    let checks = host_checks(phase, h);
-    let headline = host_error_headline(h);
-    if checks.is_empty() && headline.is_none() {
-        return html! {};
-    }
-    html! { <>
-        if let Some(headline) = headline { <span>{ headline }</span> }
-        if !checks.is_empty() {
-            <span class="tip__head">{ format!("Health gate of {}", phase.name) }</span>
-            <ul class="tip-checks" data-testid="host-health-tip">
-                { for checks.into_iter().map(|(check, standing)| html! {
-                    <li data-check={check.clone()}>
-                        <Pill tone={standing.tone()} label={standing.label()} />
-                        <span class="mono">{ check }</span>
-                    </li>
-                }) }
-            </ul>
-        }
-    </> }
-}
-
-#[derive(Properties, PartialEq)]
-struct HostTableProps {
-    detail: RolloutDetail,
-    /// The rollout's distinct plans, for what each host's changes.
-    plans: Vec<PlanGroup>,
-    admin: bool,
-    on_ask: Callback<Ask>,
-    /// Runs a decision without a dialog.
-    on_run: Callback<Ask>,
-    /// The module and step each applying host is on.
-    activity: BTreeMap<String, String>,
-    /// The fleet's hosts, for each name's hover card.
-    hosts: BTreeMap<String, HostSummary>,
-    /// Every unit, else only those that change something (or went wrong).
-    all: bool,
-    now: DateTime<Utc>,
-}
-
-/// A stage's rows, split by dependency step where it has more than one.
-fn step_groups<'a>(
-    st: &pipeline::Stage<'a>,
-    all: bool,
-) -> Vec<(Option<u32>, Vec<&'a RolloutHost>, usize)> {
-    let mut steps: Vec<u32> = st.hosts().map(|h| h.step).collect();
-    steps.sort_unstable();
-    steps.dedup();
-    let split = steps.len() > 1;
-    let units: Vec<&'a RolloutHost> = st
-        .targets
-        .iter()
-        .copied()
-        .chain(st.clusters.iter().flat_map(|c| c.units.iter().copied()))
-        .collect();
-    let group = |of: Vec<&'a RolloutHost>| {
-        let hidden = of
-            .iter()
-            .filter(|h| !all && !units::changed_view(h))
-            .count();
-        let shown: Vec<_> = of
-            .into_iter()
-            .filter(|h| all || units::changed_view(h))
-            .collect();
-        (shown, hidden)
-    };
-    if !split {
-        let (shown, hidden) = group(units);
-        return vec![(None, shown, hidden)];
-    }
-    steps
-        .into_iter()
-        .map(|s| {
-            let (shown, hidden) = group(units.iter().copied().filter(|h| h.step == s).collect());
-            (Some(s), shown, hidden)
-        })
-        .collect()
-}
-
-#[function_component(HostTable)]
-fn host_table(props: &HostTableProps) -> Html {
-    let expanded = use_state(|| None::<String>);
-    let p = layout(&props.detail);
-    let all = props.all;
-    let wanting = wanting_approval(&p);
-    let groups = p.stages.iter().filter(|st| st.counts.total > 0).flat_map(|st| {
-        let phase = st.phase;
-        let c = st.counts.clone();
-        // Said once on the stage's heading instead of on each of its rows.
-        let all_need_approval = c.needs_approval == c.total;
-        let baking = props.admin && st.hosts().any(|h| h.state == HostRolloutState::Baking);
-        // The stage's approval, as the panel's head offers it: the same
-        // dialog, disabled (and saying why) until the phase can be approved.
-        let approve = (props.admin && wanting.iter().any(|w| w.name == phase.name))
-            .then(|| why_not_approvable(&props.detail, phase, &props.plans));
-        let on_ask = props.on_ask.clone();
-        step_groups(st, all).into_iter().enumerate().map(move |(i, (step, rows, hidden))| {
-            let first = i == 0;
-            let key = match step {
-                Some(s) => format!("stage-{}-{s}", phase.name),
-                None => format!("stage-{}", phase.name),
-            };
-            let head = html! {
-                <tr class="yi-table__group" {key} data-stage={phase.name.clone()} data-step={step.map(|s| s.to_string())}>
-                    <th colspan="7" scope="colgroup">
-                        <span class="group-head">
-                            <span class="group-head__name">{ match step {
-                                Some(s) => format!("{} · step {}", phase.name, s + 1),
-                                None => phase.name.clone(),
-                            } }</span>
-                            if first {
-                                <Pill tone={phase_state_tone(phase.state)} label={phase_state_label(phase.state)} />
-                                <Meter segments={stage_segments(&c)} total={c.total} />
-                                <span class="muted small">{ format!("{}/{} done", c.healthy, c.total) }</span>
-                                if all_need_approval && approve.is_none() { <Badge tone={Tone::Info}>{ "needs approval" }</Badge> }
-                            }
-                            if hidden > 0 {
-                                <span class="muted small" data-testid="hidden-unchanged">{ format!("{hidden} unchanged not shown") }</span>
-                            }
-                            if first && (baking || approve.is_some()) {
-                                <span class="group-head__controls">
-                                    if let Some(why_not) = &approve {
-                                        <span title={why_not.clone().unwrap_or_else(|| format!("Review and approve the plans of {}", phase.name))} data-testid="stage-approve">
-                                            <Button small=true kind={Kind::Primary} disabled={why_not.is_some()}
-                                                label={format!("Approve phase {}…", phase.name)}
-                                                onclick={{ let (on_ask, name) = (on_ask.clone(), phase.name.clone());
-                                                    Callback::from(move |_: MouseEvent| on_ask.emit(Ask::Approve(name.clone()))) }}>
-                                                { "Approve…" }
-                                            </Button>
-                                        </span>
-                                    }
-                                    if baking {
-                                        <SplitButton items={stage_menu(&phase.name, &on_ask)} small=true menu_label={format!("More actions for {}", phase.name)} testid="stage-actions" />
-                                    }
-                                </span>
-                            }
-                        </span>
-                    </th>
-                </tr>
-            };
-            (head, rows.into_iter().map(move |h| (phase, h, all_need_approval)))
-        }).collect::<Vec<_>>()
-    });
-    html! {
-        <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true class="table--hosts">
-                <thead><tr>
-                    <th scope="col">{ "Target" }</th>
-                    <th scope="col">{ "Wave" }</th>
-                    <th scope="col">{ "State" }</th>
-                    <th scope="col">{ "Plan" }</th>
-                    <th scope="col">{ "Checks" }</th>
-                    <th scope="col">{ "Updated" }</th>
-                    <th scope="col"><span class="visually-hidden">{ "Details" }</span></th>
-                </tr></thead>
-                <tbody>
-                    { for groups.map(|(head, rows)| html! { <>
-                    { head }
-                    { for rows.map(|(phase, h, all_need_approval)| {
-                        let unit = units::key(h);
-                        let open = expanded.as_deref() == Some(unit.as_str());
-                        let toggle = {
-                            let (expanded, name) = (expanded.clone(), unit.clone());
-                            Callback::from(move |_: MouseEvent| expanded.set(if open { None } else { Some(name.clone()) }))
-                        };
-                        // A click anywhere on the row opens it, except on
-                        // what is a control of its own (the host's link, a
-                        // popover's trigger, the toggle itself).
-                        let on_row = {
-                            let toggle = toggle.clone();
-                            Callback::from(move |e: MouseEvent| {
-                                let own = e
-                                    .target_dyn_into::<web_sys::Element>()
-                                    .and_then(|t| t.closest("a, button, .tip, input, select, textarea").ok().flatten())
-                                    .is_some();
-                                if !own {
-                                    toggle.emit(e);
-                                }
-                            })
-                        };
-                        html! { <>
-                            <tr key={unit.clone()} class={classes!("yi-table__row", "yi-table__row--clickable", open.then_some("yi-table__row--expanded"))} onclick={on_row}
-                                data-unit={unit.clone()} data-unchanged={units::unchanged(h).then_some("true")}>
-                                <td>{ unit_cell(h, props.hosts.get(&h.host), props.now) }</td>
-                                <td class="muted">{ h.wave.map(|w| w.to_string()).unwrap_or_else(|| "—".into()) }</td>
-                                <td>
-                                    <HoverTip tip={health_tip(phase, h)} label={format!("{}: {}", units::name(h), host_state_label(h.state))}>
-                                        <Pill tone={host_state_tone(h.state)} label={host_state_label(h.state)} />
-                                    </HoverTip>
-                                    if h.needs_approval && !all_need_approval { <Badge tone={Tone::Info}>{ "needs approval" }</Badge> }
-                                    if h.needs_attention {
-                                        <Badge tone={Tone::Danger} title="The host's own rollback failed: it may be left on a mix of revisions. See the error below.">{ "needs attention" }</Badge>
-                                    }
-                                    if let Some(until) = h.bake_until.filter(|u| h.state == HostRolloutState::Baking && *u > props.now) {
-                                        <span class="small muted">{ " " }<Countdown {until} /></span>
-                                    }
-                                    if let Some(r) = awaited_reboot(h, props.now) {
-                                        <span class="small muted" title={format!("fails unless back by {}", timestamp(r.until))}>{ " back within " }<Countdown until={r.until} /></span>
-                                    }
-                                    if let Some(now) = props.activity.get(&unit).filter(|_| h.state == HostRolloutState::Applying) {
-                                        <span class="cell-sub mono" data-testid="host-activity">{ now.clone() }</span>
-                                    }
-                                    if let Some(w) = crate::logic::clusters::waiting(phase, h) {
-                                        <span class={classes!("cell-sub", w.blocked().then_some("text-warn"))} data-testid="host-waiting">{ w.describe() }</span>
-                                    } else if h.kind != buckle_api::TargetKind::Host && let Some(e) = &h.executor {
-                                        <span class="cell-sub">{ "via " }<span class="mono">{ e.clone() }</span></span>
-                                    }
-                                </td>
-                                <td>
-                                    <span class="nowrap">
-                                        if units::unchanged(h) {
-                                            <span class="muted small">{ "unchanged" }</span>
-                                        } else {
-                                            { host_tally(h, &props.plans).map(|tally| html! { <Changes {tally} /> }).unwrap_or_default() }
-                                        }
-                                        { h.plan_digest.as_deref().map(|d| html! {
-                                            <span class="mono muted small plan-digest" title={format!("plan {d}")}>{ short(d) }</span>
-                                        }).unwrap_or_else(|| html! { <span class="muted">{ "—" }</span> }) }
-                                    </span>
-                                    if h.preview {
-                                        <Badge testid="plan-preview"
-                                            title="Planned at the rollout's start; planned again when it starts">{ "preview" }</Badge>
-                                    }
-                                    if let Some(from) = &h.drifted_from {
-                                        <Badge tone={Tone::Warn} testid="plan-drifted"
-                                            title={format!("The plan changed since its preview ({})", short(from))}>{ "changed since preview" }</Badge>
-                                    }
-                                </td>
-                                <td>
-                                    { for h.failed_checks.iter().map(|c| html! { <Badge tone={Tone::Danger} mono=true>{ c.clone() }</Badge> }) }
-                                    { for h.waived_checks.iter().map(|c| html! { <Badge mono=true title="waived for this rollout">{ format!("waived {c}") }</Badge> }) }
-                                </td>
-                                <td class="nowrap" title={timestamp(h.updated_at)}>{ relative(h.updated_at, props.now) }</td>
-                                <td class="row-controls">
-                                    if props.admin {
-                                        <SplitButton items={host_menu(h, &props.on_ask)} small=true menu_label={format!("More actions for {}", units::name(h))} testid="host-actions" />
-                                    }
-                                    <yewi::IconButton icon={yewi::icons::CHEVRON_RIGHT} class="row-toggle" size={yewi::Size::Small}
-                                        variant={yewi::ButtonVariant::Subtle} on_click={toggle} label={format!("Details for {}", units::name(h))}
-                                        attrs={yewi::attrs! { "aria-expanded" => open.to_string(), "title" => if open { "Hide details" } else { "Show details" } }} />
-                                </td>
-                            </tr>
-                            if open {
-                                <tr class="yi-table__detail" key={format!("{unit}-detail")}>
-                                    <td colspan="7">
-                                        <HostDetailRow detail={props.detail.clone()} host={h.clone()} admin={props.admin} on_run={props.on_run.clone()} now={props.now} />
-                                    </td>
-                                </tr>
-                            }
-                        </> }
-                    }) }
-                    </> }) }
-                </tbody>
-        </yewi::SimpleTable>
-    }
-}
-
-/// A stage's own actions, on its heading in the Targets card: expedite its
-/// baking rows (end their bakes now).
-fn stage_menu(phase: &str, on_ask: &Callback<Ask>) -> Vec<MenuItem> {
-    let (on_ask, a) = (on_ask.clone(), Ask::Phase("expedite", phase.to_owned()));
-    vec![MenuItem::new(
-        "Expedite…",
-        Callback::from(move |_: MouseEvent| on_ask.emit(a.clone())),
-    )]
-}
-
-/// A host's own decisions, for the menu on its row.
-/// A host's own actions in a rollout, the most likely first (the split
-/// button's face): retry what failed, continue past its failed checks, skip
-/// expedite its bake, or redeploy a host already done, then the ones that
-/// override the rollout. A face that overrides the rollout (Skip on a host
-/// still applying) is not drawn red: the dialog says what it does.
-fn host_menu(h: &RolloutHost, on_ask: &Callback<Ask>) -> Vec<MenuItem> {
-    let item = |label: &str, a: Ask| {
-        let on_ask = on_ask.clone();
-        MenuItem::new(
-            label.to_string(),
-            Callback::from(move |_: MouseEvent| on_ask.emit(a.clone())),
-        )
-    };
-    let host = || units::key(h);
-    let mut items = Vec::new();
-    if can_replan(h.state) {
-        let label = format!("{}…", replan_label(h.state, h.plan_digest.is_some()));
-        items.push(item(&label, Ask::Host("retry", host())));
-    }
-    if h.state == HostRolloutState::Failed && !h.failed_checks.is_empty() {
-        items.push(item(
-            "Continue with checks waived…",
-            Ask::Continue(host(), h.failed_checks.clone()),
-        ));
-    }
-    if h.state == HostRolloutState::Baking {
-        items.push(item("Expedite…", Ask::Host("expedite", host())));
-    }
-    if h.state == HostRolloutState::Healthy {
-        // Done: applying its plan again is the one thing left to ask.
-        items.push(item("Redeploy…", Ask::Host("redeploy", host())));
-    } else if can_force_apply(h.state) {
-        items.push(item("Force apply…", Ask::Host("force", host())).danger());
-    }
-    if !finished_state(h.state) {
-        items.push(item("Skip…", Ask::Host("skip", host())).danger());
-    }
-    if let Some(face) = items.first_mut() {
-        face.kind = Kind::Default;
-    }
-    items
-}
-
-#[derive(Properties, PartialEq)]
-struct HostDetailRowProps {
-    detail: RolloutDetail,
-    host: RolloutHost,
-    admin: bool,
-    on_run: Callback<Ask>,
-    now: DateTime<Utc>,
-}
-
-#[function_component(HostDetailRow)]
-fn host_detail_row(props: &HostDetailRowProps) -> Html {
-    let h = &props.host;
-    let rollout_id = props.detail.summary.id.clone();
-    let started = props.detail.summary.started_at;
-    let events: Vec<&RolloutEvent> = props
-        .detail
-        .events
-        .iter()
-        .filter(|e| e.host.as_deref() == Some(h.host.as_str()) && e.workload == h.workload)
-        .collect();
-    // The host's run in this rollout, once it has one.
-    let has_run = h.run_id.is_some()
-        || matches!(
-            h.state,
-            HostRolloutState::Applying
-                | HostRolloutState::Rebooting
-                | HostRolloutState::Baking
-                | HostRolloutState::Healthy
-                | HostRolloutState::Failed
-                | HostRolloutState::RolledBack
-        );
-    let run = use_run_report(
-        has_run.then(|| RunSource::Rollout {
-            rollout: rollout_id.clone(),
-            host: units::key(h),
-            run: h.run_id.clone(),
-        }),
-        None,
-    );
-    // A target planned again (a retry, a force apply, its next step) keeps
-    // what its earlier attempts applied: each one's run can be shown in
-    // place of the latest.
-    let attempts = attempt_options(h);
-    let chosen = use_state(|| AttrValue::from("latest"));
-    let earlier = chosen.parse::<usize>().ok().and_then(|i| h.earlier.get(i));
-    let earlier_run = use_run_report(
-        earlier
-            .and_then(|a| a.run_id.clone())
-            .map(|run| RunSource::Host {
-                host: h.host.clone(),
-                run,
-            }),
-        None,
-    );
-    // A host with an error is retried (or re-planned) from it: this one, or
-    // (when it failed) every failed host of the rollout at once.
-    let replan = (props.admin && can_replan(h.state)).then(|| {
-        let others = failed(&props.detail).len();
-        let label = replan_label(h.state, h.plan_digest.is_some());
-        let run = |a: Ask| {
-            let on_run = props.on_run.clone();
-            Callback::from(move |_: MouseEvent| on_run.emit(a.clone()))
-        };
-        html! {
-            <div class="error-block__actions">
-                <SplitButton small=true testid="host-replan" menu_label="More ways to retry" items={
-                    std::iter::once(MenuItem::new(label, run(Ask::Host("retry", units::key(h)))).kind(Kind::Primary))
-                        .chain((others > 1 && h.state == HostRolloutState::Failed).then(||
-                            MenuItem::new(format!("Retry all {others} failed"), run(Ask::Action("retry")))))
-                        .collect::<Vec<_>>()
-                } />
-            </div>
-        }
-    });
-    let lifecycle = ticker(Source {
-        events,
-        state: h.state,
-        run_started: run.report.as_ref().and_then(|r| r.started_at),
-        run_finished: run.report.as_ref().and_then(|r| r.finished_at),
-        bake_until: h.bake_until,
-        reboot_until: h.reboot.as_ref().map(|r| r.until),
-        now: props.now,
-    });
-    html! {
-        <div class="host-row">
-            <ErrorBlock error={h.error_detail.clone()} raw={h.error.clone().map(AttrValue::from)} tone={host_error_tone(h)}
-                actions={replan.unwrap_or_default()} />
-            <div class="host-row__ticker">
-                <h4 class="subhead">{ "Through this rollout" }</h4>
-                { match &lifecycle {
-                    Some(t) => ticker_view(t, started, props.now),
-                    None => html! { <p class="muted">{ "Nothing has happened to this host in this rollout yet." }</p> },
-                } }
-            </div>
-            <div class="host-row__run" data-testid="rollout-host-run">
-                <div class="host-row__run-head">
-                    <h4 class="subhead">{ if attempts.is_empty() { "Run in this rollout" } else { "Runs in this rollout" } }</h4>
-                    if !attempts.is_empty() {
-                        <Segmented label="Attempt shown" testid="host-attempts" value={(*chosen).clone()}
-                            options={attempts.iter().map(|(v, l)| (AttrValue::from(v.clone()), AttrValue::from(l.clone()))).collect::<Vec<_>>()}
-                            on_change={{ let chosen = chosen.clone(); Callback::from(move |v| chosen.set(v)) }} />
-                    }
-                </div>
-                if let Some(a) = earlier {
-                    <p class="small muted" data-testid="host-attempt">
-                        { format!("{} · planned again {} · ", host_state_label(a.state), relative(a.at, props.now)) }
-                        { attempt_changes(a) }
-                        <span class="mono plan-digest" title={format!("plan {}", a.digest)}>{ short(&a.digest) }</span>
-                    </p>
-                    if let Some(e) = &a.error { <p class="small" data-testid="host-attempt-error">{ e.clone() }</p> }
-                    { match (&earlier_run.report, &earlier_run.error) {
-                        (Some(report), _) => html! { <RunReportView report={report.clone()} in_rollout=true workloads={props.host.kind != buckle_api::TargetKind::Host} /> },
-                        (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={earlier_run.reload.clone()} /> },
-                        (None, None) if a.run_id.is_none() || earlier_run.settled => html! { <p class="muted">{ "The server has no run report for this attempt." }</p> },
-                        (None, None) => html! { <Loading label="Loading the run…" /> },
-                    } }
-                } else {
-                { match (&run.report, &run.error) {
-                    (Some(report), _) => html! { <RunReportView report={report.clone()} in_rollout=true workloads={props.host.kind != buckle_api::TargetKind::Host} /> },
-                    (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={run.reload.clone()} /> },
-                    (None, None) if !has_run => html! { <p class="muted">{ "No run yet: the host has not started applying in this rollout." }</p> },
-                    (None, None) if run.settled => html! { <p class="muted">{ "The server has no run report for this host in this rollout." }</p> },
-                    (None, None) => html! { <Loading label="Loading the run…" /> },
-                } }
-                }
-            </div>
-        </div>
-    }
-}
-
-/// What an earlier attempt's plan changed, as its host counted it.
-fn attempt_changes(a: &buckle_api::RolloutAttempt) -> String {
-    match (a.changes, a.removals.unwrap_or(0)) {
-        (Some(0), 0) => "no changes · ".to_owned(),
-        (Some(c), _) => format!("{} · ", count(c as usize, "change", "changes")),
-        (None, _) => String::new(),
-    }
-}
-
-/// A Targets row's name: a host's hover card, or a workload linking to its
-/// page with the cluster it runs on as a muted suffix.
-fn unit_cell(h: &RolloutHost, target: Option<&HostSummary>, now: DateTime<Utc>) -> Html {
-    match units::cluster(h) {
-        Some(cluster) => html! {
-            <span class="unit-name">
-                <RouteLink to={Route::unit(h)} query={crate::components::pipeline::unit_query(h)}>{ units::name(h).to_owned() }</RouteLink>
-                <span class="muted">{ format!(" on {cluster}") }</span>
-                if h.removal { { " " }<Badge title="It left the configuration; this removes it from the cluster">{ "removing" }</Badge> }
-            </span>
-        },
-        None => html! { <HostLink id={h.host.clone()} host={target.cloned()} {now} /> },
     }
 }
 

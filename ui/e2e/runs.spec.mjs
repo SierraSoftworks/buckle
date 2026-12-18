@@ -4,7 +4,7 @@
 // run on.
 
 import { describe, test } from "node:test";
-import { assert, eventually, heading, open } from "./helpers.mjs";
+import { assert, card as unitCard, eventually, heading, open, openTarget } from "./helpers.mjs";
 
 const TEMPLATE = "file.template[/etc/nomad.d/nomad.hcl]";
 const step = (scope, id) => scope.locator(`.run-step[data-step="${id}"]`);
@@ -35,7 +35,7 @@ describe("a host's latest run", () => {
     });
     // The counts at the top.
     assert.match(await report.locator('.run-count[data-count="failed"]').textContent(), /^1 failed$/);
-    assert.match(await report.locator('.run-count[data-count="not-run"]').textContent(), /^2 not run$/);
+    assert.match(await report.locator('.run-count[data-count="not-run"]').textContent(), /^3 not run$/);
 
     // Problems are open, the rest collapsed and out of the page.
     const nomad = detail(report, "nomad");
@@ -182,18 +182,18 @@ describe("a host's latest run", () => {
 });
 
 describe("a host's run in a rollout", () => {
-  test("the drawer shows the running step, and the host's block and row name it", async () => {
+  test("its pane shows the running step, and its block names it", async () => {
     const { page, close } = await open("/rollouts/42");
-    const block = page.locator('a.block[data-host="pi-4"]');
+    const block = page.locator('.block[data-host="pi-4"]');
     await eventually(async () =>
       assert.equal(await block.getAttribute("aria-label"), `pi-4: applying, running nomad › ${TEMPLATE}`),
     );
     await block.hover();
-    assert.match(await block.locator(".block__tip").textContent(), /running nomad › file\.template\[\/etc\/nomad\.d\/nomad\.hcl\]/);
-    const row = page.locator("tr", { has: page.getByRole("link", { name: "pi-4", exact: true }) });
-    assert.equal(await row.getByTestId("host-activity").textContent(), `nomad › ${TEMPLATE}`);
+    await eventually(async () =>
+      assert.match(await unitCard(page, "pi-4").locator('[data-module="nomad"]').textContent(), /step 2 of \d+: nomad\.hcl/),
+    );
 
-    await row.getByRole("button", { name: "Details for pi-4" }).click();
+    await openTarget(page, "pi-4");
     const run = page.getByTestId("rollout-host-run");
     await run.locator(".run").waitFor();
     const nomad = module(run, "nomad");
@@ -201,12 +201,12 @@ describe("a host's run in a rollout", () => {
     assert.equal(await nomad.locator(".run-module__row").getAttribute("aria-expanded"), "true");
     assert.equal(await step(nomad, TEMPLATE).getAttribute("data-state"), "running");
     assert.equal(await step(nomad, "systemd.unit[nomad]").getAttribute("data-state"), "pending");
-    const removal = step(run, "nomad/file.copy[/etc/nomad.d/client.hcl]");
+    const removal = step(run, "nomad/file.copy[/etc/nomad.d/server.hcl]");
     assert.equal(await removal.getAttribute("data-state"), "pending");
     // Its module, kind and key, each once.
     assert.equal(await removal.locator(".run-step__name").textContent(), "nomad");
     assert.equal(await removal.locator(".run-step__kind").textContent(), "file.copy");
-    assert.equal(await removal.locator(".run-step__key").textContent(), "/etc/nomad.d/client.hcl");
+    assert.equal(await removal.locator(".run-step__key").textContent(), "/etc/nomad.d/server.hcl");
     // Within its own rollout's page, no link back to it.
     assert.equal(await run.getByRole("link", { name: "rollout #42" }).count(), 0);
     await close();
@@ -214,18 +214,18 @@ describe("a host's run in a rollout", () => {
 
   test("a host's error is a block, not a dump", async () => {
     const { page, close } = await open("/rollouts/42");
-    await page.getByRole("button", { name: "Details for pi-5" }).click();
-    const error = page.locator(".host-row > .error-block");
+    await openTarget(page, "pi-5");
+    const error = page.locator(".target-pane > .error-block");
     await error.waitFor();
     assert.equal((await error.locator(".error-block__message").textContent()).trim(), "nomad failed on pi-5, and rolling it back failed too");
     assert.equal(await error.locator(".error-block__causes li").count(), 2);
     assert.equal(await error.locator(".error-block__advice li").count(), 2);
     assert.match(await error.getAttribute("class"), /tone-danger/);
     // The flattened string the agent also sent is not printed.
-    assert.equal(await page.locator(".host-row").getByText(/nomad failed at file\.template/).count(), 0);
+    assert.equal(await page.locator(".target-pane").getByText(/nomad failed at file\.template/).count(), 0);
     // A held host has only a string: it is shown whole, in a monospace block.
-    await page.getByRole("button", { name: "Details for nas-1" }).click();
-    const raw = page.locator(".host-row > .error-block--raw");
+    await openTarget(page, "nas-1");
+    const raw = page.locator(".target-pane > .error-block--raw");
     await raw.waitFor();
     assert.match(await raw.locator("pre").textContent(), /^Held at baseline: backup\/marker failing/);
     assert.match(await raw.getAttribute("class"), /tone-warn/);
@@ -251,16 +251,16 @@ describe("live run updates", () => {
     // …the removal goes, and the run ends.
     await eventually(async () => assert.equal(await report.locator(".run").getAttribute("data-state"), "succeeded"), 15_000);
     if ((await nomad.count()) === 0) await row(report, "nomad").click();
-    assert.equal(await step(detail(report, "nomad"), "nomad/file.copy[/etc/nomad.d/client.hcl]").getAttribute("data-state"), "changed");
+    assert.equal(await step(detail(report, "nomad"), "nomad/file.copy[/etc/nomad.d/server.hcl]").getAttribute("data-state"), "changed");
     // Nothing is left pending, and a finished run lists no zero counts.
     assert.equal(await report.locator('.run-count[data-count="pending"]').count(), 0);
     assert.equal(await report.locator(".run__progress").count(), 0, "no progress bar once finished");
     await close();
   });
 
-  test("the rollout drawer moves with the run", async () => {
+  test("the rollout page moves with the run", async () => {
     const { page, close } = await open("/rollouts/42", { flags: "live" });
-    await page.getByRole("button", { name: "Details for pi-4" }).click();
+    await openTarget(page, "pi-4");
     const run = page.getByTestId("rollout-host-run");
     await run.locator(".run").waitFor();
     const nomad = module(run, "nomad");
