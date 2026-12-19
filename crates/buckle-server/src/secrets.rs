@@ -459,7 +459,7 @@ tasks:
             None,
         )
         .await;
-        let ctx = crate::fleet::record_context(&record, &serde_json::Value::Null, &rev.fleet);
+        let ctx = crate::fleet::record_context(&record, &Default::default(), &rev.fleet);
         let trusted = crate::fleet::trust_context(&record, &rev.fleet);
         let server = file_server(secrets.path());
         let bundle = server.for_host(&rev, &ctx, &trusted).await;

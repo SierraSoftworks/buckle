@@ -678,11 +678,10 @@ mod tests {
             ]
         );
         let facts = store
-            .call(|db| db.hosts().latest_facts("pi-1"))
+            .call(|db| db.hosts().facts_or_null("pi-1"))
             .await
-            .unwrap()
-            .map(|(f, _)| f);
-        assert_eq!(facts, Some(serde_json::json!({"n": 2})));
+            .unwrap();
+        assert_eq!(*facts, serde_json::json!({"n": 2}));
     }
 
     #[tokio::test]

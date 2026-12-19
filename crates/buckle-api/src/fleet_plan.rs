@@ -121,6 +121,52 @@ pub struct FleetStep {
     pub unchanged: Vec<String>,
 }
 
+impl FleetPlan {
+    /// The plan without the text its steps write, nor the steps and values
+    /// that change nothing: what changes, and where.
+    pub fn outline(&self) -> FleetPlan {
+        let modules = self.modules.iter().map(|m| FleetModule {
+            module: m.module.clone(),
+            hosts: m.hosts.clone(),
+            needs: m.needs.clone(),
+            steps: m
+                .steps
+                .iter()
+                .filter(|s| !s.variants.is_empty())
+                .map(|s| FleetStep {
+                    task: s.task.clone(),
+                    kind: s.kind.clone(),
+                    key: s.key.clone(),
+                    variants: s
+                        .variants
+                        .iter()
+                        .map(|v| Shared {
+                            hosts: v.hosts.clone(),
+                            value: v.value.outline(),
+                        })
+                        .collect(),
+                    unchanged: Vec::new(),
+                })
+                .collect(),
+            handlers: m.handlers.clone(),
+            deferred: m.deferred.clone(),
+        });
+        FleetPlan {
+            hosts: self.hosts.clone(),
+            unplanned: self.unplanned.clone(),
+            modules: modules.collect(),
+            removals: self.removals.clone(),
+            rehomed: self.rehomed.clone(),
+            deferred: self.deferred.clone(),
+            held: self.held.clone(),
+            indeterminate: self.indeterminate.clone(),
+            skipped: Vec::new(),
+            warnings: self.warnings.clone(),
+            facts: Vec::new(),
+        }
+    }
+}
+
 impl FleetStep {
     /// `kind[key]`.
     pub fn resource(&self) -> String {

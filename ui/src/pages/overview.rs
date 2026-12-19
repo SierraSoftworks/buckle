@@ -5,9 +5,10 @@
 //! bell.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use buckle_api::{
-    Fleet, HostSummary, PausedUnit, PlanGroup, RevisionSummary, RolloutDetail, RolloutState,
+    Fleet, HostSummary, Overview, PausedUnit, RevisionSummary, RolloutDetail, RolloutState,
     TargetKind,
 };
 use yew::prelude::*;
@@ -17,115 +18,90 @@ use crate::app::{Route, use_auth};
 use crate::components::revision::RolloutProgress;
 use crate::components::{
     Commit, CommitCard, Empty, ErrorState, Loading, Meter, PageHead, Panel, Pill, Pipeline,
-    Refresh, RevisionLog, RouteLink, Segment, use_fleet, use_revision_actions, use_unit_changes,
+    Refresh, RevisionLog, RouteLink, Segment, use_revision_actions, use_stack_changes,
+    use_unit_changes,
 };
-use crate::hooks::{use_fetch, use_live_value, use_now, use_rollout_runs};
+use crate::hooks::{Fetch, use_debounced, use_fetch, use_live_value, use_now, use_rollout_runs};
 use crate::logic::fleet::{FleetStates, fleet_states};
 use crate::logic::format::{commit, count, relative, timestamp};
-use crate::logic::live::{apply_revisions, apply_rollout, apply_rollouts};
+use crate::logic::live::{apply_overview, overview_behind, rollout_refetch_at};
 use crate::logic::pause::{listed, review_due, review_text};
 use crate::logic::pipeline::layout;
 use crate::logic::tone::{Tone, rollout_finished};
 use crate::pages::rollout::{
     controls, next_approval, phase_approvable, use_rollout_actions, wanting_approval,
 };
+use crate::store::use_live;
 
-#[function_component(Overview)]
+#[function_component(OverviewPage)]
 pub fn overview() -> Html {
     let now = use_now(15);
     let auth = use_auth();
-    let (fleet, fleet_live) = use_fleet();
-    let rollouts = use_fetch((), |_| async { api::rollouts(0).await.map(|p| p.items) });
-    let rollouts_live = use_live_value(&rollouts, apply_rollouts);
-    let active_id = fleet_live.as_ref().and_then(|f| f.active_rollout.clone());
-    // The rollout in progress, or else the newest: its stages lay the fleet out.
-    let latest_id = active_id.clone().or_else(|| {
-        rollouts_live
-            .as_ref()
-            .and_then(|list| list.first().map(|r| r.id.clone()))
-    });
-    let rollout = use_fetch(latest_id.clone(), |id| async move {
-        match id {
-            Some(id) => api::rollout(&id).await.map(Some),
-            None => Ok(None),
-        }
-    });
-    let rollout_live = use_live_value(&rollout, |d: &mut Option<RolloutDetail>, e| {
-        if let Some(d) = d {
-            apply_rollout(d, e)
-        }
-    })
-    .flatten()
-    // A stale answer for the previous latest rollout is not shown.
-    .filter(|d| Some(&d.summary.id) == latest_id.as_ref());
-    let runs = {
-        let id = latest_id.clone().unwrap_or_default();
-        use_rollout_runs(id.clone(), id)
-    };
-    // The plans an approval from here binds, while the rollout is live.
-    let plans = use_fetch(active_id.clone(), |id| async move {
-        match id {
-            Some(id) => api::rollout_plans(&id).await,
-            None => Ok(Vec::new()),
-        }
-    });
-    let actions = use_rollout_actions(
-        latest_id.clone().unwrap_or_default(),
-        rollout.set.reform(Some),
-    );
-    let revisions = use_fetch((), |_| async { api::revisions(0).await.map(|p| p.items) });
-    let revisions_live = use_live_value(&revisions, apply_revisions);
-    let revision_actions = use_revision_actions();
-    let paused = use_fetch((), |_| api::paused_units());
-    use_unit_changes(&paused);
+    let page = use_fetch((), |_| api::overview());
+    let overview = use_live_value(&page, apply_overview);
+    // What no event carries: asked for again once one says it changed.
+    use_stack_changes(&page);
+    use_unit_changes(&page);
+    use_rollout_changes(&page);
 
-    let content = match (&fleet_live, &fleet.error) {
-        (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={fleet.reload.clone()} /> },
+    let rollout = overview.as_ref().and_then(|o| o.rollout.as_ref());
+    let rollout_id = rollout.map(|d| d.summary.id.clone()).unwrap_or_default();
+    let runs = use_rollout_runs(rollout_id.clone(), rollout_id.clone());
+    let actions = {
+        let (set, overview) = (page.set.clone(), overview.clone());
+        use_rollout_actions(
+            rollout_id,
+            Callback::from(move |d: RolloutDetail| {
+                if let Some(overview) = &overview {
+                    set.emit(Overview {
+                        rollout: Some(d),
+                        ..overview.clone()
+                    });
+                }
+            }),
+        )
+    };
+    let revision_actions = use_revision_actions();
+
+    let content = match (&overview, &page.error) {
+        (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={page.reload.clone()} /> },
         (None, None) => html! { <Loading label="Reading the fleet…" /> },
-        (Some(f), _) => {
-            let targets: BTreeMap<String, _> =
-                f.targets().map(|h| (h.id.clone(), h.clone())).collect();
-            let waiting = latest_id.is_some() && rollout_live.is_none();
-            let plan_groups = rollout_live
-                .as_ref()
-                .map(|d| plans.value().cloned().unwrap_or_else(|| d.plans.clone()))
-                .unwrap_or_default();
+        (Some(o), _) => {
+            let targets: BTreeMap<String, _> = (o.fleet.targets())
+                .map(|h| (h.id.clone(), h.clone()))
+                .collect();
+            let mut rollouts = o.rollouts.clone();
+            rollouts.extend(rollout.map(|d| d.summary.clone()));
             html! { <>
-                { fleet_bar(f) }
+                { fleet_bar(&o.fleet) }
                 <Panel title="Latest rollout" class="overview__rollout"
-                    actions={rollout_live.as_ref().filter(|_| auth.is_admin())
-                        .map(|d| controls(d, approvable(d, &plan_groups).as_deref(), &actions.open))
+                    actions={rollout.filter(|_| auth.is_admin())
+                        .map(|d| controls(d, approvable(d).as_deref(), &actions.open))
                         .unwrap_or_default()}>
-                    { match (&rollout_live, &rollout.error) {
-                        (Some(d), _) => latest(d, revisions_live.as_deref().unwrap_or(&[]), now),
-                        (None, Some(e)) if waiting => html! { <ErrorState error={e.clone()} retry={rollout.reload.clone()} /> },
-                        (None, _) if waiting => html! { <Loading /> },
-                        (None, _) => html! { <Empty title="No rollouts yet"
-                            message={f.stable_revision.as_ref().map(|r| format!("Every host converges to the stable revision {}.", commit(r)))} /> },
+                    { match rollout {
+                        Some(d) => latest(d, &o.revisions, now),
+                        None => html! { <Empty title="No rollouts yet"
+                            message={o.fleet.stable_revision.as_ref().map(|r| format!("Every host converges to the stable revision {}.", commit(r)))} /> },
                     } }
                 </Panel>
                 <Panel title="Fleet" class="overview__fleet"
                     subtitle="Every host, workload and stack on the latest rollout's stages: its state in that rollout, with its current health and connection">
-                    { match &rollout_live {
-                        Some(d) => html! { <Pipeline detail={d.clone()} fleet={f.clone()} runs={runs.clone()} whole_fleet=true legend=true {now} /> },
-                        None if waiting => html! { <Loading /> },
+                    { match rollout {
+                        Some(d) => html! { <Pipeline detail={d.clone()} fleet={Rc::new(o.fleet.clone())} {runs} whole_fleet=true legend=true {now} /> },
                         None => html! { <Empty title="No stages yet" message="The fleet is laid out on a rollout's stages once the first rollout starts." /> },
                     } }
                 </Panel>
-                { suspended(paused.value().cloned().unwrap_or_default(), &targets, now) }
+                { suspended(o.paused.clone(), &targets, now) }
                 <Panel title="Rollouts" actions={html! { <yewi::Button size={yewi::Size::Small} variant={yewi::ButtonVariant::Subtle} href={yewi::NavTarget::route(Route::Rollouts)}>{ "All rollouts" }</yewi::Button> }}>
-                    { match (&revisions_live, &revisions.error) {
-                        (Some(list), _) if list.is_empty() => html! { <Empty title="No revisions yet" message="The server has not seen a commit of the configuration repository." /> },
-                        (Some(list), _) => html! {
-                            <RevisionLog revisions={list.clone()} rollouts={rollouts_live.clone().unwrap_or_default()} {now}
-                                open={revision_actions.open.clone()} limit={Some(5)} />
-                        },
-                        (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={revisions.reload.clone()} /> },
-                        (None, None) => html! { <Loading /> },
-                    } }
+                    if o.revisions.is_empty() {
+                        <Empty title="No revisions yet" message="The server has not seen a commit of the configuration repository." />
+                    } else {
+                        <RevisionLog revisions={o.revisions.clone()} rollouts={o.rollouts.clone()} {now}
+                            open={revision_actions.open.clone()} limit={Some(5)} total={o.revisions_total} />
+                    }
                 </Panel>
-                { rollout_live.as_ref().map(|d| actions.dialog(d, &plan_groups)).unwrap_or_default() }
-                { revision_actions.dialog(rollouts_live.as_deref().unwrap_or(&[])) }
+                { rollout.map(|d| actions.dialog(d, &d.plans)).unwrap_or_default() }
+                { revision_actions.dialog(&rollouts) }
             </> }
         }
     };
@@ -133,13 +109,43 @@ pub fn overview() -> Html {
     html! {
         <div class="page page--wide">
             <PageHead title="Overview" subtitle={html! { "The fleet from each host's latest health report and agent liveness." }}
-                actions={html! { <Refresh loading={fleet.loading || rollout.loading} reload={{
-                    let (a, b, c, d, e, f) = (fleet.reload.clone(), rollout.reload.clone(), revisions.reload.clone(), rollouts.reload.clone(), plans.reload.clone(), paused.reload.clone());
-                    Callback::from(move |_| { a.emit(()); b.emit(()); c.emit(()); d.emit(()); e.emit(()); f.emit(()); })
-                }} /> }} />
+                actions={html! { <Refresh loading={page.loading} reload={page.reload.reform(|_| ())} /> }} />
             { content }
         </div>
     }
+}
+
+/// Fetches the overview again for the rollout it should show instead (at
+/// once), or for what the events about the one it holds leave out (once
+/// they settle: its phases and approvals, and the plans of a target that
+/// planned again).
+#[hook]
+fn use_rollout_changes(page: &Fetch<Overview>) {
+    let live = use_live();
+    let overview = use_live_value(page, apply_overview);
+    let instead = overview.as_ref().and_then(overview_behind);
+    {
+        let reload = page.reload.clone();
+        use_effect_with(instead.map(str::to_owned), move |instead| {
+            if instead.is_some() {
+                reload.emit(());
+            }
+            || ()
+        });
+    }
+    let wanted = page.data.as_deref().and_then(|(at, o)| {
+        let d = o.rollout.as_ref()?;
+        let known = d.plans.iter().map(|g| g.digest.as_str());
+        rollout_refetch_at(&live.log, &d.summary.id, *at, *at, known)
+    });
+    let settled = use_debounced(wanted, 1_500);
+    let reload = page.reload.clone();
+    use_effect_with(settled, move |at| {
+        if at.is_some() {
+            reload.emit(());
+        }
+        || ()
+    });
 }
 
 /// The modules and workloads suspended across the fleet, those due a
@@ -216,13 +222,13 @@ fn suspended(
 /// The phase an approval from the latest rollout's controls is for: the one
 /// the rollout page's plans panel would approve, once the phases before it
 /// have finished and it has plans to bind.
-fn approvable(d: &RolloutDetail, plans: &[PlanGroup]) -> Option<String> {
+fn approvable(d: &RolloutDetail) -> Option<String> {
     if rollout_finished(d.summary.state) {
         return None;
     }
     let pipeline = layout(d);
     next_approval(&wanting_approval(&pipeline))
-        .filter(|p| phase_approvable(d, p, plans))
+        .filter(|p| phase_approvable(d, p, &d.plans))
         .map(|p| p.name.clone())
 }
 

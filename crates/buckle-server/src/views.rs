@@ -17,13 +17,12 @@ use buckle_api::{
 use buckle_core::engine::Revision;
 use buckle_core::model::RemovalPolicy;
 use buckle_core::plan::Plan;
-use serde::Deserialize as _;
 use std::sync::Arc;
 
 /// The stable revision, loaded, when there is one.
 pub async fn stable_revision(store: &Store, revisions: &RevisionCache) -> Option<Arc<Revision>> {
     let id = store
-        .call(|db| db.kv().get(keys::STABLE_REVISION))
+        .read(|db| db.kv().get(keys::STABLE_REVISION))
         .await
         .ok()
         .flatten()?;
@@ -35,7 +34,7 @@ pub async fn reference_revision(store: &Store, revisions: &RevisionCache) -> Opt
     if let Some(r) = stable_revision(store, revisions).await {
         return Some(r);
     }
-    let list = store.call(|db| db.revisions().list(20, 0)).await.ok()?;
+    let list = store.read(|db| db.revisions().list(20, 0)).await.ok()?;
     let valid = list
         .into_iter()
         .find(|r| r.status == buckle_api::RevisionStatus::Valid)?;
@@ -50,6 +49,12 @@ pub async fn reference_revision_synced(
     revisions: &RevisionCache,
 ) -> Option<Arc<Revision>> {
     let rev = reference_revision(store, revisions).await?;
+    // Almost always in line already: a listing then writes nothing, and
+    // waits for nothing that does.
+    let r = rev.clone();
+    if let Ok(true) = store.read(move |db| crate::targets::in_line(db, &r)).await {
+        return Some(rev);
+    }
     let r = rev.clone();
     let now = chrono::Utc::now();
     if let Err(e) = store
@@ -64,7 +69,7 @@ pub async fn reference_revision_synced(
 /// The summary row of a host, with groups evaluated against `fleet`.
 pub fn host_summary(
     host: &HostRecord,
-    facts: &serde_json::Value,
+    facts: &Arc<serde_json::Value>,
     fleet: Option<&Revision>,
 ) -> HostSummary {
     let groups = fleet
@@ -127,7 +132,7 @@ pub fn host_summary(
 pub fn workload_views(
     revision: &Revision,
     host: &HostRecord,
-    facts: &serde_json::Value,
+    facts: &Arc<serde_json::Value>,
 ) -> Vec<WorkloadView> {
     let ctx = crate::fleet::record_context(host, facts, &revision.fleet);
     buckle_core::engine::selected_workloads(revision, &ctx)
@@ -166,7 +171,7 @@ pub fn current_checks(
 pub fn cluster_status(
     db: &crate::store::Db<'_>,
     host: &HostRecord,
-    facts: &serde_json::Value,
+    facts: &Arc<serde_json::Value>,
     fleet: Option<&Revision>,
 ) -> buckle_core::Result<Option<ClusterStatus>> {
     use buckle_core::engine::ApplyEvent;
@@ -377,19 +382,6 @@ pub fn plan_view(plan: &Plan) -> PlanView {
     }
 }
 
-/// [`plan_view`] of a stored plan document (`rollout_hosts.plan`), or
-/// `None` when there is none or it is not a plan this server can read.
-pub fn stored_plan_view(plan: Option<&serde_json::Value>) -> Option<PlanView> {
-    let plan = plan.filter(|p| !p.is_null())?;
-    match Plan::deserialize(plan) {
-        Ok(plan) => Some(plan_view(&plan)),
-        Err(e) => {
-            tracing::debug!(error = %e, "a stored plan could not be read");
-            None
-        }
-    }
-}
-
 /// The modules a host applies of `revision`: those of its plan (deferred
 /// ones included) when it has one, else those whose `when` matches its
 /// labels and facts (an approximation of the engine's selection, which can
@@ -397,7 +389,7 @@ pub fn stored_plan_view(plan: Option<&serde_json::Value>) -> Option<PlanView> {
 pub fn selected_modules(
     revision: &Revision,
     plan: Option<&PlanView>,
-    host: Option<(&HostRecord, &serde_json::Value)>,
+    host: Option<(&HostRecord, &Arc<serde_json::Value>)>,
 ) -> Vec<String> {
     if let Some(plan) = plan {
         return plan
@@ -473,15 +465,11 @@ pub async fn load_summary(
     let id = id.to_owned();
     let rev = fleet.clone();
     store
-        .call(move |db| {
+        .read(move |db| {
             let Some(h) = db.hosts().target(&id)? else {
                 return Ok(None);
             };
-            let facts = db
-                .hosts()
-                .latest_facts(&id)?
-                .map(|(f, _)| f)
-                .unwrap_or(serde_json::Value::Null);
+            let facts = db.hosts().facts_or_null(&id)?;
             let mut summary = host_summary(&h, &facts, rev.as_deref());
             summary.cluster_status = cluster_status(db, &h, &facts, rev.as_deref())?;
             Ok(Some(summary))
@@ -730,18 +718,6 @@ pub(crate) mod tests {
                 live.actor.as_deref()
             ),
             (Some("pi-5"), Some("home"), Some("controller"))
-        );
-    }
-
-    #[test]
-    fn a_stored_plan_that_is_missing_or_unreadable_has_no_view() {
-        assert_eq!(stored_plan_view(None), None);
-        assert_eq!(stored_plan_view(Some(&serde_json::Value::Null)), None);
-        assert_eq!(stored_plan_view(Some(&serde_json::json!({}))), None);
-        let stored = serde_json::to_value(review_plan()).unwrap();
-        assert_eq!(
-            stored_plan_view(Some(&stored)),
-            Some(plan_view(&review_plan()))
         );
     }
 }

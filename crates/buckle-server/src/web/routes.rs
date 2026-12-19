@@ -3,7 +3,6 @@
 use super::auth::{self, Administrative, Authenticated};
 use super::{ApiError, AppState};
 use crate::rollout::Command;
-use crate::rollout::view;
 use crate::store::{AuditFilter, NewAudit, kv::keys};
 use actix_web::http::StatusCode;
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, web};
@@ -15,6 +14,7 @@ use buckle_api::{
 };
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 type Data = web::Data<AppState>;
@@ -30,6 +30,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/auth/callback", web::get().to(callback))
             .route("/auth/refresh", web::post().to(refresh))
             .route("/auth/logout", web::post().to(logout))
+            .route("/overview", web::get().to(overview))
             .route("/fleet", web::get().to(fleet))
             .route("/attention", web::get().to(attention))
             .route("/hosts", web::get().to(hosts))
@@ -116,6 +117,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 /// Every route that requires a signed-in principal (for the route-table test).
 #[cfg(test)]
 pub const PROTECTED: &[(&str, &str)] = &[
+    ("GET", "/api/v1/overview"),
     ("GET", "/api/v1/fleet"),
     ("GET", "/api/v1/attention"),
     ("GET", "/api/v1/hosts"),
@@ -494,7 +496,7 @@ async fn summaries_of(
     let fleet = crate::views::reference_revision_synced(&state.store, &state.revisions).await;
     let rows = state
         .store
-        .call(move |db| {
+        .read(move |db| {
             let records = match kind {
                 Some(TargetKind::Host) => db.hosts().list()?,
                 Some(TargetKind::Cluster) => db.hosts().clusters()?,
@@ -505,11 +507,7 @@ async fn summaries_of(
             };
             let mut out = Vec::new();
             for h in records {
-                let facts = db
-                    .hosts()
-                    .latest_facts(&h.id)?
-                    .map(|(f, _)| f)
-                    .unwrap_or(serde_json::Value::Null);
+                let facts = db.hosts().facts_or_null(&h.id)?;
                 let mut s = crate::views::host_summary(&h, &facts, fleet.as_deref());
                 s.cluster_status = crate::views::cluster_status(db, &h, &facts, fleet.as_deref())?;
                 out.push(s);
@@ -531,23 +529,29 @@ async fn summaries(state: &AppState) -> Result<Vec<buckle_api::HostSummary>, Api
     summaries_of(state, Some(TargetKind::Host)).await
 }
 
+/// `GET /overview`: everything the Overview shows.
+async fn overview(state: Data, _: Authenticated, req: HttpRequest) -> ApiResult {
+    super::overview::respond(&state, &req).await
+}
+
 async fn fleet(state: Data, _: Authenticated) -> ApiResult {
-    let mut hosts = summaries_of(&state, None).await?;
+    Ok(HttpResponse::Ok().json(fleet_of(&state).await?))
+}
+
+/// Every target with its standing, and what the fleet is on.
+pub(super) async fn fleet_of(state: &AppState) -> Result<Fleet, ApiError> {
+    let mut hosts = summaries_of(state, None).await?;
     let clusters: Vec<_> = hosts
         .extract_if(.., |h| h.kind == TargetKind::Cluster)
         .collect();
-    let stacks = summaries_of(&state, Some(TargetKind::Stack)).await?;
+    let stacks = summaries_of(state, Some(TargetKind::Stack)).await?;
     let (stable, active) = state
         .store
-        .call(|db| {
-            let stable = db.kv().get(keys::STABLE_REVISION)?;
-            let active = db
-                .rollouts()
-                .list(50, 0)?
-                .into_iter()
-                .find(|r| r.is_active())
-                .map(|r| r.id);
-            Ok((stable, active))
+        .read(|db| {
+            Ok((
+                db.kv().get(keys::STABLE_REVISION)?,
+                db.rollouts().active()?.map(|r| r.id),
+            ))
         })
         .await?;
     let mut counts = FleetCounts {
@@ -563,7 +567,7 @@ async fn fleet(state: Data, _: Authenticated) -> ApiResult {
         counts.pending += u32::from(h.status == HostStatus::Pending);
         counts.paused += u32::from(h.status == HostStatus::Paused);
     }
-    Ok(HttpResponse::Ok().json(Fleet {
+    Ok(Fleet {
         hosts,
         clusters,
         stacks,
@@ -572,7 +576,7 @@ async fn fleet(state: Data, _: Authenticated) -> ApiResult {
         counts,
         server_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         desired_agent_version: Some(state.upgrades.desired().to_owned()),
-    }))
+    })
 }
 
 /// `GET /attention`: what needs attention, worst first, as webhooks are told.
@@ -598,7 +602,7 @@ async fn stacks(state: Data, _: Authenticated) -> ApiResult {
     let revision = crate::views::reference_revision_synced(&state.store, &state.revisions).await;
     let list = state
         .store
-        .call(move |db| crate::views::stacks::list(db, revision.as_deref()))
+        .read(move |db| crate::views::stacks::list(db, revision.as_deref()))
         .await?;
     Ok(HttpResponse::Ok().json(list))
 }
@@ -614,7 +618,7 @@ async fn stack_detail(state: &AppState, name: &str) -> Result<buckle_api::StackD
     let (n, outputs) = (name.to_owned(), state.outputs.clone());
     state
         .store
-        .call(move |db| {
+        .read(move |db| {
             crate::views::stacks::detail(db, &n, revision.as_deref(), outputs.as_ref(), kept_in)
         })
         .await?
@@ -680,7 +684,7 @@ async fn target_create(
         ));
     };
     let fleet = crate::views::reference_revision_synced(&state.store, &state.revisions).await;
-    let existing = state.store.call(|db| db.hosts().targets()).await?;
+    let existing = state.store.read(|db| db.hosts().targets()).await?;
     if existing.iter().any(|t| t.id == id) {
         return Err(ApiError::conflict(format!(
             "A target named '{id}' already exists."
@@ -726,7 +730,7 @@ async fn target_executor(state: Data, _: Administrative, path: web::Path<String>
     let lookup = id.clone();
     let record = state
         .store
-        .call(move |db| db.hosts().target(&lookup))
+        .read(move |db| db.hosts().target(&lookup))
         .await?
         .ok_or_else(|| ApiError::not_found(format!("No target '{id}'.")))?;
     let spec = record.cluster.map(|c| c.spec).ok_or_else(|| {
@@ -814,15 +818,14 @@ fn audit_noun(kind: TargetKind) -> &'static str {
 /// healthy rows (newest first: a cluster rolled by placements has one per
 /// workload, and a row from before placements covers the whole cluster, so
 /// a resource is taken from the first row that names it).
-fn resources(rows: &[crate::store::RolloutHostRecord]) -> Vec<ResourceSummary> {
+fn resources(
+    db: &crate::store::Db<'_>,
+    rows: &[crate::store::RolloutHostRecord],
+) -> buckle_core::Result<Vec<ResourceSummary>> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for row in rows {
-        let Some(plan) = row
-            .plan
-            .clone()
-            .and_then(|p| serde_json::from_value::<buckle_core::plan::Plan>(p).ok())
-        else {
+        let Some(plan) = db.plans().read(row.plan.as_ref())? else {
             continue;
         };
         for s in plan.steps() {
@@ -844,7 +847,7 @@ fn resources(rows: &[crate::store::RolloutHostRecord]) -> Vec<ResourceSummary> {
             });
         }
     }
-    out
+    Ok(out)
 }
 
 fn run_dto(state: &AppState, r: crate::store::RunRecord) -> RunSummary {
@@ -897,11 +900,12 @@ async fn stored_report(
     let r = run.clone();
     let (events, plan, health) = state
         .store
-        .call(move |db| {
+        .read(move |db| {
             let plan = match &r.rollout {
                 Some(rollout) => db.rollouts().plan_of(rollout, &r.host, &r.plan_digest)?,
                 None => None,
             };
+            let plan = db.plans().read(plan.as_ref())?;
             let until = db.runs().next_after(&r)?.map(|n| n.started_at);
             Ok((
                 db.runs().events(&r.id)?,
@@ -911,8 +915,6 @@ async fn stored_report(
             ))
         })
         .await?;
-    use serde::Deserialize as _;
-    let plan = plan.and_then(|p| buckle_core::plan::Plan::deserialize(&p).ok());
     let outcome: Option<buckle_core::engine::ApplyOutcome> = run
         .outcome_json
         .as_deref()
@@ -933,13 +935,17 @@ async fn host_detail(state: Data, _: Authenticated, path: web::Path<String>) -> 
     let id = path.into_inner();
     let summary = summary_or_404(&state, &id).await?;
     let lookup = id.clone();
-    let (paused_units, facts, row, runs, health, checks, drift, latest, record, removed) = state
+    let (paused_units, facts, resources, runs, health, checks, drift, latest, record) = state
         .store
-        .call(move |db| {
+        .read(move |db| {
+            let removed = db.rollouts().removed_workloads(&lookup)?;
+            let converged = db.rollouts().latest_healthy_rows_for_host(&lookup)?;
+            let mut resources = resources(db, &converged)?;
+            resources.retain(|r| !removed.contains(&r.module));
             Ok((
                 db.paused().of(&lookup)?,
                 db.hosts().latest_facts(&lookup)?,
-                db.rollouts().latest_healthy_rows_for_host(&lookup)?,
+                resources,
                 // Newest first, the run in progress included.
                 db.runs().page(&lookup, None, 20)?.0,
                 db.health().for_host(&lookup, 100)?,
@@ -947,20 +953,14 @@ async fn host_detail(state: Data, _: Authenticated, path: web::Path<String>) -> 
                 db.drift().for_host(&lookup)?,
                 db.runs().latest_for_host(&lookup)?,
                 db.hosts().target(&lookup)?,
-                db.rollouts().removed_workloads(&lookup)?,
             ))
         })
         .await?;
+    let (facts, facts_at) = facts.unzip();
+    let facts = facts.unwrap_or_default();
     let actions = match (&record, summary.applied_revision.as_deref()) {
         (Some(record), Some(revision)) => match state.revisions.load(revision).await {
-            Ok(rev) => crate::actions::list(
-                &rev,
-                record,
-                facts
-                    .as_ref()
-                    .map(|(f, _)| f)
-                    .unwrap_or(&serde_json::Value::Null),
-            ),
+            Ok(rev) => crate::actions::list(&rev, record, &facts),
             Err(_) => Vec::new(),
         },
         _ => Vec::new(),
@@ -969,19 +969,12 @@ async fn host_detail(state: Data, _: Authenticated, path: web::Path<String>) -> 
         Some(run) => Some(stored_report(&state, run).await?),
         None => None,
     };
-    let (workloads, executors) =
-        cluster_view(&state, &summary, facts.as_ref().map(|(f, _)| f)).await;
+    let (workloads, executors) = cluster_view(&state, &summary, &facts).await;
     Ok(HttpResponse::Ok().json(HostDetail {
         summary,
-        facts: facts
-            .as_ref()
-            .map(|(f, _)| f.clone())
-            .unwrap_or(serde_json::Value::Null),
-        facts_at: facts.map(|(_, at)| at),
-        resources: resources(&row)
-            .into_iter()
-            .filter(|r| !removed.contains(&r.module))
-            .collect(),
+        facts: Arc::unwrap_or_clone(facts),
+        facts_at,
+        resources,
         drift,
         recent_runs: runs.into_iter().map(|r| run_dto(&state, r)).collect(),
         health_results: health.into_iter().map(health_dto).collect(),
@@ -1000,7 +993,7 @@ async fn host_detail(state: Data, _: Authenticated, path: web::Path<String>) -> 
 async fn cluster_view(
     state: &AppState,
     summary: &buckle_api::HostSummary,
-    facts: Option<&serde_json::Value>,
+    facts: &Arc<serde_json::Value>,
 ) -> (Vec<buckle_api::WorkloadView>, Vec<String>) {
     if summary.kind != TargetKind::Cluster {
         return (Vec::new(), Vec::new());
@@ -1028,7 +1021,7 @@ async fn cluster_view(
     let fleet = revision.fleet.clone();
     let Ok((Some(record), executors)) = state
         .store
-        .call(move |db| {
+        .read(move |db| {
             let mut able = Vec::new();
             for h in db.hosts().list()? {
                 if h.status != HostStatus::Active {
@@ -1053,9 +1046,8 @@ async fn cluster_view(
     else {
         return (Vec::new(), Vec::new());
     };
-    let null = serde_json::Value::Null;
     (
-        crate::views::workload_views(&revision, &record, facts.unwrap_or(&null)),
+        crate::views::workload_views(&revision, &record, facts),
         executors,
     )
 }
@@ -1065,19 +1057,19 @@ async fn host_facts(state: Data, _: Authenticated, path: web::Path<String>) -> A
     summary_or_404(&state, &id).await?;
     let facts = state
         .store
-        .call(move |db| db.hosts().latest_facts(&id))
+        .read(move |db| db.hosts().facts_or_null(&id))
         .await?;
-    Ok(HttpResponse::Ok().json(facts.map(|(f, _)| f).unwrap_or(serde_json::Value::Null)))
+    Ok(HttpResponse::Ok().json(&*facts))
 }
 
 async fn host_state(state: Data, _: Authenticated, path: web::Path<String>) -> ApiResult {
     let id = path.into_inner();
     summary_or_404(&state, &id).await?;
-    let rows = state
+    let converged = state
         .store
-        .call(move |db| db.rollouts().latest_healthy_rows_for_host(&id))
+        .read(move |db| resources(db, &db.rollouts().latest_healthy_rows_for_host(&id)?))
         .await?;
-    Ok(HttpResponse::Ok().json(resources(&rows)))
+    Ok(HttpResponse::Ok().json(converged))
 }
 
 async fn host_health(state: Data, _: Authenticated, path: web::Path<String>) -> ApiResult {
@@ -1085,7 +1077,7 @@ async fn host_health(state: Data, _: Authenticated, path: web::Path<String>) -> 
     summary_or_404(&state, &id).await?;
     let rows = state
         .store
-        .call(move |db| db.health().for_host(&id, 200))
+        .read(move |db| db.health().for_host(&id, 200))
         .await?;
     Ok(HttpResponse::Ok().json(rows.into_iter().map(health_dto).collect::<Vec<_>>()))
 }
@@ -1112,7 +1104,7 @@ async fn host_runs(
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let (rows, total) = state
         .store
-        .call(move |db| db.runs().page(&id, q.before.as_deref(), limit))
+        .read(move |db| db.runs().page(&id, q.before.as_deref(), limit))
         .await?;
     let next = (rows.len() as u32 == limit)
         .then(|| rows.last().map(|r| r.id.clone()))
@@ -1127,7 +1119,7 @@ async fn action_runs(state: Data, _: Authenticated, q: web::Query<RunsQuery>) ->
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let (rows, total) = state
         .store
-        .call(move |db| db.runs().actions(q.before.as_deref(), limit))
+        .read(move |db| db.runs().actions(q.before.as_deref(), limit))
         .await?;
     let next = (rows.len() as u32 == limit)
         .then(|| rows.last().map(|r| r.run.id.clone()))
@@ -1167,7 +1159,7 @@ async fn host_run(state: Data, _: Authenticated, path: web::Path<(String, String
     let (id, run) = path.into_inner();
     summary_or_404(&state, &id).await?;
     let (h, r) = (id.clone(), run.clone());
-    let found = state.store.call(move |db| db.runs().get(&h, &r)).await?;
+    let found = state.store.read(move |db| db.runs().get(&h, &r)).await?;
     let run =
         found.ok_or_else(|| ApiError::not_found(format!("No run '{run}' on host '{id}'.")))?;
     Ok(HttpResponse::Ok().json(stored_report(&state, run).await?))
@@ -1204,7 +1196,7 @@ async fn host_patch(
         (Some(spec), Some(_)) => {
             let fleet =
                 crate::views::reference_revision_synced(&state.store, &state.revisions).await;
-            let existing = state.store.call(|db| db.hosts().targets()).await?;
+            let existing = state.store.read(|db| db.hosts().targets()).await?;
             crate::targets::check_spec(&id, spec, &existing, fleet.as_deref())
                 .map_err(ApiError::bad_request)?;
             Some(ClusterInfo {
@@ -1266,7 +1258,7 @@ async fn host_forget(state: Data, admin: Administrative, path: web::Path<String>
     let i2 = id.clone();
     let current = state
         .store
-        .call(move |db| db.hosts().target(&i2))
+        .read(move |db| db.hosts().target(&i2))
         .await?
         .ok_or_else(|| ApiError::not_found(format!("No target '{id}'.")))?;
     if current.cluster.as_ref().is_some_and(|c| c.declared) {
@@ -1368,20 +1360,16 @@ async fn run_action(
     let lookup = id.clone();
     let (record, facts) = state
         .store
-        .call(move |db| {
+        .read(move |db| {
             Ok((
                 db.hosts().target(&lookup)?,
-                db.hosts().latest_facts(&lookup)?.map(|(f, _)| f),
+                db.hosts().facts_or_null(&lookup)?,
             ))
         })
         .await?;
     let record = record.ok_or_else(|| ApiError::not_found(format!("No target '{id}'.")))?;
     let rev = state.revisions.load(&revision).await?;
-    let offered = crate::actions::list(
-        &rev,
-        &record,
-        facts.as_ref().unwrap_or(&serde_json::Value::Null),
-    );
+    let offered = crate::actions::list(&rev, &record, &facts);
     let info = offered
         .iter()
         .find(|a| a.module == module && a.name == action)
@@ -1421,7 +1409,7 @@ async fn run_action(
 
 /// `GET /units/paused`: the suspended modules and workloads.
 async fn paused_units(state: Data, _: Authenticated) -> ApiResult {
-    let units = state.store.call(|db| db.paused().list()).await?;
+    let units = state.store.read(|db| db.paused().list()).await?;
     Ok(HttpResponse::Ok().json(units))
 }
 
@@ -1485,7 +1473,7 @@ async fn units_action(
             if suspend {
                 matched
             } else {
-                let paused = state.store.call(|db| db.paused().list()).await?;
+                let paused = state.store.read(|db| db.paused().list()).await?;
                 matched
                     .into_iter()
                     .filter(|(t, u)| paused.iter().any(|p| &p.target == t && &p.unit == u))
@@ -1806,10 +1794,9 @@ async fn host_preview(
     let i2 = id.clone();
     let (host, facts) = state
         .store
-        .call(move |db| {
+        .read(move |db| {
             let h = db.hosts().target(&i2)?;
-            let f = db.hosts().latest_facts(&i2)?.map(|(f, _)| f);
-            Ok((h, f.unwrap_or(serde_json::Value::Null)))
+            Ok((h, db.hosts().facts_or_null(&i2)?))
         })
         .await?;
     let mut host = host.ok_or_else(|| ApiError::not_found(format!("No target '{id}'.")))?;
@@ -1853,7 +1840,7 @@ async fn revision_summary(
     let id = rec.id.clone();
     let (stable, rollout) = state
         .store
-        .call(move |db| {
+        .read(move |db| {
             Ok((
                 db.kv().get(keys::STABLE_REVISION)?,
                 db.rollouts().latest_for_revision(&id)?.map(|r| r.id),
@@ -1870,14 +1857,19 @@ async fn revision_summary(
 async fn revisions(state: Data, _: Authenticated, q: web::Query<PageQuery>) -> ApiResult {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0);
-    let (rows, total) = state
+    let (items, total) = state
         .store
-        .call(move |db| Ok((db.revisions().list(limit, offset)?, db.revisions().count()?)))
+        .read(move |db| {
+            let stable = db.kv().get(keys::STABLE_REVISION)?;
+            let mut items = Vec::new();
+            for r in db.revisions().list(limit, offset)? {
+                let rollout = db.rollouts().latest_for_revision(&r.id)?.map(|r| r.id);
+                let is_stable = stable.as_deref() == Some(r.id.as_str());
+                items.push(crate::source::summary(&r, is_stable, rollout));
+            }
+            Ok((items, db.revisions().count()?))
+        })
         .await?;
-    let mut items = Vec::new();
-    for r in &rows {
-        items.push(revision_summary(&state, r).await?);
-    }
     let next = ((offset as u64 + items.len() as u64) < total)
         .then(|| (offset + items.len() as u32).to_string());
     Ok(HttpResponse::Ok().json(Page { items, next, total }))
@@ -1888,7 +1880,7 @@ async fn revision(state: Data, _: Authenticated, path: web::Path<String>) -> Api
     let i2 = id.clone();
     let rec = state
         .store
-        .call(move |db| db.revisions().get(&i2))
+        .read(move |db| db.revisions().get(&i2))
         .await?
         .ok_or_else(|| ApiError::not_found(format!("No revision '{id}'.")))?;
     Ok(HttpResponse::Ok().json(revision_summary(&state, &rec).await?))
@@ -1906,7 +1898,7 @@ async fn revalidate(state: Data, _: Administrative, path: web::Path<String>) -> 
     let i2 = id.clone();
     if state
         .store
-        .call(move |db| db.revisions().get(&i2))
+        .read(move |db| db.revisions().get(&i2))
         .await?
         .is_none()
     {
@@ -1945,7 +1937,7 @@ async fn resolve_rollout(state: &AppState, key: String) -> Result<String, ApiErr
     let k = key.clone();
     let (exists, ids) = state
         .store
-        .call(move |db| {
+        .read(move |db| {
             Ok((
                 db.rollouts().get(&k)?.is_some(),
                 db.rollouts().ids_named(&name)?,
@@ -1965,266 +1957,20 @@ async fn resolve_rollout(state: &AppState, key: String) -> Result<String, ApiErr
 }
 
 async fn rollout_detail(state: &AppState, id: &str) -> Result<buckle_api::RolloutDetail, ApiError> {
-    let i2 = id.to_owned();
-    let found = state
-        .store
-        .call(move |db| {
-            let Some(r) = db.rollouts().get(&i2)? else {
-                return Ok(None);
-            };
-            Ok(Some((
-                r,
-                db.rollouts().hosts(&i2)?,
-                db.approvals().for_rollout(&i2)?,
-                db.audit().for_subject(&i2, 200)?,
-            )))
-        })
-        .await?;
-    let (r, hosts, approvals, audit) =
-        found.ok_or_else(|| ApiError::not_found(format!("No rollout '{id}'.")))?;
-    let i3 = id.to_owned();
-    let run_ids = state
-        .store
-        .call(move |db| db.runs().ids_for_rollout(&i3))
-        .await?;
-    let mut detail = view::detail(&r, &hosts, &approvals, &audit);
-    for h in detail.phases.iter_mut().flat_map(|p| p.hosts.iter_mut()) {
-        if h.run_id.is_none() {
-            h.run_id = run_ids.get(&h.host, h.workload.as_deref(), h.plan_digest.as_deref());
-        }
-        for a in &mut h.earlier {
-            a.run_id = run_ids.of_plan(&h.host, &a.digest);
-        }
-    }
-    detail.summary = state.link_rollout(detail.summary);
-    // The audit trail comes newest first; the timeline reads oldest first,
-    // so live entries append.
-    detail.events.reverse();
-    // A group takes its first host's copy of the plan; when that host holds
-    // none, any other host with the digest will do.
-    for g in detail.plans.iter_mut().filter(|g| g.plan.is_none()) {
-        g.plan = hosts
-            .iter()
-            .filter(|h| h.plan_digest.as_deref() == Some(g.digest.as_str()))
-            .find_map(|h| crate::views::stored_plan_view(h.plan.as_ref()));
-    }
-    let fleet = fleet_plan(state, &r.revision, &hosts).await?;
-    detail.summary.changes = plan_changes(&fleet);
-    detail.fleet = Some(fleet);
-    fill_health_checks(state, &r.revision, &hosts, &mut detail).await?;
-    // The limits are the revision's: one that no longer loads shows none.
-    if let Ok(revision) = state.revisions.load(&r.revision).await {
-        detail.limits = crate::rollout::limits::view(&revision, &hosts);
-    }
-    Ok(detail)
-}
-
-/// The union of the hosts' plans of `revision`, with each host's latest
-/// facts and labels for fact placeholders. Plans of another revision (the
-/// stragglers stage plans the stable one) count as unplanned.
-async fn fleet_plan(
-    state: &AppState,
-    revision: &str,
-    hosts: &[crate::store::RolloutHostRecord],
-) -> Result<buckle_api::FleetPlan, ApiError> {
-    let contexts = host_contexts(state, hosts.iter().map(|h| h.host.clone())).await?;
-    Ok(union_plan(revision, hosts, &contexts))
-}
-
-/// Each host's `{id, labels, facts}`, as fact placeholders read them.
-async fn host_contexts(
-    state: &AppState,
-    ids: impl IntoIterator<Item = String>,
-) -> Result<HashMap<String, serde_json::Value>, ApiError> {
-    let ids: std::collections::BTreeSet<String> = ids.into_iter().collect();
-    let reference = crate::views::reference_revision(&state.store, &state.revisions).await;
-    Ok(state
-        .store
-        .call(move |db| {
-            let mut out = HashMap::new();
-            for id in ids {
-                let facts = db.hosts().latest_facts(&id)?.map(|(f, _)| f);
-                let labels = db.hosts().get(&id)?.map(|h| match &reference {
-                    Some(rev) => crate::fleet::effective_labels(&h, &rev.fleet),
-                    None => h.effective_labels(),
-                });
-                out.insert(
-                    id.clone(),
-                    serde_json::json!({
-                        "id": id,
-                        "labels": labels.unwrap_or_default(),
-                        "facts": facts.unwrap_or(serde_json::Value::Null),
-                    }),
-                );
-            }
-            Ok(out)
-        })
-        .await?)
-}
-
-fn union_plan(
-    revision: &str,
-    hosts: &[crate::store::RolloutHostRecord],
-    contexts: &HashMap<String, serde_json::Value>,
-) -> buckle_api::FleetPlan {
-    let input: Vec<buckle_api::FleetHost> = hosts
-        .iter()
-        .map(|h| buckle_api::FleetHost {
-            host: crate::rollout::view::row_key(h),
-            plan: crate::rollout::view::rollout_plan(h)
-                .filter(|p| p.revision.is_empty() || p.revision == revision),
-            context: contexts.get(&h.host).cloned().unwrap_or_default(),
-        })
-        .collect();
-    buckle_api::FleetPlan::build(&input)
-}
-
-/// What a rollout changes: `None` until a host has planned.
-fn plan_changes(f: &buckle_api::FleetPlan) -> Option<buckle_api::ChangeCounts> {
-    (!f.hosts.is_empty()).then(|| f.changes())
-}
-
-/// Fills each phase's health gate: the required checks of the modules its
-/// hosts apply, each host judged against the revision it is moving to (the
-/// rollout's, or the stable one in the stragglers stage).
-async fn fill_health_checks(
-    state: &AppState,
-    rollout_revision: &str,
-    hosts: &[crate::store::RolloutHostRecord],
-    detail: &mut buckle_api::RolloutDetail,
-) -> Result<(), ApiError> {
-    let revision_of = |h: &crate::store::RolloutHostRecord| {
-        if h.runtime.revision.is_empty() {
-            rollout_revision.to_owned()
-        } else {
-            h.runtime.revision.clone()
-        }
-    };
-    let mut revisions = HashMap::new();
-    for id in hosts.iter().map(revision_of) {
-        if !revisions.contains_key(&id)
-            && let Ok(rev) = state.revisions.load(&id).await
-        {
-            revisions.insert(id, rev);
-        }
-    }
-    let plans: HashMap<&str, Option<buckle_api::PlanView>> = hosts
-        .iter()
-        .map(|h| (h.host.as_str(), crate::rollout::view::rollout_plan(h)))
-        .collect();
-    // Hosts without a plan are judged by their labels and facts.
-    let unplanned: Vec<String> = plans
-        .iter()
-        .filter(|(_, p)| p.is_none())
-        .map(|(h, _)| (*h).to_owned())
-        .collect();
-    let contexts = state
-        .store
-        .call(move |db| {
-            let mut out = HashMap::new();
-            for id in unplanned {
-                if let Some(h) = db.hosts().get(&id)? {
-                    let facts = db.hosts().latest_facts(&id)?.map(|(f, _)| f);
-                    out.insert(id, (h, facts.unwrap_or(serde_json::Value::Null)));
-                }
-            }
-            Ok(out)
-        })
-        .await?;
-    for phase in &mut detail.phases {
-        let mut checks: Vec<String> = Vec::new();
-        for entry in &phase.hosts {
-            let Some(record) = hosts.iter().find(|h| h.host == entry.host) else {
-                continue;
-            };
-            let Some(revision) = revisions.get(&revision_of(record)) else {
-                continue;
-            };
-            let selected = crate::views::selected_modules(
-                revision,
-                plans.get(record.host.as_str()).and_then(Option::as_ref),
-                contexts.get(&record.host).map(|(h, f)| (h, f)),
-            );
-            for check in
-                crate::views::required_checks(revision, selected.iter().map(String::as_str))
-            {
-                if !checks.contains(&check) {
-                    checks.push(check);
-                }
-            }
-        }
-        phase.health_checks = checks;
-    }
-    Ok(())
+    super::rollouts::detail(state, id, super::rollouts::Bodies::Full).await
 }
 
 async fn rollouts(state: Data, _: Authenticated, q: web::Query<PageQuery>) -> ApiResult {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0);
-    let (items, total) = state
+    let (records, total) = state
         .store
-        .call(move |db| {
-            let mut out = Vec::new();
-            for r in db.rollouts().list(limit, offset)? {
-                let hosts = db.rollouts().hosts(&r.id)?;
-                out.push((view::summary(&r, &hosts), hosts));
-            }
-            Ok((out, db.rollouts().count()?))
-        })
+        .read(move |db| Ok((db.rollouts().list(limit, offset)?, db.rollouts().count()?)))
         .await?;
-    let items = with_changes(&state, items).await?;
-    let items: Vec<_> = items.into_iter().map(|r| state.link_rollout(r)).collect();
+    let items = super::rollouts::summaries(&state, records).await?;
     let next = ((offset as u64 + items.len() as u64) < total)
         .then(|| (offset + items.len() as u32).to_string());
     Ok(HttpResponse::Ok().json(Page { items, next, total }))
-}
-
-/// Fills in what each rollout changes. A finished rollout's tally is kept,
-/// since its plans no longer change; facts are read once for all of them.
-async fn with_changes(
-    state: &AppState,
-    items: Vec<(
-        buckle_api::RolloutSummary,
-        Vec<crate::store::RolloutHostRecord>,
-    )>,
-) -> Result<Vec<buckle_api::RolloutSummary>, ApiError> {
-    let known = |id: &str| {
-        state
-            .rollout_changes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(id)
-            .copied()
-    };
-    let wanted = items
-        .iter()
-        .filter(|(s, _)| known(&s.id).is_none())
-        .flat_map(|(_, hosts)| hosts.iter().map(|h| h.host.clone()));
-    let contexts = host_contexts(state, wanted).await?;
-    Ok(items
-        .into_iter()
-        .map(|(mut s, hosts)| {
-            s.changes = known(&s.id).or_else(|| {
-                let changes = plan_changes(&union_plan(&s.revision, &hosts, &contexts))?;
-                let ended = matches!(
-                    s.state,
-                    RolloutState::Completed
-                        | RolloutState::RolledBack
-                        | RolloutState::Aborted
-                        | RolloutState::Skipped
-                );
-                if ended {
-                    state
-                        .rollout_changes
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(s.id.clone(), changes);
-                }
-                Some(changes)
-            });
-            s
-        })
-        .collect())
 }
 
 async fn rollout(state: Data, _: Authenticated, path: web::Path<String>) -> ApiResult {
@@ -2252,10 +1998,13 @@ async fn rollout_host_report(
     let workload = query.into_inner().workload;
     let rollout = resolve_rollout(&state, rollout).await?;
     let (r, h, w) = (rollout.clone(), host.clone(), workload.clone());
-    let (row, run) = state
+    let (row, plan, run) = state
         .store
-        .call(move |db| {
+        .read(move |db| {
             let row = db.rollouts().host(&r, &h, &w)?;
+            let plan = db
+                .plans()
+                .read(row.as_ref().and_then(|r| r.plan.as_ref()))?;
             // A placement's run is the one of its own plan; the cluster's
             // other placements have runs of their own.
             let run = match &row {
@@ -2265,7 +2014,7 @@ async fn rollout_host_report(
                 },
                 _ => db.runs().latest_for_rollout_host(&r, &h)?,
             };
-            Ok((row, run))
+            Ok((row, plan, run))
         })
         .await?;
     let row = row.ok_or_else(|| {
@@ -2274,12 +2023,6 @@ async fn rollout_host_report(
             buckle_api::placement_key(&host, Some(&workload))
         ))
     })?;
-    use serde::Deserialize as _;
-    let plan = row
-        .plan
-        .as_ref()
-        .filter(|p| !p.is_null())
-        .and_then(|p| buckle_core::plan::Plan::deserialize(p).ok());
     let report = match (run, plan) {
         // The run of the host's current plan (live or finished).
         (Some(run), Some(plan)) if run.plan_digest == plan.digest.to_string() => {
@@ -2312,9 +2055,9 @@ async fn rollout_plans(state: Data, _: Authenticated, path: web::Path<String>) -
 /// earlier attempts folded in.
 async fn rollout_runs(state: Data, _: Authenticated, path: web::Path<String>) -> ApiResult {
     let id = resolve_rollout(&state, path.into_inner()).await?;
-    let rows = state
+    let targets = state
         .store
-        .call(move |db| {
+        .read(move |db| {
             let ids = db.runs().ids_for_rollout(&id)?;
             let mut out = Vec::new();
             for h in db.rollouts().hosts(&id)? {
@@ -2341,15 +2084,11 @@ async fn rollout_runs(state: Data, _: Authenticated, path: web::Path<String>) ->
                     };
                     runs.push((attempt, run));
                 }
-                out.push((h, runs));
+                out.extend(crate::views::target_run(db, &h, runs)?);
             }
             Ok(out)
         })
         .await?;
-    let targets = rows
-        .into_iter()
-        .filter_map(|(h, runs)| crate::views::target_run(&h, runs))
-        .collect();
     Ok(HttpResponse::Ok().json(buckle_api::RolloutRuns { targets }))
 }
 
@@ -2397,7 +2136,7 @@ async fn rollout_reject(
     let i2 = id.clone();
     let record = state
         .store
-        .call(move |db| db.rollouts().get(&i2))
+        .read(move |db| db.rollouts().get(&i2))
         .await?
         .ok_or_else(|| ApiError::not_found(format!("No rollout '{id}'.")))?;
     // A finished rollout is not live in the controller (it would answer 404);
@@ -2658,7 +2397,7 @@ async fn audit(state: Data, _: Authenticated, q: web::Query<AuditQuery>) -> ApiR
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
     let page = state
         .store
-        .call(move |db| {
+        .read(move |db| {
             db.audit().page(&AuditFilter {
                 filter,
                 before: q.before,

@@ -140,6 +140,17 @@ pub struct StepView {
 }
 
 impl StepView {
+    /// The step without the text it writes.
+    pub(crate) fn outline(&self) -> StepView {
+        StepView {
+            unified: None,
+            preview: None,
+            display: None,
+            facts: None,
+            ..self.clone()
+        }
+    }
+
     pub fn is_change(&self) -> bool {
         self.outcome == StepOutcome::Change
     }

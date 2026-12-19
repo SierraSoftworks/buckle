@@ -6,7 +6,9 @@ pub mod catalog;
 mod error;
 pub mod logger;
 pub mod oidc;
+mod overview;
 mod ready;
+mod rollouts;
 mod routes;
 pub mod timeline;
 mod ui;
@@ -59,10 +61,10 @@ pub struct AppState {
     pub identity: Option<Arc<crate::identity::Issuer>>,
     /// Builds revisions, so a rejected one can be validated again.
     pub builder: Option<crate::source::RevisionBuilder>,
-    /// What each finished rollout changed, once worked out (the rollout
-    /// list would otherwise union every listed rollout's plans each time).
-    pub rollout_changes:
-        Arc<std::sync::Mutex<std::collections::HashMap<String, buckle_api::ChangeCounts>>>,
+    /// What the rollouts asked about last change across the fleet.
+    pub unions: Arc<rollouts::Unions>,
+    /// The Overview, ready to serve.
+    pub overview: overview::Snapshot,
     /// The states of Terraform stacks; `None` when the server keeps none.
     pub stacks: Option<crate::stacks::States>,
     /// What each stack publishes.
@@ -121,7 +123,8 @@ impl AppState {
             trace_url_template: None,
             identity: None,
             builder: None,
-            rollout_changes: Default::default(),
+            unions: Default::default(),
+            overview: Default::default(),
             stacks: None,
             outputs: None,
             schedules: None,
@@ -203,6 +206,7 @@ pub async fn serve(
     }
     let relay = timeline::spawn(state.store.clone(), state.events.clone(), cancel.clone());
     let state = web::Data::new(state);
+    tokio::spawn(rollouts::tally_ended(state.clone(), cancel.clone()));
     let server = actix_web::HttpServer::new(move || app(state.clone()))
         .disable_signals()
         .shutdown_timeout(10)

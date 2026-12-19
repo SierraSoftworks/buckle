@@ -9,7 +9,7 @@ use buckle_core::engine::Revision;
 use buckle_core::model::{FailureBudget, Parallelism};
 
 use super::model::{HostPhase, RolloutHostRecord};
-use super::{bake, view};
+use super::view;
 
 /// How many targets of a rollout run a module or workload, which of them
 /// hold a place of its `parallel` (in flight, or failed), and which failed
@@ -33,14 +33,6 @@ pub fn unchanged(h: &RolloutHostRecord) -> bool {
     r.plan_changes == Some(0) && r.plan_removals == Some(0) && r.deferred_modules.is_empty()
 }
 
-/// The modules row `h`'s plan expects to change, when it has one.
-pub fn plan_changes(h: &RolloutHostRecord) -> Option<BTreeSet<String>> {
-    let plan = h.plan.as_ref()?;
-    serde_json::from_value::<buckle_core::plan::Plan>(plan.clone())
-        .ok()
-        .map(|p| bake::planned(&p))
-}
-
 /// The modules or workloads row `h`'s failure is charged to: the module
 /// whose task failed and those of its failed checks, else what its plan
 /// changes, else everything it runs. A stack's is its own, never its
@@ -62,7 +54,7 @@ pub fn attributed(h: &RolloutHostRecord) -> Vec<String> {
             .filter_map(|c| c.split_once('/').map(|(m, _)| m.to_owned())),
     );
     if named.is_empty() && !h.runtime.kind.on_cluster() {
-        named = plan_changes(h).unwrap_or_default();
+        named = h.runtime.planned.clone().unwrap_or_default();
     }
     let named: Vec<String> = named
         .into_iter()

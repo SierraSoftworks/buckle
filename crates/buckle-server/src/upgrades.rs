@@ -19,7 +19,7 @@ use crate::rollout::HostLink;
 use buckle_api::{AgentUpgrade, UpgradeState};
 use buckle_proto::v1::{ServerMessage, Upgrade, UpgradeOutcome, server_message};
 use chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 /// Sessions an Upgrade is sent on before an agent that keeps reconnecting on
@@ -125,6 +125,15 @@ impl AgentUpgrades {
     /// The unsettled request for `host`.
     pub fn get(&self, host: &str) -> Option<AgentUpgrade> {
         self.lock().get(host).map(|p| p.upgrade.clone())
+    }
+
+    /// Every unsettled request, by host.
+    pub fn all(&self) -> BTreeMap<String, AgentUpgrade> {
+        let inner = self.lock();
+        inner
+            .iter()
+            .map(|(host, p)| (host.clone(), p.upgrade.clone()))
+            .collect()
     }
 
     /// Asks `host`'s agent (running `running`) to install `version`, or the

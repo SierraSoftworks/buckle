@@ -696,17 +696,13 @@ pub type AttemptRun = (Option<u32>, Option<(RunRecord, Vec<RunEvent>)>);
 /// run first (no attempt number), then those of the plans it applied before,
 /// newest first, each with its events. `None` before the row's first run.
 pub fn target_run(
+    db: &crate::store::Db<'_>,
     row: &crate::store::RolloutHostRecord,
     runs: Vec<AttemptRun>,
-) -> Option<buckle_api::TargetRun> {
-    use serde::Deserialize as _;
+) -> buckle_core::Result<Option<buckle_api::TargetRun>> {
     if runs.iter().all(|(_, run)| run.is_none()) {
-        return None;
+        return Ok(None);
     }
-    let read = |plan: Option<&serde_json::Value>| {
-        plan.filter(|p| !p.is_null())
-            .and_then(|p| Plan::deserialize(p).ok())
-    };
     let report = |run: &RunRecord, events: &[RunEvent], plan: Option<&Plan>| {
         let outcome: Option<ApplyOutcome> = run
             .outcome_json
@@ -717,7 +713,7 @@ pub fn target_run(
     let mut out: Option<buckle_api::TargetRun> = None;
     for (attempt, run) in runs {
         let Some(attempt) = attempt else {
-            let plan = read(row.plan.as_ref());
+            let plan = db.plans().read(row.plan.as_ref())?;
             let report = match (&run, &plan) {
                 (Some((run, events)), _) => report(run, events, plan.as_ref()),
                 // Planned again and not started since.
@@ -740,7 +736,8 @@ pub fn target_run(
             .earlier
             .iter()
             .find(|a| a.attempt == attempt)
-            .and_then(|a| read(a.plan.as_ref()));
+            .and_then(|a| a.plan.as_ref());
+        let plan = db.plans().read(plan)?;
         let report = report(&run, &events, plan.as_ref());
         match &mut out {
             Some(t) => t.absorb(attempt, report),
@@ -750,7 +747,7 @@ pub fn target_run(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The live progress update for one stored event of `run`.

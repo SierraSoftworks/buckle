@@ -545,6 +545,7 @@ session cookie or behind the same ACLs. Useful endpoints:
 
 | Route | Purpose |
 |---|---|
+| `GET /api/v1/overview` | What the Overview shows, in one answer: the fleet, the rollout in progress (or the newest) without its diffs, the newest revisions with their rollouts, and what is suspended. Answers `304` to an `If-None-Match` naming its `ETag` while nothing changed. |
 | `GET /api/v1/fleet` | Every host, cluster and stack with its status, health and applied revision. |
 | `GET /api/v1/attention` | What needs attention, worst first, as webhooks are told it (see [notifications](#notifications)). |
 | `GET /api/v1/rollouts`, `GET /api/v1/rollouts/{id}` | Rollouts with their phases, hosts and timeline. |

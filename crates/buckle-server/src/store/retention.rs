@@ -6,6 +6,7 @@
 //!   rows and summaries stay, their plans, outcomes and step events go. The
 //!   newest row of each target (and workload) and its newest healthy row
 //!   keep theirs, as does each target's newest run: the host page shows them;
+//! * removes the plan documents no row names any more;
 //! * returns free pages to the file (`incremental_vacuum`) and truncates the
 //!   WAL;
 //! * removes schema snapshots too old to restore.
@@ -30,6 +31,7 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 pub struct Swept {
     pub health_readings: usize,
     pub rollout_rows: usize,
+    pub plans: usize,
     pub runs: usize,
     pub run_events: usize,
     pub freed_pages: i64,
@@ -115,8 +117,11 @@ impl Store {
             .call(move |db| db.health().prune(now - HEALTH_RETENTION))
             .await?;
         let cutoff = now - PAYLOAD_RETENTION;
-        let rollout_rows = self
-            .transaction(move |db| trim_rollouts(db.conn(), cutoff))
+        let (rollout_rows, plans) = self
+            .transaction(move |db| {
+                let rows = trim_rollouts(db.conn(), cutoff)?;
+                Ok((rows, super::plans::sweep(db.conn())?))
+            })
             .await?;
         let (runs, run_events) = self
             .transaction(move |db| trim_runs(db.conn(), cutoff))
@@ -133,6 +138,7 @@ impl Store {
         Ok(Swept {
             health_readings,
             rollout_rows,
+            plans,
             runs,
             run_events,
             freed_pages,
@@ -158,6 +164,7 @@ pub async fn run(store: Store, cancel: CancellationToken) {
                 tracing::info!(
                     health_readings = swept.health_readings,
                     rollout_rows = swept.rollout_rows,
+                    plans = swept.plans,
                     runs = swept.runs,
                     run_events = swept.run_events,
                     freed_pages = swept.freed_pages,
@@ -195,10 +202,17 @@ mod tests {
         rollout("old", &old, "{}");
         rollout("stragglers", &old, r#"{"stragglers_open": true}"#);
         rollout("new", &recent, "{}");
+        // Each row names a plan of its own for now and for its earlier attempt.
         let row = |rollout: &str, host: &str, state: &str, at: &str| {
+            let plan = format!("{rollout}/{host}");
+            let earlier = format!("{plan}/1");
+            for id in [&plan, &earlier] {
+                conn.execute("INSERT INTO plans (id, doc) VALUES (?1, '{}')", [id])
+                    .unwrap();
+            }
             conn.execute(
-                "INSERT INTO rollout_hosts (rollout, host, workload, phase, state, plan, created_at, updated_at, detail) VALUES (?1, ?2, '', 'p', ?3, '{\"big\": true}', ?4, ?4, '{\"revision\": \"r\", \"earlier\": [{\"attempt\": 1, \"digest\": \"d\", \"state\": \"healthy\", \"at\": \"2026-01-01T00:00:00Z\", \"plan\": {\"big\": true}}]}')",
-                params![rollout, host, state, at],
+                "INSERT INTO rollout_hosts (rollout, host, workload, phase, state, plan, created_at, updated_at, detail) VALUES (?1, ?2, '', 'p', ?3, ?4, ?5, ?5, json_object('revision', 'r', 'earlier', json_array(json_object('attempt', 1, 'digest', 'd', 'state', 'healthy', 'at', '2026-01-01T00:00:00Z', 'plan', ?6))))",
+                params![rollout, host, state, plan, at, earlier],
             )
             .unwrap();
         };
@@ -264,10 +278,11 @@ mod tests {
             (
                 swept.health_readings,
                 swept.rollout_rows,
+                swept.plans,
                 swept.runs,
                 swept.run_events
             ),
-            (1, 1, 1, 1)
+            (1, 1, 2, 1, 1)
         );
 
         let (rows, runs, events, checks) = store

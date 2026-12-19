@@ -1,0 +1,130 @@
+//! `GET /overview`: everything the Overview shows, in one answer.
+//!
+//! The answer is worked out once for each state of the store and served
+//! ready-made until the store next changes, however many ask; an unchanged
+//! one is not sent again (`ETag`).
+
+use super::rollouts::{self, Bodies};
+use super::{ApiError, AppState};
+use crate::store::kv::keys;
+use actix_web::http::header;
+use actix_web::web::Bytes;
+use actix_web::{HttpRequest, HttpResponse};
+use buckle_api::{AgentUpgrade, Overview};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+/// How many of the newest revisions it shows.
+const REVISIONS: u32 = 5;
+
+/// The answer as last worked out.
+#[derive(Default)]
+pub struct Snapshot(tokio::sync::Mutex<Option<Ready>>);
+
+struct Ready {
+    /// What the server knew then: the store's version, and the agent
+    /// upgrades in progress, which it keeps in memory.
+    at: (u64, BTreeMap<String, AgentUpgrade>),
+    body: Bytes,
+    etag: String,
+}
+
+/// Answers `req` with the overview as it stands now.
+pub async fn respond(state: &AppState, req: &HttpRequest) -> Result<HttpResponse, ApiError> {
+    let (body, etag) = {
+        // Those who ask while it is worked out wait for that answer.
+        let mut ready = state.overview.0.lock().await;
+        let at = (state.store.version(), state.upgrades.all());
+        match &*ready {
+            Some(r) if r.at == at => (r.body.clone(), r.etag.clone()),
+            _ => {
+                let body = serde_json::to_vec(&build(state).await?).map_err(|e| {
+                    buckle_core::error::wrap_system(
+                        e,
+                        "The overview could not be serialised.",
+                        &["Report this issue with the server logs."],
+                    )
+                })?;
+                let etag = format!("\"{}\"", hex::encode(&Sha256::digest(&body)[..16]));
+                let body = Bytes::from(body);
+                *ready = Some(Ready {
+                    at,
+                    body: body.clone(),
+                    etag: etag.clone(),
+                });
+                (body, etag)
+            }
+        }
+    };
+    let known = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|t| t.trim().trim_start_matches("W/") == etag)
+        });
+    let mut response = match known {
+        true => HttpResponse::NotModified(),
+        false => HttpResponse::Ok(),
+    };
+    response
+        .insert_header((header::ETAG, etag))
+        // The browser asks every time, and is told when nothing changed.
+        .insert_header((header::CACHE_CONTROL, "private, no-cache"));
+    if known {
+        return Ok(response.finish());
+    }
+    Ok(response.content_type("application/json").body(body))
+}
+
+async fn build(state: &AppState) -> Result<Overview, ApiError> {
+    let fleet = super::routes::fleet_of(state).await?;
+    let active = fleet.active_rollout.clone();
+    let (latest, paused) = state
+        .store
+        .read(|db| {
+            let newest = db.rollouts().list(1, 0)?.into_iter().next();
+            Ok((newest.map(|r| r.id), db.paused().list()?))
+        })
+        .await?;
+    let rollout = match active.or(latest) {
+        Some(id) => Some(rollouts::detail(state, &id, Bodies::Outline).await?),
+        None => None,
+    };
+    // Beside the newest revisions, the ones the page points at.
+    let named = rollout.as_ref().map(|r| r.summary.revision.clone());
+    let (revisions, records, total) = state
+        .store
+        .read(move |db| {
+            let mut revisions = db.revisions().list(REVISIONS, 0)?;
+            let stable = db.kv().get(keys::STABLE_REVISION)?;
+            for id in named.iter().chain(&stable) {
+                if !revisions.iter().any(|r| r.id == *id)
+                    && let Some(r) = db.revisions().get(id)?
+                {
+                    revisions.push(r);
+                }
+            }
+            revisions.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+            let mut out = Vec::new();
+            let mut records = Vec::new();
+            for r in &revisions {
+                let rollout = db.rollouts().latest_for_revision(&r.id)?;
+                let is_stable = stable.as_deref() == Some(r.id.as_str());
+                let id = rollout.as_ref().map(|r| r.id.clone());
+                out.push(crate::source::summary(r, is_stable, id));
+                records.extend(rollout);
+            }
+            Ok((out, records, db.revisions().count()?))
+        })
+        .await?;
+    Ok(Overview {
+        fleet,
+        rollout,
+        revisions,
+        rollouts: rollouts::summaries(state, records).await?,
+        revisions_total: total,
+        paused,
+    })
+}

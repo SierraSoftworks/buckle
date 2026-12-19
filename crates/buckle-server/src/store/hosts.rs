@@ -7,6 +7,7 @@
 //! see hosts only, [`Hosts::targets`] hosts and clusters, [`Hosts::stacks`]
 //! stacks, and [`Hosts::target`] every kind.
 
+use super::cache::Caches;
 use super::{db_error, from_json, parse_ts, parse_ts_opt, to_json, ts};
 use buckle_api::{
     ClusterInfo, Connection as LinkState, HealthSummary, HostStatus, StackInfo, TargetKind,
@@ -15,6 +16,7 @@ use buckle_core::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// One row of `hosts`: a host, a cluster target or a stack.
 #[derive(Debug, Clone, PartialEq)]
@@ -112,6 +114,7 @@ pub struct NewCluster {
 /// Repository over `hosts` and `host_facts`.
 pub struct Hosts<'c> {
     conn: &'c Connection,
+    caches: &'c Caches,
 }
 
 const COLUMNS: &str = "host_id, agent_labels, labels, status, notes, token_hash, platform, arch, agent_version, applied_revision, last_plan_digest, connection, auth_method, first_seen, last_seen, health, health_at, drifted, kind, cluster, steward, reachable, reachable_error, drift_at, verified_tags, stack";
@@ -256,8 +259,8 @@ impl RawHost {
 }
 
 impl<'c> Hosts<'c> {
-    pub(super) fn new(conn: &'c Connection) -> Self {
-        Self { conn }
+    pub(super) fn new(conn: &'c Connection, caches: &'c Caches) -> Self {
+        Self { conn, caches }
     }
 
     /// Creates a host. Fails if it exists.
@@ -623,6 +626,7 @@ impl<'c> Hosts<'c> {
         self.conn
             .execute("DELETE FROM host_facts WHERE host_id = ?1", params![id])
             .map_err(db_error)?;
+        self.caches.forget_facts(id);
         self.conn
             .execute("DELETE FROM host_drift WHERE host_id = ?1", params![id])
             .map_err(db_error)?;
@@ -654,22 +658,46 @@ impl<'c> Hosts<'c> {
                 params![id, to_json(facts)?, ts(at)],
             )
             .map_err(db_error)?;
+        // For facts replaced within the clock's resolution.
+        self.caches.forget_facts(id);
         Ok(())
     }
 
-    /// The latest facts and when they were collected.
-    pub fn latest_facts(&self, id: &str) -> Result<Option<(serde_json::Value, DateTime<Utc>)>> {
-        let row: Option<(String, String)> = self
+    /// The latest facts and when they were collected. They are shared: a
+    /// document is tens of kilobytes, parsed once for each time it changes.
+    pub fn latest_facts(
+        &self,
+        id: &str,
+    ) -> Result<Option<(Arc<serde_json::Value>, DateTime<Utc>)>> {
+        let at: Option<String> = self
+            .conn
+            .prepare_cached("SELECT collected_at FROM host_facts WHERE host_id = ?1")
+            .and_then(|mut s| s.query_row(params![id], |r| r.get(0)).optional())
+            .map_err(db_error)?;
+        let Some(at) = at else { return Ok(None) };
+        if let Some(facts) = self.caches.facts(id, &at) {
+            return Ok(Some((facts, parse_ts(&at)?)));
+        }
+        let (text, at): (String, String) = self
             .conn
             .query_row(
                 "SELECT facts, collected_at FROM host_facts WHERE host_id = ?1",
                 params![id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()
             .map_err(db_error)?;
-        row.map(|(f, at)| Ok((from_json(&f)?, parse_ts(&at)?)))
-            .transpose()
+        let facts: Arc<serde_json::Value> = Arc::new(from_json(&text)?);
+        let collected = parse_ts(&at)?;
+        self.caches.keep_facts(id, at, facts.clone());
+        Ok(Some((facts, collected)))
+    }
+
+    /// The latest facts, or null before the target reported any.
+    pub fn facts_or_null(&self, id: &str) -> Result<Arc<serde_json::Value>> {
+        Ok(self
+            .latest_facts(id)?
+            .map(|(facts, _)| facts)
+            .unwrap_or_default())
     }
 }
 

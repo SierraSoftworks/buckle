@@ -333,7 +333,7 @@ impl Scheduler {
             .find_map(|o| o.rollout.as_ref().map(|r| r.id.clone()));
         let targets = self
             .store
-            .call(move |db| {
+            .read(move |db| {
                 let rows: Vec<buckle_api::RolloutHost> = match latest {
                     Some(id) => match db.rollouts().get(&id)? {
                         Some(r) => {
@@ -431,13 +431,13 @@ impl Scheduler {
         let name = name.to_owned();
         let list = self
             .store
-            .call(move |db| {
+            .read(move |db| {
                 let mut out = Vec::new();
                 for o in history(&db.kv(), &name)?.into_iter().take(limit) {
                     let rollout = match &o.rollout_id {
                         Some(id) => db.rollouts().get(id)?.map(|r| -> buckle_core::Result<_> {
-                            let hosts = db.rollouts().hosts(id)?;
-                            Ok(crate::rollout::view::summary(&r, &hosts))
+                            let progress = db.rollouts().progress(id)?;
+                            Ok(crate::rollout::view::summary(&r, progress))
                         }),
                         None => None,
                     }
@@ -476,7 +476,7 @@ pub async fn skipped(
     };
     let names: Vec<String> = rev.schedules.keys().cloned().collect();
     store
-        .call(move |db| {
+        .read(move |db| {
             let mut out = Vec::new();
             for name in names {
                 if let Some(o) = history(&db.kv(), &name)?.into_iter().next()

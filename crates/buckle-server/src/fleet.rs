@@ -8,6 +8,7 @@ use buckle_api::TargetKind;
 use buckle_core::model::{FleetConfig, PhasePolicy, RolloutPolicy};
 use buckle_core::selectors::{HostContext, HostIdentity, Labels, StackScope};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Converts string labels into selector values: `true`/`false` become
 /// booleans and canonical numbers become numbers, as they would in YAML, so
@@ -134,7 +135,7 @@ fn with_groups(mut ctx: HostContext, fleet: &FleetConfig) -> HostContext {
 /// each.
 pub fn record_context(
     host: &HostRecord,
-    facts: &serde_json::Value,
+    facts: &Arc<serde_json::Value>,
     fleet: &FleetConfig,
 ) -> HostContext {
     match (&host.kind, &host.cluster) {
@@ -305,7 +306,8 @@ fleet:
         let host = HostRecord::fixture("pi-1", reported, set, verified).await;
         // The agent always claims the edge tag.
         let facts = serde_json::json!({"tailscale": {"tags": ["tag:edge"]}});
-        assert_eq!(record_context(&host, &facts, &fleet).groups, groups);
+        let selected = record_context(&host, &Arc::new(facts), &fleet);
+        assert_eq!(selected.groups, groups);
         assert_eq!(trust_context(&host, &fleet).groups, trusted_groups);
     }
 

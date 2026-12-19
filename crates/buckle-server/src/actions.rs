@@ -6,13 +6,14 @@
 use crate::store::HostRecord;
 use buckle_api::{ActionInfo, TargetKind};
 use buckle_core::engine::Revision;
+use std::sync::Arc;
 
 /// The actions `record` offers at `revision`, in module order: a
 /// workload's implicit actions, then its jobs' task actions, then its own.
 pub fn list(
     revision: &Revision,
     record: &HostRecord,
-    facts: &serde_json::Value,
+    facts: &Arc<serde_json::Value>,
 ) -> Vec<ActionInfo> {
     match record.kind {
         TargetKind::Host => {
@@ -114,7 +115,7 @@ pub struct UnitHooks {
 pub fn unit(
     revision: &Revision,
     record: &HostRecord,
-    facts: &serde_json::Value,
+    facts: &Arc<serde_json::Value>,
     unit: &str,
 ) -> Option<UnitHooks> {
     use buckle_core::model::{RESUME_ACTION, SUSPEND_ACTION};
@@ -166,8 +167,8 @@ pub async fn units(
         .call(|db| {
             let mut out = Vec::new();
             for h in db.hosts().targets()? {
-                let facts = db.hosts().latest_facts(&h.id)?.map(|(f, _)| f);
-                out.push((h, facts.unwrap_or(serde_json::Value::Null)));
+                let facts = db.hosts().facts_or_null(&h.id)?;
+                out.push((h, facts));
             }
             Ok(out)
         })
@@ -257,8 +258,8 @@ pub async fn offered(
         .call(|db| {
             let mut out = Vec::new();
             for h in db.hosts().targets()? {
-                let facts = db.hosts().latest_facts(&h.id)?.map(|(f, _)| f);
-                out.push((h, facts.unwrap_or(serde_json::Value::Null)));
+                let facts = db.hosts().facts_or_null(&h.id)?;
+                out.push((h, facts));
             }
             let paused: std::collections::HashSet<(String, String)> = db
                 .paused()
