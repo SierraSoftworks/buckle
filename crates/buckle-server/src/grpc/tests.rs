@@ -120,6 +120,18 @@ async fn server_full(
     guard: SessionGuard,
     agents: AgentsConfig,
 ) -> Server {
+    server_signing(registration, whois, auth, guard, agents, None).await
+}
+
+/// A server that signs the tokens of stacks' runs with `stack_identity`.
+async fn server_signing(
+    registration: Registration,
+    whois: Option<Arc<dyn Whois>>,
+    auth: Vec<AgentAuth>,
+    guard: SessionGuard,
+    agents: AgentsConfig,
+    stack_identity: Option<Arc<crate::stacks::StackIssuer>>,
+) -> Server {
     let guard = Arc::new(guard);
     let node_ops = Arc::new(crate::node_ops::NodeOps::default());
     let data = tempfile::tempdir().unwrap();
@@ -158,6 +170,7 @@ async fn server_full(
     let stacks = crate::stacks::States::from_config(
         &crate::config::StacksConfig {
             state: Some(crate::config::StateStoreConfig::Disk {}),
+            identity: None,
         },
         store.clone(),
         data.path(),
@@ -200,6 +213,7 @@ async fn server_full(
         workload: Default::default(),
         node_ops: node_ops.clone(),
         stacks: Some(stacks.clone()),
+        stack_identity,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2607,6 +2621,17 @@ secrets:
 /// A host on a fleet whose stack `dns` runs on hosts with the role `runner`.
 async fn stack_host(reported: &[(&str, &str)], labels: &[(&str, &str)]) -> (Server, String) {
     let s = server(Registration::Auto, None, vec![AgentAuth::Token]).await;
+    stack_host_of(s, STACK, reported, labels).await
+}
+
+const STACK: &str = "name: dns\nrunner: home\nenv: { CF: '{{ secrets.TOKEN }}' }\n";
+
+async fn stack_host_of(
+    s: Server,
+    config: &str,
+    reported: &[(&str, &str)],
+    labels: &[(&str, &str)],
+) -> (Server, String) {
     let secrets = s.data.path().join("secrets");
     let stack = s.data.path().join("tree-abc/stacks/dns");
     for dir in [&secrets, &stack] {
@@ -2615,11 +2640,7 @@ async fn stack_host(reported: &[(&str, &str)], labels: &[(&str, &str)]) -> (Serv
     for name in ["state", "token", "other"] {
         std::fs::write(secrets.join(name), format!("{name}-value")).unwrap();
     }
-    std::fs::write(
-        stack.join("stack.yaml"),
-        "name: dns\nrunner: home\nenv: { CF: '{{ secrets.TOKEN }}' }\n",
-    )
-    .unwrap();
+    std::fs::write(stack.join("stack.yaml"), config).unwrap();
     std::fs::write(stack.join("main.tf"), "locals {}\n").unwrap();
     enrolled_host(s, "pi-1", "boot", STACKS, reported, labels).await
 }
@@ -2737,6 +2758,55 @@ async fn a_stack_is_opened_by_its_runner_only(
             assert!(denied, "a refusal is on the record");
         }
     }
+}
+
+/// The run's token says which stack runs and what it does. A server that
+/// signs none refuses the run before it locks the stack.
+#[tokio::test]
+async fn a_run_of_a_stack_with_an_identity_is_given_its_token() {
+    use buckle_proto::v1::StackOperation;
+    let config = format!("{STACK}identity: {{ audience: cloud }}\n");
+    let labels = [("role", "runner")];
+    let issuer = crate::stacks::StackIssuer::testing();
+    let with_issuer = |issuer| {
+        let agents = AgentsConfig::default();
+        let (auth, guard) = (vec![AgentAuth::Token], SessionGuard::default());
+        server_signing(Registration::Auto, None, auth, guard, agents, issuer)
+    };
+    let s = with_issuer(Some(issuer.clone())).await;
+    let (s, token) = stack_host_of(s, &config, &[], &labels).await;
+    let mut client = stacks_client(&s).await;
+    for (operation, subject) in [
+        (StackOperation::Plan, "stack:dns:plan"),
+        (StackOperation::Apply, "stack:dns:apply"),
+    ] {
+        let request = with_token(opening("dns", "r1", operation), &token);
+        let opened = client.open_stack(request).await.unwrap().into_inner();
+        let given = opened.secrets.unwrap().secrets;
+        let given = given
+            .into_iter()
+            .find(|s| s.name == buckle_core::stacks::IDENTITY_TOKEN)
+            .expect("a token");
+        let claims = issuer.verified(std::str::from_utf8(&given.value).unwrap(), "cloud");
+        assert_eq!(claims["sub"], subject);
+    }
+
+    let (s, token) = stack_host_of(with_issuer(None).await, &config, &[], &labels).await;
+    let mut client = stacks_client(&s).await;
+    let apply = with_token(opening("dns", "r1", StackOperation::Apply), &token);
+    let refused = client.open_stack(apply).await.unwrap_err();
+    assert!(refused.message().contains("stacks.identity"), "{refused}");
+    // Nothing was locked, so an import, which needs no token, goes ahead.
+    let import = with_token(opening("dns", "r2", StackOperation::Import), &token);
+    let opened = client.open_stack(import).await.unwrap().into_inner();
+    let names: Vec<String> = opened
+        .secrets
+        .unwrap()
+        .secrets
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(!names.contains(&buckle_core::stacks::IDENTITY_TOKEN.to_owned()));
 }
 
 #[tokio::test]

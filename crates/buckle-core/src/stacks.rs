@@ -32,6 +32,11 @@ pub fn opentofu(facts: &serde_json::Value) -> Result<semver::Version, String> {
     Ok(version)
 }
 
+/// What a stack's `env` reads the run's token as (`stack.yaml`'s
+/// `identity`), and the name the token has among the run's secrets, so that
+/// it travels and is scrubbed like one. A declared secret cannot take it.
+pub const IDENTITY_TOKEN: &str = "identity.token";
+
 /// One output of a stack.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

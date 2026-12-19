@@ -287,7 +287,7 @@ mod tests {
             ),
             (
                 "stacks/site/stack.yaml",
-                format!("name: site\nrunner: home\nenv: {{ TOKEN: '{{{{ secrets.CF }}}}' }}\nvars:\n  x: {value}\n"),
+                format!("name: site\nrunner: home\nidentity: {{ audience: a }}\nenv: {{ TOKEN: '{{{{ secrets.CF }}}}', JWT: '{{{{ identity.token }}}}' }}\nvars:\n  x: {value}\n"),
             ),
             ("stacks/site/main.tf", format!("variable \"x\" {{\n{declaration}\n}}\n")),
         ];
@@ -302,6 +302,7 @@ mod tests {
         for (name, value) in [
             ("CF", "s3cret"),
             ("stacks.dns.outputs.keys", r#"["a","b"]"#),
+            (crate::stacks::IDENTITY_TOKEN, "a.b.c"),
         ] {
             secrets.insert(Secret::new(name, value.into(), &key));
         }
@@ -377,6 +378,8 @@ mod tests {
         let inputs = inputs("", "~").unwrap();
         assert_eq!(inputs.env["REGION"].as_plain(), Some("eu"));
         assert!(inputs.env["TOKEN"].is_sensitive());
+        assert_eq!(reveal(&inputs.env["JWT"]), "a.b.c");
+        assert!(inputs.env["JWT"].is_sensitive());
         assert!(inputs.vars.is_empty(), "a null variable keeps its default");
     }
 

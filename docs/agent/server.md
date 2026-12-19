@@ -98,6 +98,14 @@ stacks:
     bucket: example-stacks
     access_key_id: "${{ env.STACKS_KEY_ID }}"
     secret_access_key: "${{ env.STACKS_KEY }}"
+  identity:
+    issuer: https://identity.example.com
+    publish:
+      endpoint: https://s3.eu-central-003.backblazeb2.com
+      region: eu-central-003
+      bucket: example-identity
+      access_key_id: "${{ env.IDENTITY_KEY_ID }}"
+      secret_access_key: "${{ env.IDENTITY_KEY }}"
 ```
 
 ### listen
@@ -454,6 +462,8 @@ the server runs none: a state cannot be made again, so where it goes is never a 
 | `state.access_key_id`, `state.secret_access_key` | **required** for `s3` | A key that may list, read and write the bucket. It never needs to delete. |
 | `state.prefix` | | Goes before every object's name, for a bucket shared with something else. |
 | `state.path_style` | `true` | `false` puts the bucket in the host name instead of the path. |
+| `identity.issuer` | **required** in `identity` | The `iss` of [stacks' tokens](../modules/stacks.md#signing-in-to-a-cloud): the public https address that serves what `publish` holds. |
+| `identity.publish` | **required** in `identity` | The bucket the public keys go to, with the keys of `state` other than `store`. The access key only needs to write. |
 
 - **The lock is the server's**, not the bucket's, so any S3 service will do. Point only one Buckle
   server at a prefix.
@@ -461,6 +471,18 @@ the server runs none: a state cannot be made again, so where it goes is never a 
   is told it is safe, and is uploaded when the bucket answers. The stack stays locked until then.
 - **States arrive encrypted** with a key only the runners get, so the bucket's owner cannot read
   them.
+
+With `stacks.identity`, the server signs a token for each run of a stack that declares an
+`identity`, with a key that is not the one of [identity](#identity):
+
+- **Keys**: one RSA key of 4096 bits (RS256, which Azure requires) at
+  `data_dir/identity/stacks.key`, made on first start. A smaller one is refused. To rotate, move it
+  to `stacks.retired.key` and restart; delete that a day later and restart again.
+- **Published, not served**: a cloud reads `.well-known/openid-configuration` and
+  `.well-known/jwks.json` under `issuer` over the internet, where the server need not be. It writes
+  both to the bucket at start and daily, and logs a warning when `issuer` does not serve them.
+- **Guard the bucket**: whoever can write those two files can sign in as any stack, so keep it
+  apart from buckets that others write to.
 
 ### notifications
 

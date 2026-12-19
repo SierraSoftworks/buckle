@@ -37,6 +37,10 @@ pub struct StackConfig {
     /// runner's.
     #[serde(default)]
     pub env: IndexMap<String, String>,
+    /// The token the server signs for each run, for a cloud that trusts it
+    /// in place of a stored credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<StackIdentity>,
     /// When a plan waits for an operator; the stricter of this and the
     /// phase's `approval` holds.
     #[serde(default)]
@@ -77,6 +81,15 @@ impl StackConfig {
             .filter_map(|(k, v)| Some((k.clone(), serde_json::to_value(v).ok()?)))
             .collect()
     }
+}
+
+/// `identity`: a token that says which stack runs, read as
+/// `{{ identity.token }}` in the stack's `env`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StackIdentity {
+    /// Whom the token is for (its `aud`), as the cloud expects it.
+    pub audience: String,
 }
 
 /// `fleet.stacks`: what holds for every stack.
@@ -217,7 +230,8 @@ runner: home
 labels: { tier: infra }
 needs: [dns, 'workload:grey', 'module:opentofu']
 vars: { zone_id: '{{ stacks.dns.outputs.zone_id }}', records: [a, b] }
-env: { CLOUDFLARE_API_TOKEN: '{{ secrets.CF }}' }
+env: { ARM_OIDC_TOKEN: '{{ identity.token }}' }
+identity: { audience: 'api://AzureADTokenExchange' }
 approval: required
 removal: destroy
 timeouts: { apply: 2h }
@@ -243,6 +257,7 @@ health:
     #[rstest]
     #[case::no_runner("name: dns\n")]
     #[case::auto_approval("name: dns\nrunner: home\napproval: auto\n")]
+    #[case::no_audience("name: dns\nrunner: home\nidentity: {}\n")]
     #[case::unknown_key("name: dns\nrunner: home\nwhen: 'true'\n")]
     fn a_stack_is_rejected(#[case] yaml: &str) {
         assert!(StackConfig::parse(yaml).is_err());

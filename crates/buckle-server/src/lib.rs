@@ -291,6 +291,18 @@ pub async fn run_with(
             .clone()
             .unwrap_or_else(|| VERSION.to_owned()),
     ));
+    let stack_identity = match &config.stacks.identity {
+        Some(identity) => {
+            let issuer = Arc::new(stacks::StackIssuer::load(
+                &config.data_dir.join("identity"),
+                identity.issuer.clone(),
+            )?);
+            let bucket = stacks::S3::new(&identity.publish, config::StacksConfig::PUBLISH)?;
+            tasks.push(tokio::spawn(issuer.clone().run(bucket, cancel.clone())));
+            Some(issuer)
+        }
+        None => None,
+    };
     if let Some(stacks) = &stacks {
         tracing::info!(store = %stacks.describe(), "keeping the state of stacks");
         tasks.push(tokio::spawn(stacks.clone().run(cancel.clone())));
@@ -314,6 +326,7 @@ pub async fn run_with(
         workload: Default::default(),
         node_ops: Default::default(),
         stacks,
+        stack_identity,
     };
     let grpc_listener = tokio::net::TcpListener::bind(&config.listen.grpc)
         .await
