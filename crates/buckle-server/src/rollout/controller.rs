@@ -18,7 +18,7 @@ use crate::clock::Clock;
 use crate::events::EventBus;
 use crate::secrets::ServerSecrets;
 use crate::source::cache::RevisionCache;
-use crate::store::{ApprovalRecord, NewAudit, Store, kv::keys};
+use crate::store::{ApprovalRecord, NewAudit, Progress, Store, kv::keys};
 use buckle_api::{HostStatus, LiveEvent, PhaseState, RevisionStatus, RolloutState, TargetKind};
 use buckle_core::engine::Revision;
 use buckle_core::model::{ApprovalPolicy, BaselinePolicy, FailurePolicy, SupersedePolicy};
@@ -837,7 +837,7 @@ fn take_places(usage: &mut HashMap<String, Usage>, runs: &[String]) {
 /// `needs` of `revision` names, as the targets' latest facts place them.
 fn group_members(
     revision: &Revision,
-    targets: &[(crate::store::HostRecord, serde_json::Value)],
+    targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
 ) -> BTreeMap<String, Vec<String>> {
     use buckle_core::model::Need;
     let needed: BTreeSet<String> = revision
@@ -2172,7 +2172,7 @@ impl Controller {
                          and is not deterministic: force apply, retry or skip the host"
                     );
                     h.plan_digest = Some(plan.digest.clone());
-                    h.plan = serde_json::from_slice(&plan.plan_json).ok();
+                    h.set_plan(&plan.plan_json);
                     h.runtime.approval_digest = intent_digest(h.runtime.kind, &plan);
                     h.runtime.error = Some(error.clone());
                     self.set_host_state(ri, hi, HostPhase::Held, "the plan is not deterministic");
@@ -2188,7 +2188,7 @@ impl Controller {
                 let from = h.plan_digest.clone().unwrap_or_default();
                 let h = &mut self.live[ri].hosts[hi];
                 h.plan_digest = Some(plan.digest.clone());
-                h.plan = serde_json::from_slice(&plan.plan_json).ok();
+                h.set_plan(&plan.plan_json);
                 h.runtime.approval_digest = intent_digest(h.runtime.kind, &plan);
                 h.runtime.plan_changes = Some(plan.changes);
                 h.runtime.plan_removals = Some(plan.removals);
@@ -2254,11 +2254,10 @@ impl Controller {
                 }
                 continue;
             }
-            let plan_json: Option<serde_json::Value> = serde_json::from_slice(&plan.plan_json).ok();
             {
                 let h = &mut self.live[ri].hosts[hi];
                 h.plan_digest = Some(plan.digest.clone());
-                h.plan = plan_json;
+                h.set_plan(&plan.plan_json);
                 h.runtime.approval_digest = intent_digest(h.runtime.kind, &plan);
                 h.runtime.plan_changes = Some(plan.changes);
                 h.runtime.plan_removals = Some(plan.removals);
@@ -2862,11 +2861,9 @@ impl Controller {
                 let h = record.id.clone();
                 let facts = self
                     .store
-                    .call(move |db| Ok(db.hosts().latest_facts(&h)?.map(|(f, _)| f)))
+                    .read(move |db| db.hosts().facts_or_null(&h))
                     .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(serde_json::Value::Null);
+                    .unwrap_or_default();
                 let ctx = crate::fleet::record_context(record, &facts, &rev.fleet);
                 let trusted = crate::fleet::trust_context(record, &rev.fleet);
                 update.secrets = Some(self.secrets.for_host(&rev, &ctx, &trusted).await);
@@ -3093,12 +3090,7 @@ impl Controller {
         let t = target.to_owned();
         let (record, facts) = self
             .store
-            .call(move |db| {
-                Ok((
-                    db.hosts().target(&t)?,
-                    db.hosts().latest_facts(&t)?.map(|(f, _)| f),
-                ))
-            })
+            .call(move |db| Ok((db.hosts().target(&t)?, db.hosts().facts_or_null(&t)?)))
             .await
             .map_err(CommandError::internal)?;
         let record =
@@ -3114,7 +3106,6 @@ impl Controller {
             .load(&applied)
             .await
             .map_err(CommandError::internal)?;
-        let facts = facts.unwrap_or(serde_json::Value::Null);
         let hooks = crate::actions::unit(&rev, &record, &facts, unit).ok_or_else(|| {
             CommandError::not_found(format!(
                 "{target} runs no '{unit}' at revision {}.",
@@ -3347,10 +3338,7 @@ impl Controller {
             .store
             .call(move |db| {
                 db.paused().remove(&t, &u)?;
-                Ok((
-                    db.hosts().target(&t)?,
-                    db.hosts().latest_facts(&t)?.map(|(f, _)| f),
-                ))
+                Ok((db.hosts().target(&t)?, db.hosts().facts_or_null(&t)?))
             })
             .await
             .map_err(CommandError::internal)?;
@@ -3373,7 +3361,6 @@ impl Controller {
         };
         self.tell_paused(&record).await;
         if record.kind != TargetKind::Host {
-            let facts = facts.unwrap_or(serde_json::Value::Null);
             self.revive_placement(&record, &facts, unit).await;
         }
         if let Some(host) = crate::views::load_summary(&self.store, &self.revisions, target).await {
@@ -3390,7 +3377,7 @@ impl Controller {
     async fn revive_placement(
         &mut self,
         record: &crate::store::HostRecord,
-        facts: &serde_json::Value,
+        facts: &Arc<serde_json::Value>,
         unit: &str,
     ) {
         for ri in 0..self.live.len() {
@@ -3706,7 +3693,7 @@ impl Controller {
         {
             let h = &mut self.live[ri].hosts[hi];
             h.plan_digest = Some(action.digest());
-            h.plan = None;
+            h.clear_plan();
             h.runtime.plan_changes = Some(1);
             h.runtime.plan_removals = Some(0);
             h.runtime.destructive = action.confirm;
@@ -4871,7 +4858,7 @@ impl Controller {
     async fn load_targets(
         &mut self,
         sync: Option<Arc<Revision>>,
-    ) -> buckle_core::Result<Vec<(crate::store::HostRecord, serde_json::Value)>> {
+    ) -> buckle_core::Result<Vec<(crate::store::HostRecord, Arc<serde_json::Value>)>> {
         let now = self.now();
         let (targets, stacks) = self
             .store
@@ -4881,8 +4868,8 @@ impl Controller {
                 }
                 let mut out = Vec::new();
                 for h in db.hosts().targets()? {
-                    let facts = db.hosts().latest_facts(&h.id)?.map(|(f, _)| f);
-                    out.push((h, facts.unwrap_or(serde_json::Value::Null)));
+                    let facts = db.hosts().facts_or_null(&h.id)?;
+                    out.push((h, facts));
                 }
                 Ok((out, db.hosts().stacks()?))
             })
@@ -5097,7 +5084,7 @@ impl Controller {
         &self,
         cluster: &str,
         fleet: &buckle_core::model::FleetConfig,
-        targets: &[(crate::store::HostRecord, serde_json::Value)],
+        targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
     ) -> bool {
         if let Some(steward) = self.executors.get(cluster)
             && self.connected(steward)
@@ -5120,7 +5107,7 @@ impl Controller {
         revision: &Revision,
         cluster: &buckle_core::selectors::HostContext,
         record: &crate::store::HostRecord,
-        facts: &serde_json::Value,
+        facts: &Arc<serde_json::Value>,
         phases: &[buckle_core::model::PhasePolicy],
     ) -> Vec<Placement> {
         let selected = buckle_core::engine::selected_workloads(revision, cluster);
@@ -5289,7 +5276,7 @@ impl Controller {
         &mut self,
         ri: usize,
         phases: Option<&BTreeSet<usize>>,
-        targets: &[(crate::store::HostRecord, serde_json::Value)],
+        targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
     ) -> Vec<Vec<String>> {
         let rows: Vec<usize> = (0..self.live[ri].hosts.len()).collect();
         let action = self.live[ri].record.runtime.action.is_some();
@@ -5430,7 +5417,7 @@ impl Controller {
         ri: usize,
         cluster: &str,
         rows: &[usize],
-        targets: &[(crate::store::HostRecord, serde_json::Value)],
+        targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
     ) -> Option<Vec<String>> {
         let live = &self.live[ri];
         let spec = self.clusters.get(cluster)?;
@@ -5463,7 +5450,7 @@ impl Controller {
         ri: usize,
         hi: usize,
         rows: &[usize],
-        targets: &[(crate::store::HostRecord, serde_json::Value)],
+        targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
     ) -> Option<stages::ClusterInput> {
         let live = &self.live[ri];
         let cluster = &live.hosts[hi].host;
@@ -5498,7 +5485,7 @@ impl Controller {
         cluster: &str,
         placements: &[usize],
         rows: &[usize],
-        targets: &[(crate::store::HostRecord, serde_json::Value)],
+        targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
     ) -> Option<stages::ClusterInput> {
         let live = &self.live[ri];
         let nodes = self.cluster_nodes(ri, cluster, rows, targets)?;
@@ -6146,7 +6133,7 @@ impl Controller {
 
     /// The modules row `hi`'s plan expects to change, when it has one.
     fn plan_changes(&self, ri: usize, hi: usize) -> Option<BTreeSet<String>> {
-        limits::plan_changes(&self.live[ri].hosts[hi])
+        self.live[ri].hosts[hi].runtime.planned.clone()
     }
 
     /// Row `hi` is in flight and holds a slot of its phase's `parallel`.
@@ -6433,7 +6420,7 @@ impl Controller {
             h.runtime.opened = false;
             h.runtime.waiting = None;
             h.plan_digest = None;
-            h.plan = None;
+            h.clear_plan();
             h.result = None;
             h.wave = None;
             h.runtime.request_id = None;
@@ -7956,7 +7943,7 @@ impl Controller {
         &mut self,
         ri: usize,
         record: &crate::store::HostRecord,
-        facts: &serde_json::Value,
+        facts: &Arc<serde_json::Value>,
         si: usize,
         carried: bool,
     ) {
@@ -8100,8 +8087,8 @@ impl Controller {
                 let Some(rec) = db.hosts().target(&h)? else {
                     return Ok(None);
                 };
-                let facts = db.hosts().latest_facts(&h)?.map(|(f, _)| f);
-                Ok(Some((rec, facts.unwrap_or(serde_json::Value::Null))))
+                let facts = db.hosts().facts_or_null(&h)?;
+                Ok(Some((rec, facts)))
             })
             .await
             .ok()
@@ -8193,13 +8180,9 @@ impl Controller {
                 let Some(rec) = db.hosts().target(&c)? else {
                     return Ok(None);
                 };
-                let facts = db.hosts().latest_facts(&c)?.map(|(f, _)| f);
+                let facts = db.hosts().facts_or_null(&c)?;
                 let checks = db.health().checks(&c)?;
-                Ok(Some((
-                    rec,
-                    facts.unwrap_or(serde_json::Value::Null),
-                    checks,
-                )))
+                Ok(Some((rec, facts, checks)))
             })
             .await;
         let Ok(Some((rec, facts, checks))) = found else {
@@ -8474,7 +8457,7 @@ impl Controller {
         &self,
         ri: usize,
         hi: usize,
-        targets: &[(crate::store::HostRecord, serde_json::Value)],
+        targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
     ) -> Pick {
         let live = &self.live[ri];
         let h = &live.hosts[hi];
@@ -8509,7 +8492,7 @@ impl Controller {
         &self,
         ri: usize,
         hi: usize,
-        targets: &[(crate::store::HostRecord, serde_json::Value)],
+        targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
     ) -> bool {
         let live = &self.live[ri];
         let cluster = &live.hosts[hi].host;
@@ -8559,7 +8542,7 @@ impl Controller {
         &self,
         target: &str,
         fleet: &buckle_core::model::FleetConfig,
-        targets: &[(crate::store::HostRecord, serde_json::Value)],
+        targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
     ) -> Vec<String> {
         if buckle_core::stacks::of_target(target).is_some() {
             return self.runners(target, fleet, targets);
@@ -8621,7 +8604,7 @@ impl Controller {
         &self,
         target: &str,
         fleet: &buckle_core::model::FleetConfig,
-        targets: &[(crate::store::HostRecord, serde_json::Value)],
+        targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
     ) -> Option<String> {
         let candidates = self.steward_candidates(target, fleet, targets);
         let in_cluster = candidates.iter().find(|c| {
@@ -8792,7 +8775,7 @@ impl Controller {
                 && host.applied_revision.as_deref() != Some(revision.as_str())
                 && !this.spoken_for_elsewhere(ri, &host.id)
         };
-        let candidates: Vec<(crate::store::HostRecord, serde_json::Value)> = match only {
+        let candidates: Vec<(crate::store::HostRecord, Arc<serde_json::Value>)> = match only {
             Some(host) => {
                 if self.live[ri].find(host).is_some() || self.spoken_for_elsewhere(ri, host) {
                     return;
@@ -8804,8 +8787,8 @@ impl Controller {
                         let Some(rec) = db.hosts().target(&h)? else {
                             return Ok(None);
                         };
-                        let facts = db.hosts().latest_facts(&h)?.map(|(f, _)| f);
-                        Ok(Some((rec, facts.unwrap_or(serde_json::Value::Null))))
+                        let facts = db.hosts().facts_or_null(&h)?;
+                        Ok(Some((rec, facts)))
                     })
                     .await;
                 match found {
@@ -8828,7 +8811,7 @@ impl Controller {
         // Stages are laid out over the whole phase (a cluster's nodes among
         // them), and a cluster's executors are looked for among every host,
         // so both need every target, not just the one admitted.
-        let mut targets: Option<Vec<(crate::store::HostRecord, serde_json::Value)>> =
+        let mut targets: Option<Vec<(crate::store::HostRecord, Arc<serde_json::Value>)>> =
             only.is_none().then(|| candidates.clone());
         for (host, facts) in &candidates {
             if !candidate(self, host) {
@@ -9080,11 +9063,21 @@ impl Controller {
                     {
                         run_ids.insert(rollout.to_owned(), db.runs().ids_for_rollout(rollout)?);
                     }
-                    Ok((entries, run_ids))
+                    // What each has changed in all, where it had more than
+                    // one plan.
+                    let mut totals = Vec::new();
+                    for h in &h2 {
+                        let plans = match h.runtime.earlier.is_empty() {
+                            true => view::PlanViews::default(),
+                            false => view::PlanViews::of(db, std::slice::from_ref(h))?,
+                        };
+                        totals.push(view::total(h, &plans));
+                    }
+                    Ok((entries, run_ids, totals))
                 })
                 .await;
             match result {
-                Ok((entries, run_ids)) => {
+                Ok((entries, run_ids, totals)) => {
                     self.flush_retry = None;
                     self.flush_failures = 0;
                     self.pending_clear.clear();
@@ -9106,13 +9099,14 @@ impl Controller {
                     for r in &rollouts {
                         if let Some(l) = self.live.iter().find(|l| l.record.id == r.id) {
                             self.events.publish(LiveEvent::RolloutChanged {
-                                rollout: view::summary(&l.record, &l.hosts),
+                                rollout: view::summary(&l.record, Progress::of(&l.hosts)),
                             });
                         }
                     }
-                    for h in &hosts {
+                    for (h, total) in hosts.iter().zip(totals) {
                         if let Some(l) = self.live.iter().find(|l| l.record.id == h.rollout) {
                             let mut host = view::host(&l.record, h, &l.approvals);
+                            host.total = total;
                             let ids = run_ids.get(&h.rollout);
                             host.run_id = ids.and_then(|ids| {
                                 ids.get(
@@ -9330,14 +9324,9 @@ impl Controller {
             .store
             .call(move |db| {
                 let rec = db.hosts().target(&h)?;
-                let facts = db.hosts().latest_facts(&h)?.map(|(f, _)| f);
+                let facts = db.hosts().facts_or_null(&h)?;
                 let digest = db.revisions().get(&rid)?.and_then(|r| r.tarball_digest);
-                Ok((
-                    rec,
-                    facts.unwrap_or(serde_json::Value::Null),
-                    digest,
-                    db.hosts().get(&receiver)?,
-                ))
+                Ok((rec, facts, digest, db.hosts().get(&receiver)?))
             })
             .await;
         let Ok((Some(record), facts, tree_digest, Some(receiver))) = found else {
@@ -9883,7 +9872,7 @@ impl Controller {
 /// authenticated with the cluster's workload identity).
 fn in_cluster_executor(
     host: &str,
-    targets: &[(crate::store::HostRecord, serde_json::Value)],
+    targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
 ) -> bool {
     targets
         .iter()

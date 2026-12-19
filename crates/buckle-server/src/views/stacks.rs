@@ -16,15 +16,16 @@ use buckle_core::engine::Revision;
 use buckle_core::model::Need;
 use buckle_core::stacks::{OutputRef, StackOutput};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-type Targets = Vec<(HostRecord, serde_json::Value)>;
+type Targets = Vec<(HostRecord, Arc<serde_json::Value>)>;
 
 /// The hosts, with the facts each last reported.
 fn hosts(db: &Db<'_>) -> buckle_core::Result<Targets> {
     let mut out = Vec::new();
     for host in db.hosts().list()? {
-        let facts = db.hosts().latest_facts(&host.id)?.map(|(f, _)| f);
-        out.push((host, facts.unwrap_or_default()));
+        let facts = db.hosts().facts_or_null(&host.id)?;
+        out.push((host, facts));
     }
     Ok(out)
 }
@@ -80,7 +81,7 @@ pub fn list(db: &Db<'_>, revision: Option<&Revision>) -> buckle_core::Result<Sta
 
 /// What keeps `host` from running a stack, as far as its row says. One whose
 /// agent predates stacks reports no OpenTofu either.
-fn lacks(host: &HostRecord, facts: &serde_json::Value) -> Option<String> {
+fn lacks(host: &HostRecord, facts: &Arc<serde_json::Value>) -> Option<String> {
     runner_lacks(host, facts, host.connection == Connection::Online, true)
 }
 

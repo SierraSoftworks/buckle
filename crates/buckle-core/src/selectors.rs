@@ -246,7 +246,7 @@ pub struct HostContext {
     pub stack: Option<StackScope>,
     pub groups: Vec<String>,
     /// The facts tree as collected by fact providers, mounted at `host.facts`.
-    pub facts: serde_json::Value,
+    pub facts: Arc<serde_json::Value>,
     pub vars: Vars,
     pub secrets: Arc<SecretStore>,
     pub module: Option<ModuleScope>,
@@ -338,7 +338,11 @@ impl HostContext {
     /// This context with the host's verified tags in place of whatever the
     /// facts tree says they are.
     pub fn with_verified_tags(mut self, tags: &[String]) -> Self {
-        set_path(&mut self.facts, VERIFIED_TAGS_FACT, serde_json::json!(tags));
+        let tags = serde_json::json!(tags);
+        // Agents mostly say the same: the shared tree then stays shared.
+        if !says(&self.facts, VERIFIED_TAGS_FACT, &tags) {
+            set_path(Arc::make_mut(&mut self.facts), VERIFIED_TAGS_FACT, tags);
+        }
         self
     }
 
@@ -391,8 +395,8 @@ impl HostContext {
         selector_namespaces(filter.raw()).applies_to(self.target)
     }
 
-    pub fn with_facts(mut self, facts: serde_json::Value) -> Self {
-        self.facts = facts;
+    pub fn with_facts(mut self, facts: impl Into<Arc<serde_json::Value>>) -> Self {
+        self.facts = facts.into();
         self
     }
 
@@ -603,7 +607,7 @@ impl HostContext {
                     .collect(),
             ),
         );
-        host.insert("facts".into(), self.facts.clone());
+        host.insert("facts".into(), self.facts.as_ref().clone());
         serde_json::Value::Object(host)
     }
 }
@@ -684,6 +688,23 @@ fn set_path(root: &mut serde_json::Value, path: &str, value: serde_json::Value) 
         current = map.entry(part).or_insert(serde_json::Value::Null);
     }
     *current = value;
+}
+
+/// Whether [`set_path`] would change nothing: `path` holds `value`, and no
+/// segment of it has another spelling that lookups could find first.
+fn says(root: &serde_json::Value, path: &str, value: &serde_json::Value) -> bool {
+    let mut current = root;
+    for part in path.split('.') {
+        let serde_json::Value::Object(map) = current else {
+            return false;
+        };
+        let mut spellings = map.iter().filter(|(k, _)| k.eq_ignore_ascii_case(part));
+        match (spellings.next(), spellings.next()) {
+            (Some((k, v)), None) if k == part => current = v,
+            _ => return false,
+        }
+    }
+    current == value
 }
 
 impl Filterable for HostContext {

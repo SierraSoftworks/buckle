@@ -2853,26 +2853,30 @@ async fn a_retried_host_keeps_what_its_failed_attempt_applied() {
     assert_eq!((first.attempt, first.digest.as_str()), (1, "d1"));
     assert_eq!(first.state, HostPhase::Failed);
 
-    let view = super::view::host(&r, a, &[]);
-    assert_eq!(view.earlier.len(), 1);
-    let total = view.total.expect("a total across attempts");
+    assert_eq!(super::view::host(&r, a, &[]).earlier.len(), 1);
+
+    let (i, row) = (id.clone(), a.clone());
+    let (plans, kept) = h
+        .store
+        .read(move |db| {
+            Ok((
+                super::view::PlanViews::of(db, std::slice::from_ref(&row))?,
+                db.rollouts().plan_of(&i, "a", "d1")?,
+            ))
+        })
+        .await
+        .unwrap();
+    let total = super::view::total(a, &plans).expect("a total across attempts");
     assert_eq!(
         total.modify, 2,
         "both modules the rollout changed: {total:?}"
     );
-    let plan = super::view::rollout_plan(a).unwrap();
+    let plan = super::view::rollout_plan(a, &plans).unwrap();
     let modules: Vec<_> = plan.modules.iter().map(|m| m.module.as_str()).collect();
     assert!(
         modules.contains(&"web") && modules.contains(&"db"),
         "{modules:?}"
     );
-
-    let i = id.clone();
-    let kept = h
-        .store
-        .call(move |db| db.rollouts().plan_of(&i, "a", "d1"))
-        .await
-        .unwrap();
     assert!(
         kept.is_some(),
         "the failed attempt's run still finds its plan"

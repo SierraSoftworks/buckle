@@ -22,9 +22,9 @@ use std::cell::RefCell;
 use buckle_api::{
     ActionRequest, ActionStarted, ApproveRequest, AuditEntry, ContinueRequest, CreateTarget,
     CsrfToken, ErrorBody, ExecutorSpec, Fleet, HostDetail, HostPatch, HostPreview, HostSummary,
-    JoinOptions, JoinRequest, JoinTicket, Me, Page, PlanGroup, RejectRequest, RevisionSummary,
-    RolloutDetail, RolloutRuns, RolloutSummary, RunReport, RunSummary, StackDetail, StackList,
-    StartActionRollout, StartRollout, UnlockStack, UpgradeRequest,
+    JoinOptions, JoinRequest, JoinTicket, Me, Overview, Page, PlanGroup, RejectRequest,
+    RevisionSummary, RolloutDetail, RolloutRuns, RolloutSummary, RunReport, RunSummary,
+    StackDetail, StackList, StartActionRollout, StartRollout, UnlockStack, UpgradeRequest,
 };
 use gloo_net::http::{Request, RequestBuilder, Response};
 use serde::Serialize;
@@ -255,6 +255,12 @@ pub async fn logout() -> Result<(), ApiError> {
 
 // ------------------------------------------------------------------ fleet and hosts
 
+/// `GET /overview`: everything the Overview shows, in one answer.
+pub async fn overview() -> Result<Overview, ApiError> {
+    demo!(demo_store::overview());
+    get("/overview").await
+}
+
 pub async fn fleet() -> Result<Fleet, ApiError> {
     demo!(demo_store::fleet());
     get("/fleet").await
@@ -401,12 +407,6 @@ pub async fn pause_unit(
         Some(o) => Ok(o.run),
         None => Ok(None),
     }
-}
-
-/// Every unit suspended across the fleet.
-pub async fn paused_units() -> Result<Vec<buckle_api::PausedUnit>, ApiError> {
-    demo!(demo_store::paused_units());
-    get("/units/paused").await
 }
 
 /// Every action the fleet offers now, with the targets offering it that

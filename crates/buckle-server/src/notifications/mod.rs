@@ -196,15 +196,11 @@ impl Notifier {
         let refusals_since = now - Duration::seconds(attention::REFUSAL_ATTENTION);
         let gathered = self
             .store
-            .call(move |db| {
+            .read(move |db| {
                 let mut targets = Vec::new();
                 let mut checks = Vec::new();
                 for h in db.hosts().targets()? {
-                    let facts = db
-                        .hosts()
-                        .latest_facts(&h.id)?
-                        .map(|(f, _)| f)
-                        .unwrap_or(serde_json::Value::Null);
+                    let facts = db.hosts().facts_or_null(&h.id)?;
                     let mut s = crate::views::host_summary(&h, &facts, fleet.as_deref());
                     s.cluster_status =
                         crate::views::cluster_status(db, &h, &facts, fleet.as_deref())?;
@@ -226,12 +222,7 @@ impl Notifier {
                     targets.push(s);
                 }
                 let stacks = crate::views::stacks::list(db, fleet.as_deref())?.stacks;
-                let active = db
-                    .rollouts()
-                    .list(50, 0)?
-                    .into_iter()
-                    .find(|r| r.is_active());
-                let rollout = match active {
+                let rollout = match db.rollouts().active()? {
                     Some(r) => {
                         let hosts = db.rollouts().hosts(&r.id)?;
                         let approvals = db.approvals().for_rollout(&r.id)?;
@@ -278,7 +269,7 @@ impl Notifier {
             .extract_if(.., |h| h.kind == TargetKind::Cluster)
             .collect();
         let skipped = crate::schedules::skipped(&self.store, &self.revisions).await?;
-        let paused = self.store.call(|db| db.paused().list()).await?;
+        let paused = self.store.read(|db| db.paused().list()).await?;
         let checks: Vec<TargetChecks<'_>> = checks
             .iter()
             .map(|(target, checks)| TargetChecks { target, checks })

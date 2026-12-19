@@ -1,19 +1,24 @@
-//! Persistence: one SQLite database behind a single connection.
+//! Persistence: one SQLite database, written by one connection and read by
+//! as many as ask at once.
 //!
-//! All access goes through [`Store::call`], which runs a closure against the
-//! connection on tokio's blocking pool so the async runtime never waits on
-//! disk. The closure receives a [`Db`] from which the per-aggregate
-//! repositories ([`Db::hosts`], [`Db::revisions`], …) are borrowed; a
-//! [`Store::transaction`] wraps several repository calls atomically.
+//! Writes go through [`Store::call`], which runs a closure against the
+//! writing connection on tokio's blocking pool so the async runtime never
+//! waits on disk; a [`Store::transaction`] wraps several repository calls
+//! atomically. What only reads goes through [`Store::read`], which waits for
+//! no writer and holds none up. The closures receive a [`Db`] from which the
+//! per-aggregate repositories ([`Db::hosts`], [`Db::revisions`], …) are
+//! borrowed.
 
 mod approvals;
 mod audit;
+mod cache;
 pub mod drift;
 mod health;
 mod hosts;
 pub mod kv;
 pub mod notifications;
 mod paused;
+mod plans;
 mod reports;
 pub mod retention;
 mod revisions;
@@ -30,15 +35,18 @@ pub use hosts::{HostRecord, Hosts, NewCluster, NewHost, WORKLOAD_AUTH_PREFIX};
 pub use kv::Kv;
 pub use notifications::Notifications;
 pub use paused::PausedUnits;
+pub use plans::{PlanDoc, Plans};
 pub use reports::AgentReports;
 pub use revisions::{RevisionRecord, Revisions};
-pub use rollouts::{RolloutHostRecord, RolloutRecord, Rollouts};
+pub use rollouts::{Progress, RolloutHostRecord, RolloutRecord, Rollouts};
 pub use runs::{ABANDONED, ActionRunRecord, RUNNING, RolloutRunIds, RunEvent, RunRecord, Runs};
 
 use buckle_core::Result;
+use cache::Caches;
 use chrono::{DateTime, Utc};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Schema migrations, applied in order and recorded in `migrations`.
@@ -453,12 +461,51 @@ ALTER TABLE runs ADD COLUMN local TEXT;
     r#"
 ALTER TABLE hosts ADD COLUMN stack TEXT;
 "#,
+    // 22: plan documents leave the rollout rows, which are rewritten on
+    // every state change and read by every listing, for a table of their
+    // own: `rollout_hosts.plan` and each earlier attempt's `plan` become
+    // their ids. A rollout knows whether the controller still works on it
+    // (`live`), and keeps what it changed once it has ended (`changes`).
+    // The indexes answer a rollout's progress and a revision's latest
+    // rollout without reading the rows.
+    r#"
+CREATE TABLE plans (
+    id TEXT PRIMARY KEY NOT NULL,
+    doc TEXT NOT NULL
+);
+INSERT INTO plans (id, doc)
+SELECT 'row-' || rowid, plan FROM rollout_hosts WHERE plan IS NOT NULL AND plan != 'null';
+UPDATE rollout_hosts SET plan = CASE WHEN plan = 'null' THEN NULL ELSE 'row-' || rowid END
+WHERE plan IS NOT NULL;
+INSERT INTO plans (id, doc)
+SELECT 'row-' || h.rowid || '-' || e.key, json_extract(e.value, '$.plan')
+FROM (SELECT rowid, detail FROM rollout_hosts WHERE json_valid(detail)) h, json_each(h.detail, '$.earlier') e
+WHERE json_type(e.value, '$.plan') = 'object';
+UPDATE rollout_hosts SET detail = json_set(detail, '$.earlier', json((
+    SELECT json_group_array(json(CASE json_type(e.value, '$.plan')
+        WHEN 'object' THEN json_set(e.value, '$.plan', 'row-' || rollout_hosts.rowid || '-' || e.key)
+        ELSE json_remove(e.value, '$.plan') END))
+    FROM json_each(rollout_hosts.detail, '$.earlier') e)))
+WHERE json_valid(detail) AND json_type(detail, '$.earlier') = 'array';
+CREATE INDEX rollout_hosts_state ON rollout_hosts(rollout, state);
+
+ALTER TABLE rollouts ADD COLUMN live INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE rollouts ADD COLUMN changes TEXT;
+UPDATE rollouts SET live = 0 WHERE state IN ('rolled_back', 'aborted', 'skipped')
+    OR (state = 'completed' AND json_valid(detail) AND NOT COALESCE(json_extract(detail, '$.stragglers_open'), 0));
+CREATE INDEX rollouts_live ON rollouts(started_at) WHERE live = 1;
+CREATE INDEX rollouts_revision ON rollouts(revision, started_at);
+"#,
 ];
 
 /// A handle to the database. Cheap to clone.
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    readers: Arc<Readers>,
+    caches: Arc<Caches>,
+    /// Moves on with every write; see [`Store::version`].
+    version: Arc<AtomicU64>,
     restored: Option<Arc<Restored>>,
     /// The database file (`None` in memory), for its snapshots.
     path: Option<Arc<PathBuf>>,
@@ -483,17 +530,41 @@ impl std::fmt::Debug for Store {
     }
 }
 
-/// Borrowed access to the connection, handed to [`Store::call`] closures.
+/// Connections that only read, kept open for the next reader. In WAL mode a
+/// reader sees the last commit, beside whatever is being written.
+#[derive(Default)]
+struct Readers {
+    idle: Mutex<Vec<Connection>>,
+}
+
+/// How many readers stay open; a burst opens more and closes them after.
+const IDLE_READERS: usize = 4;
+
+impl Readers {
+    fn take(&self, path: &Path) -> Result<Connection> {
+        let idle = self.idle.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        match idle {
+            Some(conn) => Ok(conn),
+            None => connect_reader(path),
+        }
+    }
+
+    fn give(&self, conn: Connection) {
+        let mut idle = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+        if idle.len() < IDLE_READERS {
+            idle.push(conn);
+        }
+    }
+}
+
+/// Borrowed access to the connection, handed to [`Store::call`] and
+/// [`Store::read`] closures.
 pub struct Db<'c> {
     conn: &'c Connection,
+    caches: &'c Caches,
 }
 
 impl<'c> Db<'c> {
-    /// Wraps a connection (for code already holding one).
-    pub fn new(conn: &'c Connection) -> Self {
-        Self { conn }
-    }
-
     /// The raw connection.
     pub fn conn(&self) -> &'c Connection {
         self.conn
@@ -501,7 +572,7 @@ impl<'c> Db<'c> {
 
     /// Hosts and their enrolment.
     pub fn hosts(&self) -> Hosts<'c> {
-        Hosts::new(self.conn)
+        Hosts::new(self.conn, self.caches)
     }
 
     /// Revisions built from the source.
@@ -511,7 +582,12 @@ impl<'c> Db<'c> {
 
     /// Rollouts and their per-host rows.
     pub fn rollouts(&self) -> Rollouts<'c> {
-        Rollouts::new(self.conn)
+        Rollouts::new(self.conn, self.caches)
+    }
+
+    /// The plan documents rollout rows name.
+    pub fn plans(&self) -> Plans<'c> {
+        Plans::new(self.conn, self.caches)
     }
 
     /// Phase approvals.
@@ -601,6 +677,9 @@ impl Store {
             .map_err(join_error)??;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: Default::default(),
+            caches: Default::default(),
+            version: Default::default(),
             restored: restored.map(Arc::new),
             path: Some(Arc::new(file)),
         })
@@ -612,6 +691,9 @@ impl Store {
         configure(&conn, false)?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: Default::default(),
+            caches: Default::default(),
+            version: Default::default(),
             restored: None,
             path: None,
         };
@@ -636,13 +718,54 @@ impl Store {
         self.restored = Some(Arc::new(restored));
     }
 
-    /// Runs `f` against the connection on the blocking pool.
+    /// Counts the writes: a value read before a [`Store::read`] that is
+    /// still current later says that the read would answer the same.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    /// Runs `f`, which only reads, on a connection of its own (see
+    /// [`Readers`]), against one consistent state of the database. A write
+    /// fails. In memory there is one connection, which it borrows.
+    pub async fn read<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: for<'c> FnOnce(&Db<'c>) -> Result<T> + Send + 'static,
+    {
+        let Some(path) = self.path.clone() else {
+            return self
+                .call(move |db| {
+                    let _only = ReadOnly::new(db.conn)?;
+                    f(db)
+                })
+                .await;
+        };
+        let (readers, caches) = (self.readers.clone(), self.caches.clone());
+        tokio::task::spawn_blocking(move || {
+            let conn = readers.take(&path)?;
+            conn.execute_batch("BEGIN").map_err(db_error)?;
+            let out = f(&Db {
+                conn: &conn,
+                caches: &caches,
+            });
+            // One that will not end its transaction is dropped, not reused.
+            if conn.execute_batch("COMMIT").is_ok() {
+                readers.give(conn);
+            }
+            out
+        })
+        .await
+        .map_err(join_error)?
+    }
+
+    /// Runs `f` against the writing connection on the blocking pool.
     pub async fn call<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
         F: for<'c> FnOnce(&Db<'c>) -> Result<T> + Send + 'static,
     {
         let conn = self.conn.clone();
+        let (caches, version) = (self.caches.clone(), self.version.clone());
         tokio::task::spawn_blocking(move || {
             // A panic inside an earlier closure poisons the lock; the
             // connection itself is still sound, so recover rather than
@@ -657,7 +780,15 @@ impl Store {
                 tracing::warn!("rolling back a transaction an earlier call left open");
                 let _ = guard.execute_batch("ROLLBACK");
             }
-            f(&Db::new(&guard))
+            let before = guard.total_changes();
+            let out = f(&Db {
+                conn: &guard,
+                caches: &caches,
+            });
+            if guard.total_changes() != before {
+                version.fetch_add(1, Ordering::Release);
+            }
+            out
         })
         .await
         .map_err(join_error)?
@@ -704,6 +835,34 @@ fn connect(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Opens a connection that only reads the database file at `path`.
+fn connect_reader(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(db_error)?;
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(db_error)?;
+    Ok(conn)
+}
+
+/// Keeps a connection from writing while it lives.
+struct ReadOnly<'c>(&'c Connection);
+
+impl<'c> ReadOnly<'c> {
+    fn new(conn: &'c Connection) -> Result<Self> {
+        conn.pragma_update(None, "query_only", true)
+            .map_err(db_error)?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for ReadOnly<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.pragma_update(None, "query_only", false);
+    }
+}
+
 /// The latest migration recorded in the database (0: none yet).
 fn schema(conn: &Connection) -> Result<i64> {
     conn.execute_batch(
@@ -719,9 +878,11 @@ fn schema(conn: &Connection) -> Result<i64> {
 /// The most the WAL keeps on disk after a checkpoint.
 const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 
+/// How long a statement waits for a lock another connection holds.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn configure(conn: &Connection, on_disk: bool) -> Result<()> {
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(db_error)?;
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(db_error)?;
     // Takes effect on a new database only; an existing one is converted by
     // `incremental_vacuum` after migrating.
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
@@ -973,5 +1134,62 @@ mod tests {
             .await;
         assert!(result.is_err());
         assert_eq!(store.call(|db| db.kv().get("a")).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_reader_neither_waits_for_a_writer_nor_sees_half_its_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("buckle.db")).await.unwrap();
+        store.call(|db| db.kv().set("k", "before")).await.unwrap();
+        let (wrote, writing) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let writer = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .transaction(move |db| {
+                        db.kv().set("k", "after")?;
+                        wrote.send(()).unwrap();
+                        finished.recv().unwrap();
+                        Ok(())
+                    })
+                    .await
+            })
+        };
+        tokio::task::spawn_blocking(move || writing.recv().unwrap())
+            .await
+            .unwrap();
+        let (version, read) = (store.version(), store.read(|db| db.kv().get("k")));
+        let during = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("the reader does not wait for the writer");
+        assert_eq!(during.unwrap().as_deref(), Some("before"));
+
+        finish.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+        assert_eq!(
+            store.read(|db| db.kv().get("k")).await.unwrap().as_deref(),
+            Some("after")
+        );
+        assert!(store.version() > version, "a write moves the version on");
+        let version = store.version();
+        store.call(|db| db.kv().get("k")).await.unwrap();
+        assert_eq!(store.version(), version, "a read does not");
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_read_cannot_write(#[values(true, false)] on_disk: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = match on_disk {
+            true => Store::open(&dir.path().join("buckle.db")).await.unwrap(),
+            false => Store::in_memory().await.unwrap(),
+        };
+        assert!(store.read(|db| db.kv().set("k", "v")).await.is_err());
+        store.call(|db| db.kv().set("k", "v")).await.unwrap();
+        assert_eq!(
+            store.read(|db| db.kv().get("k")).await.unwrap().as_deref(),
+            Some("v")
+        );
     }
 }

@@ -28,7 +28,7 @@ pub type RolloutHosts = BTreeMap<(String, String, String), u64>;
 /// Counts the hosts of every live rollout by phase and state.
 pub async fn rollout_hosts(store: &Store) -> buckle_core::Result<RolloutHosts> {
     store
-        .call(|db| {
+        .read(|db| {
             let mut out = RolloutHosts::new();
             for rollout in db.rollouts().live()? {
                 for host in db.rollouts().hosts(&rollout.id)? {

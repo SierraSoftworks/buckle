@@ -1003,9 +1003,9 @@ impl FleetService {
             .store
             .call(move |db| {
                 let rec = db.hosts().get(&h)?;
-                let facts = db.hosts().latest_facts(&h)?.map(|(f, _)| f);
+                let facts = db.hosts().facts_or_null(&h)?;
                 let paused: Vec<String> = db.paused().of(&h)?.into_iter().map(|u| u.unit).collect();
-                Ok((rec, facts.unwrap_or(serde_json::Value::Null), paused))
+                Ok((rec, facts, paused))
             })
             .await;
         let (record, facts, paused_modules) = match record {
@@ -2283,12 +2283,8 @@ impl Fleet for FleetService {
             .store
             .call(move |db| {
                 let rec = db.hosts().get(&h)?;
-                let facts = db.hosts().latest_facts(&h)?.map(|(f, _)| f);
-                Ok((
-                    rec,
-                    facts.unwrap_or(serde_json::Value::Null),
-                    db.revisions().get(&r)?,
-                ))
+                let facts = db.hosts().facts_or_null(&h)?;
+                Ok((rec, facts, db.revisions().get(&r)?))
             })
             .await
             .map_err(internal)?;
@@ -2347,7 +2343,7 @@ impl Fleet for FleetService {
             .call(move |db| {
                 Ok((
                     db.hosts().get(&h)?,
-                    db.hosts().latest_facts(&h)?.map(|(f, _)| f),
+                    db.hosts().facts_or_null(&h)?,
                     db.hosts().target(&t)?,
                 ))
             })
@@ -2359,7 +2355,6 @@ impl Fleet for FleetService {
             .load(&revision)
             .await
             .map_err(|_| Status::not_found("no such revision"))?;
-        let facts = facts.unwrap_or(serde_json::Value::Null);
         let ctx = crate::fleet::record_context(&record, &facts, &loaded.fleet);
         let trusted = crate::fleet::trust_context(&record, &loaded.fleet);
         // The scheduler names a node after the machine's hostname. The host
@@ -2518,7 +2513,7 @@ impl Fleet for FleetService {
             .call(move |db| {
                 Ok((
                     db.hosts().get(&h)?,
-                    db.hosts().latest_facts(&h)?.map(|(f, _)| f),
+                    db.hosts().facts_or_null(&h)?,
                     rollout.is_empty() || db.rollouts().get(&rollout)?.is_some(),
                     db.hosts().target(&t)?,
                 ))
@@ -2534,11 +2529,7 @@ impl Fleet for FleetService {
             .load(&revision)
             .await
             .map_err(|_| Status::not_found("no such revision"))?;
-        let ctx = crate::fleet::record_context(
-            &record,
-            &facts.unwrap_or(serde_json::Value::Null),
-            &loaded.fleet,
-        );
+        let ctx = crate::fleet::record_context(&record, &facts, &loaded.fleet);
         let trusted = crate::fleet::trust_context(&record, &loaded.fleet);
         let denied = |reason: String| NewAudit {
             at: self.now(),

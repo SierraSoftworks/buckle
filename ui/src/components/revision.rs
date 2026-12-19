@@ -326,9 +326,11 @@ pub struct RevisionLogProps {
     pub rollouts: Vec<RolloutSummary>,
     pub now: DateTime<Utc>,
     pub open: Callback<RevisionAsk>,
-    /// Show at most this many, saying how many more there are.
+    /// Show at most this many.
     #[prop_or_default]
     pub limit: Option<usize>,
+    /// How many there are in all, to say how many more than shown.
+    pub total: u64,
 }
 
 /// Revisions newest first on a git-log rail, each with its rollout.
@@ -339,15 +341,16 @@ pub fn revision_log(props: &RevisionLogProps) -> Html {
         .iter()
         .find(|r| r.is_stable)
         .map(|r| r.created_at);
-    let shown = props.limit.unwrap_or(usize::MAX);
+    let shown = props.limit.unwrap_or(usize::MAX).min(props.revisions.len());
+    let older = (props.total as usize).saturating_sub(shown);
     html! {
         <ol class={classes!("gitlog", props.limit.is_some().then_some("gitlog--compact"))}>
             { for props.revisions.iter().take(shown).map(|r| {
                 let rollout = r.rollout_id.as_ref().and_then(|id| props.rollouts.iter().find(|x| &x.id == id));
                 revision_item(r, rollout, stable_at, props.now, &props.open)
             }) }
-            if props.revisions.len() > shown {
-                <li class="gitlog__more muted">{ format!("and {}", count(props.revisions.len() - shown, "older revision", "older revisions")) }</li>
+            if older > 0 {
+                <li class="gitlog__more muted">{ format!("and {}", count(older, "older revision", "older revisions")) }</li>
             }
         </ol>
     }

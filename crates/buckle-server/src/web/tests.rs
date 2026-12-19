@@ -2046,7 +2046,10 @@ async fn trace_ids_come_with_links_when_a_template_is_configured() {
     e.state
         .events
         .publish(buckle_api::LiveEvent::RolloutChanged {
-            rollout: crate::rollout::view::summary(&finished_rollout("7", Some("00af7651")), &[]),
+            rollout: crate::rollout::view::summary(
+                &finished_rollout("7", Some("00af7651")),
+                Default::default(),
+            ),
         });
     let frame = next_chunk(&mut body).await;
     assert!(
@@ -2448,7 +2451,7 @@ async fn plans_are_served_typed_and_deduplicated_by_digest() {
         wave: Some(1),
         state: crate::rollout::model::HostPhase::Healthy,
         plan_digest: Some(digest.clone()),
-        plan,
+        plan: plan_doc(plan),
         result: None,
         health: None,
         created_at: chrono::Utc::now(),
@@ -2511,7 +2514,7 @@ async fn rollouts_say_what_they_change_once_a_host_has_planned() {
         wave: Some(1),
         state: crate::rollout::model::HostPhase::Healthy,
         plan_digest: plan.as_ref().map(|_| plan_digest(&stored)),
-        plan,
+        plan: plan_doc(plan),
         result: None,
         health: None,
         created_at: chrono::Utc::now(),
@@ -2552,6 +2555,84 @@ async fn rollouts_say_what_they_change_once_a_host_has_planned() {
     let detail: buckle_api::RolloutDetail =
         test::read_body_json(test::call_service(&app, get("/api/v1/rollouts/7")).await).await;
     assert_eq!(detail.summary.changes, Some(expected));
+
+    let kept = |id: &'static str| e.store.read(move |db| db.rollouts().changes(id));
+    assert_eq!(
+        kept("7").await.unwrap(),
+        Some(Some(expected)),
+        "an ended rollout keeps what it changed"
+    );
+    // One that ended before an upgrade is worked out as the server starts.
+    e.store
+        .call(|db| {
+            db.rollouts().save(&finished_rollout("9", None))?;
+            assert_eq!(db.rollouts().untallied()?, ["9"]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    super::rollouts::tally_ended(e.state.clone(), Default::default()).await;
+    assert_eq!(kept("9").await.unwrap(), Some(None));
+}
+
+#[actix_web::test]
+async fn the_overview_is_one_answer_that_changes_with_the_store() {
+    let e = env(WebConfig::default()).await;
+    let plan = serde_json::to_value(crate::views::tests::review_plan()).unwrap();
+    e.store
+        .call(move |db| {
+            db.rollouts().save(&crate::store::RolloutRecord {
+                revision: "7c2e1f0".into(),
+                ..finished_rollout("7", None)
+            })?;
+            db.rollouts().save_host(&crate::store::RolloutHostRecord {
+                plan: plan_doc(Some(plan)),
+                ..crate::store::rollouts::tests::host_row("7", "pi-1", "7c2e1f0")
+            })
+        })
+        .await
+        .unwrap();
+    let app = test::init_service(app(e.state.clone())).await;
+    let get = |etag: Option<&str>| {
+        let mut req = test::TestRequest::get().uri("/api/v1/overview");
+        if let Some(etag) = etag {
+            req = req.insert_header(("If-None-Match", etag));
+        }
+        test::call_service(&app, req.to_request())
+    };
+    let etag = |resp: &ServiceResponse<_>| {
+        let tag = resp.headers().get("etag").expect("an ETag");
+        tag.to_str().unwrap().to_owned()
+    };
+
+    let first = get(None).await;
+    let tag = etag(&first);
+    let overview: buckle_api::Overview = test::read_body_json(first).await;
+    let rollout = overview.rollout.expect("the latest rollout");
+    assert_eq!(rollout.summary.id, "7");
+    let changes = rollout.summary.changes.expect("what it changes");
+    let fleet = rollout.fleet.expect("the outline of what it changes");
+    assert_eq!(fleet.changes(), changes, "the outline counts the same");
+    assert!(overview.paused.is_empty());
+
+    let again = get(Some(&tag)).await;
+    assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+    assert!(test::read_body(again).await.is_empty());
+
+    e.store
+        .call(|db| db.rollouts().save(&finished_rollout("8", None)))
+        .await
+        .unwrap();
+    let changed = get(Some(&tag)).await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_ne!(etag(&changed), tag);
+    let overview: buckle_api::Overview = test::read_body_json(changed).await;
+    assert_eq!(overview.rollout.unwrap().summary.id, "8");
+}
+
+/// The stored document of `plan`.
+fn plan_doc(plan: Option<serde_json::Value>) -> Option<crate::store::PlanDoc> {
+    crate::store::PlanDoc::new(plan?.to_string().as_bytes())
 }
 
 fn plan_digest(plan: &serde_json::Value) -> String {
@@ -2638,7 +2719,7 @@ async fn each_phase_names_the_required_checks_of_the_modules_its_hosts_apply() {
             wave: Some(1),
             state: HostPhase::Healthy,
             plan_digest: Some(format!("d-{name}")),
-            plan,
+            plan: plan_doc(plan),
             result: None,
             health: None,
             created_at: chrono::Utc::now(),
@@ -2835,7 +2916,7 @@ async fn run_reports_are_served_per_host_and_per_rollout_host() {
         wave: Some(1),
         state: crate::rollout::model::HostPhase::Planned,
         plan_digest: plan.as_ref().map(|_| digest.clone()),
-        plan,
+        plan: plan_doc(plan),
         result: None,
         health: None,
         created_at: chrono::Utc::now(),

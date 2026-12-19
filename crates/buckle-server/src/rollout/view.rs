@@ -1,13 +1,15 @@
 //! Converts persisted rollout records into the `buckle-api` DTOs the UI reads.
 
 use super::model::{HostPhase, HostRuntime, PhaseRuntime, RolloutHostRecord, RolloutRecord};
-use crate::store::ApprovalRecord;
+use crate::store::{ApprovalRecord, Db, PlanDoc, Progress};
 use buckle_api::{
     AuditEntry, PlanGroup, RolloutDetail, RolloutEvent, RolloutHost, RolloutPhase, RolloutSummary,
     TargetKind,
 };
 use buckle_core::model::{ApprovalPolicy, Parallelism};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 pub(crate) fn parallel_str(p: Parallelism) -> String {
     match p {
@@ -70,7 +72,36 @@ pub fn needs_approval(
     })
 }
 
-/// The host row as the UI sees it.
+/// The plan documents a set of rows name, as the UI reads them. Rows are
+/// read without their plans, which only what shows them needs.
+#[derive(Debug, Default)]
+pub struct PlanViews(HashMap<String, Arc<buckle_api::PlanView>>);
+
+impl PlanViews {
+    /// The plans of `hosts`: their current ones, and those they applied in
+    /// earlier attempts and steps.
+    pub fn of(db: &Db<'_>, hosts: &[RolloutHostRecord]) -> buckle_core::Result<Self> {
+        let mut out = HashMap::new();
+        for h in hosts {
+            let earlier = h.runtime.earlier.iter().filter_map(|a| a.plan.as_ref());
+            for doc in h.plan.iter().chain(earlier) {
+                if !out.contains_key(doc.id())
+                    && let Some(view) = db.plans().view(doc)?
+                {
+                    out.insert(doc.id().to_owned(), view);
+                }
+            }
+        }
+        Ok(Self(out))
+    }
+
+    pub fn get(&self, doc: Option<&PlanDoc>) -> Option<&buckle_api::PlanView> {
+        self.0.get(doc?.id()).map(Arc::as_ref)
+    }
+}
+
+/// The host row as the UI sees it, less what the rollout changed on it in
+/// all ([`total`]), which takes its plans.
 pub fn host(
     record: &RolloutRecord,
     h: &RolloutHostRecord,
@@ -129,10 +160,7 @@ pub fn host(
                 run_id: None,
             })
             .collect(),
-        total: (!h.runtime.earlier.is_empty())
-            .then(|| rollout_plan(h))
-            .flatten()
-            .map(|p| buckle_api::ChangeCounts::of_plan(&p)),
+        total: None,
         waiting: h
             .runtime
             .waiting
@@ -151,21 +179,29 @@ pub fn host(
 /// ([`buckle_api::PlanView::absorb`]), so that a retry, which plans only
 /// what is left, does not hide what the rollout already changed. The
 /// current plan alone stays what approvals and plan groups bind.
-pub fn rollout_plan(h: &RolloutHostRecord) -> Option<buckle_api::PlanView> {
-    let mut out = crate::views::stored_plan_view(h.plan.as_ref());
-    for earlier in h
-        .runtime
-        .earlier
-        .iter()
-        .filter_map(|a| crate::views::stored_plan_view(a.plan.as_ref()))
-    {
+pub fn rollout_plan<'a>(
+    h: &RolloutHostRecord,
+    plans: &'a PlanViews,
+) -> Option<Cow<'a, buckle_api::PlanView>> {
+    let mut out = plans.get(h.plan.as_ref()).map(Cow::Borrowed);
+    let earlier = h.runtime.earlier.iter();
+    for earlier in earlier.filter_map(|a| plans.get(a.plan.as_ref())) {
         match &mut out {
-            Some(p) if p.revision == earlier.revision => p.absorb(&earlier),
+            Some(p) if p.revision == earlier.revision => p.to_mut().absorb(earlier),
             Some(_) => {}
-            None => out = Some(earlier),
+            None => out = Some(Cow::Borrowed(earlier)),
         }
     }
     out
+}
+
+/// What the rollout changed on row `h` over all its attempts and steps;
+/// `None` for a row with one plan, whose own counts say it.
+pub fn total(h: &RolloutHostRecord, plans: &PlanViews) -> Option<buckle_api::ChangeCounts> {
+    if h.runtime.earlier.is_empty() {
+        return None;
+    }
+    rollout_plan(h, plans).map(|p| buckle_api::ChangeCounts::of_plan(&p))
 }
 
 /// The stacks `record` has nothing to apply to, as targets of phase `index`
@@ -208,20 +244,12 @@ fn settled(record: &RolloutRecord, index: usize) -> Vec<RolloutHost> {
 
 /// The rollout summary. The stacks it has nothing to apply to count as
 /// done, like any other target it does not change.
-pub fn summary(record: &RolloutRecord, hosts: &[RolloutHostRecord]) -> RolloutSummary {
+pub fn summary(record: &RolloutRecord, progress: Progress) -> RolloutSummary {
     let settled = record
         .runtime
         .settled_stacks
         .iter()
         .filter(|s| s.phase_index.is_some())
-        .count() as u32;
-    let done = hosts
-        .iter()
-        .filter(|h| matches!(h.state, HostPhase::Healthy | HostPhase::RolledBack))
-        .count() as u32;
-    let failed = hosts
-        .iter()
-        .filter(|h| h.state == HostPhase::Failed)
         .count() as u32;
     RolloutSummary {
         id: record.id.clone(),
@@ -232,9 +260,9 @@ pub fn summary(record: &RolloutRecord, hosts: &[RolloutHostRecord]) -> RolloutSu
         started_at: record.started_at,
         finished_at: record.finished_at,
         triggered_by: record.triggered_by.clone(),
-        hosts_total: hosts.len() as u32 + settled,
-        hosts_done: done + settled,
-        hosts_failed: failed,
+        hosts_total: progress.total + settled,
+        hosts_done: progress.done + settled,
+        hosts_failed: progress.failed,
         current_phase: record
             .runtime
             .phases
@@ -262,7 +290,7 @@ pub fn summary(record: &RolloutRecord, hosts: &[RolloutHostRecord]) -> RolloutSu
     }
 }
 
-/// Hosts grouped by plan digest.
+/// Hosts grouped by plan digest, without the plans.
 pub fn plan_groups(hosts: &[RolloutHostRecord]) -> Vec<PlanGroup> {
     let mut groups: BTreeMap<String, PlanGroup> = BTreeMap::new();
     for h in hosts {
@@ -275,7 +303,7 @@ pub fn plan_groups(hosts: &[RolloutHostRecord]) -> Vec<PlanGroup> {
             changes: h.runtime.plan_changes.unwrap_or(0),
             removals: h.runtime.plan_removals.unwrap_or(0),
             destructive: h.runtime.destructive,
-            plan: crate::views::stored_plan_view(h.plan.as_ref()),
+            plan: None,
         });
         entry.hosts.push(row_key(h));
     }
@@ -301,8 +329,9 @@ fn unchanged(h: &RolloutHostRecord) -> bool {
             .all(|a| a.changes == Some(0) && a.removals == Some(0))
 }
 
-/// The full rollout as the detail page shows it. `audit` is the audit trail
-/// whose subject is this rollout, newest first.
+/// The full rollout as the detail page shows it, less what takes its plans
+/// ([`fill_plans`]). `audit` is the audit trail whose subject is this
+/// rollout, newest first.
 pub fn detail(
     record: &RolloutRecord,
     hosts: &[RolloutHostRecord],
@@ -372,11 +401,58 @@ pub fn detail(
         })
         .collect();
     RolloutDetail {
-        summary: summary(record, hosts),
+        summary: summary(record, Progress::of(hosts)),
         phases,
         plans: plan_groups(hosts),
         fleet: None,
         events,
         limits: Vec::new(),
+    }
+}
+
+/// Fills in what a [`detail`] of `hosts` takes from their plans: each
+/// group's plan, and what each row changed in all. A group takes the first
+/// copy its hosts hold.
+pub fn fill_plans(detail: &mut RolloutDetail, hosts: &[RolloutHostRecord], plans: &PlanViews) {
+    for group in &mut detail.plans {
+        group.plan = group_plan(group, hosts, plans).cloned();
+    }
+    fill_totals(detail, hosts, plans);
+}
+
+/// [`fill_plans`], with only what each group's plan warns of.
+pub fn fill_outlines(detail: &mut RolloutDetail, hosts: &[RolloutHostRecord], plans: &PlanViews) {
+    for group in &mut detail.plans {
+        group.plan = group_plan(group, hosts, plans).map(|p| buckle_api::PlanView {
+            revision: p.revision.clone(),
+            host: p.host.clone(),
+            digest: p.digest.clone(),
+            warnings: p.warnings.clone(),
+            ..Default::default()
+        });
+    }
+    fill_totals(detail, hosts, plans);
+}
+
+fn group_plan<'a>(
+    group: &PlanGroup,
+    hosts: &[RolloutHostRecord],
+    plans: &'a PlanViews,
+) -> Option<&'a buckle_api::PlanView> {
+    hosts
+        .iter()
+        .filter(|h| h.plan_digest.as_deref() == Some(group.digest.as_str()))
+        .find_map(|h| plans.get(h.plan.as_ref()))
+}
+
+fn fill_totals(detail: &mut RolloutDetail, hosts: &[RolloutHostRecord], plans: &PlanViews) {
+    for shown in detail.phases.iter_mut().flat_map(|p| &mut p.hosts) {
+        let row = hosts
+            .iter()
+            .filter(|h| !h.runtime.earlier.is_empty())
+            .find(|h| {
+                h.host == shown.host && h.workload == shown.workload.as_deref().unwrap_or_default()
+            });
+        shown.total = row.and_then(|h| total(h, plans));
     }
 }

@@ -203,7 +203,7 @@ pub fn app() -> Html {
 
 fn switch(route: Route) -> Html {
     match route {
-        Route::Overview => html! { <pages::overview::Overview /> },
+        Route::Overview => html! { <pages::overview::OverviewPage /> },
         Route::Rollouts => html! { <pages::rollouts::Rollouts /> },
         Route::Rollout { id } => html! { <pages::rollout::RolloutPage {id} /> },
         Route::Hosts => html! { <pages::hosts::Hosts /> },

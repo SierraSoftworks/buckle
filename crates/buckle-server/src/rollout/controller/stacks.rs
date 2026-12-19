@@ -24,8 +24,9 @@ use super::super::model::{AppliedStack, SettledStack, StackRow};
 use super::*;
 use buckle_core::model::Need;
 use buckle_core::stacks::{OutputRef, of_target};
+use std::sync::Arc;
 
-type Targets = [(crate::store::HostRecord, serde_json::Value)];
+type Targets = [(crate::store::HostRecord, Arc<serde_json::Value>)];
 
 /// The rows a rollout's freeze lays out for its stacks.
 pub(super) struct StackRows {

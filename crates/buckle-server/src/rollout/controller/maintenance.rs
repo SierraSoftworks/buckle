@@ -250,16 +250,17 @@ impl Controller {
         let h = host.clone();
         let found = self
             .store
-            .call(move |db| {
+            .read(move |db| {
                 Ok((
                     db.hosts().get(&h)?,
-                    db.hosts().latest_facts(&h)?.map(|(f, _)| f),
+                    db.hosts().facts_or_null(&h)?,
+                    db.plans().read(plan.as_ref())?,
                 ))
             })
             .await;
-        let (record, facts) = match found {
-            Ok((Some(record), facts)) => (record, facts.unwrap_or(serde_json::Value::Null)),
-            Ok((None, _)) => return,
+        let (record, facts, plan) = match found {
+            Ok((Some(record), facts, plan)) => (record, facts, plan),
+            Ok((None, ..)) => return,
             Err(e) => {
                 let why = format!(
                     "could not read the host to tell whether its run disrupts a node: {e}; nothing was applied"
@@ -274,7 +275,6 @@ impl Controller {
                 &revision, &a.module, &a.action,
             ),
             None => plan
-                .and_then(|p| serde_json::from_value::<buckle_core::plan::Plan>(p).ok())
                 .map(|p| buckle_core::engine::maintenance::plan_disruptions(&p, &revision))
                 .unwrap_or_default(),
         };

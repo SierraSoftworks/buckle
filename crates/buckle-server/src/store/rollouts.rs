@@ -1,15 +1,56 @@
 //! Rollouts and their per-host rows.
 
+use super::cache::Caches;
+use super::plans::{PlanDoc, Plans};
 use super::{db_error, from_json, parse_ts, parse_ts_opt, to_json, ts};
 use crate::rollout::model::HostPhase;
 pub use crate::rollout::model::{RolloutHostRecord, RolloutRecord};
-use buckle_api::RolloutState;
+use buckle_api::{ChangeCounts, RolloutState};
 use buckle_core::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 /// Repository over `rollouts` and `rollout_hosts`.
 pub struct Rollouts<'c> {
     conn: &'c Connection,
+    caches: &'c Caches,
+}
+
+/// How far a rollout's rows are, without reading them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub total: u32,
+    pub done: u32,
+    pub failed: u32,
+}
+
+impl Progress {
+    /// Counts `n` more rows in `state`.
+    pub fn add(&mut self, state: HostPhase, n: u32) {
+        self.total += n;
+        match state {
+            HostPhase::Healthy | HostPhase::RolledBack => self.done += n,
+            HostPhase::Failed => self.failed += n,
+            _ => {}
+        }
+    }
+
+    pub fn of(rows: &[RolloutHostRecord]) -> Self {
+        let mut out = Self::default();
+        for row in rows {
+            out.add(row.state, 1);
+        }
+        out
+    }
+}
+
+/// Whether the controller still works on the rollout: it has not ended, or
+/// it completed with its stragglers stage open.
+fn is_live(r: &RolloutRecord) -> bool {
+    match r.state {
+        RolloutState::RolledBack | RolloutState::Aborted | RolloutState::Skipped => false,
+        RolloutState::Completed => r.runtime.stragglers_open,
+        _ => true,
+    }
 }
 
 pub(crate) fn state_str(s: RolloutState) -> String {
@@ -139,7 +180,7 @@ fn h_record(raw: RawHost) -> Result<RolloutHostRecord> {
             )
         })?,
         plan_digest: digest,
-        plan: plan.as_deref().map(from_json).transpose()?,
+        plan: plan.map(PlanDoc::stored),
         result: result.as_deref().map(from_json).transpose()?,
         health: health.as_deref().map(from_json).transpose()?,
         created_at: parse_ts(&created)?,
@@ -164,15 +205,19 @@ fn readable_rollouts(rows: Vec<RawRollout>) -> Vec<RolloutRecord> {
 }
 
 impl<'c> Rollouts<'c> {
-    pub(super) fn new(conn: &'c Connection) -> Self {
-        Self { conn }
+    pub(super) fn new(conn: &'c Connection, caches: &'c Caches) -> Self {
+        Self { conn, caches }
+    }
+
+    fn plans(&self) -> Plans<'c> {
+        Plans::new(self.conn, self.caches)
     }
 
     /// Inserts or replaces the rollout row.
     pub fn save(&self, r: &RolloutRecord) -> Result<()> {
         self.conn
             .execute(
-                &format!("INSERT INTO rollouts ({R_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO UPDATE SET state = excluded.state, policy = excluded.policy, finished_at = excluded.finished_at, detail = excluded.detail"),
+                &format!("INSERT INTO rollouts ({R_COLUMNS}, live) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO UPDATE SET state = excluded.state, policy = excluded.policy, finished_at = excluded.finished_at, detail = excluded.detail, live = excluded.live, changes = CASE WHEN excluded.live THEN NULL ELSE changes END"),
                 params![
                     r.id,
                     r.revision,
@@ -182,6 +227,7 @@ impl<'c> Rollouts<'c> {
                     r.finished_at.map(ts),
                     r.triggered_by,
                     to_json(&r.runtime)?,
+                    is_live(r),
                 ],
             )
             .map_err(db_error)?;
@@ -246,13 +292,76 @@ impl<'c> Rollouts<'c> {
             .map_err(db_error)
     }
 
+    /// How far the rollout's rows are.
+    pub fn progress(&self, rollout: &str) -> Result<Progress> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT state, COUNT(*) FROM rollout_hosts WHERE rollout = ?1 GROUP BY state",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map(params![rollout], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+            })
+            .map_err(db_error)?;
+        let mut out = Progress::default();
+        for row in rows {
+            let (state, n) = row.map_err(db_error)?;
+            if let Some(state) = HostPhase::parse(&state) {
+                out.add(state, n);
+            }
+        }
+        Ok(out)
+    }
+
+    /// What an ended rollout changed, once worked out ([`Self::set_changes`]):
+    /// `Some(None)` when it changed nothing anyone planned.
+    pub fn changes(&self, rollout: &str) -> Result<Option<Option<ChangeCounts>>> {
+        self.conn
+            .prepare_cached("SELECT changes FROM rollouts WHERE id = ?1")
+            .and_then(|mut s| {
+                s.query_row(params![rollout], |r| r.get::<_, Option<String>>(0))
+                    .optional()
+            })
+            .map_err(db_error)?
+            .flatten()
+            .as_deref()
+            .map(from_json)
+            .transpose()
+    }
+
+    /// Keeps what an ended rollout changed. One the controller still works
+    /// on keeps nothing: its plans may yet change.
+    pub fn set_changes(&self, rollout: &str, changes: Option<ChangeCounts>) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE rollouts SET changes = ?2 WHERE id = ?1 AND live = 0",
+                params![rollout, to_json(&changes)?],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Rollouts that ended without [`Self::changes`], newest first.
+    pub fn untallied(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM rollouts WHERE changes IS NULL AND live = 0 ORDER BY started_at DESC")
+            .map_err(db_error)?;
+        stmt.query_map([], |r| r.get(0))
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)
+    }
+
     /// Rollouts the controller must keep in memory: everything not terminal,
     /// plus completed rollouts whose stragglers stage is open. Oldest first.
     pub fn live(&self) -> Result<Vec<RolloutRecord>> {
         let mut stmt = self
             .conn
-            .prepare(&format!(
-                "SELECT {R_COLUMNS} FROM rollouts WHERE state NOT IN ('rolled_back', 'aborted', 'skipped') ORDER BY started_at, rowid"
+            .prepare_cached(&format!(
+                "SELECT {R_COLUMNS} FROM rollouts WHERE live = 1 ORDER BY started_at, rowid"
             ))
             .map_err(db_error)?;
         let rows = stmt
@@ -260,10 +369,12 @@ impl<'c> Rollouts<'c> {
             .map_err(db_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db_error)?;
-        Ok(readable_rollouts(rows)
-            .into_iter()
-            .filter(|r| !r.is_terminal() || r.runtime.stragglers_open)
-            .collect())
+        Ok(readable_rollouts(rows))
+    }
+
+    /// The rollout in progress, if one is: the newest active one.
+    pub fn active(&self) -> Result<Option<RolloutRecord>> {
+        Ok(self.live()?.into_iter().rfind(|r| r.is_active()))
     }
 
     /// The latest rollout of a revision. Action rollouts record the
@@ -281,8 +392,13 @@ impl<'c> Rollouts<'c> {
             .transpose()
     }
 
-    /// Inserts or replaces a row (a host's, or one placement of a cluster's).
+    /// Inserts or replaces a row (a host's, or one placement of a cluster's),
+    /// with the plan documents it names.
     pub fn save_host(&self, h: &RolloutHostRecord) -> Result<()> {
+        let earlier = h.runtime.earlier.iter().filter_map(|a| a.plan.as_ref());
+        for plan in h.plan.iter().chain(earlier) {
+            self.plans().save(plan)?;
+        }
         self.conn
             .execute(
                 &format!("INSERT INTO rollout_hosts ({H_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) ON CONFLICT(rollout, host, workload) DO UPDATE SET phase = excluded.phase, wave = excluded.wave, state = excluded.state, plan_digest = excluded.plan_digest, plan = excluded.plan, result = excluded.result, health = excluded.health, updated_at = excluded.updated_at, detail = excluded.detail"),
@@ -294,7 +410,7 @@ impl<'c> Rollouts<'c> {
                     h.wave,
                     h.state.as_str(),
                     h.plan_digest,
-                    h.plan.as_ref().map(to_json).transpose()?,
+                    h.plan.as_ref().map(PlanDoc::id),
                     h.result.as_ref().map(to_json).transpose()?,
                     h.health.as_ref().map(to_json).transpose()?,
                     ts(h.created_at),
@@ -306,7 +422,8 @@ impl<'c> Rollouts<'c> {
         Ok(())
     }
 
-    /// Every host row of a rollout, in insertion order.
+    /// Every host row of a rollout, in insertion order, without the plan
+    /// documents they name ([`super::Db::plans`]).
     pub fn hosts(&self, rollout: &str) -> Result<Vec<RolloutHostRecord>> {
         let mut stmt = self
             .conn
@@ -319,7 +436,7 @@ impl<'c> Rollouts<'c> {
             .map_err(db_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db_error)?;
-        Ok(rows
+        let mut hosts: Vec<RolloutHostRecord> = rows
             .into_iter()
             .filter_map(|raw| {
                 let (rollout, host) = (raw.0.clone(), raw.1.clone());
@@ -329,7 +446,23 @@ impl<'c> Rollouts<'c> {
                     })
                     .ok()
             })
-            .collect())
+            .collect();
+        for h in &mut hosts {
+            self.fill_planned(h)?;
+        }
+        Ok(hosts)
+    }
+
+    /// Works out what the plan of a row changes where the row was written
+    /// before rows kept that (`runtime.planned`) and something still goes by
+    /// it: the row is under way, or it failed.
+    fn fill_planned(&self, h: &mut RolloutHostRecord) -> Result<()> {
+        let settled = h.state.finished() && h.state != HostPhase::Failed;
+        if h.runtime.planned.is_none() && h.plan.is_some() && !settled {
+            let plan = self.plans().read(h.plan.as_ref())?;
+            h.runtime.planned = plan.map(|p| crate::rollout::planned(&p));
+        }
+        Ok(())
     }
 
     /// The row of `host` in `rollout`: the host's own, or, with `workload`,
@@ -376,12 +509,7 @@ impl<'c> Rollouts<'c> {
 
     /// The plan `plan_digest` of `host` in `rollout`: a row's current plan,
     /// else one a row applied in an earlier attempt or step.
-    pub fn plan_of(
-        &self,
-        rollout: &str,
-        host: &str,
-        plan_digest: &str,
-    ) -> Result<Option<serde_json::Value>> {
+    pub fn plan_of(&self, rollout: &str, host: &str, plan_digest: &str) -> Result<Option<PlanDoc>> {
         if let Some(plan) = self
             .host_by_plan(rollout, host, plan_digest)?
             .and_then(|h| h.plan)
@@ -510,22 +638,30 @@ impl Rollouts<'_> {
     pub fn removed_workloads(&self, host: &str) -> Result<std::collections::BTreeSet<String>> {
         let mut stmt = self
             .conn
-            .prepare(&format!("SELECT {H_COLUMNS} {NEWEST_PLACEMENTS}"))
+            .prepare_cached(&format!("SELECT workload, detail {NEWEST_PLACEMENTS}"))
             .map_err(db_error)?;
         let rows = stmt
-            .query_map(params![host], h_row)
+            .query_map(params![host], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
             .map_err(db_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db_error)?;
         let mut out = std::collections::BTreeSet::new();
-        for raw in rows {
-            let row = h_record(raw)?;
-            if row.runtime.removal {
-                out.insert(row.workload);
+        for (workload, detail) in rows {
+            if from_json::<Removal>(&detail)?.removal {
+                out.insert(workload);
             }
         }
         Ok(out)
     }
+}
+
+/// The part of a row's checkpoint [`Rollouts::removed_workloads`] reads.
+#[derive(serde::Deserialize)]
+struct Removal {
+    #[serde(default)]
+    removal: bool,
 }
 
 #[cfg(test)]
@@ -730,5 +866,83 @@ pub(crate) mod tests {
             revisions.into_iter().collect::<Vec<_>>(),
             vec!["new".to_string(), "old".to_string()]
         );
+    }
+
+    /// Rows written when each carried its plans keep them, as documents.
+    #[tokio::test]
+    async fn the_migration_moves_plans_out_of_their_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buckle.db");
+        let store = Store::open_with(&path, &crate::store::MIGRATIONS[..21])
+            .await
+            .unwrap();
+        store
+            .call(|db| {
+                let at = "2026-01-01T00:00:00Z";
+                let rollouts = [
+                    ("running", "rolling", r#"{"phases": []}"#),
+                    ("ended", "completed", r#"{"phases": []}"#),
+                    ("straggling", "completed", r#"{"phases": [], "stragglers_open": true}"#),
+                    ("failed", "aborted", r#"{"phases": []}"#),
+                ];
+                for (id, state, detail) in rollouts {
+                    db.conn()
+                        .execute(
+                            "INSERT INTO rollouts (id, revision, state, policy, started_at, triggered_by, detail) VALUES (?1, 'r', ?2, '{}', ?3, 'git', ?4)",
+                            params![id, state, at, detail],
+                        )
+                        .map_err(db_error)?;
+                }
+                let earlier = r#"{"revision": "r", "earlier": [
+                    {"attempt": 1, "digest": "d1", "state": "failed", "at": "2026-01-01T00:00:00Z", "plan": {"n": 1}},
+                    {"attempt": 2, "digest": "d2", "state": "failed", "at": "2026-01-01T00:00:00Z"}
+                ]}"#;
+                let rows = [
+                    ("retried", Some(r#"{"n": 3}"#), earlier),
+                    ("planless", None, r#"{"revision": "r"}"#),
+                    ("null", Some("null"), r#"{"revision": "r"}"#),
+                    ("corrupt", Some(r#"{"n": 4}"#), "{not json"),
+                ];
+                for (host, plan, detail) in rows {
+                    db.conn()
+                        .execute(
+                            "INSERT INTO rollout_hosts (rollout, host, workload, phase, state, plan, created_at, updated_at, detail) VALUES ('running', ?1, '', 'p', 'planned', ?2, ?3, ?3, ?4)",
+                            params![host, plan, at, detail],
+                        )
+                        .map_err(db_error)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&path).await.unwrap();
+        store
+            .read(|db| {
+                let text = |plan: &Option<PlanDoc>| match plan {
+                    Some(doc) => db.plans().text(doc),
+                    None => Ok(None),
+                };
+                let mut live: Vec<_> = db.rollouts().live()?.into_iter().map(|r| r.id).collect();
+                live.sort();
+                assert_eq!(live, ["running", "straggling"]);
+
+                let row = |host: &str| db.rollouts().host("running", host, "");
+                let retried = row("retried")?.unwrap();
+                assert_eq!(text(&retried.plan)?.as_deref(), Some(r#"{"n": 3}"#));
+                let [first, second] = retried.runtime.earlier.as_slice() else {
+                    panic!("two earlier attempts: {:?}", retried.runtime.earlier);
+                };
+                let first = serde_json::from_str::<serde_json::Value>(&text(&first.plan)?.unwrap());
+                assert_eq!(first.unwrap(), serde_json::json!({"n": 1}));
+                assert_eq!(second.plan, None);
+                for host in ["planless", "null"] {
+                    assert_eq!(row(host)?.unwrap().plan, None, "{host}");
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 }

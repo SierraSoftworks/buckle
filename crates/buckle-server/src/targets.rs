@@ -13,6 +13,7 @@ use buckle_core::model::{ClusterDecl, ClusterIdentity, FleetConfig};
 use buckle_core::selectors::selector_namespaces;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The API's view of a `fleet.clusters` entry.
 pub fn spec_from_decl(decl: &ClusterDecl) -> ClusterSpec {
@@ -160,82 +161,123 @@ pub fn sync_declared(
     revision: &Revision,
     now: DateTime<Utc>,
 ) -> buckle_core::Result<Vec<String>> {
-    let existing = db.hosts().clusters()?;
-    let declared = &revision.fleet.fleet.clusters;
     let mut changed = Vec::new();
-    for (name, decl) in declared {
-        let info = ClusterInfo {
-            spec: spec_from_decl(decl),
-            declared: true,
-        };
-        let seed = decl.text_labels();
-        match existing.iter().find(|r| r.id == *name) {
-            Some(r) if r.cluster.as_ref() == Some(&info) && r.agent_labels == seed => {}
-            Some(_) => {
-                db.hosts().set_cluster(name, &info, &seed)?;
-                changed.push(name.clone());
-            }
-            None => {
-                if db.hosts().target(name)?.is_some() {
-                    tracing::warn!(
-                        buckle.target = %name,
-                        "buckle.yaml declares a cluster named like an existing host; the host keeps the name"
-                    );
-                    continue;
-                }
+    for Declared {
+        id,
+        labels,
+        info,
+        new,
+    } in out_of_line(db, revision)?
+    {
+        match info {
+            DeclaredInfo::Cluster(cluster) if new => {
                 db.hosts().create_cluster(&NewCluster {
-                    id: name.clone(),
-                    cluster: info,
-                    agent_labels: seed,
+                    id: id.clone(),
+                    cluster,
+                    agent_labels: labels,
                     labels: BTreeMap::new(),
                     notes: String::new(),
                     status: HostStatus::Active,
                     at: now,
                 })?;
-                changed.push(name.clone());
             }
+            DeclaredInfo::Cluster(cluster) => {
+                db.hosts().set_cluster(&id, &cluster, &labels)?;
+            }
+            DeclaredInfo::Stack(stack) => db.hosts().put_stack(&id, &stack, &labels, now)?,
         }
+        changed.push(id);
+    }
+    Ok(changed)
+}
+
+/// Whether [`sync_declared`] has nothing to do.
+pub fn in_line(db: &Db<'_>, revision: &Revision) -> buckle_core::Result<bool> {
+    Ok(out_of_line(db, revision)?.is_empty())
+}
+
+/// What a target's row should say, where it does not.
+struct Declared {
+    id: String,
+    /// The labels its declaration seeds.
+    labels: BTreeMap<String, String>,
+    info: DeclaredInfo,
+    /// It has no row yet.
+    new: bool,
+}
+
+enum DeclaredInfo {
+    Cluster(ClusterInfo),
+    Stack(StackInfo),
+}
+
+fn out_of_line(db: &Db<'_>, revision: &Revision) -> buckle_core::Result<Vec<Declared>> {
+    let existing = db.hosts().clusters()?;
+    let declared = &revision.fleet.fleet.clusters;
+    let mut out = Vec::new();
+    for (name, decl) in declared {
+        let info = ClusterInfo {
+            spec: spec_from_decl(decl),
+            declared: true,
+        };
+        let labels = decl.text_labels();
+        let row = existing.iter().find(|r| r.id == *name);
+        if row.is_some_and(|r| r.cluster.as_ref() == Some(&info) && r.agent_labels == labels) {
+            continue;
+        }
+        if row.is_none() && db.hosts().target(name)?.is_some() {
+            tracing::warn!(
+                buckle.target = %name,
+                "buckle.yaml declares a cluster named like an existing host; the host keeps the name"
+            );
+            continue;
+        }
+        out.push(Declared {
+            id: name.clone(),
+            labels,
+            info: DeclaredInfo::Cluster(info),
+            new: row.is_none(),
+        });
     }
     for r in &existing {
         let Some(info) = &r.cluster else { continue };
         if info.declared && !declared.contains_key(&r.id) {
-            let mut info = info.clone();
-            info.declared = false;
-            db.hosts().set_cluster(&r.id, &info, &r.agent_labels)?;
-            changed.push(r.id.clone());
+            out.push(Declared {
+                id: r.id.clone(),
+                labels: r.agent_labels.clone(),
+                info: DeclaredInfo::Cluster(ClusterInfo {
+                    declared: false,
+                    ..info.clone()
+                }),
+                new: false,
+            });
         }
     }
-    changed.extend(sync_stacks(db, revision, now)?);
-    Ok(changed)
-}
-
-fn sync_stacks(
-    db: &Db<'_>,
-    revision: &Revision,
-    now: DateTime<Utc>,
-) -> buckle_core::Result<Vec<String>> {
     if revision.stacks.is_empty() {
-        return Ok(Vec::new());
+        return Ok(out);
     }
     let existing = db.hosts().stacks()?;
-    let mut changed = Vec::new();
     for stack in &revision.stacks {
         let id = buckle_core::stacks::target(&stack.config.name);
         let info = stack_info(stack, revision);
-        let labels = stack
+        let labels: BTreeMap<String, String> = stack
             .config
             .labels
             .iter()
             .map(|(k, v)| (k.clone(), buckle_core::model::yaml_scalar_text(v)))
             .collect();
-        let known = existing.iter().find(|r| r.id == id);
-        if known.is_some_and(|r| r.stack.as_ref() == Some(&info) && r.agent_labels == labels) {
+        let row = existing.iter().find(|r| r.id == id);
+        if row.is_some_and(|r| r.stack.as_ref() == Some(&info) && r.agent_labels == labels) {
             continue;
         }
-        db.hosts().put_stack(&id, &info, &labels, now)?;
-        changed.push(id);
+        out.push(Declared {
+            id,
+            labels,
+            info: DeclaredInfo::Stack(info),
+            new: row.is_none(),
+        });
     }
-    Ok(changed)
+    Ok(out)
 }
 
 /// What `revision` declares of a stack, as its row keeps it.
@@ -259,8 +301,8 @@ pub fn stack_info(stack: &LoadedStack, revision: &Revision) -> StackInfo {
 pub fn runner_hosts<'a>(
     hosts: &'a Filter,
     fleet: &'a FleetConfig,
-    targets: &'a [(HostRecord, serde_json::Value)],
-) -> impl Iterator<Item = &'a (HostRecord, serde_json::Value)> {
+    targets: &'a [(HostRecord, Arc<serde_json::Value>)],
+) -> impl Iterator<Item = &'a (HostRecord, Arc<serde_json::Value>)> {
     targets.iter().filter(move |(h, _)| {
         h.kind == TargetKind::Host
             && h.executor_of().is_none()
@@ -293,8 +335,8 @@ pub fn without_runner(
     name: &str,
     hosts: &Filter,
     fleet: &FleetConfig,
-    targets: &[(HostRecord, serde_json::Value)],
-    lacks: impl Fn(&HostRecord, &serde_json::Value) -> Option<String>,
+    targets: &[(HostRecord, Arc<serde_json::Value>)],
+    lacks: impl Fn(&HostRecord, &Arc<serde_json::Value>) -> Option<String>,
 ) -> Option<String> {
     let mut problems = Vec::new();
     for (host, facts) in runner_hosts(hosts, fleet, targets) {

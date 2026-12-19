@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use buckle_api::{
     Connection, Fleet, FleetCounts, HealthSummary, HostDetail, HostStatus, HostSummary, LiveEvent,
-    RevisionSummary, RolloutDetail, RolloutSummary, TargetKind,
+    Overview, RevisionSummary, RolloutDetail, RolloutSummary, TargetKind,
 };
 
 use super::tone::rollout_active;
@@ -190,6 +190,36 @@ pub fn apply_revisions(list: &mut Vec<RevisionSummary>, event: &LiveEvent) {
         }
         _ => {}
     }
+}
+
+/// Keeps each part of the overview current.
+pub fn apply_overview(overview: &mut Overview, event: &LiveEvent) {
+    apply_fleet(&mut overview.fleet, event);
+    if let Some(rollout) = &mut overview.rollout {
+        apply_rollout(rollout, event);
+    }
+    let held = overview.revisions.len();
+    apply_revisions(&mut overview.revisions, event);
+    overview.revisions_total += (overview.revisions.len() - held) as u64;
+    apply_rollouts(&mut overview.rollouts, event);
+}
+
+/// The rollout the overview should show instead of the one it holds, once
+/// events told of one: the rollout in progress, or else a newer one.
+pub fn overview_behind(overview: &Overview) -> Option<&str> {
+    let held = overview.rollout.as_ref().map(|d| &d.summary);
+    let wanted = match &overview.fleet.active_rollout {
+        Some(active) => active,
+        None => {
+            &overview
+                .rollouts
+                .iter()
+                .filter(|r| held.is_none_or(|h| r.started_at > h.started_at))
+                .max_by_key(|r| r.started_at)?
+                .id
+        }
+    };
+    (held.map(|h| &h.id) != Some(wanted)).then_some(wanted)
 }
 
 /// What the event stream named an event (`event: host_changed`), decoded.
@@ -567,6 +597,82 @@ mod tests {
             },
         );
         assert_eq!(fleet.active_rollout, None);
+    }
+
+    /// The overview holds rollout 42 and is told of another: it asks again
+    /// for the one in progress, or once none is, for a newer one.
+    #[test]
+    fn the_overview_follows_the_rollout_it_should_show() {
+        let changed = |id: &str, state, minutes| LiveEvent::RolloutChanged {
+            rollout: RolloutSummary {
+                started_at: chrono::DateTime::UNIX_EPOCH + chrono::Duration::minutes(minutes),
+                ..summary(id, state)
+            },
+        };
+        let held = |state| changed("42", state, 10);
+        use RolloutState::{Completed, Detected, Rolling};
+        let cases = [
+            ("its own progress", vec![held(Rolling)], None),
+            ("it ended", vec![held(Rolling), held(Completed)], None),
+            (
+                "a newer one waits behind it",
+                vec![held(Rolling), changed("43", Detected, 20)],
+                None,
+            ),
+            (
+                "it ended with a newer one waiting",
+                vec![changed("43", Detected, 20), held(Completed)],
+                Some("43"),
+            ),
+            (
+                "another took over",
+                vec![held(Completed), changed("43", Rolling, 20)],
+                Some("43"),
+            ),
+            (
+                "another came and went",
+                vec![changed("43", Rolling, 20), changed("43", Completed, 20)],
+                Some("43"),
+            ),
+            (
+                "an older one changed",
+                vec![changed("41", Completed, 0)],
+                None,
+            ),
+        ];
+        for (case, events, wanted) in cases {
+            let LiveEvent::RolloutChanged { rollout } = held(Rolling) else {
+                unreachable!()
+            };
+            let mut overview = Overview {
+                fleet: Fleet {
+                    hosts: vec![],
+                    clusters: vec![],
+                    stacks: vec![],
+                    stable_revision: None,
+                    active_rollout: None,
+                    counts: FleetCounts::default(),
+                    server_version: None,
+                    desired_agent_version: None,
+                },
+                rollout: Some(RolloutDetail {
+                    summary: rollout,
+                    phases: vec![],
+                    plans: vec![],
+                    fleet: None,
+                    limits: vec![],
+                    events: vec![],
+                }),
+                revisions: vec![],
+                rollouts: vec![],
+                revisions_total: 0,
+                paused: vec![],
+            };
+            for event in &events {
+                apply_overview(&mut overview, event);
+            }
+            assert_eq!(overview_behind(&overview), wanted, "{case}");
+        }
     }
 
     #[test]

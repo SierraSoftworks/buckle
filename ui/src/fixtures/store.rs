@@ -667,6 +667,21 @@ pub fn paused_units() -> Result<Vec<buckle_api::PausedUnit>, ApiError> {
     })
 }
 
+pub fn overview() -> Result<buckle_api::Overview, ApiError> {
+    let (fleet, all) = (fleet()?, rollouts(0)?.items);
+    let shown = fleet.active_rollout.clone();
+    let shown = shown.or_else(|| all.first().map(|r| r.id.clone()));
+    let page = revisions(0)?;
+    Ok(buckle_api::Overview {
+        fleet,
+        rollout: shown.map(|id| rollout(&id)).transpose()?,
+        revisions: page.items,
+        rollouts: all,
+        revisions_total: page.total,
+        paused: paused_units()?,
+    })
+}
+
 /// The demo answers a drift check at once: the target reads as checked now.
 pub fn check_drift(id: &str, workload: Option<&str>) -> Result<HostSummary, ApiError> {
     admin()?;

@@ -2,11 +2,12 @@
 //! transition so a restart resumes rather than restarts.
 
 use super::stages::Step;
+use crate::store::PlanDoc;
 use buckle_api::{HostRolloutState, PhaseState, RolloutState, TargetKind};
 use buckle_core::model::{ApprovalPolicy, FleetConfig, Parallelism, StackApproval, StackConfig};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// The name of the virtual final stage.
@@ -378,6 +379,10 @@ pub struct HostRuntime {
     pub plan_changes: Option<u32>,
     #[serde(default)]
     pub plan_removals: Option<u32>,
+    /// The modules (or workloads) the plan expects to change
+    /// ([`super::bake::planned`]); `None` without a plan that says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned: Option<BTreeSet<String>>,
     #[serde(default)]
     pub destructive: bool,
     /// Outstanding RunHealth request (baseline).
@@ -764,7 +769,7 @@ pub struct PlanAttempt {
     pub stage: u32,
     pub digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<serde_json::Value>,
+    pub plan: Option<PlanDoc>,
     #[serde(default)]
     pub changes: Option<u32>,
     #[serde(default)]
@@ -871,10 +876,27 @@ pub struct RolloutHostRecord {
     pub wave: Option<u32>,
     pub state: HostPhase,
     pub plan_digest: Option<String>,
-    pub plan: Option<serde_json::Value>,
+    /// The row's plan, by id: see [`crate::store::Db::plans`].
+    pub plan: Option<PlanDoc>,
     pub result: Option<serde_json::Value>,
     pub health: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub runtime: HostRuntime,
+}
+
+impl RolloutHostRecord {
+    /// Takes `json`, as the target's agent sent it, for the row's plan.
+    pub fn set_plan(&mut self, json: &[u8]) {
+        self.plan = PlanDoc::new(json);
+        self.runtime.planned = serde_json::from_slice(json)
+            .ok()
+            .map(|plan| super::bake::planned(&plan));
+    }
+
+    /// Leaves the row without a plan.
+    pub fn clear_plan(&mut self) {
+        self.plan = None;
+        self.runtime.planned = None;
+    }
 }
