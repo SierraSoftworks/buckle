@@ -176,7 +176,7 @@ fn push_state(s: &StackSummary, close: Callback<()>) -> Html {
         <Modal title={format!("Give {} a state", s.name)} on_close={close} {footer}>
             <p>{ "If its resources exist already, bring their state before the first apply, or they are made a second time. The state is encrypted before it leaves the runner, so run this on " }{ host }{ ", in the directory Terraform manages them from now:" }</p>
             <p><Copyable text={command} /></p>
-            <p class="muted">{ "Then retry the stack in its rollout, which plans it against that state. A stack whose resources do not exist yet needs none: approve its first plan." }</p>
+            <p class="muted">{ "Then re-plan the stack in its rollout, which compares it with that state. A stack whose resources do not exist yet needs none: approve its first plan." }</p>
         </Modal>
     }
 }

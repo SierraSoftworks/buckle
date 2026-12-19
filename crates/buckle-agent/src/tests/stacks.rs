@@ -176,7 +176,8 @@ async fn a_stack_that_cannot_be_planned_says_why() {
         return;
     };
     let plan = stack.plan("r1").await;
-    assert!(!plan.error.is_empty());
+    // Not only that OpenTofu failed, but where and why.
+    assert!(plan.error.contains("main.tf"), "{}", plan.error);
     assert_eq!(plan.target, "stack:dns");
     stack.ask_apply("r1", "sha256:00").await;
     assert!(

@@ -206,6 +206,26 @@ impl ErrorReport {
     pub fn one_line(&self) -> String {
         self.message.clone()
     }
+
+    /// The message and then its causes, for a string field where the message
+    /// alone would hide why ("the provider refused"). Long causes are cut.
+    pub fn explained(&self) -> String {
+        const LONGEST: usize = 1000;
+        let lines = std::iter::once(&self.message).chain(&self.causes);
+        let text = lines
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|line| !line.is_empty())
+            .map(|line| match line.ends_with(['.', '!', '?', ':']) {
+                true => line,
+                false => format!("{line}."),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        match text.char_indices().nth(LONGEST) {
+            Some((end, _)) => format!("{}…", &text[..end]),
+            None => text,
+        }
+    }
 }
 
 impl From<&Error> for ErrorReport {
@@ -273,6 +293,18 @@ mod tests {
         assert_eq!(report.kind, kind);
         assert_eq!(report.causes.len(), causes, "{report:?}");
         assert_eq!(report.advice.len(), advice, "{report:?}");
+    }
+
+    #[test]
+    fn an_explained_report_says_why_on_one_line() {
+        let report = ErrorReport::user("failed to make http request")
+            .with_causes(["403 Forbidden\n  {\"code\": 9109}", ""]);
+        assert_eq!(
+            report.explained(),
+            "failed to make http request. 403 Forbidden {\"code\": 9109}."
+        );
+        let long = ErrorReport::user("no").with_causes(["é".repeat(5000)]);
+        assert!(long.explained().chars().count() < 1100);
     }
 
     #[test]
