@@ -101,7 +101,8 @@ applies nothing of its own meanwhile, and stacks on one runner go up to its `par
 - **A delete or a replacement**, in any phase, as `approval` says.
 - **The first apply** that would change anything: a stack that already exists elsewhere needs its
   [state](#stack-state-push) first, or it is made a second time. Push the state while the plan
-  waits, then **Retry**.
+  waits, then choose **Re-plan** on the stack itself. With few resources, `import` blocks in its
+  `.tf` files take them over without a state to move: approve the plan if it only imports.
 - **A destroy**, always.
 
 The approval is for that very plan. The runner plans again before it applies, and refuses if

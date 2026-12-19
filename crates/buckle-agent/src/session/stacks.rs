@@ -347,10 +347,11 @@ impl Shared {
     }
 
     async fn stack_failed(&self, target: &str, revision: RevisionId, e: &buckle_core::Error) {
-        tracing::error!(%target, error = %e.description(), "the stack could not be planned");
+        let error = buckle_core::error::ErrorReport::of(e).explained();
+        tracing::error!(%target, %error, "the stack could not be planned");
         let failed = Report::PlanFailed {
             revision,
-            error: e.description(),
+            error,
             target: Some(target.to_owned()),
         };
         self.sink.send(failed.about(Some(target))).await;
