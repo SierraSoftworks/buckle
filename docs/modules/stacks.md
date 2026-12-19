@@ -51,6 +51,7 @@ health:
 | `needs` | What must apply first: another stack (a bare name or `stack:NAME`), `workload:NAME`, `module:NAME` or `group:NAME`. A stack whose [output](#outputs) is read is needed without being listed. Cycles are rejected. |
 | `vars` | The root module's input variables, which may be [templates](./expressions.md#templates) over `stacks`, `secrets`, the fleet's `vars` and `stack`, but not one another. A list or a mapping needs a `type` in the `.tf` files, and one set to `~` keeps its default. Each must be declared by a `variable` block, and each variable without a default must be set here or in a `.tfvars` file. |
 | `env` | Environment of the OpenTofu process, over the runner's. The names Buckle sets itself (`TF_HTTP_*`, `TF_CLI_*`, `TF_DATA_DIR`, `TF_ENCRYPTION`, `TF_WORKSPACE`) and `TF_VAR_*` are rejected. |
+| `identity.audience` | Has the server sign a token for each run, which `env` reads as `{{ identity.token }}`: see [signing in to a cloud](#signing-in-to-a-cloud). |
 | `approval` | `if_destructive` (default) asks when the plan deletes or replaces something, `required` whenever it changes anything. The stricter of this and the phase's own `approval` holds, so a delete asks even in an `auto` phase. |
 | `health`, `bake` | [Checks](./health.md) the runner makes once the stack has applied, and how long a rollout watches them after a change. |
 | `timeouts` | How long OpenTofu may take: `plan` (default `15m`) and `apply` (default `1h`). |
@@ -79,6 +80,34 @@ vars:
 - **Sensitive outputs are secrets**: one declared `sensitive = true` may be used only where
   [`secrets`](./secrets.md) may, and shows as a fingerprint in plans. It goes to every host whose
   modules read it: unlike a declared secret, it has no `hosts` to narrow that.
+
+## Signing in to a cloud
+
+A cloud that trusts Buckle's tokens needs no stored credential. The server signs one for each run,
+once it is told [where to publish its keys](../agent/server.md#stacks):
+
+```yaml
+identity: { audience: 'api://AzureADTokenExchange' }
+env:
+  ARM_USE_OIDC: "true"
+  ARM_OIDC_TOKEN: '{{ identity.token }}'
+  ARM_CLIENT_ID: 00000000-0000-0000-0000-000000000000
+  ARM_TENANT_ID: 00000000-0000-0000-0000-000000000000
+  ARM_SUBSCRIPTION_ID: 00000000-0000-0000-0000-000000000000
+```
+
+- **Subject**: `stack:NAME:plan` for a plan or a drift check, and `stack:NAME:apply` for an apply.
+  On Azure, add a federated credential for each to the app registration, with the server's
+  `stacks.identity.issuer` as the issuer.
+- **Lifetime**: as long as the run may take by the stack's `timeouts`, because a provider reads the
+  token once and keeps using it.
+- **A secret**: it is scrubbed from what a run shows, and only the stack's own `env` may read it.
+  Each one is audited (`stack.identity`).
+
+::: warning Upgrade the agents first
+Agents older than the version that added `identity` refuse a repository with a stack that
+declares it.
+:::
 
 ## Rolling out
 

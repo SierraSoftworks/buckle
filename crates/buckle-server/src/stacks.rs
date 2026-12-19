@@ -7,12 +7,14 @@
 //! objects: one per saved state, never overwritten.
 
 mod history;
+mod identity;
 mod locks;
 mod objects;
 mod outputs;
 mod states;
 
 pub use history::{History, Recorded, Saved, recorded};
+pub use identity::{StackGrant, StackIssuer};
 pub use locks::{Holder, Lock};
 pub use objects::{Disk, Object, Objects, S3};
 pub use outputs::Published;

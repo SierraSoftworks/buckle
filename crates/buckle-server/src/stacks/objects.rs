@@ -148,6 +148,8 @@ impl Objects for Disk {
 
 /// Objects in an S3-compatible bucket.
 pub struct S3 {
+    /// The setting of server.yaml it comes from, for messages.
+    setting: &'static str,
     bucket: Bucket,
     credentials: Credentials,
     prefix: String,
@@ -161,11 +163,12 @@ impl std::fmt::Debug for S3 {
 }
 
 impl S3 {
-    pub fn new(config: &S3StoreConfig) -> Result<Self> {
+    /// `setting` is where in server.yaml `config` stands.
+    pub fn new(config: &S3StoreConfig, setting: &'static str) -> Result<Self> {
         let bad_endpoint = |e: String| {
             buckle_core::error::user(
                 format!(
-                    "`stacks.state.endpoint` ('{}') is not usable: {e}.",
+                    "`{setting}.endpoint` ('{}') is not usable: {e}.",
                     config.endpoint
                 ),
                 &["Set it to the S3 endpoint's http(s) URL, without the bucket."],
@@ -197,6 +200,7 @@ impl S3 {
             })?;
         let prefix = config.prefix.trim_matches('/');
         Ok(Self {
+            setting,
             bucket,
             credentials: Credentials::new(&config.access_key_id, &config.secret_access_key),
             prefix: if prefix.is_empty() {
@@ -206,6 +210,29 @@ impl S3 {
             },
             http,
         })
+    }
+
+    /// Stores an object that is served as `content_type`.
+    pub async fn put_as(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        content_type: Option<&'static str>,
+    ) -> Result<()> {
+        let key = format!("{}{key}", self.prefix);
+        let mut action = self.bucket.put_object(Some(&self.credentials), &key);
+        if let Some(content_type) = content_type {
+            action.headers_mut().insert("content-type", content_type);
+        }
+        let mut request = self.http.put(action.sign(TIMEOUT));
+        if let Some(content_type) = content_type {
+            request = request.header(reqwest::header::CONTENT_TYPE, content_type);
+        }
+        let what = "store an object";
+        match self.send(what, request.body(bytes)).await? {
+            Some(_) => Ok(()),
+            None => Err(self.refused(what, reqwest::StatusCode::NOT_FOUND, "")),
+        }
     }
 
     /// `None` for a 404 answer.
@@ -219,7 +246,7 @@ impl S3 {
             buckle_core::error::wrap_system(
                 e.without_url(),
                 format!(
-                    "The state bucket {} could not be reached to {what}.",
+                    "The bucket {} could not be reached to {what}.",
                     self.describe()
                 ),
                 &["Check the bucket's service and the network between it and the Buckle server."],
@@ -245,11 +272,12 @@ impl S3 {
         let shown: String = body.chars().take(SHOWN).collect();
         buckle_core::error::system(
             format!(
-                "The state bucket {} refused to {what} ({status}): {shown}",
-                self.describe()
+                "The bucket {} of `{}` refused to {what} ({status}): {shown}",
+                self.describe(),
+                self.setting
             ),
             &[
-                "Check `stacks.state` in server.yaml: the bucket's name, region and access key, and that the key may list, read and write it.",
+                "Check that setting in server.yaml: the bucket's name, region and access key, and what the key may do.",
             ],
         )
     }
@@ -257,7 +285,7 @@ impl S3 {
     fn interrupted(&self, e: reqwest::Error) -> buckle_core::Error {
         buckle_core::error::wrap_system(
             e.without_url(),
-            format!("The state bucket {} stopped answering.", self.describe()),
+            format!("The bucket {} stopped answering.", self.describe()),
             &["Check the network between it and the Buckle server."],
         )
     }
@@ -285,10 +313,10 @@ impl Objects for S3 {
                 buckle_core::error::wrap_system(
                     e,
                     format!(
-                        "The state bucket {} listed its objects in a form Buckle cannot read.",
+                        "The bucket {} listed its objects in a form Buckle cannot read.",
                         self.describe()
                     ),
-                    &["Check that `stacks.state.endpoint` is an S3 API endpoint."],
+                    &["Check that its `endpoint` in server.yaml is an S3 API endpoint."],
                 )
             })?;
             found.extend(page.contents.into_iter().filter_map(|o| {
@@ -322,16 +350,7 @@ impl Objects for S3 {
     }
 
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
-        let key = format!("{}{key}", self.prefix);
-        let url = self
-            .bucket
-            .put_object(Some(&self.credentials), &key)
-            .sign(TIMEOUT);
-        let what = "store an object";
-        match self.send(what, self.http.put(url).body(bytes)).await? {
-            Some(_) => Ok(()),
-            None => Err(self.refused(what, reqwest::StatusCode::NOT_FOUND, "")),
-        }
+        self.put_as(key, bytes, None).await
     }
 
     fn describe(&self) -> String {
@@ -354,15 +373,18 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn s3(server: &MockServer) -> S3 {
-        S3::new(&S3StoreConfig {
-            endpoint: server.uri(),
-            region: "eu-central-003".into(),
-            bucket: "state".into(),
-            prefix: "home/".into(),
-            path_style: true,
-            access_key_id: "key-id".into(),
-            secret_access_key: "very-secret".into(),
-        })
+        S3::new(
+            &S3StoreConfig {
+                endpoint: server.uri(),
+                region: "eu-central-003".into(),
+                bucket: "state".into(),
+                prefix: "home/".into(),
+                path_style: true,
+                access_key_id: "key-id".into(),
+                secret_access_key: "very-secret".into(),
+            },
+            "stacks.state",
+        )
         .unwrap()
     }
 

@@ -2,11 +2,13 @@
 //! and its state read and kept.
 
 use super::service::{ChunkStream, FleetService, chunks, internal};
-use crate::stacks::{Fault, Holder, StateError, States};
+use crate::identity::Issued;
+use crate::stacks::{Fault, Holder, StackGrant, StackIssuer, StateError, States};
 use crate::store::NewAudit;
 use buckle_core::error::ErrorReport;
 use buckle_core::secrets::{Fingerprint, SecretStore};
 use buckle_core::selectors::HostContext;
+use buckle_core::stacks::IDENTITY_TOKEN;
 use buckle_core::{Digest, engine::Revision};
 use buckle_proto::v1::{
     CloseStackRequest, ClosedStack, OpenStackRequest, OpenedStack, SecretBundle, StackOperation,
@@ -67,6 +69,44 @@ impl FleetService {
                 &["Set `stacks.state` in server.yaml: a bucket, or `store: disk`."],
             ))
         })
+    }
+
+    fn stack_issuer(&self) -> Result<&StackIssuer, Status> {
+        self.stack_identity.as_deref().ok_or_else(|| {
+            refused(StateError::blocked(
+                "The stack declares an `identity`, and the Buckle server signs none for stacks.",
+                &["Set `stacks.identity` in server.yaml: the issuer's address, and the bucket its keys are published to."],
+            ))
+        })
+    }
+
+    async fn audit_token(&self, grant: &StackGrant<'_>, issued: &Issued) {
+        let subject = grant.subject();
+        tracing::info!(buckle.host = %grant.host, buckle.stack = %grant.stack, %subject, audience = %grant.audience, jti = %issued.id, "a stack's run was issued an identity");
+        self.audit_entry(NewAudit {
+            at: issued.issued_at,
+            actor: grant.host.to_owned(),
+            // Not `identity.issued`: a host's refused identities are read from
+            // those, and one may have the stack's name.
+            action: "stack.identity".into(),
+            outcome: "ok".into(),
+            subject: Some(grant.stack.to_owned()),
+            message: format!(
+                "{} was issued the identity {subject} for the audience {} until {}",
+                grant.host,
+                grant.audience,
+                issued.expires_at.format("%H:%M:%S UTC")
+            ),
+            detail: Some(serde_json::json!({
+                "jti": issued.id,
+                "subject": subject,
+                "audience": grant.audience,
+                "revision": grant.revision,
+                "expires_at": issued.expires_at,
+            })),
+            trace_id: None,
+        })
+        .await;
     }
 
     /// The revision a run is of, once `host` may work on its stack: the
@@ -146,6 +186,27 @@ impl FleetService {
             StackOperation::Apply => Some(APPLY),
             StackOperation::Import => Some(IMPORT),
         };
+        let stack = revision.stack(&run.stack);
+        // An import moves state only. What can fail here does so before the
+        // lock is taken.
+        let token = match stack.and_then(|s| Some((s, s.config.identity.as_ref()?))) {
+            Some((stack, identity)) if lock != Some(IMPORT) => {
+                let grant = StackGrant {
+                    stack: &run.stack,
+                    host: &host,
+                    revision: &revision.id.0,
+                    audience: &identity.audience,
+                    apply: lock == Some(APPLY),
+                    timeouts: &stack.config.timeouts,
+                };
+                let issued = self
+                    .stack_issuer()?
+                    .issue(&grant, self.now())
+                    .map_err(|e| refused(StateError::from(e)))?;
+                Some((grant, issued))
+            }
+            _ => None,
+        };
         if let Some(operation) = lock {
             // The state is written to the same place at the end, so a store
             // that cannot be read now is no place to begin. An import may
@@ -177,12 +238,16 @@ impl FleetService {
                 .await;
             }
         }
-        let (mut names, reads) = revision
-            .stack(&run.stack)
+        let (mut names, reads) = stack
             .map(|s| (s.secret_names(&revision), s.reads()))
             .unwrap_or_default();
         crate::secrets::ServerSecrets::cap(&revision, &trusted, &mut names);
-        let secrets = self.secrets.bundle(&revision, &names, &reads).await;
+        let mut secrets = self.secrets.bundle(&revision, &names, &reads).await;
+        if let Some((grant, issued)) = token {
+            self.audit_token(&grant, &issued).await;
+            let entry = self.secrets.entry(IDENTITY_TOKEN, issued.token);
+            secrets.secrets.push(entry);
+        }
         tracing::info!(buckle.host = %host, buckle.stack = %run.stack, run = %run.run_id, ?operation, secrets = secrets.secrets.len(), "a stack was opened");
         Ok(Response::new(OpenedStack {
             secrets: Some(secrets),

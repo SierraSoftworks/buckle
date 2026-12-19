@@ -241,7 +241,7 @@ impl States {
         let objects: Arc<dyn Objects> = match &config.state {
             None => return Ok(None),
             Some(StateStoreConfig::Disk {}) => Arc::new(Disk::new(dir.join("state"))),
-            Some(StateStoreConfig::S3(s3)) => Arc::new(super::S3::new(s3)?),
+            Some(StateStoreConfig::S3(s3)) => Arc::new(super::S3::new(s3, StacksConfig::STATE)?),
         };
         Ok(Some(Self::new(
             store,

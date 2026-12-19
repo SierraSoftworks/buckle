@@ -159,6 +159,13 @@ impl Templater {
             missing: Default::default(),
         };
         let unpublished = stacks.missing.clone();
+        let token = ctx.secrets.get(crate::stacks::IDENTITY_TOKEN).map(|token| {
+            Value::from_object(SecretValue {
+                secret: token.clone(),
+                mode,
+                touched: view.touched.clone(),
+            })
+        });
         // The JSON context (host, vars, module, task) plus the secrets object.
         let mut map: std::collections::BTreeMap<String, Value> = match ctx.template_json() {
             serde_json::Value::Object(obj) => obj
@@ -169,6 +176,9 @@ impl Templater {
         };
         map.insert("secrets".into(), Value::from_object(view));
         map.insert("stacks".into(), Value::from_object(stacks));
+        if let Some(token) = token {
+            map.insert("identity".into(), Value::from_pairs([("token", token)]));
+        }
         let context = Value::from(minijinja::value::Serde(map));
         let rendered = self.env.render_str(source, context.clone());
         if let (Ok(plain), Some(trace)) = (&rendered, trace) {

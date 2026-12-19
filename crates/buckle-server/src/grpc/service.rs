@@ -61,6 +61,9 @@ pub struct FleetService {
     /// The state of Terraform stacks; `None` when server.yaml does not say
     /// where to keep it.
     pub stacks: Option<crate::stacks::States>,
+    /// Signs the tokens stacks' runs sign in to a cloud with; `None` when
+    /// server.yaml does not say where clouds read its keys.
+    pub stack_identity: Option<Arc<crate::stacks::StackIssuer>>,
 }
 
 /// How long a host's node operation waits for the steward's answer.

@@ -11,7 +11,7 @@ use crate::stacks::Published;
 use buckle_core::engine::Revision;
 use buckle_core::secrets::providers::{ExecProvider, FileProvider, ScopedEnvProvider};
 use buckle_core::secrets::sinks::TransportSink;
-use buckle_core::secrets::{InstallKey, Resolver, SecretStore};
+use buckle_core::secrets::{InstallKey, Resolver, Secret, SecretStore};
 use buckle_core::selectors::HostContext;
 use buckle_core::stacks::OutputRef;
 use buckle_proto::v1::{SecretBundle, SecretValue};
@@ -212,6 +212,17 @@ impl ServerSecrets {
                     fingerprint: fingerprint.as_hex(),
                 })
                 .collect(),
+        }
+    }
+
+    /// `value` as an entry of a bundle, for what the server makes itself.
+    pub fn entry(&self, name: &str, value: String) -> SecretValue {
+        SecretValue {
+            name: name.to_owned(),
+            fingerprint: Secret::new(name, value.clone(), &self.key)
+                .fingerprint()
+                .as_hex(),
+            value: value.into_bytes(),
         }
     }
 

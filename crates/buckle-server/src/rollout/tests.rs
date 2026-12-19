@@ -213,6 +213,7 @@ impl Harness {
         let clock = Arc::new(TokioClock::new());
         let secrets = ServerSecrets::new(&Default::default(), InstallKey::from_bytes(KEY));
         let config = crate::config::StacksConfig {
+            identity: None,
             state: Some(crate::config::StateStoreConfig::Disk {}),
         };
         let states = crate::stacks::States::from_config(&config, store.clone(), data.path())

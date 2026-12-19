@@ -9,7 +9,9 @@ use super::{LoadedModule, LoadedWorkload, Revision};
 use crate::model::{Need, StackConfig};
 use crate::secrets::SecretStore;
 use crate::selectors::{HostContext, StackScope};
-use crate::stacks::{OutputRef, StackOutput, output_reference_problem, output_references};
+use crate::stacks::{
+    IDENTITY_TOKEN, OutputRef, StackOutput, output_reference_problem, output_references,
+};
 use crate::task::{DirSource, Source};
 use crate::template::Templater;
 use sha2::{Digest as _, Sha256};
@@ -597,6 +599,9 @@ pub(super) fn validate_stacks(report: &mut ValidationReport, revision: &Revision
             let at = format!("{at}.env.{k}");
             check_env(report, None, &at, k);
             check_text(report, None, &at, v);
+            if !identity_reads(&templater, v).is_empty() {
+                report.error(None, &at, "reads the token of a stack's run; set it in the `env` of the stack that declares `identity`");
+            }
             if !output_references(v).is_empty() {
                 report.error(None, &at, "reads a stack's output, but every stack on the runner gets this environment; set it in the `env` of the stack that needs it");
             }
@@ -663,6 +668,7 @@ pub(super) fn validate_stacks(report: &mut ValidationReport, revision: &Revision
         for (at, text) in stack_strings(config) {
             check_text(report, Some(name), &format!("{file} {at}"), text);
         }
+        validate_identity(report, &templater, config, &file);
         for key in config.env.keys() {
             check_env(report, Some(name), &format!("{file} env.{key}"), key);
         }
@@ -730,6 +736,62 @@ pub(super) fn validate_stacks(report: &mut ValidationReport, revision: &Revision
         if strings.iter().any(|s| !output_references(s).is_empty()) {
             report.error(None, at, "reads a stack's output, but fleet variables reach every target; read it in the module, workload or stack that uses it, so that Buckle knows what waits for the stack");
         }
+    }
+}
+
+/// What `text` reads of `identity`, as dotted paths.
+fn identity_reads(templater: &Templater, text: &str) -> Vec<String> {
+    if !text.contains("identity") {
+        return Vec::new();
+    }
+    let mut paths = templater.referenced_paths(text).unwrap_or_default();
+    paths.retain(|p| p == "identity" || p.starts_with("identity."));
+    paths
+}
+
+/// Checks a stack's `identity` and where its token goes. Only `env` is for
+/// credentials: a variable is saved with the plan, and a token is another
+/// one each time.
+fn validate_identity(
+    report: &mut ValidationReport,
+    templater: &Templater,
+    config: &StackConfig,
+    file: &str,
+) {
+    let name = Some(config.name.as_str());
+    let mut used = false;
+    for (at, text) in stack_strings(config) {
+        for path in identity_reads(templater, text) {
+            let problem = if path != IDENTITY_TOKEN {
+                format!("reads `{path}`, but there is only `{IDENTITY_TOKEN}`")
+            } else if !at.starts_with("env.") {
+                format!("reads `{IDENTITY_TOKEN}`, which only the stack's `env` may")
+            } else if config.identity.is_none() {
+                format!("reads `{IDENTITY_TOKEN}`, but the stack declares no `identity`")
+            } else {
+                used = true;
+                continue;
+            };
+            report.error(name, format!("{file} {at}"), problem);
+        }
+    }
+    let Some(identity) = &config.identity else {
+        return;
+    };
+    let at = format!("{file} identity");
+    if identity.audience.trim().is_empty() {
+        report.error(
+            name,
+            format!("{at}.audience"),
+            "is empty; name whom the token is for (Azure: `api://AzureADTokenExchange`)",
+        );
+    }
+    if !used {
+        report.warning(
+            name,
+            at,
+            format!("is not used: read `{{{{ {IDENTITY_TOKEN} }}}}` in the stack's `env`"),
+        );
     }
 }
 
@@ -1011,6 +1073,31 @@ mod tests {
         "TF_WORKSPACE"
     )]
     #[case::variable_as_env(DNS, "name: dns\nrunner: home\nenv: { TF_VAR_x: x }\n", "`vars`")]
+    #[case::token_without_an_identity(
+        DNS,
+        "name: dns\nrunner: home\nenv: { T: '{{ identity.token }}' }\n",
+        "declares no `identity`"
+    )]
+    #[case::token_in_a_variable(
+        "stacks/grey-site/stack.yaml",
+        "name: grey-site\nrunner: home\nidentity: { audience: a }\nvars: { zone_id: '{{ identity.token }}' }\n",
+        "only the stack's `env`"
+    )]
+    #[case::other_identity_value(
+        DNS,
+        "name: dns\nrunner: home\nidentity: { audience: a }\nenv: { T: '{{ identity.jwt }}' }\n",
+        "`identity.jwt`"
+    )]
+    #[case::empty_audience(
+        DNS,
+        "name: dns\nrunner: home\nidentity: { audience: '' }\nenv: { T: '{{ identity.token }}' }\n",
+        "is empty"
+    )]
+    #[case::token_on_a_runner(
+        "buckle.yaml",
+        "version: 2\nfleet:\n  runners:\n    home: { hosts: 'host.id == \"pi\"', env: { T: '{{ identity.token }}' } }\n  stacks: { state_key: STATE }\nsecrets: { CF: { env: CF }, STATE: { env: STATE } }\n",
+        "token of a stack's run"
+    )]
     #[case::undeclared_variable(
         DNS,
         "name: dns\nrunner: home\nvars: { x: 1 }\n",
@@ -1098,6 +1185,16 @@ mod tests {
         ]))
         .unwrap();
         assert!(report.is_ok(), "{report}");
+    }
+
+    #[rstest]
+    #[case::used("env: { T: '{{ identity.token }}' }\n", 0)]
+    #[case::unused("", 1)]
+    fn a_token_nothing_reads_is_a_warning(#[case] env: &str, #[case] warnings: usize) {
+        let stack = format!("name: dns\nrunner: home\nidentity: {{ audience: a }}\n{env}");
+        let report = validate(&load(&[(DNS, Some(&stack))])).unwrap();
+        assert!(report.is_ok(), "{report}");
+        assert_eq!(report.warnings.len(), warnings, "{report}");
     }
 
     #[test]

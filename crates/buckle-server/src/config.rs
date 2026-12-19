@@ -337,6 +337,14 @@ impl std::fmt::Debug for WebhookConfig {
 ///     bucket: buckle-state
 ///     access_key_id: "${{ env.STATE_KEY_ID }}"
 ///     secret_access_key: "${{ env.STATE_KEY }}"
+///   identity:
+///     issuer: https://identity.example.com
+///     publish:
+///       endpoint: https://s3.eu-central-003.backblazeb2.com
+///       region: eu-central-003
+///       bucket: buckle-identity
+///       access_key_id: "${{ env.IDENTITY_KEY_ID }}"
+///       secret_access_key: "${{ env.IDENTITY_KEY }}"
 /// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -345,29 +353,49 @@ pub struct StacksConfig {
     /// again, so where it goes is never a guess.
     #[serde(default)]
     pub state: Option<StateStoreConfig>,
+    /// Without it no stack may declare an `identity`.
+    #[serde(default)]
+    pub identity: Option<StackIdentityConfig>,
 }
 
 impl StacksConfig {
+    /// Where `state` and `identity.publish` stand in server.yaml.
+    pub const STATE: &str = "stacks.state";
+    pub const PUBLISH: &str = "stacks.identity.publish";
+
     fn validate(&self) -> buckle_core::Result<()> {
-        let Some(StateStoreConfig::S3(s3)) = &self.state else {
-            return Ok(());
-        };
-        for (key, value) in [
-            ("endpoint", &s3.endpoint),
-            ("region", &s3.region),
-            ("bucket", &s3.bucket),
-            ("access_key_id", &s3.access_key_id),
-            ("secret_access_key", &s3.secret_access_key),
-        ] {
-            if value.trim().is_empty() {
+        if let Some(StateStoreConfig::S3(s3)) = &self.state {
+            s3.validate(Self::STATE)?;
+        }
+        if let Some(identity) = &self.identity {
+            let public = url::Url::parse(&identity.issuer).is_ok_and(|url| {
+                url.scheme() == "https" && url.query().is_none() && url.fragment().is_none()
+            });
+            if !public {
                 return Err(buckle_core::error::user(
-                    format!("`stacks.state.{key}` is empty."),
-                    &["Set it as your S3 provider gives it."],
+                    format!(
+                        "`stacks.identity.issuer` ('{}') is not an https URL.",
+                        identity.issuer
+                    ),
+                    &[
+                        "Set it to the public address that serves the bucket of `stacks.identity.publish`: clouds read the keys there.",
+                    ],
                 ));
             }
+            identity.publish.validate(Self::PUBLISH)?;
         }
-        crate::stacks::S3::new(s3).map(|_| ())
+        Ok(())
     }
+}
+
+/// `stacks.identity`: the tokens stacks' runs sign in to a cloud with.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StackIdentityConfig {
+    /// The tokens' `iss`: the public address of what `publish` holds.
+    pub issuer: String,
+    /// The bucket the public keys are published to.
+    pub publish: S3StoreConfig,
 }
 
 /// `stacks.state`: where stacks' (encrypted) state is kept.
@@ -399,6 +427,24 @@ pub struct S3StoreConfig {
 impl S3StoreConfig {
     fn default_path_style() -> bool {
         true
+    }
+
+    fn validate(&self, setting: &'static str) -> buckle_core::Result<()> {
+        for (key, value) in [
+            ("endpoint", &self.endpoint),
+            ("region", &self.region),
+            ("bucket", &self.bucket),
+            ("access_key_id", &self.access_key_id),
+            ("secret_access_key", &self.secret_access_key),
+        ] {
+            if value.trim().is_empty() {
+                return Err(buckle_core::error::user(
+                    format!("`{setting}.{key}` is empty."),
+                    &["Set it as your S3 provider gives it."],
+                ));
+            }
+        }
+        crate::stacks::S3::new(self, setting).map(|_| ())
     }
 }
 
@@ -1255,6 +1301,19 @@ secrets:
     #[case::endpoint_is_no_url(&S3.replace("https://", ""))]
     fn a_state_store_that_cannot_work_is_a_start_up_error(#[case] yaml: &str) {
         assert!(with_env(&format!("{EXAMPLE}stacks: {{ state: {{ {yaml} }} }}\n")).is_err());
+    }
+
+    #[rstest]
+    #[case::a_public_address("https://id.example.com/stacks", true)]
+    #[case::plain_http("http://id.example.com", false)]
+    #[case::a_name("buckle", false)]
+    #[case::a_query("https://id.example.com/?a=b", false)]
+    fn clouds_reach_the_issuer_of_stacks_tokens(#[case] issuer: &str, #[case] ok: bool) {
+        let bucket = S3.replace("store: s3, ", "");
+        let config = with_env(&format!(
+            "{EXAMPLE}stacks: {{ identity: {{ issuer: '{issuer}', publish: {{ {bucket} }} }} }}\n"
+        ));
+        assert_eq!(config.is_ok(), ok, "{config:?}");
     }
 
     fn with_env(text: &str) -> buckle_core::Result<ServerConfig> {
