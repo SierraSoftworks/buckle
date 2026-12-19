@@ -297,6 +297,12 @@ pub fn fleet() -> Result<Fleet, ApiError> {
             counts,
             hosts: s.hosts.clone(),
             clusters: s.clusters.clone(),
+            stacks: s
+                .details
+                .iter()
+                .filter(|d| d.summary.kind == buckle_api::TargetKind::Stack)
+                .map(|d| d.summary.clone())
+                .collect(),
             stable_revision: s
                 .revisions
                 .iter()

@@ -31,7 +31,12 @@ describe("every page renders in demo mode", () => {
     const pending = Number((legend.match(/(\d+) awaiting approval/) ?? [0, 0])[1]);
     // Workloads are drawn beside the hosts but are not counted with them.
     const workloads = await page.locator(".overview__fleet a.block.block--cluster").count();
-    assert.equal(drawn - workloads, hosts + pending, "every host in the fleet is on the map");
+    // So are the stacks, those the rollout leaves out beside the rest.
+    const stacks = page.locator(".overview__fleet a.block.block--stack");
+    assert.equal(drawn - workloads - (await stacks.count()), hosts + pending, "every host in the fleet is on the map");
+    for (const [stage, name] of [["cloud", "dns"], ["home", "backups"], ["not in this rollout", "grey-site"]]) {
+      await page.locator(`.overview__fleet .stage[data-stage="${stage}"] .block--stack[data-host="stack:${name}"]`).waitFor();
+    }
     assert.ok(workloads >= 1, "workloads are on the map");
     assert.equal(await page.locator(".gitlog__item").count(), 5);
     await close();

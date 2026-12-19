@@ -17,14 +17,14 @@ use crate::app::{Route, use_auth};
 use crate::components::revision::RolloutProgress;
 use crate::components::{
     Commit, CommitCard, Empty, ErrorState, Loading, Meter, PageHead, Panel, Pill, Pipeline,
-    Refresh, RevisionLog, RouteLink, Segment, use_revision_actions, use_unit_changes,
+    Refresh, RevisionLog, RouteLink, Segment, use_fleet, use_revision_actions, use_unit_changes,
 };
-use crate::hooks::{use_fetch, use_live_value, use_now};
+use crate::hooks::{use_fetch, use_live_value, use_now, use_rollout_runs};
 use crate::logic::fleet::{FleetStates, fleet_states};
 use crate::logic::format::{commit, count, relative, timestamp};
-use crate::logic::live::{apply_fleet, apply_revisions, apply_rollout, apply_rollouts};
+use crate::logic::live::{apply_revisions, apply_rollout, apply_rollouts};
 use crate::logic::pause::{listed, review_due, review_text};
-use crate::logic::pipeline::{fleet_map, layout};
+use crate::logic::pipeline::layout;
 use crate::logic::tone::{Tone, rollout_finished};
 use crate::pages::rollout::{
     controls, next_approval, phase_approvable, use_rollout_actions, wanting_approval,
@@ -34,8 +34,7 @@ use crate::pages::rollout::{
 pub fn overview() -> Html {
     let now = use_now(15);
     let auth = use_auth();
-    let fleet = use_fetch((), |_| api::fleet());
-    let fleet_live = use_live_value(&fleet, apply_fleet);
+    let (fleet, fleet_live) = use_fleet();
     let rollouts = use_fetch((), |_| async { api::rollouts(0).await.map(|p| p.items) });
     let rollouts_live = use_live_value(&rollouts, apply_rollouts);
     let active_id = fleet_live.as_ref().and_then(|f| f.active_rollout.clone());
@@ -59,6 +58,10 @@ pub fn overview() -> Html {
     .flatten()
     // A stale answer for the previous latest rollout is not shown.
     .filter(|d| Some(&d.summary.id) == latest_id.as_ref());
+    let runs = {
+        let id = latest_id.clone().unwrap_or_default();
+        use_rollout_runs(id.clone(), id)
+    };
     // The plans an approval from here binds, while the rollout is live.
     let plans = use_fetch(active_id.clone(), |id| async move {
         match id {
@@ -80,12 +83,8 @@ pub fn overview() -> Html {
         (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={fleet.reload.clone()} /> },
         (None, None) => html! { <Loading label="Reading the fleet…" /> },
         (Some(f), _) => {
-            let hosts: BTreeMap<String, _> = f
-                .hosts
-                .iter()
-                .chain(&f.clusters)
-                .map(|h| (h.id.clone(), h.clone()))
-                .collect();
+            let targets: BTreeMap<String, _> =
+                f.targets().map(|h| (h.id.clone(), h.clone())).collect();
             let waiting = latest_id.is_some() && rollout_live.is_none();
             let plan_groups = rollout_live
                 .as_ref()
@@ -106,14 +105,14 @@ pub fn overview() -> Html {
                     } }
                 </Panel>
                 <Panel title="Fleet" class="overview__fleet"
-                    subtitle="Every host on the latest rollout's stages: its state in that rollout, with its current health and connection">
+                    subtitle="Every host, workload and stack on the latest rollout's stages: its state in that rollout, with its current health and connection">
                     { match &rollout_live {
-                        Some(d) => html! { <Pipeline detail={fleet_map(d, &f.hosts, &f.clusters)} hosts={hosts.clone()} legend=true {now} /> },
+                        Some(d) => html! { <Pipeline detail={d.clone()} fleet={f.clone()} runs={runs.clone()} whole_fleet=true legend=true {now} /> },
                         None if waiting => html! { <Loading /> },
                         None => html! { <Empty title="No stages yet" message="The fleet is laid out on a rollout's stages once the first rollout starts." /> },
                     } }
                 </Panel>
-                { suspended(paused.value().cloned().unwrap_or_default(), &hosts, now) }
+                { suspended(paused.value().cloned().unwrap_or_default(), &targets, now) }
                 <Panel title="Rollouts" actions={html! { <yewi::Button size={yewi::Size::Small} variant={yewi::ButtonVariant::Subtle} href={yewi::NavTarget::route(Route::Rollouts)}>{ "All rollouts" }</yewi::Button> }}>
                     { match (&revisions_live, &revisions.error) {
                         (Some(list), _) if list.is_empty() => html! { <Empty title="No revisions yet" message="The server has not seen a commit of the configuration repository." /> },

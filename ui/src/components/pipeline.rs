@@ -7,11 +7,14 @@
 //! cluster's workloads in a section under the cluster's name, as diamonds.
 //! A block is hollow while it waits for an earlier step, a need, its runner
 //! or its cluster's steward.
+//!
+//! The rollout page and the Overview draw the same pipeline: what either
+//! needs of the fleet and of the targets' runs, it hands over whole, and
+//! which targets are drawn is decided here.
 
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use buckle_api::{HostRolloutState, HostSummary, RolloutDetail, RolloutHost, TargetKind};
+use buckle_api::{Fleet, HostRolloutState, HostSummary, RolloutDetail, RolloutHost, TargetKind};
 use chrono::{DateTime, Utc};
 use gloo_timers::callback::Timeout;
 use wasm_bindgen::JsCast;
@@ -23,13 +26,17 @@ use super::icons;
 use super::link::RouteLink;
 use super::meter::{Meter, stage_segments};
 use super::split_button::MenuItem;
+use super::stack_actions::use_stack_changes;
 use super::ui::Pill;
 use super::unit_card::{unit_card, unit_query};
+use crate::api;
 use crate::app::Route;
+use crate::hooks::{Fetch, use_fetch, use_live_value};
 use crate::logic::areas::Runs;
 use crate::logic::clusters::waiting;
 use crate::logic::format::config_duration;
-use crate::logic::pipeline::{Gate, GateKind, GateState, OUTSIDE_STAGE, Stage, layout};
+use crate::logic::live::apply_fleet;
+use crate::logic::pipeline::{Gate, GateKind, GateState, OUTSIDE_STAGE, Stage, fleet_map, layout};
 use crate::logic::run::doing;
 use crate::logic::tone::{
     LEGEND, block_look, host_state_class, host_state_label, outside_block_look, phase_state_label,
@@ -37,15 +44,29 @@ use crate::logic::tone::{
 };
 use crate::logic::units;
 
+/// The fleet, kept current: its hosts and clusters by the updates that
+/// follow, its stacks (of which an update only says that one changed) by
+/// asking again.
+#[hook]
+pub fn use_fleet() -> (Fetch<Fleet>, Option<Rc<Fleet>>) {
+    let fetch = use_fetch((), |_| api::fleet());
+    use_stack_changes(&fetch);
+    let fleet = use_live_value(&fetch, apply_fleet).map(Rc::new);
+    (fetch, fleet)
+}
+
 #[derive(Properties, PartialEq)]
 pub struct PipelineProps {
     pub detail: RolloutDetail,
-    /// The fleet's hosts, for each block's health and connection.
-    #[prop_or_default]
-    pub hosts: BTreeMap<String, HostSummary>,
+    /// The fleet, for each block's health and connection; `None` until it
+    /// is known.
+    pub fleet: Option<Rc<Fleet>>,
     /// Every target's run, for how far it is on its card.
-    #[prop_or_default]
     pub runs: Rc<Runs>,
+    /// Draws the fleet as it is now: also what the rollout leaves out, but
+    /// not what has left the fleet since.
+    #[prop_or_default]
+    pub whole_fleet: bool,
     /// A key to the block colours below the stages.
     #[prop_or_default]
     pub legend: bool,
@@ -234,8 +255,14 @@ pub fn pipeline(props: &PipelineProps) -> Html {
         })
     });
 
-    let p = layout(&props.detail);
-    let units = || props.detail.phases.iter().flat_map(|ph| &ph.hosts);
+    let mapped = props
+        .fleet
+        .as_deref()
+        .filter(|_| props.whole_fleet)
+        .map(|f| fleet_map(&props.detail, f));
+    let detail = mapped.as_ref().unwrap_or(&props.detail);
+    let p = layout(detail);
+    let units = || detail.phases.iter().flat_map(|ph| &ph.hosts);
     let stages = p.stages.iter().enumerate().map(|(i, stage)| {
         html! {
             <div class="pipeline__step" role="listitem">
@@ -254,7 +281,7 @@ pub fn pipeline(props: &PipelineProps) -> Html {
         Some(html! {
             <div class="pipeline__card" role="group" aria-label={units::name(h).to_owned()} data-testid="unit-card"
                 key={s.key.clone()} style={format!("left: {}px; top: {}px", s.left, s.top)}>
-                { unit_card(&props.detail, h, props.hosts.get(&h.host), props.runs.get(&s.key), actions, props.now) }
+                { unit_card(detail, h, target(props, h), props.runs.get(&s.key), actions, props.now) }
             </div>
         })
     });
@@ -274,6 +301,11 @@ pub fn pipeline(props: &PipelineProps) -> Html {
             }
         </div>
     }
+}
+
+/// What the fleet says of a block's target.
+fn target<'a>(props: &'a PipelineProps, h: &RolloutHost) -> Option<&'a HostSummary> {
+    props.fleet.as_ref()?.targets().find(|t| t.id == h.host)
 }
 
 fn legend(has_cluster: bool, has_stack: bool, has_removal: bool) -> Html {
@@ -439,18 +471,18 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
     }
 }
 
-/// The fleet map's trailing stage: hosts the rollout did not include
+/// The fleet map's trailing stage: targets the rollout did not include
 /// (registered since, or not selected by any phase), by their own health.
 fn outside_column(stage: &Stage, props: &PipelineProps) -> Html {
     let style = format!("--per-row: {}", stage.per_row);
     html! {
-        <section class="stage stage--virtual stage--outside" data-stage={OUTSIDE_STAGE} aria-label="Hosts not in this rollout">
+        <section class="stage stage--virtual stage--outside" data-stage={OUTSIDE_STAGE} aria-label="Not in this rollout">
             <header class="stage__head">
                 <div class="stage__title">
                     <h3 class="stage__name">{ "Not in this rollout" }</h3>
                 </div>
                 <div class="stage__meta">
-                    <span>{ crate::logic::format::count(stage.counts.total, "host", "hosts") }</span>
+                    <span>{ units::tally(&stage.hosts().collect::<Vec<_>>(), "", false) }</span>
                 </div>
                 <div class="stage__meta muted">
                     <span>{ "registered since, or in no phase" }</span>
@@ -458,11 +490,11 @@ fn outside_column(stage: &Stage, props: &PipelineProps) -> Html {
             </header>
             <div class="stage__blocks" {style} role="list">
                 { for stage.hosts().map(|h| {
-                    let look = outside_block_look(props.hosts.get(&h.host));
+                    let look = outside_block_look(h, target(props, h));
                     html! {
-                        <RouteLink to={Route::target(&h.host, h.kind)}
+                        <RouteLink to={Route::unit(h)}
                             classes={classes!(look.classes.clone())}
-                            label={format!("{}: {}", h.host, look.label)}
+                            label={format!("{}: {}", units::name(h), look.label)}
                             data_host={h.host.clone()} data_state="outside" />
                     }
                 }) }
@@ -473,7 +505,7 @@ fn outside_column(stage: &Stage, props: &PipelineProps) -> Html {
 
 fn block(entry: &RolloutHost, props: &PipelineProps, on_pick: &Option<Callback<String>>) -> Html {
     let key = units::key(entry);
-    let mut look = block_look(entry, props.hosts.get(&entry.host));
+    let mut look = block_look(entry, target(props, entry));
     if let Some(w) = waiting(entry) {
         look.classes.push("block--waiting");
         look.label.push_str(&format!(", {}", w.describe()));

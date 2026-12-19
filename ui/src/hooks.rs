@@ -321,11 +321,17 @@ struct HeldRuns {
 }
 
 /// Every target's run in rollout `id`, fetched once (as `named`, the URL's
-/// name for it) and kept current by the updates that follow.
+/// name for it) and kept current by the updates that follow. None while
+/// `named` is empty.
 #[hook]
 pub fn use_rollout_runs(named: String, id: String) -> Rc<Runs> {
     let live = use_live();
-    let fetch = use_fetch(named, |id| async move { api::rollout_runs(&id).await });
+    let fetch = use_fetch(named, |id| async move {
+        match id.is_empty() {
+            true => Ok(RolloutRuns::default()),
+            false => api::rollout_runs(&id).await,
+        }
+    });
     let held = use_mut_ref(|| None::<HeldRuns>);
     let (runs, question) = {
         let mut held = held.borrow_mut();

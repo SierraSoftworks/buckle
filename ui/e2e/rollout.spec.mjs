@@ -17,7 +17,7 @@ describe("the rollout pipeline", () => {
     const blocks = page.locator(".pipeline .stage .block");
     await blocks.first().waitFor();
     const units = await blocks.evaluateAll((els) => els.map((e) => [e.dataset.host, e.dataset.workload ?? ""].join("/")));
-    assert.equal(units.length, 32, "the rollout targets 25 hosts, 6 workloads and a stack");
+    assert.equal(units.length, 33, "the rollout targets 25 hosts, 6 workloads and 2 stacks");
     assert.equal(new Set(units).size, units.length, "no unit is drawn twice");
     // Stage membership: each host appears under one data-stage only.
     const byStage = await page.locator(".stage").evaluateAll((stages) =>
@@ -97,11 +97,12 @@ describe("the rollout pipeline", () => {
     // Hosts come first, then the cluster's workloads.
     const order = await home.locator(".block").evaluateAll((els) => els.map((e) => e.dataset.workload ?? "host"));
     assert.equal(order.indexOf("atuin"), order.length - 4, "workloads after every host");
-    // postgresql and paste change nothing: drawn by their state, and counted.
+    // postgresql and paste change nothing, nor does the stack beside them:
+    // drawn by their state, and counted.
     for (const w of ["postgresql", "paste"]) {
       assert.match(await section.locator(`.block[data-workload="${w}"]`).getAttribute("class"), /block--healthy/);
     }
-    assert.match(await home.locator(".stage__meta").first().textContent(), /2 unchanged/);
+    assert.match(await home.locator(".stage__meta").first().textContent(), /3 unchanged/);
     // A workload that left the configuration is struck through.
     assert.match(await section.locator('.block[data-workload="grey"]').getAttribute("class"), /block--removal/);
     assert.match(await page.locator('.block[data-workload="grafana"]').getAttribute("class"), /block--waiting/);
@@ -196,20 +197,30 @@ describe("what a rollout changes", () => {
     await again.close();
   });
 
-  test("an area's progress shows each target's steps, those alike together, and opens one", async () => {
+  test("an area's progress has a bar and the health of each target, and its resources once open", async () => {
     const { page, close } = await open("/rollouts/42", { flags: "area=nomad" });
     await page.getByTestId("area-view").getByRole("radio", { name: "Progress" }).click();
-    const table = page.getByTestId("area-progress");
-    const row = (target) => table.locator(`tr[data-targets~="${target}"]`);
-    await eventually(async () => assert.match(await row("pi-5").textContent(), /failed, and so did its rollback/));
-    const steps = await row("pi-5").locator("td .standing").evaluateAll((els) => els.map((e) => e.title));
-    assert.deepEqual(steps.slice(0, 2), ["done", "failed"]);
-    assert.ok((await table.locator("tbody tr").count()) < 20, "targets that stand alike share a row");
-    await row("pi-5").getByRole("button", { name: "pi-5" }).click();
+    const list = page.getByTestId("area-progress");
+    const row = (target) => list.locator(`[data-target="${target}"]`);
+    await eventually(async () => assert.match(await row("pi-5").textContent(), /failed.*so did its rollback/));
+    assert.match(await row("pi-5").getByRole("img").getAttribute("aria-label"), /1 done.*1 failed/);
+    assert.equal(await list.locator("[data-target]").first().getAttribute("data-target"), "pi-5", "what failed comes first");
+    assert.match(await row("pi-3").textContent(), /baking.*left/);
+    // Its resources are in the page only while it is open.
+    const items = row("pi-5").locator("[data-resource]");
+    assert.equal(await items.count(), 0);
+    const toggle = row("pi-5").getByRole("button", { name: "Resources of pi-5" });
+    await toggle.click();
+    const states = await items.evaluateAll((els) => els.map((e) => e.dataset.state));
+    assert.deepEqual(states.slice(0, 2), ["done", "failed"]);
+    assert.match(await items.nth(1).textContent(), /nomad\.hcl/);
+    await toggle.click();
+    await eventually(async () => assert.equal(await items.count(), 0));
+    await row("pi-5").getByRole("button", { name: "pi-5", exact: true }).click();
     const target = page.locator('[data-testid="rollout-target"][data-target="pi-5"]');
     await target.waitFor();
     await page.getByRole("button", { name: "Back to nomad" }).click();
-    await table.waitFor();
+    await list.waitFor();
     await close();
   });
 });

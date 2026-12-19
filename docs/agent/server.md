@@ -523,7 +523,7 @@ session cookie or behind the same ACLs. Useful endpoints:
 
 | Route | Purpose |
 |---|---|
-| `GET /api/v1/fleet` | Every host with its status, health and applied revision. |
+| `GET /api/v1/fleet` | Every host, cluster and stack with its status, health and applied revision. |
 | `GET /api/v1/attention` | What needs attention, worst first, as webhooks are told it (see [notifications](#notifications)). |
 | `GET /api/v1/rollouts`, `GET /api/v1/rollouts/{id}` | Rollouts with their phases, hosts and timeline. |
 | `GET /api/v1/rollouts/{id}/runs` | How far each target of a rollout is through its run, retries folded into one. |

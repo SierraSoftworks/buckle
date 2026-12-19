@@ -23,7 +23,7 @@ use crate::components::revision::RevisionAsk;
 use crate::components::ui::{Badge, Copyable, Note, NoteKind};
 use crate::components::{
     Button, Changes, Commit, CommitCard, Confirm, ErrorState, Kind, Loading, MenuItem, PageHead,
-    Panel, Pill, Pipeline, Refresh, RouteLink, SplitButton, TraceLink, secret_text,
+    Panel, Pill, Pipeline, Refresh, RouteLink, SplitButton, TraceLink, secret_text, use_fleet,
     use_revision_actions, use_toast,
 };
 use crate::hooks::{use_debounced, use_fetch, use_live_value, use_now, use_rollout_runs};
@@ -31,7 +31,7 @@ use crate::logic::areas::areas;
 use crate::logic::controls::{Decision, Standing, decisions, reapplicable, replan_label};
 use crate::logic::fleet_plan::{fleet_tally, unit_label};
 use crate::logic::format::{count, relative, rollout_label, short, since, timestamp};
-use crate::logic::live::{apply_fleet, apply_rollout, rollout_refetch_at};
+use crate::logic::live::{apply_rollout, rollout_refetch_at};
 use crate::logic::pipeline::{self, GateKind, GateState, layout};
 use crate::logic::plan::approval_scope;
 use crate::logic::tone::{Tone, rollout_finished, rollout_state_label, rollout_state_tone};
@@ -202,8 +202,7 @@ pub fn rollout_page(props: &Props) -> Html {
             || ()
         });
     }
-    let fleet = use_fetch((), |_| api::fleet());
-    let fleet = use_live_value(&fleet, apply_fleet);
+    let (_, fleet) = use_fleet();
     // The rollout's commit as the revisions list has it (author, age).
     let revisions = use_fetch((), |_| async { api::revisions(0).await.map(|p| p.items) });
     let runs = use_rollout_runs(props.id.clone(), id.clone());
@@ -228,7 +227,8 @@ pub fn rollout_page(props: &Props) -> Html {
     // in until it has answered.
     let plan_groups: Vec<PlanGroup> = plans.value().cloned().unwrap_or_else(|| d.plans.clone());
     let hosts: BTreeMap<String, _> = fleet
-        .map(|f| f.hosts.into_iter().map(|h| (h.id.clone(), h)).collect())
+        .as_ref()
+        .map(|f| f.targets().map(|h| (h.id.clone(), h.clone())).collect())
         .unwrap_or_default();
     let open = actions.open.clone();
 
@@ -377,7 +377,7 @@ pub fn rollout_page(props: &Props) -> Html {
                 if unchanged > 0 { line.push_str(&format!(" · {unchanged} unchanged")); }
                 line
             }}>
-                <Pipeline detail={d.clone()} hosts={hosts.clone()} runs={runs.clone()} {highlight}
+                <Pipeline detail={d.clone()} {fleet} runs={runs.clone()} {highlight}
                     selected={shown.target.clone().map(AttrValue::from)} {on_pick} actions={target_actions} {now} />
             </Panel>
             <Panel title="Changes" id="changes">

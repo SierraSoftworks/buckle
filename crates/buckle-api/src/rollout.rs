@@ -313,7 +313,8 @@ pub struct RolloutPhase {
     #[serde(default = "one")]
     pub stages: u32,
     /// How many of `hosts` finished without changing anything (their plan
-    /// had no changes and no removals): they are counted, not rolled.
+    /// had no changes and no removals, or they are stacks with nothing new
+    /// to plan): they are counted, not rolled.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unchanged: u32,
 }

@@ -536,6 +536,7 @@ async fn fleet(state: Data, _: Authenticated) -> ApiResult {
     let clusters: Vec<_> = hosts
         .extract_if(.., |h| h.kind == TargetKind::Cluster)
         .collect();
+    let stacks = summaries_of(&state, Some(TargetKind::Stack)).await?;
     let (stable, active) = state
         .store
         .call(|db| {
@@ -565,6 +566,7 @@ async fn fleet(state: Data, _: Authenticated) -> ApiResult {
     Ok(HttpResponse::Ok().json(Fleet {
         hosts,
         clusters,
+        stacks,
         stable_revision: stable,
         active_rollout: active,
         counts,

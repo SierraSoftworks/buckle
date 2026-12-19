@@ -118,20 +118,43 @@ pub struct BlockLook {
     pub label: String,
 }
 
+/// Whether a target that the rollout has nothing against fails its health
+/// checks now. A placement fails with its own workload, not the whole
+/// cluster.
+pub fn health_failing(entry: &RolloutHost, host: Option<&HostSummary>) -> bool {
+    let settled = matches!(
+        entry.state,
+        HostRolloutState::Healthy | HostRolloutState::Baking | HostRolloutState::Applying
+    );
+    settled
+        && host.is_some_and(|host| match &entry.workload {
+            Some(w) => host
+                .cluster_status
+                .as_ref()
+                .is_some_and(|s| s.failing.contains(w)),
+            None => host.health == HealthSummary::Failing,
+        })
+}
+
+/// The shape of a block that is not a host's, and what it stands for: a
+/// workload (or an old-style cluster row) is a diamond and a stack is
+/// round, so neither reads as a host.
+fn shape(entry: &RolloutHost) -> Option<(&'static str, &'static str)> {
+    use buckle_api::TargetKind as K;
+    match entry.kind {
+        _ if super::units::is_placement(entry) => Some(("block--cluster", "workload")),
+        K::Cluster | K::Workload => Some(("block--cluster", "cluster")),
+        K::Stack => Some(("block--stack", "stack")),
+        K::Host => None,
+    }
+}
+
 pub fn block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook {
     let mut classes = vec!["block", host_state_class(entry.state)];
     let mut label = host_state_label(entry.state).to_string();
-    // A workload (or an old-style cluster row) is a diamond and a stack is
-    // round, so neither reads as a host.
-    if super::units::is_placement(entry) {
-        classes.push("block--cluster");
-        label = format!("workload, {label}");
-    } else if entry.kind == buckle_api::TargetKind::Cluster {
-        classes.push("block--cluster");
-        label = format!("cluster, {label}");
-    } else if entry.kind == buckle_api::TargetKind::Stack {
-        classes.push("block--stack");
-        label = format!("stack, {label}");
+    if let Some((class, kind)) = shape(entry) {
+        classes.push(class);
+        label = format!("{kind}, {label}");
     }
     // Nothing to change: drawn by its state like any other (an unchanged
     // unit that is up to date reads healthy), and said so for readers.
@@ -160,19 +183,7 @@ pub fn block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook 
     }
 
     if let Some(host) = host {
-        let settled = matches!(
-            entry.state,
-            HostRolloutState::Healthy | HostRolloutState::Baking | HostRolloutState::Applying
-        );
-        // A placement fails with its own workload, not the whole cluster.
-        let failing = match &entry.workload {
-            Some(w) => host
-                .cluster_status
-                .as_ref()
-                .is_some_and(|s| s.failing.contains(w)),
-            None => host.health == HealthSummary::Failing,
-        };
-        if settled && failing {
+        if health_failing(entry, Some(host)) {
             classes.push("block--regressed");
             label.push_str(", health failing");
         }
@@ -194,9 +205,9 @@ pub fn block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook 
     BlockLook { classes, label }
 }
 
-/// How a host outside the rollout on a fleet map looks: coloured by its own
-/// health, since the rollout has no state for it.
-pub fn outside_block_look(host: Option<&HostSummary>) -> BlockLook {
+/// How a target outside the rollout on a fleet map looks: coloured by its
+/// own health, since the rollout has no state for it.
+pub fn outside_block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook {
     let health = host.map(|h| h.health).unwrap_or(HealthSummary::Unknown);
     let class = match health {
         HealthSummary::Healthy => "block--healthy",
@@ -206,7 +217,14 @@ pub fn outside_block_look(host: Option<&HostSummary>) -> BlockLook {
     };
     let mut classes = vec!["block", class];
     let mut label = format!("not in this rollout, {}", health_label(health));
-    if host.is_some_and(|h| h.connection == Connection::Offline) {
+    if let Some((class, kind)) = shape(entry) {
+        classes.push(class);
+        label = format!("{kind}, {label}");
+    }
+    // Only a host has a connection of its own.
+    if entry.kind == buckle_api::TargetKind::Host
+        && host.is_some_and(|h| h.connection == Connection::Offline)
+    {
         classes.push("block--offline");
         label.push_str(", offline");
     }

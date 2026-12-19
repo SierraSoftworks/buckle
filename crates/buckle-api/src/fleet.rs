@@ -482,6 +482,10 @@ pub struct Fleet {
     /// Cluster targets, declared in `buckle.yaml` or created through the API.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clusters: Vec<HostSummary>,
+    /// Terraform stacks, as targets: their health and drift. What a stack
+    /// is, `GET /api/v1/stacks` says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stacks: Vec<HostSummary>,
     pub stable_revision: Option<String>,
     pub active_rollout: Option<String>,
     pub counts: FleetCounts,
@@ -493,6 +497,14 @@ pub struct Fleet {
     /// else the server's own. What an upgrade without a version installs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_agent_version: Option<String>,
+}
+
+impl Fleet {
+    /// Everything a rollout may target: the hosts, the clusters, then the
+    /// stacks.
+    pub fn targets(&self) -> impl Iterator<Item = &HostSummary> {
+        self.hosts.iter().chain(&self.clusters).chain(&self.stacks)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -117,6 +117,17 @@ describe("a stack in a rollout", () => {
     await close();
   });
 
+  test("without anything new to plan it shows as done, with nothing to decide", async () => {
+    const { page, close } = await open("/rollouts/42");
+    const block = page.locator('.stage[data-stage="home"] .block[data-host="stack:backups"]');
+    assert.match(await block.getAttribute("class"), /block--healthy/);
+    await block.click();
+    const pane = page.locator('[data-testid="rollout-target"][data-target="stack:backups"]');
+    await eventually(async () => assert.match(await pane.textContent(), /Not planned: nothing it is given changed/));
+    assert.equal(await pane.getByTestId("host-actions").count(), 0);
+    await close();
+  });
+
   test("its plan is read as resources, and approved alone", async () => {
     const { page, close } = await open("/rollouts/42", { flags: "awaiting&area=dns" });
     const pane = page.getByTestId("area-pane");

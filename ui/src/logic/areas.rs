@@ -7,17 +7,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use buckle_api::{
-    FleetModule, FleetPlan, FleetStep, HandlerView, HostRolloutState, ModuleReport, ModuleState,
-    RemovalView, RolloutDetail, RolloutHost, Shared, StepOutcome, StepState, StepView, TargetRun,
+    FleetModule, FleetPlan, FleetStep, HandlerView, HostRolloutState, HostSummary, ModuleReport,
+    ModuleState, RemovalView, RolloutDetail, RolloutHost, Shared, StepOutcome, StepState, StepView,
+    TargetRun,
 };
 
 use super::clusters;
 use super::diff::{Segment, segments};
 use super::limits;
 use super::run::{resource_module, step_key};
-use super::tone::{Tone, host_error_headline, rollout_finished};
+use super::tone::{Tone, health_failing, host_error_headline, rollout_finished};
 use super::units;
-use super::words::{column, summary};
+use super::words::{address, column, summary, verb};
 
 /// Every target's run in the rollout, by target key.
 pub type Runs = BTreeMap<String, TargetRun>;
@@ -646,8 +647,6 @@ pub enum Mark {
     Blocked,
     Back,
     Wait,
-    /// The target has no such step to make.
-    None,
 }
 
 impl Mark {
@@ -670,39 +669,67 @@ impl Mark {
             Mark::Blocked => "blocked",
             Mark::Back => "rolled back",
             Mark::Wait => "not started",
-            Mark::None => "nothing to do",
         }
     }
 }
 
-/// A row of an area's progress: the targets that stand alike.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Row {
-    /// Said for all of them (`12 in cloud`) when they are too many to name.
-    pub label: Option<String>,
-    pub targets: Vec<String>,
-    pub marks: Vec<Mark>,
-    pub tone: Tone,
-    pub note: String,
-    /// The end of the bake it waits out, for a countdown after the note.
+/// One resource an area changes on a target, and where it stands there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    /// The whole resource, which tells it from the others.
+    pub resource: String,
+    pub kind: String,
+    /// Its name, as the target has it.
+    pub name: String,
+    pub mark: Mark,
+    /// Why it failed, or how far it is.
+    pub said: Option<String>,
+}
+
+/// How far a target is through an area, and how the target is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetProgress {
+    pub target: String,
+    pub items: Vec<Item>,
+    pub reach: Reach,
+    pub health: Status,
+    /// What the few words of `health` leave out.
+    pub note: Option<String>,
+    /// The end of the bake it waits out, for a countdown.
     pub until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// How far each target is through an area's steps.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Progress {
-    /// Each step's short name and whole resource.
-    pub columns: Vec<(String, String)>,
-    pub rows: Vec<Row>,
+impl TargetProgress {
+    /// The colour and name of each part of its bar, in order; what has not
+    /// started is the bar's empty track.
+    const PARTS: [(Mark, Tone); 5] = [
+        (Mark::Done, Tone::Ok),
+        (Mark::Running, Tone::Active),
+        (Mark::Failed, Tone::Danger),
+        (Mark::Blocked, Tone::Warn),
+        (Mark::Back, Tone::Mute),
+    ];
+
+    pub fn count(&self, mark: Mark) -> usize {
+        self.items.iter().filter(|i| i.mark == mark).count()
+    }
+
+    /// How many of its resources stand where: how many, in which colour,
+    /// called what.
+    pub fn parts(&self) -> Vec<(usize, Tone, &'static str)> {
+        Self::PARTS
+            .iter()
+            .map(|(mark, tone)| (self.count(*mark), *tone, mark.label()))
+            .collect()
+    }
 }
 
-/// Rows naming more targets than this say how many in which phase.
-const MAX_NAMED: usize = 5;
-
-struct Column {
-    label: String,
+/// A resource of an area, as the plan has it for all its targets.
+struct Planned {
     resource: String,
-    /// The targets that make the step.
+    kind: String,
+    name: String,
+    /// The targets that change it.
     on: Vec<String>,
 }
 
@@ -777,36 +804,90 @@ pub fn module_of(
     changes.then_some(out)
 }
 
-pub fn progress(d: &RolloutDetail, runs: &Runs, area: &Area) -> Progress {
-    let name = area.name.as_str();
+/// How far every target of `area` is through it, those in question first.
+/// `targets` is what the fleet says of each, by id.
+pub fn progress(
+    d: &RolloutDetail,
+    runs: &Runs,
+    area: &Area,
+    targets: &BTreeMap<String, HostSummary>,
+) -> Vec<TargetProgress> {
     let none = FleetPlan::default();
     let plan = d.fleet.as_ref().unwrap_or(&none);
-    let mut columns: Vec<Column> = Vec::new();
+    let planned = planned(d, runs, area);
+    let mut out: Vec<TargetProgress> = d
+        .phases
+        .iter()
+        .flat_map(|p| &p.hosts)
+        .filter_map(|h| {
+            let key = units::key(h);
+            let reach = area.on(&key)?;
+            let run = runs.get(&key);
+            let items = planned
+                .iter()
+                .filter(|p| p.on.contains(&key))
+                .map(|p| item(p, &key, reach, run, plan, &area.name))
+                .collect();
+            let (health, note) = stands(h, reach, targets.get(&h.host));
+            Some(TargetProgress {
+                target: key,
+                items,
+                reach,
+                health,
+                note,
+                until: h.bake_until.filter(|_| h.state == HostRolloutState::Baking),
+            })
+        })
+        .collect();
+    let rank = |t: &TargetProgress| {
+        [Tone::Danger, Tone::Warn, Tone::Active, Tone::Ok, Tone::Info]
+            .iter()
+            .position(|tone| *tone == t.health.tone)
+            .unwrap_or(usize::MAX)
+    };
+    out.sort_by_key(rank);
+    out
+}
+
+/// The resources `area` changes, and on which targets.
+fn planned(d: &RolloutDetail, runs: &Runs, area: &Area) -> Vec<Planned> {
+    let name = area.name.as_str();
+    let mut out: Vec<Planned> = Vec::new();
     let targets: Vec<&str> = area.targets.iter().map(|(t, _)| t.as_str()).collect();
     if let Some(m) = module_of(d.fleet.as_ref(), runs, name, &targets) {
         for s in m.steps.iter().filter(|s| !s.variants.is_empty()) {
-            columns.push(Column {
-                label: column(name, &s.kind, &s.key),
+            // An address names its type: what happens to it says more.
+            let diff = s.variants.iter().find_map(|v| v.value.diff);
+            let kind = match diff.filter(|_| address(&s.kind, &s.key).is_some()) {
+                Some(diff) => verb(diff).to_owned(),
+                None => s.kind.clone(),
+            };
+            out.push(Planned {
                 resource: s.resource(),
+                kind,
+                name: s.key.clone(),
                 on: s.changed_hosts().cloned().collect(),
             });
         }
         for h in &m.handlers {
-            columns.push(Column {
-                label: h.value.handler.clone(),
+            out.push(Planned {
                 resource: format!("{name}:{}", h.value.handler),
+                kind: h.value.kind.clone(),
+                name: h.value.handler.clone(),
                 on: h.hosts.clone(),
             });
         }
     }
-    for r in plan
-        .removals
+    for r in d
+        .fleet
         .iter()
+        .flat_map(|p| &p.removals)
         .filter(|r| r.value.module == name && r.value.cleanup)
     {
-        columns.push(Column {
-            label: column(name, &r.value.kind, &r.value.key),
+        out.push(Planned {
             resource: r.value.resource(),
+            kind: r.value.kind.clone(),
+            name: r.value.key.clone(),
             on: r.hosts.clone(),
         });
     }
@@ -817,88 +898,30 @@ pub fn progress(d: &RolloutDetail, runs: &Runs, area: &Area) -> Progress {
         .flat_map(|p| &p.hosts)
         .filter(|h| h.removal && h.workload.as_deref() == Some(name))
         .map(units::key)
-        .filter(|k| !columns.iter().any(|c| c.on.contains(k)))
+        .filter(|k| !out.iter().any(|p| p.on.contains(k)))
         .collect();
     if !leaving.is_empty() {
-        columns.push(Column {
-            label: "job".into(),
+        out.push(Planned {
             resource: format!("everything {name} runs on its cluster"),
+            kind: "removal".into(),
+            name: "job".into(),
             on: leaving,
         });
     }
-
-    let mut rows: Vec<(Row, String)> = Vec::new();
-    for h in d.phases.iter().flat_map(|p| &p.hosts) {
-        let key = units::key(h);
-        let Some(reach) = area.on(&key) else {
-            continue;
-        };
-        let run = runs.get(&key);
-        let marks: Vec<Mark> = columns
-            .iter()
-            .map(|c| mark(c, &key, reach, run, plan, name))
-            .collect();
-        let (tone, note) = stands(h, reach);
-        let until = h.bake_until.filter(|_| h.state == HostRolloutState::Baking);
-        let row = Row {
-            label: None,
-            targets: vec![key],
-            marks,
-            tone,
-            note,
-            until,
-        };
-        // Targets that stand alike share a line; those of another phase
-        // have a line of their own while they wait for it.
-        let alike = |(r, phase): &&mut (Row, String)| {
-            r.marks == row.marks
-                && r.note == row.note
-                && r.until == row.until
-                && (reach != Reach::Rest || *phase == h.phase)
-        };
-        match rows.iter_mut().find(alike) {
-            Some((r, _)) => r.targets.extend(row.targets),
-            None => rows.push((row, h.phase.clone())),
-        }
-    }
-    let rank = |r: &Row| {
-        [Tone::Danger, Tone::Active, Tone::Ok, Tone::Mute, Tone::Warn]
-            .iter()
-            .position(|t| *t == r.tone)
-            .unwrap_or(usize::MAX)
-    };
-    rows.sort_by_key(|(r, _)| rank(r));
-    Progress {
-        columns: columns.into_iter().map(|c| (c.label, c.resource)).collect(),
-        rows: rows
-            .into_iter()
-            .map(|(mut r, phase)| {
-                if r.targets.len() > MAX_NAMED {
-                    r.label = Some(if r.tone == Tone::Ok {
-                        format!("{} targets", r.targets.len())
-                    } else {
-                        format!("{} in {phase}", r.targets.len())
-                    });
-                }
-                r
-            })
-            .collect(),
-    }
+    out
 }
 
-fn mark(
-    c: &Column,
+/// Where `p` stands on `target`.
+fn item(
+    p: &Planned,
     target: &str,
     reach: Reach,
     run: Option<&TargetRun>,
     plan: &FleetPlan,
     area: &str,
-) -> Mark {
-    if !c.on.iter().any(|t| t == target) {
-        return Mark::None;
-    }
+) -> Item {
     // The plan's resource as this target has it.
-    let id = own_text(plan, &c.resource, target);
+    let id = own_text(plan, &p.resource, target);
     let step = run.and_then(|r| {
         r.report
             .modules
@@ -906,22 +929,33 @@ fn mark(
             .filter(|m| m.name == area)
             .flat_map(|m| m.steps.iter().chain(&m.handlers))
             .find(|s| s.id == id)
-            .map(|s| s.state)
-            .or_else(|| {
-                r.report
-                    .removals
-                    .iter()
-                    .find(|x| x.resource == id)
-                    .map(|x| x.state)
-            })
     });
-    match (step, reach) {
+    let state = step.map(|s| s.state).or_else(|| {
+        run?.report
+            .removals
+            .iter()
+            .find(|r| r.resource == id)
+            .map(|r| r.state)
+    });
+    let mark = match (state, reach) {
         (Some(s), Reach::RolledBack) if Mark::of(s) == Mark::Done => Mark::Back,
         (Some(s), _) => Mark::of(s),
         // Already in place by the time it was reached.
         (None, r) if r.applied() => Mark::Done,
         (None, Reach::RolledBack) => Mark::Back,
         (None, _) => Mark::Wait,
+    };
+    let said = step.and_then(|s| match mark {
+        Mark::Failed | Mark::Blocked => s.error.as_ref().map(|e| e.message.clone()),
+        Mark::Running => s.result.clone(),
+        _ => None,
+    });
+    Item {
+        kind: p.kind.clone(),
+        name: own_text(plan, &p.name, target),
+        resource: id,
+        mark,
+        said,
     }
 }
 
@@ -940,42 +974,56 @@ fn own_text(plan: &FleetPlan, text: &str, target: &str) -> String {
         .collect()
 }
 
-/// How a target stands with an area, in words.
-fn stands(h: &RolloutHost, reach: Reach) -> (Tone, String) {
+/// How a target of an area is, in a word or two and what those leave out:
+/// what went wrong with it, else how far it is, else its health.
+fn stands(h: &RolloutHost, reach: Reach, target: Option<&HostSummary>) -> (Status, Option<String>) {
     use HostRolloutState as S;
-    let checks = || h.failed_checks.join(", ");
+    let failing =
+        (!h.failed_checks.is_empty()).then(|| format!("{} failing", h.failed_checks.join(", ")));
+    let say = |tone, text: &str, note: Option<String>| (Status::new(tone, text), note);
+    let ill = health_failing(h, target);
     match reach {
-        Reach::Done if h.state == S::Healthy => (Tone::Ok, "healthy".into()),
-        Reach::Done => (Tone::Ok, "applied".into()),
-        Reach::Applied if h.state == S::Baking => (Tone::Active, "baking".into()),
-        Reach::Applied if h.state == S::Rebooting => (Tone::Active, "rebooting".into()),
-        Reach::Applied => (Tone::Active, "applied, still on other modules".into()),
-        Reach::Applying => (Tone::Active, "applying".into()),
-        Reach::Failed if h.needs_attention => {
-            (Tone::Danger, "failed, and so did its rollback".into())
+        Reach::Done | Reach::Applied if ill => say(Tone::Danger, "health failing", failing),
+        Reach::Done if h.state == S::Failed => {
+            let at = h.failed_module.as_ref();
+            say(
+                Tone::Danger,
+                "failed",
+                Some(at.map_or("on something else".into(), |m| format!("at {m}"))),
+            )
         }
-        Reach::Failed => (Tone::Danger, "failed".into()),
-        Reach::RolledBack => (Tone::Mute, "rolled back".into()),
-        Reach::Skipped => (Tone::Neutral, "skipped".into()),
-        Reach::Held if h.failed_checks.is_empty() => (Tone::Warn, "held".into()),
-        Reach::Held => (Tone::Warn, format!("held, {} failing", checks())),
-        Reach::Rest if h.state == S::Failed => {
-            (Tone::Neutral, "not reached before it failed".into())
-        }
-        Reach::Rest if h.needs_approval => (Tone::Info, "needs approval".into()),
+        Reach::Done if h.state == S::Healthy => say(Tone::Ok, "healthy", None),
+        Reach::Done => say(Tone::Ok, "applied", None),
+        Reach::Applied if h.state == S::Baking => say(Tone::Active, "baking", None),
+        Reach::Applied if h.state == S::Rebooting => say(Tone::Active, "rebooting", None),
+        Reach::Applied => say(
+            Tone::Active,
+            "applied",
+            Some("still on other modules".into()),
+        ),
+        Reach::Applying => say(Tone::Active, "applying", None),
+        Reach::Failed if h.needs_attention => say(
+            Tone::Danger,
+            "failed",
+            Some("and so did its rollback".into()),
+        ),
+        Reach::Failed => say(Tone::Danger, "failed", failing),
+        Reach::RolledBack => say(Tone::Mute, "rolled back", None),
+        Reach::Skipped => say(Tone::Neutral, "skipped", None),
+        Reach::Held => say(Tone::Warn, "held", failing),
+        Reach::Rest if h.state == S::Failed => say(
+            Tone::Neutral,
+            "not reached",
+            Some("it failed before this".into()),
+        ),
+        Reach::Rest if h.needs_approval => say(Tone::Info, "needs approval", None),
         Reach::Rest => match clusters::waiting(h) {
-            Some(w) => (
-                if w.blocked() {
-                    Tone::Warn
-                } else {
-                    Tone::Neutral
-                },
-                w.describe(),
-            ),
+            Some(w) if w.blocked() => say(Tone::Warn, "waiting", Some(w.describe())),
+            Some(w) => say(Tone::Neutral, "waiting", Some(w.describe())),
             None if matches!(h.state, S::Applying | S::Baking) => {
-                (Tone::Neutral, "still to come".into())
+                say(Tone::Neutral, "still to come", None)
             }
-            None => (Tone::Neutral, "waits its turn".into()),
+            None => say(Tone::Neutral, "waiting", Some("for its turn".into())),
         },
     }
 }
@@ -1194,7 +1242,7 @@ mod tests {
         let got = areas(&d, &runs, &[]);
         let web = got.get("web").unwrap();
         assert!(web.summary.contains("adds"), "{}", web.summary);
-        assert_eq!(progress(&d, &runs, web).columns.len(), 1);
+        assert_eq!(progress(&d, &runs, web, &BTreeMap::new())[0].items.len(), 1);
     }
 
     #[test]
@@ -1220,37 +1268,51 @@ mod tests {
     }
 
     #[test]
-    fn progress_reads_each_step_of_each_target() {
+    fn progress_reads_each_resource_of_each_target() {
         let d = rollout(&[
             ("a", "home", "healthy"),
             ("b", "home", "applying"),
             ("c", "home", "failed"),
             ("d", "cloud", "planned"),
-            ("e", "cloud", "planned"),
+            ("e", "home", "healthy"),
         ]);
-        let runs = runs(&[
+        let mut runs = runs(&[
             ("a", "applied", "changed"),
             ("b", "running", "running"),
             ("c", "failed", "failed"),
         ]);
-        let web = areas(&d, &runs, &[]);
-        let p = progress(&d, &runs, web.get("web").unwrap());
-        assert_eq!(p.columns.len(), 2);
-        let row = |t: &str| {
-            p.rows
-                .iter()
-                .find(|r| r.targets.iter().any(|x| x == t))
-                .unwrap()
+        runs.get_mut("c").unwrap().report.modules[0].steps[0].error =
+            serde_json::from_value(json!({"kind": "user", "message": "rejected"})).unwrap();
+        // `e` is done, and has fallen ill since.
+        let ill = HostSummary {
+            id: "e".into(),
+            health: buckle_api::HealthSummary::Failing,
+            ..crate::fixtures::data::hosts(chrono::Utc::now())[0].clone()
         };
-        assert_eq!(row("a").marks, [Mark::Done, Mark::Done]);
-        assert_eq!(row("b").marks, [Mark::Running, Mark::Wait]);
-        assert_eq!(row("c").marks, [Mark::Failed, Mark::Wait]);
+        let targets = BTreeMap::from([("e".to_owned(), ill)]);
+        let all = areas(&d, &runs, &[]);
+        let got = progress(&d, &runs, all.get("web").unwrap(), &targets);
+        let read: Vec<(&str, Vec<Mark>, Tone)> = got
+            .iter()
+            .map(|t| {
+                let marks = t.items.iter().map(|i| i.mark).collect();
+                (t.target.as_str(), marks, t.health.tone)
+            })
+            .collect();
         assert_eq!(
-            row("d").targets,
-            ["d", "e"],
-            "targets that stand alike share a row"
+            read,
+            [
+                ("c", vec![Mark::Failed, Mark::Wait], Tone::Danger),
+                ("e", vec![Mark::Done, Mark::Done], Tone::Danger),
+                ("b", vec![Mark::Running, Mark::Wait], Tone::Active),
+                ("a", vec![Mark::Done, Mark::Done], Tone::Ok),
+                ("d", vec![Mark::Wait, Mark::Wait], Tone::Neutral),
+            ],
+            "what is wrong comes first"
         );
-        assert_eq!(p.rows[0].targets, ["c"], "failures come first");
+        let failed = &got[0].items[0];
+        assert_eq!(failed.name, "/etc/c.conf", "as the target has it");
+        assert_eq!(failed.said.as_deref(), Some("rejected"));
     }
 
     #[test]

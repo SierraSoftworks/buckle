@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::units;
 use buckle_api::{
-    HostRolloutState, HostSummary, PhaseState, PlanGroup, RolloutDetail, RolloutHost, RolloutPhase,
-    TargetKind,
+    Fleet, HostRolloutState, HostSummary, PhaseState, PlanGroup, RolloutDetail, RolloutHost,
+    RolloutPhase, TargetKind,
 };
 
 /// The fewest blocks a row holds: a stage column is never narrower than its
@@ -320,14 +320,10 @@ fn gate(phase: &RolloutPhase, hosts: &[&RolloutHost], plans: &[PlanGroup]) -> Ga
 pub const OUTSIDE_STAGE: &str = "not in this rollout";
 
 /// The fleet laid over a rollout's stages, for the Overview's map: the
-/// rollout's hosts that are still in the fleet where the rollout put them,
-/// and every other host in a trailing [`OUTSIDE_STAGE`].
-pub fn fleet_map(
-    detail: &RolloutDetail,
-    fleet: &[HostSummary],
-    clusters: &[HostSummary],
-) -> RolloutDetail {
-    let fleet: Vec<&HostSummary> = fleet.iter().chain(clusters).collect();
+/// rollout's targets that are still in the fleet where the rollout put
+/// them, and every other target in a trailing [`OUTSIDE_STAGE`].
+pub fn fleet_map(detail: &RolloutDetail, fleet: &Fleet) -> RolloutDetail {
+    let fleet: Vec<&HostSummary> = fleet.targets().collect();
     let known: BTreeSet<&str> = fleet.iter().map(|h| h.id.as_str()).collect();
     let mut map = detail.clone();
     for phase in &mut map.phases {
@@ -923,16 +919,24 @@ mod tests {
     }
 
     #[test]
-    fn fleet_map_keeps_clusters_in_their_stages() {
+    fn the_fleet_map_has_every_kind_of_target_in_the_rollout_or_beside_it() {
         let now = Utc::now();
-        let mut cluster = host("home-nomad", "home", HostRolloutState::Healthy, 5);
-        cluster.kind = buckle_api::TargetKind::Cluster;
+        let of = |name: &str, kind| RolloutHost {
+            kind,
+            ..host(name, "home", HostRolloutState::Healthy, 5)
+        };
+        use buckle_api::TargetKind as K;
         let d = detail(
             vec![phase(
                 "home",
                 PhaseState::Running,
                 "auto",
-                vec![host("pi-1", "home", HostRolloutState::Healthy, 5), cluster],
+                vec![
+                    of("pi-1", K::Host),
+                    of("gone", K::Host),
+                    of("home-nomad", K::Cluster),
+                    of("stack:dns", K::Stack),
+                ],
             )],
             vec![],
         );
@@ -941,16 +945,46 @@ mod tests {
             kind,
             ..crate::fixtures::data::hosts(now)[0].clone()
         };
-        let hosts = [summary("pi-1", Default::default())];
-        let clusters = [
-            summary("home-nomad", buckle_api::TargetKind::Cluster),
-            summary("lab-nomad", buckle_api::TargetKind::Cluster),
-        ];
-        let map = fleet_map(&d, &hosts, &clusters);
-        let names = |p: &RolloutPhase| p.hosts.iter().map(|h| h.host.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&map.phases[0]), ["pi-1", "home-nomad"]);
-        let outside = map.phases.last().unwrap();
-        assert_eq!(names(outside), ["lab-nomad"]);
-        assert_eq!(outside.hosts[0].kind, buckle_api::TargetKind::Cluster);
+        let fleet = Fleet {
+            hosts: vec![summary("pi-1", K::Host)],
+            clusters: vec![
+                summary("home-nomad", K::Cluster),
+                summary("lab-nomad", K::Cluster),
+            ],
+            stacks: vec![
+                summary("stack:dns", K::Stack),
+                summary("stack:cdn", K::Stack),
+            ],
+            stable_revision: None,
+            active_rollout: None,
+            counts: Default::default(),
+            server_version: None,
+            desired_agent_version: None,
+        };
+        let map = fleet_map(&d, &fleet);
+        let targets = |p: &RolloutPhase| {
+            p.hosts
+                .iter()
+                .map(|h| (h.host.clone(), h.kind))
+                .collect::<Vec<_>>()
+        };
+        let want = |of: &[(&str, K)]| {
+            of.iter()
+                .map(|(h, k)| ((*h).into(), *k))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            targets(&map.phases[0]),
+            want(&[
+                ("pi-1", K::Host),
+                ("home-nomad", K::Cluster),
+                ("stack:dns", K::Stack)
+            ]),
+            "what left the fleet is not on its map"
+        );
+        assert_eq!(
+            targets(map.phases.last().unwrap()),
+            want(&[("lab-nomad", K::Cluster), ("stack:cdn", K::Stack)])
+        );
     }
 }

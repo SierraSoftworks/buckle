@@ -246,67 +246,85 @@
   }
 }
 
-// How far each target is through an area's steps.
-.area-progress {
-  overflow-x: auto;
+// How far each target is through an area: a line for each, with its
+// resources under it once open.
+.target-list {
+  margin: 0.5rem 0;
+  list-style: none;
+}
 
-  table {
-    width: 100%;
-    border-collapse: collapse;
+.target {
+  border-top: 1px solid var(--yi-line);
+
+  &:first-child {
+    border-top: 0;
+  }
+
+  &__row {
+    display: grid;
+    grid-template-columns: minmax(6rem, 11rem) minmax(5rem, 1fr) 3rem minmax(9rem, 17rem) 1.3rem;
+    align-items: center;
+    gap: 0.2rem 0.9rem;
+    padding: 0.5rem 0;
     font-size: 0.84rem;
-  }
 
-  th,
-  td {
-    padding: 0.5rem;
-    text-align: center;
-    vertical-align: middle;
-  }
+    &--opens {
+      cursor: pointer;
+    }
 
-  thead th {
-    padding-block: 0.25rem;
-    color: var(--yi-fg-subtle);
-    font-size: 0.75rem;
-    font-weight: 500;
-  }
-
-  tbody th,
-  tbody td {
-    border-top: 1px solid var(--yi-line);
-    font-weight: inherit;
-  }
-
-  th:first-child {
-    padding-left: 0;
-    text-align: start;
-  }
-
-  th:last-child,
-  td:last-child {
-    padding-left: 1.4rem;
-    text-align: start;
-  }
-
-  td:last-child {
-    color: var(--tone);
-
-    &.tone-neutral {
-      color: var(--yi-fg-muted);
+    &--opens:hover .change__toggle {
+      color: var(--yi-fg);
     }
   }
 
-  .standing {
-    vertical-align: middle;
+  &__name {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
-  &__names {
-    display: inline-flex;
+  &__count {
+    color: var(--yi-fg-subtle);
+    font-variant-numeric: tabular-nums;
+    text-align: end;
+  }
+
+  &__health {
+    display: flex;
     flex-wrap: wrap;
-    gap: 0.1rem 0.75rem;
+    align-items: center;
+    gap: 0.1rem 0.5rem;
+    min-width: 0;
+    font-size: 0.8125rem;
   }
 
-  summary {
-    cursor: pointer;
+  &__items {
+    margin: 0 0 0.75rem;
+    padding-left: 0.9rem;
+    border-left: 1px solid var(--yi-line-strong);
+    list-style: none;
+  }
+
+  &__item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.1rem 0.6rem;
+    padding: 0.2rem 0;
+    font-size: 0.84rem;
+  }
+
+  &__state {
+    margin-left: auto;
+    color: var(--yi-fg-muted);
+    font-size: 0.8125rem;
+  }
+
+  &__said {
+    flex-basis: 100%;
+    margin-left: 1.5rem;
+    color: var(--yi-fg-muted);
+    font-size: 0.8125rem;
+    overflow-wrap: anywhere;
   }
 }
 
@@ -410,6 +428,21 @@
 
   .change__detail {
     margin-left: 0;
+  }
+
+  // Name and count, the bar under them, then how the target is.
+  .target__row {
+    grid-template-columns: minmax(0, 1fr) auto 1.3rem;
+  }
+
+  .target__meter {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .target__health {
+    grid-column: 1 / -1;
+    grid-row: 3;
   }
 }
 

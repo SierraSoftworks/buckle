@@ -90,7 +90,8 @@ once what it needs has applied. Three things set it apart from a host.
 
 Only when something it is given has changed since it last applied: its files, `terraform/`, its
 runner's `env`, the fleet's `vars`, or an output it reads. A new value of a declared secret does not
-count. A [re-apply](../operations/rollouts.md#re-apply-the-stable-revision) plans every stack.
+count. A stack that is not planned shows as done in its phase. A
+[re-apply](../operations/rollouts.md#re-apply-the-stable-revision) plans every stack.
 
 A host its runner selects does the work: one that is connected and has OpenTofu. Until there is
 one, the stack says what each host lacks, and misses its phase as an offline host does. The host
