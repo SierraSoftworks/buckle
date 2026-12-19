@@ -760,16 +760,8 @@ pub(crate) mod tests {
         let store = Store::in_memory().await.unwrap();
         let plan: Vec<String> = store
             .call(|db| {
-                let mut stmt = db
-                    .conn()
-                    .prepare(&format!(
-                        "EXPLAIN QUERY PLAN SELECT rowid {NEWEST_PLACEMENTS}"
-                    ))
-                    .map_err(db_error)?;
-                stmt.query_map(params!["c"], |r| r.get::<_, String>(3))
-                    .map_err(db_error)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(db_error)
+                let query = format!("SELECT rowid {NEWEST_PLACEMENTS}");
+                crate::store::query_plan(db, &query, params!["c"])
             })
             .await
             .unwrap();

@@ -15,8 +15,7 @@ use crate::events::EventBus;
 use crate::source::cache::RevisionCache;
 use crate::store::Store;
 use buckle_api::attention::{
-    self, AttentionInputs, AttentionItem, AttentionList, IdentityRefusal, TargetChecks,
-    WebhookFailure,
+    self, AttentionInputs, AttentionItem, AttentionList, TargetChecks, WebhookFailure,
 };
 use buckle_api::{LiveEvent, TargetKind};
 use chrono::{DateTime, Duration, SubsecRound, Utc};
@@ -230,23 +229,7 @@ impl Notifier {
                     }
                     None => None,
                 };
-                let refusals: Vec<IdentityRefusal> = db
-                    .notifications()
-                    .identity_decisions(refusals_since)?
-                    .into_iter()
-                    .filter(|d| !d.granted)
-                    .map(|d| IdentityRefusal {
-                        reason: d
-                            .message
-                            .split_once(": ")
-                            .map(|(_, r)| r.to_owned())
-                            .unwrap_or(d.message),
-                        host: d.host,
-                        target: d.target,
-                        purpose: d.purpose,
-                        at: d.at,
-                    })
-                    .collect();
+                let refusals = db.notifications().identity_refusals(refusals_since)?;
                 let mut webhooks = Vec::new();
                 for hook in hooks {
                     let st = db.notifications().hook_status(&hook)?;

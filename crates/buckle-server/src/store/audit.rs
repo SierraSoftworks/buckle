@@ -199,40 +199,7 @@ impl<'c> Audit<'c> {
             .conn
             .prepare(&format!("SELECT id, at, actor, action, outcome, subject, message, detail, trace_id FROM audit_log WHERE id < ?1{extra_where} ORDER BY id DESC LIMIT ?2"))
             .map_err(db_error)?;
-        let rows = stmt
-            .query_map(params![before, limit], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                ))
-            })
-            .map_err(db_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db_error)?;
-        rows.into_iter()
-            .map(
-                |(id, at, actor, action, outcome, subject, message, detail, trace_id)| {
-                    Ok(AuditEntry {
-                        id: id as u64,
-                        at: parse_ts(&at)?,
-                        actor,
-                        action,
-                        outcome,
-                        subject,
-                        message,
-                        detail: detail.as_deref().map(from_json).transpose()?,
-                        trace_id,
-                    })
-                },
-            )
-            .collect()
+        entries(&mut stmt, params![before, limit])
     }
 }
 
@@ -248,45 +215,51 @@ impl Audit<'_> {
 
     /// Entries about one subject (e.g. a rollout id), newest first.
     pub fn for_subject(&self, subject: &str, limit: u32) -> Result<Vec<AuditEntry>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, at, actor, action, outcome, subject, message, detail, trace_id FROM audit_log WHERE subject = ?1 ORDER BY id DESC LIMIT ?2")
-            .map_err(db_error)?;
-        let rows = stmt
-            .query_map(params![subject, limit], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                ))
-            })
-            .map_err(db_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db_error)?;
-        rows.into_iter()
-            .map(
-                |(id, at, actor, action, outcome, subject, message, detail, trace_id)| {
-                    Ok(AuditEntry {
-                        id: id as u64,
-                        at: parse_ts(&at)?,
-                        actor,
-                        action,
-                        outcome,
-                        subject,
-                        message,
-                        detail: detail.as_deref().map(from_json).transpose()?,
-                        trace_id,
-                    })
-                },
-            )
-            .collect()
+        let mut stmt = self.conn.prepare(FOR_SUBJECT).map_err(db_error)?;
+        entries(&mut stmt, params![subject, limit])
     }
+}
+
+const FOR_SUBJECT: &str = "SELECT id, at, actor, action, outcome, subject, message, detail, trace_id FROM audit_log WHERE subject = ?1 ORDER BY id DESC LIMIT ?2";
+
+fn entries(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+) -> Result<Vec<AuditEntry>> {
+    let rows = stmt
+        .query_map(params, |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+            ))
+        })
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db_error)?;
+    rows.into_iter()
+        .map(
+            |(id, at, actor, action, outcome, subject, message, detail, trace_id)| {
+                Ok(AuditEntry {
+                    id: id as u64,
+                    at: parse_ts(&at)?,
+                    actor,
+                    action,
+                    outcome,
+                    subject,
+                    message,
+                    detail: detail.as_deref().map(from_json).transpose()?,
+                    trace_id,
+                })
+            },
+        )
+        .collect()
 }
 
 #[cfg(test)]
@@ -441,5 +414,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(second.next, None, "the rest fits in one scan");
+    }
+
+    /// Every rollout page reads its timeline from the log, which only grows.
+    #[tokio::test]
+    async fn a_subjects_entries_are_found_without_reading_the_whole_log() {
+        let store = Store::in_memory().await.unwrap();
+        let plan = store
+            .call(|db| crate::store::query_plan(db, FOR_SUBJECT, params!["r1", 200]))
+            .await
+            .unwrap();
+        assert!(
+            plan.iter()
+                .all(|step| !step.starts_with("SCAN") && !step.contains("TEMP B-TREE")),
+            "{plan:#?}"
+        );
     }
 }

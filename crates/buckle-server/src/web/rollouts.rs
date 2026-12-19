@@ -2,13 +2,13 @@
 //!
 //! What a rollout changes is the union of its targets' plans, which takes
 //! reading every one. It is worked out once for a given set of plans: kept in
-//! memory for the rollouts asked about last ([`Unions`]), and as a tally on
+//! memory for the rollouts asked about last ([`Recent`]), and as a tally on
 //! the rollout's row once it has ended.
 
 use super::{ApiError, AppState};
 use crate::rollout::view::{self, PlanViews};
-use crate::store::{Db, Progress, RolloutHostRecord, RolloutRecord, Store};
-use buckle_api::{ChangeCounts, FleetPlan, PlanView, RolloutDetail, RolloutSummary};
+use crate::store::{Db, PlanDoc, Progress, RolloutHostRecord, RolloutRecord, Store};
+use buckle_api::{ChangeCounts, FleetPlan, PlanView, RolloutDetail, RolloutRuns, RolloutSummary};
 use buckle_core::engine::Revision;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -25,33 +25,44 @@ pub enum Bodies {
     Outline,
 }
 
-/// The unions of the rollouts asked about last.
+/// What takes reading a rollout's plans, kept for the rollouts asked about
+/// last.
 #[derive(Default)]
-pub struct Unions(Mutex<VecDeque<Union>>);
-
-struct Union {
-    rollout: String,
-    /// What it was worked out from, see [`union_key`].
-    key: String,
-    plan: Arc<FleetPlan>,
+pub struct Recent {
+    unions: Kept<FleetPlan>,
+    runs: Kept<RolloutRuns>,
 }
 
-/// How many rollouts' unions are kept.
-const UNIONS: usize = 4;
+/// One value per rollout, each with the key of what it was worked out from.
+struct Kept<T>(Mutex<VecDeque<(String, String, Arc<T>)>>);
 
-impl Unions {
-    fn get(&self, rollout: &str, key: &str) -> Option<Arc<FleetPlan>> {
-        let kept = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        kept.iter()
-            .find(|u| u.rollout == rollout && u.key == key)
-            .map(|u| u.plan.clone())
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self(Default::default())
     }
+}
 
-    fn keep(&self, union: Union) {
-        let mut kept = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        kept.retain(|u| u.rollout != union.rollout);
-        kept.push_front(union);
-        kept.truncate(UNIONS);
+/// How many rollouts' values are kept.
+const RECENT: usize = 4;
+
+impl<T> Kept<T> {
+    /// The value kept for `rollout` under `key`, or what `make` answers.
+    fn get_or(
+        &self,
+        rollout: &str,
+        key: String,
+        make: impl FnOnce() -> buckle_core::Result<T>,
+    ) -> buckle_core::Result<Arc<T>> {
+        let lock = || self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, _, value)) = lock().iter().find(|(r, k, _)| r == rollout && *k == key) {
+            return Ok(value.clone());
+        }
+        let value = Arc::new(make()?);
+        let mut kept = lock();
+        kept.retain(|(r, _, _)| r != rollout);
+        kept.push_front((rollout.to_owned(), key, value.clone()));
+        kept.truncate(RECENT);
+        Ok(value)
     }
 }
 
@@ -70,63 +81,122 @@ fn labels(
         .unwrap_or_default())
 }
 
-/// The union of the plans of `hosts` for `revision`, with each host's latest
-/// facts and labels for fact placeholders. Plans of another revision (the
+/// The union of the plans of `hosts` for `revision`, with each host's facts
+/// and labels for fact placeholders. Plans of another revision (the
 /// stragglers stage plans the stable one) count as unplanned.
+///
+/// It is worked out when the plans change, with the facts as they are then:
+/// a host reports new ones every few minutes, which says nothing about what
+/// was planned from the earlier ones.
 fn union(
     db: &Db<'_>,
-    unions: &Unions,
+    recent: &Recent,
     record: &RolloutRecord,
     hosts: &[RolloutHostRecord],
     plans: impl FnOnce() -> buckle_core::Result<Arc<PlanViews>>,
     reference: Option<&Revision>,
 ) -> buckle_core::Result<Arc<FleetPlan>> {
-    // The union reads the plans, and the hosts' values they were made with.
     let mut key = record.revision.clone();
     for h in hosts {
-        let earlier = h.runtime.earlier.iter().filter_map(|a| a.plan.as_ref());
         let _ = write!(key, "\n{}", view::row_key(h));
-        for doc in h.plan.iter().chain(earlier) {
+        for doc in plans_of(h) {
             let _ = write!(key, " {}", doc.id());
         }
     }
     let ids: BTreeSet<&str> = hosts.iter().map(|h| h.host.as_str()).collect();
     let mut contexts = HashMap::new();
     for id in ids {
-        let facts = db.hosts().latest_facts(id)?;
+        let facts = db.hosts().latest_facts(id)?.map(|(facts, _)| facts);
         let labels = labels(db, id, reference)?;
-        let at = facts.as_ref().map(|(_, at)| *at);
-        let _ = write!(key, "\n{id} {at:?} {labels:?}");
-        contexts.insert(id, (facts.map(|(f, _)| f).unwrap_or_default(), labels));
+        let _ = write!(key, "\n{id} {} {labels:?}", facts.is_some());
+        contexts.insert(id, (facts.unwrap_or_default(), labels));
     }
-    if let Some(plan) = unions.get(&record.id, &key) {
-        return Ok(plan);
-    }
-    let plans = plans()?;
-    let input: Vec<buckle_api::FleetHost> = hosts
-        .iter()
-        .map(|h| {
-            buckle_api::FleetHost {
-            host: view::row_key(h),
-            plan: view::rollout_plan(h, &plans)
-                .filter(|p| p.revision.is_empty() || p.revision == record.revision)
-                .map(Cow::into_owned),
-            context: contexts
-                .get(h.host.as_str())
-                .map(|(facts, labels)| {
-                    serde_json::json!({"id": h.host, "labels": labels, "facts": facts.as_ref()})
-                })
-                .unwrap_or_default(),
-        }
+    recent.unions.get_or(&record.id, key, || {
+        let plans = plans()?;
+        let input: Vec<buckle_api::FleetHost> = hosts
+            .iter()
+            .map(|h| {
+                buckle_api::FleetHost {
+                host: view::row_key(h),
+                plan: view::rollout_plan(h, &plans)
+                    .filter(|p| p.revision.is_empty() || p.revision == record.revision)
+                    .map(Cow::into_owned),
+                context: contexts
+                    .get(h.host.as_str())
+                    .map(|(facts, labels)| {
+                        serde_json::json!({"id": h.host, "labels": labels, "facts": facts.as_ref()})
+                    })
+                    .unwrap_or_default(),
+            }
+            })
+            .collect();
+        Ok(FleetPlan::build(&input))
+    })
+}
+
+/// The plan documents a row names: its current one, and those it applied in
+/// earlier attempts and steps.
+fn plans_of(h: &RolloutHostRecord) -> impl Iterator<Item = &PlanDoc> {
+    let earlier = h.runtime.earlier.iter().filter_map(|a| a.plan.as_ref());
+    h.plan.iter().chain(earlier)
+}
+
+/// Every target's run in the rollout `id`, trimmed to what it changes and
+/// with its earlier attempts folded in.
+pub async fn runs(state: &AppState, id: &str) -> Result<Arc<RolloutRuns>, ApiError> {
+    let (id, recent) = (id.to_owned(), state.recent.clone());
+    let runs = state
+        .store
+        .read(move |db| {
+            let hosts = db.rollouts().hosts(&id)?;
+            // The runs as far as they are, and the plans they follow.
+            let mut key = db.runs().progress_of_rollout(&id)?;
+            for h in &hosts {
+                let _ = write!(key, "\n{} {}", view::row_key(h), h.updated_at);
+                for doc in plans_of(h) {
+                    let _ = write!(key, " {}", doc.id());
+                }
+            }
+            recent.runs.get_or(&id, key, || runs_of(db, &id, &hosts))
         })
-        .collect();
-    let plan = Arc::new(FleetPlan::build(&input));
-    unions.keep(Union {
-        rollout: record.id.clone(),
-        key,
-        plan: plan.clone(),
-    });
-    Ok(plan)
+        .await?;
+    Ok(runs)
+}
+
+fn runs_of(
+    db: &Db<'_>,
+    rollout: &str,
+    hosts: &[RolloutHostRecord],
+) -> buckle_core::Result<RolloutRuns> {
+    let ids = db.runs().ids_for_rollout(rollout)?;
+    let mut targets = Vec::new();
+    for h in hosts {
+        // The current plan's run, once it has one, then those of the plans
+        // before it, newest first.
+        let mut runs = Vec::new();
+        for (attempt, digest) in std::iter::once((None, h.plan_digest.as_deref())).chain(
+            h.runtime
+                .earlier
+                .iter()
+                .rev()
+                .map(|a| (Some(a.attempt), Some(a.digest.as_str()))),
+        ) {
+            let run = match digest.and_then(|d| ids.of_plan(&h.host, d)) {
+                Some(run) => db.runs().get(&h.host, &run)?,
+                None => None,
+            };
+            let run = match run {
+                Some(run) => {
+                    let events = db.runs().events(&run.id)?;
+                    Some((run, events))
+                }
+                None => None,
+            };
+            runs.push((attempt, run));
+        }
+        targets.extend(crate::views::target_run(db, h, runs)?);
+    }
+    Ok(RolloutRuns { targets })
 }
 
 /// What a rollout changes: `None` until a host has planned.
@@ -158,7 +228,7 @@ pub async fn detail(state: &AppState, id: &str, bodies: Bodies) -> Result<Rollou
     // The limits are the revision's: one that no longer loads shows none.
     let own = state.revisions.load(&record.revision).await.ok();
     let reference = crate::views::reference_revision(&state.store, &state.revisions).await;
-    let unions = state.unions.clone();
+    let recent = state.recent.clone();
     let mut detail = state
         .store
         .read(move |db| {
@@ -181,7 +251,7 @@ pub async fn detail(state: &AppState, id: &str, bodies: Bodies) -> Result<Rollou
             let plans = Arc::new(PlanViews::of(db, &hosts)?);
             let fleet = union(
                 db,
-                &unions,
+                &recent,
                 &record,
                 &hosts,
                 || Ok(plans.clone()),
@@ -303,13 +373,13 @@ async fn tally_of(
 ) -> Result<Option<ChangeCounts>, ApiError> {
     let reference = crate::views::reference_revision(&state.store, &state.revisions).await;
     let (id, ended) = (record.id.clone(), record.is_terminal());
-    let unions = state.unions.clone();
+    let recent = state.recent.clone();
     let changes = state
         .store
         .read(move |db| {
             let hosts = db.rollouts().hosts(&record.id)?;
             let plans = || PlanViews::of(db, &hosts).map(Arc::new);
-            let plan = union(db, &unions, &record, &hosts, plans, reference.as_deref())?;
+            let plan = union(db, &recent, &record, &hosts, plans, reference.as_deref())?;
             Ok(tally(&plan))
         })
         .await?;
