@@ -44,10 +44,12 @@ a new rollout of the revision the fleet is already on, to correct drift or redo 
 Every targeted agent sends a plan, then each phase applies in waves of `parallel` hosts. The
 pipeline shows each phase as a stage: its hosts first as square blocks, then its Terraform
 [stacks](../modules/stacks.md) as round ones, then a section per cluster (headed by the cluster's
-name) with each workload as a diamond, wrapping inside the stage. A unit is coloured by its state, also when its plan changes nothing (the stage counts those); one
-waiting for an earlier step, a need or its cluster's steward is hollow and says what it waits for on hover. An approval gate sits before each
-stage that needs one: approved, needs approval, or waiting. The health check between stages is
-drawn only when it holds the rollout (paused).
+name) with each workload as a diamond, wrapping inside the stage. A unit is coloured by its state,
+also when its plan changes nothing or it is a stack with nothing new to plan (the stage counts
+those); one waiting for an earlier step, a need or its cluster's steward is hollow and says what it
+waits for on hover. An approval gate sits before each stage that needs one: approved, needs
+approval, or waiting. The health check between stages is drawn only when it holds the rollout
+(paused).
 
 <Screenshot name="rollout-pipeline" alt="The rollout pipeline: stages with a block per host, and the gates between them" />
 
@@ -176,7 +178,8 @@ with how far it is and what it waits on. Open one to see:
   comes first, with what it stops and a **Retry**. Where a template put a host value that differs per
   host, it reads as a placeholder such as `«fact:host.id»`; hover it for the hosts' values. A stack
   lists the resources it creates, updates, replaces and deletes, by address.
-- **Progress**: how far each target is through those changes. Targets that stand alike share a row.
+- **Progress**: how far each target is through those changes, and its health. Open one to see
+  where each resource stands.
 - **In the pipeline**: its targets stand out from the rest.
 
 <Screenshot name="rollout-changes" alt="The Changes section: the modules and workloads that change with their progress, and beside them the open one with its failure and diffs" />

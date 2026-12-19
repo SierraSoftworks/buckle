@@ -243,9 +243,43 @@ pub struct RolloutRuntime {
     pub reapply: bool,
     /// Stacks of the revision with no row, because nothing they are given
     /// changed since they last applied: they count as on it once it
-    /// completes.
+    /// completes, and are shown as done in their phase.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub settled_stacks: Vec<String>,
+    pub settled_stacks: Vec<SettledStack>,
+}
+
+/// A stack a rollout has nothing to apply to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredSettledStack")]
+pub struct SettledStack {
+    pub name: String,
+    /// The phase that selects it; `None` in a rollout frozen by an older
+    /// server, which kept the name alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_index: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredSettledStack {
+    Name(String),
+    Stack {
+        name: String,
+        #[serde(default)]
+        phase_index: Option<usize>,
+    },
+}
+
+impl From<StoredSettledStack> for SettledStack {
+    fn from(stored: StoredSettledStack) -> Self {
+        match stored {
+            StoredSettledStack::Name(name) => SettledStack {
+                name,
+                phase_index: None,
+            },
+            StoredSettledStack::Stack { name, phase_index } => SettledStack { name, phase_index },
+        }
+    }
 }
 
 /// The action an action rollout runs on each of its targets, from the

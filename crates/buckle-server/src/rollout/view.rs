@@ -1,9 +1,10 @@
 //! Converts persisted rollout records into the `buckle-api` DTOs the UI reads.
 
-use super::model::{HostPhase, PhaseRuntime, RolloutHostRecord, RolloutRecord};
+use super::model::{HostPhase, HostRuntime, PhaseRuntime, RolloutHostRecord, RolloutRecord};
 use crate::store::ApprovalRecord;
 use buckle_api::{
     AuditEntry, PlanGroup, RolloutDetail, RolloutEvent, RolloutHost, RolloutPhase, RolloutSummary,
+    TargetKind,
 };
 use buckle_core::model::{ApprovalPolicy, Parallelism};
 use std::collections::BTreeMap;
@@ -167,8 +168,53 @@ pub fn rollout_plan(h: &RolloutHostRecord) -> Option<buckle_api::PlanView> {
     out
 }
 
-/// The rollout summary.
+/// The stacks `record` has nothing to apply to, as targets of phase `index`
+/// that were done from the start: they have no row of their own.
+fn settled(record: &RolloutRecord, index: usize) -> Vec<RolloutHost> {
+    let Some(phase) = record.runtime.phases.get(index) else {
+        return Vec::new();
+    };
+    record
+        .runtime
+        .settled_stacks
+        .iter()
+        .filter(|s| s.phase_index == Some(index))
+        .map(|stack| {
+            let row = RolloutHostRecord {
+                rollout: record.id.clone(),
+                host: buckle_core::stacks::target(&stack.name),
+                workload: String::new(),
+                phase: phase.name.clone(),
+                wave: None,
+                state: HostPhase::Healthy,
+                plan_digest: None,
+                plan: None,
+                result: None,
+                health: None,
+                created_at: record.started_at,
+                updated_at: record.started_at,
+                runtime: HostRuntime {
+                    phase_index: Some(index),
+                    kind: TargetKind::Stack,
+                    plan_changes: Some(0),
+                    plan_removals: Some(0),
+                    ..Default::default()
+                },
+            };
+            host(record, &row, &[])
+        })
+        .collect()
+}
+
+/// The rollout summary. The stacks it has nothing to apply to count as
+/// done, like any other target it does not change.
 pub fn summary(record: &RolloutRecord, hosts: &[RolloutHostRecord]) -> RolloutSummary {
+    let settled = record
+        .runtime
+        .settled_stacks
+        .iter()
+        .filter(|s| s.phase_index.is_some())
+        .count() as u32;
     let done = hosts
         .iter()
         .filter(|h| matches!(h.state, HostPhase::Healthy | HostPhase::RolledBack))
@@ -186,8 +232,8 @@ pub fn summary(record: &RolloutRecord, hosts: &[RolloutHostRecord]) -> RolloutSu
         started_at: record.started_at,
         finished_at: record.finished_at,
         triggered_by: record.triggered_by.clone(),
-        hosts_total: hosts.len() as u32,
-        hosts_done: done,
+        hosts_total: hosts.len() as u32 + settled,
+        hosts_done: done + settled,
         hosts_failed: failed,
         current_phase: record
             .runtime
@@ -282,6 +328,7 @@ pub fn detail(
                     .iter()
                     .filter(|h| h.runtime.phase_index == Some(i))
                     .map(|h| host(record, h, approvals))
+                    .chain(settled(record, i))
                     .collect(),
                 approved_by: approval.map(|a| a.approver.clone()),
                 approved_at: approval.map(|a| a.at),
@@ -291,7 +338,8 @@ pub fn detail(
                 unchanged: hosts
                     .iter()
                     .filter(|h| h.runtime.phase_index == Some(i) && unchanged(h))
-                    .count() as u32,
+                    .count() as u32
+                    + settled(record, i).len() as u32,
             }
         })
         .collect();

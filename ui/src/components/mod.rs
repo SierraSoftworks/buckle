@@ -49,7 +49,7 @@ pub use link::RouteLink;
 pub use meter::{Meter, Segment};
 pub use modal::Confirm;
 pub use pause::{pause_item, suspended_pill, use_unit_changes, use_unit_pause};
-pub use pipeline::Pipeline;
+pub use pipeline::{Pipeline, use_fleet};
 pub use plan::PlanGroupView;
 pub use revision::{RevisionLog, use_revision_actions};
 pub use run_action::{RunAction, WorkloadActions, use_workload_rollout};

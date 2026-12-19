@@ -3949,6 +3949,11 @@ async fn stacks_are_listed_with_their_runners_and_what_reads_them() {
     let runner = &list.runners[0];
     assert_eq!((runner.name.as_str(), runner.parallel), ("home", 2));
     assert_eq!(runner.hosts[0].problem.as_deref(), Some("is offline"));
+    // The fleet has them as targets too, apart from its hosts.
+    let fleet: buckle_api::Fleet = test::call_and_read_body_json(&app, get("/api/v1/fleet")).await;
+    let ids = |of: &[buckle_api::HostSummary]| of.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&fleet.stacks), ["stack:dns", "stack:site"]);
+    assert_eq!(ids(&fleet.hosts), ["pi"]);
 
     let body = test::call_and_read_body(&app, get("/api/v1/stacks/dns")).await;
     assert!(!String::from_utf8_lossy(&body).contains("hunter22"));

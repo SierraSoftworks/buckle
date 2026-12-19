@@ -2,7 +2,7 @@
 //! workload on one cluster, `host` naming the cluster). Rows are keyed,
 //! named and judged unchanged here so every view agrees.
 
-use buckle_api::{PlanGroup, RolloutHost, TargetKind};
+use buckle_api::{HostRolloutState, PlanGroup, RolloutHost, TargetKind};
 
 /// What identifies a unit within a rollout: the host, or `cluster/workload`.
 pub fn key(h: &RolloutHost) -> String {
@@ -54,6 +54,15 @@ pub fn unchanged(h: &RolloutHost) -> bool {
     h.plan_changes == Some(0)
         && h.plan_removals.unwrap_or(0) == 0
         && h.total.is_none_or(|t| t.is_empty())
+}
+
+/// A stack with nothing new to plan: the rollout shows it as done, without
+/// a plan, a run or anything to decide about it.
+pub fn settled(h: &RolloutHost) -> bool {
+    h.kind == TargetKind::Stack
+        && h.state == HostRolloutState::Healthy
+        && h.plan_digest.is_none()
+        && unchanged(h)
 }
 
 /// Units counted by kind, hosts first: `2 failed hosts (pi-1, pi-2) and

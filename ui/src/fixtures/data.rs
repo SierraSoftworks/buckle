@@ -602,6 +602,15 @@ pub fn active_rollout(now: DateTime<Utc>) -> RolloutDetail {
                 now,
                 30,
             )),
+            super::stacks::settled_row(entry(
+                "stack:backups",
+                "home",
+                1,
+                S::Healthy,
+                None,
+                now,
+                34,
+            )),
             // grey left the configuration: its removal waits its turn.
             {
                 let mut c = placement("home-nomad", "grey", "home", S::Pending, None, now, 3);

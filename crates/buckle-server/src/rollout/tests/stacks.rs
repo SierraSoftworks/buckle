@@ -163,7 +163,7 @@ async fn a_stack_applies_before_what_reads_its_outputs() {
 }
 
 /// A stack is planned again only when something it is given changed, itself
-/// or through a stack it reads from.
+/// or through a stack it reads from; one that is not is shown as done.
 #[rstest]
 #[case::nothing("name: dns\nrunner: home\n", &[])]
 #[case::its_files("name: dns\nrunner: home\nvars: { ttl: 60 }\n", &["stack:cdn", "stack:dns"])]
@@ -187,7 +187,7 @@ async fn an_unchanged_stack_has_no_plan(#[case] dns: &str, #[case] planned: &[&s
 
     h.revision_with("r2", ONE_PHASE, RUNNERS, &files(dns)).await;
     let id = h.start("r2").await;
-    let (_, rows) = h.wait_state(&id, RolloutState::Completed).await;
+    let (record, rows) = h.wait_state(&id, RolloutState::Completed).await;
     let mut stacks: Vec<&str> = rows
         .iter()
         .filter(|r| r.runtime.kind == TargetKind::Stack)
@@ -195,10 +195,39 @@ async fn an_unchanged_stack_has_no_plan(#[case] dns: &str, #[case] planned: &[&s
         .collect();
     stacks.sort_unstable();
     assert_eq!(stacks, planned);
+    let detail = view::detail(&record, &rows, &[], &[]);
+    let mut shown: Vec<(&str, buckle_api::HostRolloutState, bool)> = detail
+        .phases
+        .iter()
+        .flat_map(|p| &p.hosts)
+        .filter(|h| h.kind == TargetKind::Stack)
+        .map(|h| (h.host.as_str(), h.state, h.plan_changes == Some(0)))
+        .collect();
+    shown.sort_by_key(|(host, ..)| *host);
+    let unchanged = planned.is_empty();
+    assert_eq!(
+        shown,
+        ["stack:cdn", "stack:dns"].map(|s| (s, buckle_api::HostRolloutState::Healthy, unchanged))
+    );
+    let s = &detail.summary;
+    let targets = detail.phases.iter().map(|p| p.hosts.len()).sum::<usize>() as u32;
+    assert_eq!((s.hosts_total, s.hosts_done), (targets, targets));
     for stack in ["stack:dns", "stack:cdn"] {
         let record = target(&h, stack).await.unwrap();
         assert_eq!(record.applied_revision.as_deref(), Some("r2"), "{stack}");
     }
+}
+
+/// A rollout frozen by a server that kept only the names still loads.
+#[test]
+fn settled_stacks_load_without_their_phase() {
+    let stored = serde_json::json!(["dns", { "name": "cdn", "phase_index": 1 }]);
+    let stacks: Vec<super::super::model::SettledStack> = serde_json::from_value(stored).unwrap();
+    let read: Vec<_> = stacks
+        .iter()
+        .map(|s| (s.name.as_str(), s.phase_index))
+        .collect();
+    assert_eq!(read, [("dns", None), ("cdn", Some(1))]);
 }
 
 /// Even a phase that asks for nothing asks before a stack deletes something.

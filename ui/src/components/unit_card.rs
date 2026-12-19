@@ -35,7 +35,6 @@ pub fn mark(m: Mark) -> Html {
         Mark::Blocked => ("warn", icons::pause()),
         Mark::Back => ("mute", icons::back()),
         Mark::Wait => ("neutral", icons::dash()),
-        Mark::None => return html! {},
     };
     html! {
         <span class={classes!("standing", format!("tone-{tone}"))} title={m.label()}>

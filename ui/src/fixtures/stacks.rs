@@ -208,7 +208,8 @@ pub fn stacks(now: DateTime<Utc>) -> Vec<StackDetail> {
             drift: vec![],
         },
     ];
-    std::iter::once(dns(now))
+    [dns(now), backups(now)]
+        .into_iter()
         .chain(sites.into_iter().map(|s| site(s, now)))
         .collect()
 }
@@ -333,6 +334,30 @@ fn dns(now: DateTime<Utc>) -> StackDetail {
         d.summary.waiting = Some(format!("{RUNNER} holds its lock and is offline"));
     }
     d
+}
+
+/// Reads nothing that changes: the rollout in progress has no plan of it.
+fn backups(now: DateTime<Utc>) -> StackDetail {
+    let s = summary(
+        "backups",
+        "The buckets backups go to.",
+        6,
+        now - Duration::days(40),
+    );
+    detail(
+        s,
+        addresses(&[("", &["b2_bucket.rustic", "b2_application_key.rustic"])]),
+        vec![],
+    )
+}
+
+/// A stack in a phase of the rollout in progress that has nothing to plan.
+pub fn settled_row(mut entry: RolloutHost) -> RolloutHost {
+    entry.kind = TargetKind::Stack;
+    entry.plan_digest = None;
+    entry.plan_changes = Some(0);
+    entry.plan_removals = Some(0);
+    entry
 }
 
 fn site(site: Site, now: DateTime<Utc>) -> StackDetail {

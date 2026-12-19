@@ -6,7 +6,8 @@
 //!
 //! 1. it has a row only when something it is given changed since it last
 //!    applied ([`LoadedStack::input_digest`]), or a stack it reads from has
-//!    one;
+//!    one; without one it is shown as done in its phase
+//!    ([`SettledStack`](super::super::model::SettledStack));
 //! 2. its messages travel through a host its runner selects, which holds
 //!    its lease the way a steward holds a cluster's. The two take turns: a
 //!    host applies nothing of its own while it runs a stack, and the other
@@ -19,7 +20,7 @@
 //!
 //! [`LoadedStack::input_digest`]: buckle_core::engine::LoadedStack::input_digest
 
-use super::super::model::{AppliedStack, StackRow};
+use super::super::model::{AppliedStack, SettledStack, StackRow};
 use super::*;
 use buckle_core::model::Need;
 use buckle_core::stacks::{OutputRef, of_target};
@@ -31,8 +32,8 @@ pub(super) struct StackRows {
     pub rows: Vec<RolloutHostRecord>,
     /// Stacks no phase selects.
     pub untargeted: Vec<String>,
-    /// Stacks (by name) with nothing new to apply.
-    pub settled: Vec<String>,
+    /// Stacks with nothing new to apply.
+    pub settled: Vec<SettledStack>,
 }
 
 impl Controller {
@@ -90,7 +91,10 @@ impl Controller {
         for (stack, phase) in &selected {
             let name = &stack.config.name;
             if !going.contains(name.as_str()) {
-                out.settled.push(name.clone());
+                out.settled.push(SettledStack {
+                    name: name.clone(),
+                    phase_index: Some(*phase),
+                });
                 continue;
             }
             let target = buckle_core::stacks::target(name);
@@ -595,7 +599,7 @@ impl Controller {
     /// of, unless they are still to be destroyed.
     pub(super) async fn settle_stacks(&mut self, ri: usize) {
         let revision = self.live[ri].record.revision.clone();
-        for name in self.live[ri].record.runtime.settled_stacks.clone() {
+        for SettledStack { name, .. } in self.live[ri].record.runtime.settled_stacks.clone() {
             let target = buckle_core::stacks::target(&name);
             let Some(known) = self.stacks.get_mut(&target) else {
                 continue;

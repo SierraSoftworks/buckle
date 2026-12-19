@@ -21,10 +21,11 @@ use crate::components::plan::{Mark as Change, mark as change_mark};
 use crate::components::ui::{Badge, Note, NoteKind};
 use crate::components::unit_card::mark;
 use crate::components::{
-    Button, Countdown, DiffView, Meter, PlanGroupView, Segment, Segmented, icons, secret_text,
+    Button, Countdown, DiffView, Meter, Pill, PlanGroupView, Segment, Segmented, icons, secret_text,
 };
 use crate::logic::areas::{
-    Area, Areas, Problem, Progress, Reach, Runs, module_of, problems, progress, warnings,
+    Area, Areas, Mark, Problem, Reach, Runs, TargetProgress, module_of, problems, progress,
+    warnings,
 };
 use crate::logic::fleet_plan::{Phases, scope_label, scope_title, unit_label};
 use crate::logic::format::count;
@@ -52,7 +53,7 @@ pub(super) struct ChangesProps {
     pub detail: RolloutDetail,
     pub areas: Rc<Areas>,
     pub runs: Rc<Runs>,
-    /// The fleet's hosts, for a target's own page and state.
+    /// The fleet's targets by id, for one's own page and health.
     pub hosts: BTreeMap<String, HostSummary>,
     /// The rollout's distinct plans, for a target yet to run.
     pub plans: Vec<PlanGroup>,
@@ -241,7 +242,16 @@ fn area_pane(props: &ChangesProps, a: &Area, phases: &Phases) -> Html {
                 })
             })
         };
-        progress_table(&progress(&props.detail, &props.runs, a), &on_target)
+        let targets = progress(&props.detail, &props.runs, a, &props.hosts);
+        // With one target there is nothing to pick from.
+        let open = targets.len() == 1;
+        html! {
+            <ul class="target-list" data-testid="area-progress">
+                { for targets.iter().map(|t| html! {
+                    <TargetRow key={format!("{}/{}", a.name, t.target)} progress={t.clone()} {open} on_target={on_target.clone()} />
+                }) }
+            </ul>
+        }
     } else {
         what_changes(props, a, &problems, phases)
     };
@@ -538,45 +548,90 @@ fn change_row(props: &ChangeRowProps) -> Html {
     }
 }
 
-/// How far each target is through the area's steps, those that stand alike
-/// on one line.
-fn progress_table(p: &Progress, on_target: &Callback<String>) -> Html {
-    let name = |t: &String| {
-        let (on_target, key) = (on_target.clone(), t.clone());
-        html! {
-            <button type="button" class="link-button mono" onclick={Callback::from(move |_: MouseEvent| on_target.emit(key.clone()))}>
-                { unit_label(t) }
-            </button>
-        }
+#[derive(Properties, PartialEq)]
+struct TargetRowProps {
+    progress: TargetProgress,
+    /// Open until pressed.
+    open: bool,
+    on_target: Callback<String>,
+}
+
+/// How far one target is through the area's resources, and how it is; each
+/// of the resources under it once open.
+#[function_component(TargetRow)]
+fn target_row(props: &TargetRowProps) -> Html {
+    let t = &props.progress;
+    let pressed = use_state(|| None::<bool>);
+    let more = !t.items.is_empty();
+    let open = more && pressed.unwrap_or(props.open);
+    // The whole line opens it, its name the target itself.
+    let toggle = {
+        let pressed = pressed.clone();
+        Callback::from(move |e: MouseEvent| {
+            let name = e
+                .target_dyn_into::<web_sys::Element>()
+                .and_then(|t| t.closest(".link-button").ok().flatten())
+                .is_some();
+            if more && !name {
+                pressed.set(Some(!open));
+            }
+        })
     };
+    let on_name = {
+        let (on_target, key) = (props.on_target.clone(), t.target.clone());
+        Callback::from(move |_: MouseEvent| on_target.emit(key.clone()))
+    };
+    let label = unit_label(&t.target);
+    let (parts, total, done) = match more {
+        true => (t.parts(), t.items.len(), t.count(Mark::Done)),
+        // Nothing to go by but how far the target got.
+        false => (
+            Reach::PARTS
+                .iter()
+                .map(|(r, tone, label)| (usize::from(*r == t.reach), *tone, *label))
+                .collect(),
+            1,
+            usize::from(t.reach.applied()),
+        ),
+    };
+    let segments: Vec<Segment> = parts
+        .into_iter()
+        .map(|(n, tone, label)| Segment::new(n, tone, label))
+        .collect();
     html! {
-        <div class="area-progress" data-testid="area-progress">
-            <table>
-                <thead><tr>
-                    <th scope="col">{ "Target" }</th>
-                    { for p.columns.iter().map(|(label, resource)| html! { <th scope="col" title={resource.clone()}>{ secret_text(label) }</th> }) }
-                    <th scope="col"><span class="visually-hidden">{ "Where it stands" }</span></th>
-                </tr></thead>
-                <tbody>
-                    { for p.rows.iter().map(|r| html! {
-                        <tr data-targets={r.targets.join(" ")}>
-                            <th scope="row">
-                                if let Some(label) = &r.label {
-                                    <details><summary>{ label.clone() }</summary><span class="area-progress__names">{ for r.targets.iter().map(name) }</span></details>
-                                } else {
-                                    <span class="area-progress__names">{ for r.targets.iter().map(name) }</span>
-                                }
-                            </th>
-                            { for r.marks.iter().map(|m| html! { <td>{ mark(*m) }</td> }) }
-                            <td class={r.tone.class()}>
-                                { r.note.clone() }
-                                if let Some(until) = r.until { { ", " }<Countdown {until} />{ " left" } }
-                            </td>
-                        </tr>
+        <li class="target" data-target={t.target.clone()}>
+            <div class={classes!("target__row", more.then_some("target__row--opens"))} onclick={toggle}>
+                <span class="target__name">
+                    <button type="button" class="link-button mono" title="Open its run" onclick={on_name}>{ label.clone() }</button>
+                </span>
+                <Meter {segments} {total} rest="not started" class="target__meter" />
+                <span class="target__count" title={format!("{done} of {} done", count(total, "resource", "resources"))}>
+                    { format!("{done}/{total}") }
+                </span>
+                <span class="target__health">
+                    <Pill tone={t.health.tone} label={t.health.text.clone()} />
+                    if let Some(until) = t.until { <span class="muted"><Countdown {until} />{ " left" }</span> }
+                    if let Some(note) = &t.note { <span class="muted">{ secret_text(note) }</span> }
+                </span>
+                if more {
+                    <button type="button" class={classes!("change__toggle", open.then_some("change__toggle--open"))}
+                        aria-expanded={open.to_string()} aria-label={format!("Resources of {label}")}>{ icons::chevron() }</button>
+                }
+            </div>
+            if open {
+                <ul class="target__items">
+                    { for t.items.iter().map(|i| html! {
+                        <li class="target__item" data-resource={i.resource.clone()} data-state={i.mark.label()}>
+                            { mark(i.mark) }
+                            <span class="change__resource">{ secret_text(&i.name) }</span>
+                            <span class="change__kind">{ i.kind.clone() }</span>
+                            <span class="target__state">{ i.mark.label() }</span>
+                            if let Some(said) = &i.said { <span class="target__said">{ secret_text(said) }</span> }
+                        </li>
                     }) }
-                </tbody>
-            </table>
-        </div>
+                </ul>
+            }
+        </li>
     }
 }
 

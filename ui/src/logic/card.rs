@@ -123,7 +123,12 @@ fn why(h: &RolloutHost) -> Vec<(Tone, String)> {
             "Left the configuration: this removes it.".into(),
         ));
     }
-    if units::unchanged(h) {
+    if units::settled(h) {
+        out.push((
+            Tone::Neutral,
+            "Not planned: nothing it is given changed since it last applied.".into(),
+        ));
+    } else if units::unchanged(h) {
         out.push((Tone::Neutral, "Already as configured.".into()));
     } else if h.drifted_from.is_some() && !started {
         out.push((

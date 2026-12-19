@@ -89,6 +89,9 @@ pub(super) fn target_menu(
     };
     let host = || units::key(h);
     let mut items = Vec::new();
+    if units::settled(h) {
+        return items;
+    }
     if let Some(scope) = approvable_alone(d, h) {
         items.push(item("Approve…", Ask::Approve(scope)));
     }
@@ -152,15 +155,16 @@ pub(super) fn target_pane(props: &TargetPaneProps) -> Html {
     let started = props.detail.summary.started_at;
     // The host's run in this rollout, once it has one.
     let has_run = h.run_id.is_some()
-        || matches!(
-            h.state,
-            HostRolloutState::Applying
-                | HostRolloutState::Rebooting
-                | HostRolloutState::Baking
-                | HostRolloutState::Healthy
-                | HostRolloutState::Failed
-                | HostRolloutState::RolledBack
-        );
+        || !units::settled(h)
+            && matches!(
+                h.state,
+                HostRolloutState::Applying
+                    | HostRolloutState::Rebooting
+                    | HostRolloutState::Baking
+                    | HostRolloutState::Healthy
+                    | HostRolloutState::Failed
+                    | HostRolloutState::RolledBack
+            );
     let run = use_run_report(
         has_run.then(|| RunSource::Rollout {
             rollout: rollout_id.clone(),
@@ -217,7 +221,7 @@ pub(super) fn target_pane(props: &TargetPaneProps) -> Html {
         <div class="target-pane" data-testid="rollout-target" data-target={units::key(h)}>
             <div class="target-pane__head">
                 { unit_head(h, props.target.as_ref(), props.now) }
-                if props.admin {
+                if props.admin && !units::settled(h) {
                     <SplitButton items={target_menu(&props.detail, h, &props.on_ask)} small=true
                         menu_label={format!("More actions for {}", units::name(h))} testid="host-actions" />
                 }
@@ -228,54 +232,56 @@ pub(super) fn target_pane(props: &TargetPaneProps) -> Html {
                 <p class={classes!("target-pane__why", tone.class())}>{ text }</p>
             }) }
             { phase.map(|p| checks(p, h)).unwrap_or_default() }
-            <div>
-                <h4 class="subhead">{ "Through this rollout" }</h4>
-                { match &lifecycle {
-                    Some(t) => ticker_view(t, started, props.now),
-                    None => html! { <p class="muted">{ "Nothing has happened to this target in this rollout yet." }</p> },
-                } }
-            </div>
-            <div data-testid="rollout-host-run">
-                <div class="target-pane__run-head">
-                    <h4 class="subhead">{ if !has_run { "Its plan" } else if attempts.is_empty() { "Run in this rollout" } else { "Runs in this rollout" } }</h4>
-                    if !has_run {
-                        if let Some(tally) = host_tally(h, &props.plans) { <Changes {tally} /> }
-                        if let Some(digest) = &h.plan_digest {
-                            <span class="mono muted small plan-digest" title={format!("plan {digest}")}>{ short(digest) }</span>
-                        }
-                    }
-                    if !attempts.is_empty() {
-                        <Segmented label="Attempt shown" testid="host-attempts" value={(*chosen).clone()}
-                            options={attempts.iter().map(|(v, l)| (AttrValue::from(v.clone()), AttrValue::from(l.clone()))).collect::<Vec<_>>()}
-                            on_change={{ let chosen = chosen.clone(); Callback::from(move |v| chosen.set(v)) }} />
-                    }
+            if !units::settled(h) {
+                <div>
+                    <h4 class="subhead">{ "Through this rollout" }</h4>
+                    { match &lifecycle {
+                        Some(t) => ticker_view(t, started, props.now),
+                        None => html! { <p class="muted">{ "Nothing has happened to this target in this rollout yet." }</p> },
+                    } }
                 </div>
-                if let Some(a) = earlier {
-                    <p class="small muted" data-testid="host-attempt">
-                        { format!("{} · planned again {} · ", host_state_label(a.state), relative(a.at, props.now)) }
-                        { attempt_changes(a) }
-                        <span class="mono plan-digest" title={format!("plan {}", a.digest)}>{ short(&a.digest) }</span>
-                    </p>
-                    if let Some(e) = &a.error { <p class="small" data-testid="host-attempt-error">{ e.clone() }</p> }
-                    { match (&earlier_run.report, &earlier_run.error) {
+                <div data-testid="rollout-host-run">
+                    <div class="target-pane__run-head">
+                        <h4 class="subhead">{ if !has_run { "Its plan" } else if attempts.is_empty() { "Run in this rollout" } else { "Runs in this rollout" } }</h4>
+                        if !has_run {
+                            if let Some(tally) = host_tally(h, &props.plans) { <Changes {tally} /> }
+                            if let Some(digest) = &h.plan_digest {
+                                <span class="mono muted small plan-digest" title={format!("plan {digest}")}>{ short(digest) }</span>
+                            }
+                        }
+                        if !attempts.is_empty() {
+                            <Segmented label="Attempt shown" testid="host-attempts" value={(*chosen).clone()}
+                                options={attempts.iter().map(|(v, l)| (AttrValue::from(v.clone()), AttrValue::from(l.clone()))).collect::<Vec<_>>()}
+                                on_change={{ let chosen = chosen.clone(); Callback::from(move |v| chosen.set(v)) }} />
+                        }
+                    </div>
+                    if let Some(a) = earlier {
+                        <p class="small muted" data-testid="host-attempt">
+                            { format!("{} · planned again {} · ", host_state_label(a.state), relative(a.at, props.now)) }
+                            { attempt_changes(a) }
+                            <span class="mono plan-digest" title={format!("plan {}", a.digest)}>{ short(&a.digest) }</span>
+                        </p>
+                        if let Some(e) = &a.error { <p class="small" data-testid="host-attempt-error">{ e.clone() }</p> }
+                        { match (&earlier_run.report, &earlier_run.error) {
+                            (Some(report), _) => html! { <RunReportView report={report.clone()} in_rollout=true workloads={props.host.kind != buckle_api::TargetKind::Host} /> },
+                            (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={earlier_run.reload.clone()} /> },
+                            (None, None) if a.run_id.is_none() || earlier_run.settled => html! { <p class="muted">{ "The server has no run report for this attempt." }</p> },
+                            (None, None) => html! { <Loading label="Loading the run…" /> },
+                        } }
+                    } else {
+                    { match (&run.report, &run.error) {
                         (Some(report), _) => html! { <RunReportView report={report.clone()} in_rollout=true workloads={props.host.kind != buckle_api::TargetKind::Host} /> },
-                        (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={earlier_run.reload.clone()} /> },
-                        (None, None) if a.run_id.is_none() || earlier_run.settled => html! { <p class="muted">{ "The server has no run report for this attempt." }</p> },
+                        (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={run.reload.clone()} /> },
+                        (None, None) if !has_run => match plan {
+                            Some(plan) => plan_body(plan),
+                            None => html! { <p class="muted">{ "Not planned yet." }</p> },
+                        },
+                        (None, None) if run.settled => html! { <p class="muted">{ "The server has no run report for this target in this rollout." }</p> },
                         (None, None) => html! { <Loading label="Loading the run…" /> },
                     } }
-                } else {
-                { match (&run.report, &run.error) {
-                    (Some(report), _) => html! { <RunReportView report={report.clone()} in_rollout=true workloads={props.host.kind != buckle_api::TargetKind::Host} /> },
-                    (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={run.reload.clone()} /> },
-                    (None, None) if !has_run => match plan {
-                        Some(plan) => plan_body(plan),
-                        None => html! { <p class="muted">{ "Not planned yet." }</p> },
-                    },
-                    (None, None) if run.settled => html! { <p class="muted">{ "The server has no run report for this target in this rollout." }</p> },
-                    (None, None) => html! { <Loading label="Loading the run…" /> },
-                } }
-                }
-            </div>
+                    }
+                </div>
+            }
         </div>
     }
 }

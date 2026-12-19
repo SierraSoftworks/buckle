@@ -493,6 +493,7 @@ mod tests {
                 host("pi-2", HealthSummary::Healthy),
             ],
             clusters: vec![],
+            stacks: vec![],
             stable_revision: None,
             active_rollout: None,
             counts: FleetCounts::default(),
@@ -529,6 +530,7 @@ mod tests {
         let mut fleet = Fleet {
             hosts: vec![],
             clusters: vec![],
+            stacks: vec![],
             stable_revision: None,
             active_rollout: None,
             counts: FleetCounts::default(),
