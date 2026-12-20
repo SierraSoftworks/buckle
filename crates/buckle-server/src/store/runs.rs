@@ -10,6 +10,7 @@ use super::{db_error, parse_ts, ts};
 use buckle_core::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::fmt::Write as _;
 
 /// The outcome of a run that has not finished.
 pub const RUNNING: &str = "running";
@@ -509,6 +510,27 @@ impl<'c> Runs<'c> {
             )?
             .into_iter()
             .next())
+    }
+
+    /// How far the runs of a rollout are: it reads the same for as long as
+    /// they, and what is kept of them, do.
+    pub fn progress_of_rollout(&self, rollout: &str) -> Result<String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT r.id, r.outcome, r.finished_at, r.outcome_json IS NOT NULL, (SELECT MAX(e.seq) FROM run_events e WHERE e.run_id = r.run_id) FROM runs r WHERE r.rollout = ?1 ORDER BY r.id",
+            )
+            .map_err(db_error)?;
+        let mut rows = stmt.query(params![rollout]).map_err(db_error)?;
+        let mut out = String::new();
+        while let Some(r) = rows.next().map_err(db_error)? {
+            let row = (|| -> rusqlite::Result<(i64, String, String, bool, Option<i64>)> {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })()
+            .map_err(db_error)?;
+            let _ = writeln!(out, "{row:?}");
+        }
+        Ok(out)
     }
 
     /// The newest run id of every host of a rollout, and of every plan a

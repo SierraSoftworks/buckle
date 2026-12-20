@@ -6,7 +6,7 @@
 //! order; `webhook_status` remembers whether a webhook has been failing.
 
 use super::{db_error, from_json, parse_ts, parse_ts_opt, to_json, ts};
-use buckle_api::attention::AttentionItem;
+use buckle_api::attention::{AttentionItem, IdentityRefusal};
 use buckle_core::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -43,17 +43,6 @@ pub struct HookStatus {
     pub last_success: Option<DateTime<Utc>>,
     /// Events waiting for it.
     pub queued: u32,
-}
-
-/// An identity decision from the audit log.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IdentityDecision {
-    pub host: String,
-    pub target: String,
-    pub purpose: String,
-    pub granted: bool,
-    pub message: String,
-    pub at: DateTime<Utc>,
 }
 
 /// Repository over `attention_open`, `webhook_outbox` and `webhook_status`.
@@ -260,16 +249,13 @@ impl<'c> Notifications<'c> {
         })
     }
 
-    /// The latest identity decision per host, target and purpose since
-    /// `since`, from the audit log (`identity.issued`, `identity.denied`).
-    pub fn identity_decisions(&self, since: DateTime<Utc>) -> Result<Vec<IdentityDecision>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT actor, COALESCE(subject, ''), COALESCE(json_extract(detail, '$.purpose'), ''), action, message, at
-                 FROM audit_log WHERE action IN ('identity.issued', 'identity.denied') AND at >= ?1 ORDER BY id",
-            )
-            .map_err(db_error)?;
+    /// The identities refused since `since` and not issued after all, the
+    /// latest refusal per host, target and purpose, from the audit log
+    /// (`identity.denied`, `identity.issued`).
+    pub fn identity_refusals(&self, since: DateTime<Utc>) -> Result<Vec<IdentityRefusal>> {
+        // Refusals are few and what is issued is not, so the log is searched
+        // for what followed each refusal.
+        let mut stmt = self.conn.prepare(REFUSALS).map_err(db_error)?;
         let rows = stmt
             .query_map(params![ts(since)], |r| {
                 Ok((
@@ -278,32 +264,34 @@ impl<'c> Notifications<'c> {
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
                 ))
             })
             .map_err(db_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db_error)?;
-        let mut latest: indexmap::IndexMap<(String, String, String), IdentityDecision> =
-            indexmap::IndexMap::new();
-        for (host, target, purpose, action, message, at) in rows {
-            let key = (host.clone(), target.clone(), purpose.clone());
-            latest.shift_remove(&key);
-            latest.insert(
-                key,
-                IdentityDecision {
+        rows.into_iter()
+            .map(|(host, target, purpose, message, at)| {
+                Ok(IdentityRefusal {
+                    reason: match message.split_once(": ") {
+                        Some((_, reason)) => reason.to_owned(),
+                        None => message,
+                    },
                     host,
                     target,
                     purpose,
-                    granted: action == "identity.issued",
-                    message,
                     at: parse_ts(&at)?,
-                },
-            );
-        }
-        Ok(latest.into_values().collect())
+                })
+            })
+            .collect()
     }
 }
+
+const REFUSALS: &str = "SELECT d.actor, COALESCE(d.subject, ''), COALESCE(json_extract(d.detail, '$.purpose'), ''), d.message, d.at
+ FROM audit_log d INDEXED BY audit_log_denied WHERE d.action = 'identity.denied' AND d.at >= ?1
+ AND NOT EXISTS (SELECT 1 FROM audit_log l WHERE l.subject IS d.subject AND l.id > d.id
+     AND l.action IN ('identity.issued', 'identity.denied') AND l.actor = d.actor
+     AND json_extract(l.detail, '$.purpose') IS json_extract(d.detail, '$.purpose'))
+ ORDER BY d.at, d.id";
 
 #[cfg(test)]
 mod tests {
@@ -390,38 +378,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn identity_decisions_keep_the_latest_per_host_target_and_purpose() {
+    async fn a_refusal_stands_until_the_identity_is_issued() {
         let store = Store::in_memory().await.unwrap();
         let t0 = now();
-        let entry = |action: &str, target: &str, at| NewAudit {
-            at,
+        let entry = move |action: &str, target: &str, purpose: &str, second| NewAudit {
+            at: t0 + Duration::seconds(second),
             actor: "pi-1".into(),
-            action: action.into(),
+            action: format!("identity.{action}"),
             outcome: String::new(),
             subject: Some(target.into()),
-            message: format!("{action} {target}"),
-            detail: Some(serde_json::json!({ "purpose": "deploy" })),
+            message: format!("{action} {target}: at {second}"),
+            detail: Some(serde_json::json!({ "purpose": purpose })),
             trace_id: None,
         };
         let list = store
             .call(move |db| {
                 for e in [
-                    entry("identity.denied", "old", t0 - Duration::days(2)),
-                    entry("identity.denied", "a", t0),
-                    entry("identity.issued", "a", t0 + Duration::seconds(1)),
-                    entry("identity.denied", "b", t0),
+                    entry("denied", "long ago", "deploy", -2 * 24 * 60 * 60),
+                    entry("denied", "issued since", "deploy", 0),
+                    entry("issued", "issued since", "deploy", 1),
+                    entry("issued", "refused twice", "deploy", 0),
+                    entry("denied", "refused twice", "deploy", 1),
+                    entry("denied", "refused twice", "deploy", 2),
+                    entry("issued", "refused twice", "acl", 3),
                 ] {
                     db.audit().add(&e)?;
                 }
-                db.notifications()
-                    .identity_decisions(t0 - Duration::days(1))
+                db.notifications().identity_refusals(t0 - Duration::days(1))
             })
             .await
             .unwrap();
         let got: Vec<_> = list
             .iter()
-            .map(|d| (d.target.as_str(), d.purpose.as_str(), d.granted))
+            .map(|r| (r.target.as_str(), r.purpose.as_str(), r.reason.as_str()))
             .collect();
-        assert_eq!(got, vec![("a", "deploy", true), ("b", "deploy", false)]);
+        assert_eq!(got, vec![("refused twice", "deploy", "at 2")]);
+    }
+
+    /// The attention list is worked out every few seconds, and the audit log
+    /// only grows.
+    #[tokio::test]
+    async fn refusals_are_found_without_reading_the_whole_audit_log() {
+        let store = Store::in_memory().await.unwrap();
+        let plan = store
+            .call(|db| crate::store::query_plan(db, REFUSALS, params!["2026-01-01"]))
+            .await
+            .unwrap();
+        assert!(
+            plan.iter().all(|step| !step.starts_with("SCAN")),
+            "{plan:#?}"
+        );
     }
 }

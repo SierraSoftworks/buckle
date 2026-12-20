@@ -62,7 +62,7 @@ pub struct AppState {
     /// Builds revisions, so a rejected one can be validated again.
     pub builder: Option<crate::source::RevisionBuilder>,
     /// What the rollouts asked about last change across the fleet.
-    pub unions: Arc<rollouts::Unions>,
+    pub recent: Arc<rollouts::Recent>,
     /// The Overview, ready to serve.
     pub overview: overview::Snapshot,
     /// The states of Terraform stacks; `None` when the server keeps none.
@@ -123,7 +123,7 @@ impl AppState {
             trace_url_template: None,
             identity: None,
             builder: None,
-            unions: Default::default(),
+            recent: Default::default(),
             overview: Default::default(),
             stacks: None,
             outputs: None,

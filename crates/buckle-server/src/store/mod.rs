@@ -496,6 +496,13 @@ UPDATE rollouts SET live = 0 WHERE state IN ('rolled_back', 'aborted', 'skipped'
 CREATE INDEX rollouts_live ON rollouts(started_at) WHERE live = 1;
 CREATE INDEX rollouts_revision ON rollouts(revision, started_at);
 "#,
+    // 23: the audit log is kept for good and grows by an entry for every
+    // identity issued: a rollout's timeline and the attention list's
+    // refusals are found by a seek rather than a scan of it.
+    r#"
+CREATE INDEX audit_log_subject ON audit_log(subject);
+CREATE INDEX audit_log_denied ON audit_log(at) WHERE action = 'identity.denied';
+"#,
 ];
 
 /// A handle to the database. Cheap to clone.
@@ -741,7 +748,7 @@ impl Store {
                 .await;
         };
         let (readers, caches) = (self.readers.clone(), self.caches.clone());
-        tokio::task::spawn_blocking(move || {
+        on_disk(move || {
             let conn = readers.take(&path)?;
             conn.execute_batch("BEGIN").map_err(db_error)?;
             let out = f(&Db {
@@ -766,7 +773,7 @@ impl Store {
     {
         let conn = self.conn.clone();
         let (caches, version) = (self.caches.clone(), self.version.clone());
-        tokio::task::spawn_blocking(move || {
+        on_disk(move || {
             // A panic inside an earlier closure poisons the lock; the
             // connection itself is still sound, so recover rather than
             // refuse every later call, and roll back whatever transaction
@@ -820,6 +827,15 @@ impl Store {
         })
         .await
     }
+}
+
+/// Runs `f` on the blocking pool, inside the caller's span: its time counts
+/// as the span's own work rather than as waiting.
+fn on_disk<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> tokio::task::JoinHandle<Result<T>> {
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(f))
 }
 
 /// Opens the database file at `path`.
@@ -1011,6 +1027,19 @@ pub(crate) fn parse_ts(s: &str) -> Result<DateTime<Utc>> {
 
 pub(crate) fn parse_ts_opt(s: Option<String>) -> Result<Option<DateTime<Utc>>> {
     s.map(|s| parse_ts(&s)).transpose()
+}
+
+/// How SQLite would answer `query`, step by step.
+#[cfg(test)]
+pub(crate) fn query_plan(
+    db: &Db<'_>,
+    query: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<String>> {
+    db.conn()
+        .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+        .and_then(|mut s| s.query_map(params, |r| r.get(3))?.collect())
+        .map_err(db_error)
 }
 
 #[cfg(test)]

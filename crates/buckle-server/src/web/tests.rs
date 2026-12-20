@@ -2978,6 +2978,10 @@ async fn run_reports_are_served_per_host_and_per_rollout_host() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND, "no plan yet");
     let resp = test::call_service(&app, get("/api/v1/rollouts/7/hosts/nope/report".into())).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let runs: buckle_api::RolloutRuns =
+        test::read_body_json(test::call_service(&app, get("/api/v1/rollouts/7/runs".into())).await)
+            .await;
+    assert!(runs.targets.is_empty(), "nobody has started");
 
     // A run of that plan, in progress.
     let run = crate::store::RunRecord {
@@ -3084,6 +3088,17 @@ async fn run_reports_are_served_per_host_and_per_rollout_host() {
         .find(|h| h.host == "pi-1")
         .unwrap();
     assert_eq!(host.run_id.as_deref(), Some(run_id.as_str()));
+
+    // The run ends.
+    let id = run_id.clone();
+    e.store
+        .call(move |db| db.runs().abandon(&id, chrono::Utc::now()))
+        .await
+        .unwrap();
+    let runs: buckle_api::RolloutRuns =
+        test::read_body_json(test::call_service(&app, get("/api/v1/rollouts/7/runs".into())).await)
+            .await;
+    assert_eq!(runs.targets[0].report.state, buckle_api::RunState::Failed);
 }
 
 #[actix_web::test]
