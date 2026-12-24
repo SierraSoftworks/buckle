@@ -631,6 +631,41 @@ impl<'c> Runs<'c> {
     }
 }
 
+/// The newest runs of a rollout's rows ([`Runs::ids_for_rollout`]).
+#[derive(Debug, Default)]
+pub struct RolloutRunIds {
+    by_host: std::collections::BTreeMap<String, String>,
+    by_plan: std::collections::BTreeMap<(String, String), String>,
+}
+
+impl RolloutRunIds {
+    /// How many hosts (clusters counted once) have a run in the rollout.
+    pub fn len(&self) -> usize {
+        self.by_host.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_host.is_empty()
+    }
+
+    /// The run of `host` that applied plan `digest`.
+    pub fn of_plan(&self, host: &str, digest: &str) -> Option<String> {
+        self.by_plan
+            .get(&(host.to_owned(), digest.to_owned()))
+            .cloned()
+    }
+
+    /// The run a rollout row is on: a placement's is the run of its own
+    /// plan (a cluster runs one per placement), a host's its newest.
+    pub fn get(&self, host: &str, workload: Option<&str>, plan: Option<&str>) -> Option<String> {
+        match (workload, plan) {
+            (Some(_), Some(d)) => self.by_plan.get(&(host.to_owned(), d.to_owned())).cloned(),
+            (Some(_), None) => None,
+            (None, _) => self.by_host.get(host).cloned(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -812,40 +847,5 @@ mod tests {
             events.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(),
             vec!["failed", "blocked"]
         );
-    }
-}
-
-/// The newest runs of a rollout's rows ([`Runs::ids_for_rollout`]).
-#[derive(Debug, Default)]
-pub struct RolloutRunIds {
-    by_host: std::collections::BTreeMap<String, String>,
-    by_plan: std::collections::BTreeMap<(String, String), String>,
-}
-
-impl RolloutRunIds {
-    /// How many hosts (clusters counted once) have a run in the rollout.
-    pub fn len(&self) -> usize {
-        self.by_host.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.by_host.is_empty()
-    }
-
-    /// The run of `host` that applied plan `digest`.
-    pub fn of_plan(&self, host: &str, digest: &str) -> Option<String> {
-        self.by_plan
-            .get(&(host.to_owned(), digest.to_owned()))
-            .cloned()
-    }
-
-    /// The run a rollout row is on: a placement's is the run of its own
-    /// plan (a cluster runs one per placement), a host's its newest.
-    pub fn get(&self, host: &str, workload: Option<&str>, plan: Option<&str>) -> Option<String> {
-        match (workload, plan) {
-            (Some(_), Some(d)) => self.by_plan.get(&(host.to_owned(), d.to_owned())).cloned(),
-            (Some(_), None) => None,
-            (None, _) => self.by_host.get(host).cloned(),
-        }
     }
 }
