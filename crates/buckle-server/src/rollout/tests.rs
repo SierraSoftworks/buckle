@@ -5391,14 +5391,8 @@ async fn an_unbaked_target_failing_its_reading_is_followed_through_settle(#[case
     h.script("a", |s| s.bake_fail = true);
     h.connect("a", None);
     let id = h.start("r1").await;
-    h.wait(&id, "failing its reading", |_, hs| {
-        let a = host(hs, "a");
-        a.state == HostPhase::Baking && !a.runtime.failing_since.is_empty()
-    })
-    .await;
-    // The agent is asked to sample through settle; it reads again later.
-    let asks: Vec<pb::RunHealth> = h
-        .sent(|x, m| {
+    let asks = || -> Vec<pb::RunHealth> {
+        h.sent(|x, m| {
             x == "a" && matches!(m, SMsg::Health(r) if r.scope == HealthScope::Bake as i32)
         })
         .into_iter()
@@ -5406,9 +5400,16 @@ async fn an_unbaked_target_failing_its_reading_is_followed_through_settle(#[case
             SMsg::Health(r) => Some(r),
             _ => None,
         })
-        .collect();
-    let ask = asks.last().expect("asked to sample");
-    assert!(asks.len() >= 2, "asked again to cover settle: {asks:?}");
+        .collect()
+    };
+    // The failing reading is stored before the controller's next tick asks
+    // the agent to sample through settle, so wait for that ask too.
+    h.wait(&id, "asked again to cover settle", |_, hs| {
+        let a = host(hs, "a");
+        a.state == HostPhase::Baking && !a.runtime.failing_since.is_empty() && asks().len() >= 2
+    })
+    .await;
+    let ask = asks().pop().expect("asked to sample");
     h.idle(30).await;
     h.handle.agent_message(
         "a",
