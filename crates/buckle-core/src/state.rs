@@ -551,10 +551,17 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(10))
             .expect("the waiter gets the lock once it is released");
         waiter.join().unwrap();
-        assert!(
-            store.try_lock().unwrap().is_some(),
-            "and releases it in turn"
-        );
+        // A child process another test spawns in this binary holds a copy of
+        // every open descriptor, the lock's included, until it execs, so the
+        // released lock can read as held for a moment. Allow for that.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while store.try_lock().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "and releases it in turn"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]
