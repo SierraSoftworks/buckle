@@ -134,6 +134,16 @@ pub fn hello_to_proto(hello: &Hello) -> pb::Hello {
     }
 }
 
+fn machines_to_proto(machines: &[crate::cluster::Machine]) -> buckle_proto::v3::TargetMachines {
+    let machine = |m: &crate::cluster::Machine| buckle_proto::v3::TargetMachine {
+        name: m.name.clone(),
+        available: m.available,
+    };
+    buckle_proto::v3::TargetMachines {
+        machines: machines.iter().map(machine).collect(),
+    }
+}
+
 /// A driver of this agent, which has the agent's own version.
 fn driver_to_proto(driver: buckle_core::model::Driver, version: &str) -> buckle_proto::v3::Driver {
     let t = driver.traits();
@@ -754,11 +764,21 @@ pub fn report_to_proto(report: &Report) -> pb::AgentMessage {
             result: result.as_ref().ok().map(node_reply_to_proto),
             error: result.as_ref().err().cloned().unwrap_or_default(),
         }),
-        Report::TargetStatus { reachable, error } => Msg::TargetStatus(pb::TargetStatus {
+        Report::TargetStatus {
+            reachable,
+            error,
+            standing,
+        } => Msg::TargetStatus(pb::TargetStatus {
             target: String::new(),
             reachable: *reachable,
-            error: error.clone().unwrap_or_default(),
+            error: match reachable {
+                true => standing.waiting.clone(),
+                false => error.clone(),
+            }
+            .unwrap_or_default(),
             at: Some(timestamp(chrono::Utc::now())),
+            waiting: *reachable && standing.waiting.is_some(),
+            machines: standing.machines.as_deref().map(machines_to_proto),
         }),
         Report::For {
             target,

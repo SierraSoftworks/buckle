@@ -4908,6 +4908,70 @@ async fn a_cluster_is_staged_between_its_nodes_modules_and_applied_through_an_ex
     }
 }
 
+/// What a cluster's steward says of it: why it cannot take work, and the
+/// names of its machines.
+async fn says(h: &Harness, waiting: Option<&str>, machines: &[&str]) {
+    let waiting = waiting.map(str::to_owned);
+    let machines = machines.iter().map(|name| buckle_api::Machine {
+        name: (*name).into(),
+        ..Default::default()
+    });
+    let machines: Vec<_> = machines.collect();
+    h.store
+        .call(move |db| {
+            let hosts = db.hosts();
+            hosts.set_reachable(CLUSTER, true, None, waiting.as_deref(), Some(&machines))
+        })
+        .await
+        .unwrap();
+}
+
+/// A cluster says which machines it runs on, by names that its hosts need not
+/// know of, and a need on them means those. Its placements start once it can
+/// take work; if that takes too long they miss their phase.
+#[rstest::rstest]
+#[case::it_gets_ready(true)]
+#[case::it_does_not(false)]
+#[tokio::test(start_paused = true)]
+async fn a_cluster_lists_its_machines_and_has_to_be_ready(#[case] gets_ready: bool) {
+    let mut h = Harness::new().await;
+    let listed = NOMAD_CLUSTER.replace("      hosts: 'target.groups contains \"nomad\"'\n", "");
+    assert_ne!(listed, NOMAD_CLUSTER);
+    h.revision_with("r1", ONE_PHASE_ALL, &listed, FLAT).await;
+    for n in ["n1", "n2"] {
+        h.enrol(n, "nomad").await;
+        h.connect(n, None);
+    }
+    let first = h.start("r1").await;
+    h.wait_state(&first, RolloutState::Completed).await;
+
+    let why = "No Nomad node can take work";
+    says(&h, Some(why), &["n2.home.example", "no-agent-here"]).await;
+    h.revision_with("r2", ONE_PHASE_ALL, &listed, LAYERED).await;
+    let id = h.start("r2").await;
+    let (_, hosts) = h
+        .wait(&id, "only the cluster is left", |_, hs| {
+            let waiting = host(hs, CLUSTER).runtime.waiting.as_ref();
+            waiting.is_some_and(|w| w.reason.contains(why))
+        })
+        .await;
+    let needs = &host(&hosts, CLUSTER).runtime.steps[0].needs;
+    let on: Vec<_> = needs.iter().flat_map(|n| &n.on).map(|p| &*p.key).collect();
+    assert_eq!(on, ["n2"], "the machine that it runs on");
+    assert_eq!(host(&hosts, CLUSTER).runtime.stage, 1);
+
+    if gets_ready {
+        says(&h, None, &["n2.home.example"]).await;
+        h.wait_state(&id, RolloutState::Completed).await;
+    } else {
+        h.wait(&id, "it misses the phase", |_, hs| {
+            let waiting = host(hs, CLUSTER).runtime.waiting.as_ref();
+            waiting.is_some_and(|w| w.kind == super::model::WaitKind::Hold)
+        })
+        .await;
+    }
+}
+
 /// An executor running inside the cluster speaks for it, though no
 /// selector names it, and runs no modules of its own.
 #[tokio::test(start_paused = true)]

@@ -316,10 +316,12 @@ pub enum UnitRemoval {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriftPolicy {
-    /// How often to look; absent: as often as the target does.
+    /// Look at least this often. The pass that looks covers the whole target,
+    /// so a target that looks more often anyway does for this unit too.
     #[serde(
         default,
-        with = "humantime_serde",
+        serialize_with = "humantime_serde::serialize",
+        deserialize_with = "drift_every",
         skip_serializing_if = "Option::is_none"
     )]
     pub every: Option<Duration>,
@@ -328,7 +330,33 @@ pub struct DriftPolicy {
     pub approval: ApprovalPolicy,
 }
 
+/// A pass plans the whole target: one that never rests keeps it from its work.
+fn drift_every<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+    let every: Option<Duration> = humantime_serde::deserialize(d)?;
+    match every {
+        Some(every) if every < DriftPolicy::OFTEN => {
+            Err(serde::de::Error::custom("`drift.every` is at least `1m`"))
+        }
+        every => Ok(every),
+    }
+}
+
 impl DriftPolicy {
+    const OFTEN: Duration = Duration::from_secs(60);
+
+    /// How often a target that runs `units` is looked at, where `own` is how
+    /// often it is without them.
+    pub fn soonest<'a>(
+        own: Duration,
+        units: impl IntoIterator<Item = Option<&'a DriftPolicy>>,
+    ) -> Duration {
+        let asked = units
+            .into_iter()
+            .flatten()
+            .filter_map(|policy| policy.every);
+        asked.fold(own, Duration::min)
+    }
+
     fn default_approval() -> ApprovalPolicy {
         ApprovalPolicy::Required
     }

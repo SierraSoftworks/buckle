@@ -77,7 +77,7 @@ names the file and the key.
 | `bake` | How long a rollout watches a target whose run changed the unit, holding its `parallel` slot and what `needs` it ([Bake and promote](../operations/rollouts.md#_4-bake-and-promote)). Absent: until one passing reading. |
 | `health` | [Checks](./health.md) beside the driver's own. |
 | `removal` | What becomes of what the unit made once it leaves the repository or stops selecting a target: `remove`, `keep` or `purge` ([below](#removal)). |
-| `drift.every` | How often a `terraform` unit is compared with what exists (default `24h`). The other drivers look as often as their target does. |
+| `drift.every` | How often the unit is compared with what exists, at least `1m`. A `terraform` unit is by itself (default `24h`). The others are as often as their target is, so this can only make it sooner, and for the whole target: a host by its agent's `drift.interval`, a cluster by its `watch.drift`. |
 | `drift.approval` | When [drift](#drift) is put back without asking: `required` (the default, never), `if_destructive` or `auto`. |
 | `spec` | The driver's own keys. |
 

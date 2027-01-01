@@ -32,6 +32,17 @@ fn path(name: &str) -> String {
     format!("/api/v1/nodes/{}", seg(name))
 }
 
+/// Every node by its name, and whether new pods are scheduled onto it.
+pub async fn list(kube: &Kube) -> Result<Vec<(String, bool)>> {
+    let rows = kube.table("/api/v1/nodes", ["Name", "Status"]).await?;
+    let node = |[name, status]: [String; 2]| {
+        let says = |word| status.split(',').any(|s| s == word);
+        let takes = says("Ready") && !says("SchedulingDisabled");
+        (name, takes)
+    };
+    Ok(rows.into_iter().map(node).collect())
+}
+
 /// The node named `name`, when the cluster has one.
 pub async fn find(kube: &Kube, name: &str) -> Result<Option<Node>> {
     Ok(kube.get(&path(name)).await?.map(|node| Node {

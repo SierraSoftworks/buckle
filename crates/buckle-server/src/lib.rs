@@ -21,6 +21,7 @@ pub mod fleet;
 pub mod grpc;
 pub mod identity;
 pub mod join;
+pub mod machines;
 pub mod metrics;
 pub mod node_ops;
 pub mod notifications;

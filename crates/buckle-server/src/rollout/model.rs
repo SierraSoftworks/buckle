@@ -254,6 +254,11 @@ pub struct RolloutRuntime {
     /// completes, and are shown as done in their phase.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settled_stacks: Vec<SettledStack>,
+    /// The hosts that are machines of each cluster, as its driver listed them
+    /// when the rollout first needed to know. They stay, so that a machine
+    /// that restarts on the way is still one of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub machines: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// A stack a rollout has nothing to apply to.
@@ -446,6 +451,10 @@ pub struct HostRuntime {
     pub force: bool,
     #[serde(default)]
     pub disconnected_at: Option<DateTime<Utc>>,
+    /// Since when the row, which could start, waits for its cluster to be
+    /// able to take work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unready_since: Option<DateTime<Utc>>,
     #[serde(default)]
     pub apply_started_at: Option<DateTime<Utc>>,
     /// What the Apply calls its run, which holds the unit's lock where its
@@ -858,7 +867,8 @@ impl HostRuntime {
         self.waiting = None;
     }
 
-    /// Whether the current step waits for anything outside the row. A step
+    /// Whether the current step waits for anything outside the row, its
+    /// cluster among it. A step
     /// stored before needs were kept per target has only its depth to say
     /// so.
     pub fn has_needs(&self) -> bool {
@@ -866,6 +876,7 @@ impl HostRuntime {
             .get(self.step)
             .is_some_and(|s| !s.needs.is_empty() || s.stage > 0)
             || self.removal
+            || self.unready_since.is_some()
     }
 
     /// Whether the row has completed its step `step` (`None`: all of them).

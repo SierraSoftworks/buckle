@@ -284,6 +284,12 @@ pub struct ClusterStatus {
     /// Why the cluster is unreachable, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reachable_error: Option<String>,
+    /// Why it cannot take work yet, when it answers and cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
+    /// The machines that it runs on, as its driver lists them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<Machine>,
     /// When the steward last read the cluster's health (its watch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watched_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -296,6 +302,23 @@ pub struct ClusterStatus {
     /// Workloads the cluster's run in progress is applying.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deploying: Vec<Deploying>,
+}
+
+/// A machine that a cluster runs on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    pub name: String,
+    /// Whether the cluster can place work on it now.
+    #[serde(default)]
+    pub available: bool,
+    /// The host that it is, when Buckle has an agent there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The hosts that it may be, when its name fits more than one, or fits
+    /// one that another of the machines is called as well: it is then linked
+    /// to neither.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unclear: Vec<String>,
 }
 
 /// A workload being applied, with its latest progress (`deploying: server

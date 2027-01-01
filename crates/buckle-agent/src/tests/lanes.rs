@@ -222,6 +222,34 @@ async fn a_leased_nomad_cluster_reports_health_when_its_jobs_change_and_stops_wh
     h.stop().await.expect("clean exit");
 }
 
+/// A cluster that answers says what it runs on, and why it cannot take work
+/// yet; the server hears of each change.
+#[tokio::test(start_paused = true)]
+async fn a_cluster_says_what_it_runs_on_and_when_it_is_ready() {
+    let nomad = buckle_nomad::testing::FakeNomad::new();
+    nomad.node("1", "pi-1", "down", true, false);
+    let mut h = Harness::start(Setup {
+        cluster: Some(nomad.clone()),
+        ..Default::default()
+    })
+    .await;
+    let mut session = h.sessions.accept().await;
+    session.send(welcome(None, None)).await;
+    session.send(lease(NOMAD, "nomad", "", 60, 600)).await;
+    let status = session.expect(target_status).await;
+    assert!(status.reachable && status.waiting, "{status:?}");
+    assert!(!status.error.is_empty());
+
+    // Its machine is back, and the node from before is still listed.
+    nomad.node("2", "pi-1", "ready", true, false);
+    let status = session.expect(target_status).await;
+    assert!(status.reachable && !status.waiting, "{status:?}");
+    let machines = status.machines.unwrap_or_default().machines;
+    let machines: Vec<_> = machines.iter().map(|m| (&*m.name, m.available)).collect();
+    assert_eq!(machines, [("pi-1", true)]);
+    h.stop().await.expect("clean exit");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_lease_without_an_applied_revision_probes_the_cluster() {
     let nomad = buckle_nomad::testing::FakeNomad::new();
@@ -360,6 +388,30 @@ async fn drift_is_planned_every_interval_and_reported_only_as_a_report() {
         image, "grafana:0.0.1",
         "report-only: the cluster was not touched"
     );
+    h.stop().await.expect("clean exit");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cluster_is_looked_at_as_often_as_a_unit_asks() {
+    let mut h = Harness::start(Setup {
+        kube: Some(buckle_kube::testing::FakeKube::new()),
+        ..Default::default()
+    })
+    .await;
+    let mut session = h.sessions.accept().await;
+    session.send(welcome(None, None)).await;
+    let mut files = grafana_files();
+    let unit = format!("drift: {{ every: 2m }}\n{}", files[1].1);
+    files[1].1 = &unit;
+    apply_cluster(&h, &mut session, KUBE, "kubernetes", "rev1", &files).await;
+
+    session
+        .send(lease(KUBE, "kubernetes", "rev1", 600, 600))
+        .await;
+    session.expect(drift).await;
+    let last = tokio::time::Instant::now();
+    session.expect(drift).await;
+    assert_eq!(last.elapsed().as_secs(), 120);
     h.stop().await.expect("clean exit");
 }
 

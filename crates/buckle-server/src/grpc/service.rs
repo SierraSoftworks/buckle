@@ -13,7 +13,8 @@ use crate::source::cache::RevisionCache;
 use crate::store::{HealthEventRecord, NewAudit, NewHost, RunRecord, Store};
 use buckle_api::Stands as _;
 use buckle_api::{
-    Connection as LinkState, HealthSummary, HostStatus, LiveEvent, OfferedDriver, RevisionStatus,
+    Connection as LinkState, HealthSummary, HostStatus, LiveEvent, Machine, OfferedDriver,
+    RevisionStatus,
 };
 use buckle_core::engine::Revision;
 use buckle_proto::bridge::{AgentStream, Backend, Bridge, ServerStream};
@@ -2143,14 +2144,22 @@ impl FleetService {
                 Ok(true)
             }
             agent_message::Msg::TargetStatus(s) => {
-                let (reachable, error) = (s.reachable, s.error.clone());
+                let s = s.clone();
                 self.store
                     .call(move |db| {
-                        db.hosts().set_reachable(
-                            &h,
-                            reachable,
-                            Some(error.as_str()).filter(|e| !e.is_empty()),
-                        )
+                        let said = Some(s.error.as_str()).filter(|e| !e.is_empty());
+                        let waiting = said.filter(|_| s.waiting);
+                        let machines = s.machines.map(|m| {
+                            let named = m.machines.into_iter().filter(|m| !m.name.is_empty());
+                            let machine = |m: buckle_proto::v3::TargetMachine| Machine {
+                                name: m.name,
+                                available: m.available,
+                                ..Default::default()
+                            };
+                            named.map(machine).collect::<Vec<_>>()
+                        });
+                        let hosts = db.hosts();
+                        hosts.set_reachable(&h, s.reachable, said, waiting, machines.as_deref())
                     })
                     .await
                     .map(|()| true)
@@ -2194,6 +2203,8 @@ impl FleetService {
                 | agent_message::Msg::Health(_)
                 | agent_message::Msg::Rollback(_)
                 | agent_message::Msg::RebootFailed(_)
+                // Units may be waiting for the cluster.
+                | agent_message::Msg::TargetStatus(_)
         ) && !local_health
         {
             self.controller.agent_message(host, msg);

@@ -757,6 +757,8 @@ pub enum Report {
         reachable: bool,
         /// Why not, when it did not.
         error: Option<String>,
+        /// What it said of itself, when it did.
+        standing: crate::cluster::Standing,
     },
     /// How an [`Instruction::NodeOperation`] went.
     NodeOperation {

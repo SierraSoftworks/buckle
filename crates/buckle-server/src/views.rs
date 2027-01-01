@@ -246,11 +246,35 @@ pub fn cluster_status(
         steward,
         reachable: host.reachable,
         reachable_error: host.reachable_error.clone(),
+        waiting: host.waiting.clone(),
+        machines: machines(db, host)?,
         watched_at: host.health_at,
         workloads,
         failing,
         deploying,
     }))
+}
+
+/// The machines of cluster `target`, or of the one that it is a part of, with
+/// the hosts that they are.
+fn machines(
+    db: &crate::store::Db<'_>,
+    target: &HostRecord,
+) -> buckle_core::Result<Vec<buckle_api::Machine>> {
+    let parent = target.cluster.as_ref().and_then(|c| c.spec.cluster.clone());
+    let listed: Option<Vec<_>> = match (&target.machines, parent) {
+        (None, Some(parent)) => db.hosts().target(&parent)?.and_then(|p| p.machines),
+        (own, _) => own.clone(),
+    };
+    let Some(listed) = listed.filter(|m| !m.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut hosts = Vec::new();
+    for host in db.hosts().list()? {
+        let facts = db.hosts().facts_or_null(&host.id)?;
+        hosts.push((host, facts));
+    }
+    Ok(crate::machines::link(&listed, &hosts))
 }
 
 /// The UI's typed view of an engine plan (design §11).

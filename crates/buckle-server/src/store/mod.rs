@@ -694,6 +694,18 @@ UPDATE hosts SET issuer = substr(auth_method, 1, instr(auth_method, '|') - 1),
 WHERE instr(auth_method, '|') > 0;
 DELETE FROM kv WHERE key LIKE 'trust/%';
 "#,
+    // What a cluster says it runs on, and why it cannot take work yet.
+    r#"
+ALTER TABLE hosts ADD COLUMN waiting TEXT;
+ALTER TABLE hosts ADD COLUMN machines TEXT;
+DROP TRIGGER hosts_changed;
+CREATE TRIGGER hosts_changed AFTER UPDATE ON hosts
+WHEN (OLD.agent_labels, OLD.labels, OLD.status, OLD.notes, OLD.agent_version, OLD.applied_revision, OLD.settled_revision, OLD.connection, OLD.health, OLD.drifted, OLD.cluster, OLD.stack, OLD.steward, OLD.reachable, OLD.reachable_error, OLD.waiting, OLD.machines, OLD.verified_tags)
+  IS NOT (NEW.agent_labels, NEW.labels, NEW.status, NEW.notes, NEW.agent_version, NEW.applied_revision, NEW.settled_revision, NEW.connection, NEW.health, NEW.drifted, NEW.cluster, NEW.stack, NEW.steward, NEW.reachable, NEW.reachable_error, NEW.waiting, NEW.machines, NEW.verified_tags) BEGIN
+    DELETE FROM changes WHERE kind = 'target' AND id = NEW.host_id AND part = '';
+    INSERT INTO changes (kind, id) VALUES ('target', NEW.host_id);
+END;
+"#,
 ];
 
 /// A handle to the database. Cheap to clone.

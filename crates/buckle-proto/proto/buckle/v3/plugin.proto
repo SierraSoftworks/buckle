@@ -226,6 +226,8 @@ enum State {
   STATE_NEEDS_YOU = 3;
   STATE_FAILED = 4;
   STATE_UNKNOWN = 5;
+  // A target that answers, and cannot take work yet.
+  STATE_WAITING = 6;
 }
 
 // How a target, or a run on it, is doing now.
@@ -237,6 +239,20 @@ message Status {
   string message = 4;
   // The run's progress, one step at a time.
   Step step = 5;
+  // Of a target: what it runs on now. Absent: as it was said before.
+  TargetMachines machines = 6;
+}
+
+// The machines that a target runs on, as its driver lists them. The server
+// matches them to its hosts by name.
+message TargetMachines {
+  repeated TargetMachine machines = 1;
+}
+
+message TargetMachine {
+  string name = 1;
+  // Whether the target can place work on it now.
+  bool available = 2;
 }
 
 message Step {

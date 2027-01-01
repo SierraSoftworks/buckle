@@ -11,8 +11,8 @@ use super::cache::Caches;
 use super::kv::keys;
 use super::{db_error, from_json, parse_ts, parse_ts_opt, to_json, ts};
 use buckle_api::{
-    ClusterInfo, Connection as LinkState, HealthSummary, HostStatus, OfferedDriver, StackInfo,
-    TargetKind,
+    ClusterInfo, Connection as LinkState, HealthSummary, HostStatus, Machine, OfferedDriver,
+    StackInfo, TargetKind,
 };
 use buckle_core::Result;
 use chrono::{DateTime, Utc};
@@ -78,6 +78,11 @@ pub struct HostRecord {
     pub token_until: Option<DateTime<Utc>>,
     /// What the plugin offers; `None` until one of Buckle 3 said so.
     pub drivers: Option<Vec<OfferedDriver>>,
+    /// For a cluster: why it answers and cannot take work yet.
+    pub waiting: Option<String>,
+    /// For a cluster: the machines that it runs on, by the names that it has
+    /// for them. `None` until its steward could list them.
+    pub machines: Option<Vec<Machine>>,
 }
 
 /// `auth_method` of a plugin that proves itself with a token from where it
@@ -131,6 +136,8 @@ impl HostRecord {
             subject: Some(subject.to_owned()),
             token_until: None,
             drivers,
+            waiting: None,
+            machines: None,
         }
     }
 
@@ -194,7 +201,7 @@ pub struct Hosts<'c> {
     caches: &'c Caches,
 }
 
-const COLUMNS: &str = "host_id, agent_labels, labels, status, notes, token_hash, platform, arch, agent_version, applied_revision, last_plan_digest, connection, auth_method, first_seen, last_seen, health, health_at, drifted, kind, cluster, steward, reachable, reachable_error, drift_at, verified_tags, stack, settled_revision, issuer, subject, token_until, drivers";
+const COLUMNS: &str = "host_id, agent_labels, labels, status, notes, token_hash, platform, arch, agent_version, applied_revision, last_plan_digest, connection, auth_method, first_seen, last_seen, health, health_at, drifted, kind, cluster, steward, reachable, reachable_error, drift_at, verified_tags, stack, settled_revision, issuer, subject, token_until, drivers, waiting, machines";
 
 pub(crate) fn status_str(s: HostStatus) -> &'static str {
     match s {
@@ -263,6 +270,8 @@ fn row(r: &Row<'_>) -> rusqlite::Result<RawHost> {
         subject: r.get(28)?,
         token_until: r.get(29)?,
         drivers: r.get(30)?,
+        waiting: r.get(31)?,
+        machines: r.get(32)?,
     })
 }
 
@@ -298,6 +307,8 @@ struct RawHost {
     subject: Option<String>,
     token_until: Option<String>,
     drivers: Option<String>,
+    waiting: Option<String>,
+    machines: Option<String>,
 }
 
 impl RawHost {
@@ -346,6 +357,8 @@ impl RawHost {
             subject: self.subject,
             token_until: parse_ts_opt(self.token_until)?,
             drivers: self.drivers.map(|d| from_json(&d)).transpose()?,
+            waiting: self.waiting.filter(|w| !w.is_empty()),
+            machines: self.machines.map(|m| from_json(&m)).transpose()?,
         })
     }
 }
@@ -710,18 +723,27 @@ impl<'c> Hosts<'c> {
     pub fn set_steward(&self, id: &str, steward: Option<&str>) -> Result<()> {
         self.conn
             .execute(
-                "UPDATE hosts SET steward = ?2, reachable = CASE WHEN ?2 IS NULL THEN NULL ELSE reachable END, reachable_error = CASE WHEN ?2 IS NULL THEN NULL ELSE reachable_error END WHERE host_id = ?1",
+                "UPDATE hosts SET steward = ?2, reachable = CASE WHEN ?2 IS NULL THEN NULL ELSE reachable END, reachable_error = CASE WHEN ?2 IS NULL THEN NULL ELSE reachable_error END, waiting = CASE WHEN ?2 IS NULL THEN NULL ELSE waiting END WHERE host_id = ?1",
                 params![id, steward],
             )
             .map_err(db_error)?;
         Ok(())
     }
 
-    /// Records whether a cluster target's API answers its steward.
-    pub fn set_reachable(&self, id: &str, reachable: bool, error: Option<&str>) -> Result<()> {
+    /// Records whether a cluster target's API answers its steward (else the
+    /// `error`), why it is `waiting` to take work, and its `machines`, which
+    /// stay as they are when it did not say.
+    pub fn set_reachable(
+        &self,
+        id: &str,
+        reachable: bool,
+        error: Option<&str>,
+        waiting: Option<&str>,
+        machines: Option<&[Machine]>,
+    ) -> Result<()> {
         self.conn
             .execute(
-                "UPDATE hosts SET reachable = ?2, reachable_error = ?3 WHERE host_id = ?1",
+                "UPDATE hosts SET reachable = ?2, reachable_error = ?3, waiting = ?4, machines = COALESCE(?5, machines) WHERE host_id = ?1",
                 params![
                     id,
                     if reachable {
@@ -729,7 +751,9 @@ impl<'c> Hosts<'c> {
                     } else {
                         "unreachable"
                     },
-                    error.filter(|_| !reachable)
+                    error.filter(|_| !reachable),
+                    waiting.filter(|_| reachable),
+                    machines.map(|m| to_json(&m)).transpose()?,
                 ],
             )
             .map_err(db_error)?;

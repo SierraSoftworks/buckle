@@ -537,6 +537,8 @@ fn status(names: &Names, s: v3::Status) -> Option<v1::agent_message::Msg> {
                 reachable: state != v3::State::Unknown,
                 error: s.message,
                 at: s.at,
+                waiting: state == v3::State::Waiting,
+                machines: s.machines,
             })
         });
     };
@@ -785,17 +787,20 @@ pub fn to_server(names: &Names, message: v1::AgentMessage) -> Option<v3::FromPlu
                     detail: e.event_json,
                     origin: e.local.map(origin),
                 }),
+                machines: None,
             })
         }
         Msg::TargetStatus(s) => From::Status(v3::Status {
             scope: Some(names.scope(&s.target, &[""; 0])),
             at: s.at,
-            state: match s.reachable {
-                true => v3::State::Ok,
-                false => v3::State::Unknown,
+            state: match (s.reachable, s.waiting) {
+                (true, false) => v3::State::Ok,
+                (true, true) => v3::State::Waiting,
+                (false, _) => v3::State::Unknown,
             } as i32,
             message: s.error,
             step: None,
+            machines: s.machines,
         }),
         Msg::Result(r) => From::Finished(applied(names, r)),
         Msg::Rollback(r) => {

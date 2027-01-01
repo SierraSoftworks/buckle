@@ -259,6 +259,21 @@ fn only_hosts_say() -> Vec<Said> {
             reachable: false,
             error: s("refused"),
             at: at(),
+            waiting: false,
+            machines: None,
+        }),
+        Said::TargetStatus(TargetStatus {
+            target: s("home"),
+            reachable: true,
+            error: s("no node"),
+            at: at(),
+            waiting: true,
+            machines: Some(crate::v3::TargetMachines {
+                machines: vec![crate::v3::TargetMachine {
+                    name: s("pi-1"),
+                    available: false,
+                }],
+            }),
         }),
         event(HOST, "nginx"),
         event(HOST, ""),

@@ -494,6 +494,9 @@ impl Stands for HostSummary {
             let why = first_said([c.reachable_error.as_deref()]);
             return Status::new(State::Failed, why.unwrap_or("Cannot be reached"));
         }
+        if let Some(why) = cluster.and_then(|c| c.waiting.as_deref()) {
+            return Status::new(State::Waiting, why);
+        }
         if cluster.is_some_and(|c| c.workloads > 0 && c.executor.is_none()) {
             return Status::new(State::NeedsYou, "No agent can run its workloads");
         }
@@ -517,8 +520,19 @@ impl Stands for HostSummary {
             let all: Vec<_> = c.deploying.iter().map(|d| d.workload.clone()).collect();
             return Status::new(State::Working, format!("Deploying {}", names(&all)));
         }
+        let unclear = cluster.and_then(|c| c.machines.iter().find(|m| !m.unclear.is_empty()));
         match (self.health, &self.applied_revision) {
-            (HealthSummary::Healthy, _) => Status::new(State::Ok, "Healthy"),
+            (HealthSummary::Healthy, _) => match unclear {
+                Some(m) => Status::new(
+                    State::Ok,
+                    format!(
+                        "Healthy; its machine {} may be {}",
+                        m.name,
+                        m.unclear.join(" or ")
+                    ),
+                ),
+                None => Status::new(State::Ok, "Healthy"),
+            },
             (_, None) => Status::new(State::Waiting, "Nothing applied yet"),
             _ => Status::new(State::Waiting, "No health reading yet"),
         }

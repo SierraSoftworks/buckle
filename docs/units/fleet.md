@@ -136,9 +136,24 @@ fleet:
 | `description` | One line, shown in the UI. |
 | `labels` | Read as `target.labels.*`. A cluster's are seed labels, as an agent's are for a host: operators may add to them in the UI. |
 | `served_by` | **Required**, except on a [scoped target](#scoped-targets). Which agents may plan and apply on the target: a [trust selector](#trust). |
-| `needs` | What each unit on the target waits for. A `host` unit is waited for on the target's own machines: those in `hosts`, or for `terraform` the hosts that serve it. |
-| `hosts` | The machines of a cluster, a [selector](./expressions.md) over `target.*`. A need between a `host` unit and a unit on the cluster is about these, and only they may [join or drain](./tasks/commands.md#cluster-node) their own node. Not for `terraform`. |
+| `needs` | What each unit on the target waits for. A `host` unit is waited for on the target's own [machines](#machines-and-readiness), or for `terraform` on the hosts that serve it. |
+| `hosts` | More machines of a cluster than [it lists itself](#machines-and-readiness), a [selector](./expressions.md) over `target.*`. Only these may [join or drain](./tasks/commands.md#cluster-node) their own node. Not for `terraform`. |
 | `spec` | The driver's own keys. |
+
+### Machines and readiness
+
+A cluster says which machines it runs on and whether it can take work. Both are read by its
+[steward](#stewards).
+
+- **Machines** are the cluster's nodes, and the hosts that `hosts` selects: a host about to join is
+  no node yet. A need between a `host` unit and a unit on the cluster is about these. A rollout
+  matches nodes to hosts once, when it first orders the cluster, by id, full name or short name.
+  - A node **without an agent** holds nothing up, and the target counts it.
+  - A name that **fits two machines** matches neither, and the target says so.
+- **Ready** means that Nomad has a leader and a node that takes work, or that one of the cluster's
+  Kubernetes nodes does. Until then its units wait, and say why. After
+  [`agents.disconnect_timeout`](../agent/server.md) they miss their phase, as for a host that is
+  away. What is being removed does not wait.
 
 ### Cluster spec
 
@@ -276,8 +291,9 @@ The steward watches the cluster from one lane per lease, beside its own host's w
   Kubernetes watch stream is followed (with a full re-sync whenever the steward's identity is
   re-issued); each change re-reads the applied units' health once it settles, and the
   `watch.health` timer covers a dropped poll;
-- **drift** every `watch.drift`: the applied revision is planned again and a non-empty plan is
-  reported, and [repaired](./README.md#drift) where the unit allows it;
+- **drift** every `watch.drift`, or sooner if a unit's `drift.every` asks: the applied revision is
+  planned again and a non-empty plan is reported, and [repaired](./README.md#drift) where the unit
+  allows it;
 - **reachability**: whether the cluster's API answers, shown on its page and reported as it
   changes.
 

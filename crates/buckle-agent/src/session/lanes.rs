@@ -19,7 +19,7 @@
 
 use super::work::About;
 use super::{Report, Shared};
-use crate::cluster::{Assignment, Job, TargetSpec, WatchEvent};
+use crate::cluster::{Access, Assignment, Job, Standing, TargetSpec, WatchEvent};
 use crate::driver::{Checks, Cx, Planned};
 use crate::transport::{Instruction, WatchConfig, WireCluster};
 use buckle_core::health::HealthScope;
@@ -224,6 +224,10 @@ impl Drop for Watcher {
     }
 }
 
+/// How soon a cluster that cannot take work is asked again, since units wait for
+/// it.
+const UNREADY: Duration = Duration::from_secs(5);
+
 /// The watch a lease starts.
 struct Watch {
     spec: Arc<TargetSpec>,
@@ -234,6 +238,8 @@ struct Watch {
     watcher: Option<Watcher>,
     /// What was last reported; `None` before the first probe.
     reachable: Option<bool>,
+    /// What the cluster last said of itself.
+    standing: Standing,
     health_due: Instant,
     drift_due: Instant,
 }
@@ -502,7 +508,17 @@ impl Lane {
         if let Some(w) = &mut self.watch {
             let now = Instant::now();
             w.health_due = now + SETTLE;
-            w.drift_due = now + w.config.drift;
+        }
+        self.drift_later().await;
+    }
+
+    /// The next drift pass is a whole interval away.
+    async fn drift_later(&mut self) {
+        let applied = self.applied_assignment().await;
+        if let Some(w) = &mut self.watch {
+            let own = w.config.drift;
+            let every = applied.map_or(own, |a| a.drift_every(own));
+            w.drift_due = Instant::now() + every;
         }
     }
 
@@ -558,7 +574,7 @@ impl Lane {
                 if restart {
                     tracing::info!(target = %self.target, applied = ?w.applied.as_ref().map(|r| r.short()), "the lease changed; watching afresh");
                     w.health_due = now;
-                    w.drift_due = now + w.config.drift;
+                    self.drift_later().await;
                     self.restart_watcher().await;
                 }
             }
@@ -577,9 +593,11 @@ impl Lane {
                     events_tx,
                     watcher: None,
                     reachable: None,
+                    standing: Standing::default(),
                     health_due: now,
                     drift_due: now + terms.watch.drift,
                 });
+                self.drift_later().await;
                 self.restart_watcher().await;
             }
         }
@@ -640,52 +658,100 @@ impl Lane {
     async fn read_health(&mut self) {
         let Some(w) = &mut self.watch else { return };
         w.health_due = Instant::now() + w.config.health;
-        match self.applied_assignment().await {
-            Some(a) => {
-                let span = tracing::info_span!(parent: None, "agent.health", buckle.host = %self.shared.host_id, buckle.target = %self.target, buckle.revision = %a.revision.id.0, scope = ?HealthScope::Drift);
-                self.shared.follow_session(&span);
-                let revision = a.revision.id.clone();
-                let driver = self.shared.clusters.of(a.spec.kind);
-                let job = Job {
-                    assignment: a,
-                    unit: None,
-                };
-                let read = driver
-                    .check(&job, &Checks::all(HealthScope::Drift))
-                    .instrument(span)
-                    .await;
-                match read {
-                    Ok(report) => {
-                        self.set_reachable(true, None).await;
-                        self.shared
-                            .sink
-                            .send(
-                                Report::Health {
-                                    request_id: None,
-                                    revision: Some(revision),
-                                    report,
-                                }
-                                .about(Some(&self.target)),
-                            )
-                            .await;
-                    }
-                    Err(err) => {
-                        tracing::warn!(target = %self.target, error = %err.description(), "the cluster's health could not be read");
-                        self.set_reachable(false, Some(err.description())).await;
-                    }
+        let applied = self.applied_assignment().await;
+        if !self.read_standing(applied.as_ref()).await {
+            return;
+        }
+        if let Some(a) = applied {
+            let span = tracing::info_span!(parent: None, "agent.health", buckle.host = %self.shared.host_id, buckle.target = %self.target, buckle.revision = %a.revision.id.0, scope = ?HealthScope::Drift);
+            self.shared.follow_session(&span);
+            let revision = a.revision.id.clone();
+            let driver = self.shared.clusters.of(a.spec.kind);
+            let job = Job {
+                assignment: a,
+                unit: None,
+            };
+            let read = driver
+                .check(&job, &Checks::all(HealthScope::Drift))
+                .instrument(span)
+                .await;
+            match read {
+                Ok(report) => {
+                    self.set_reachable(true, None).await;
+                    self.shared
+                        .sink
+                        .send(
+                            Report::Health {
+                                request_id: None,
+                                revision: Some(revision),
+                                report,
+                            }
+                            .about(Some(&self.target)),
+                        )
+                        .await;
+                }
+                Err(err) => {
+                    tracing::warn!(target = %self.target, error = %err.description(), "the cluster's health could not be read");
+                    self.set_reachable(false, Some(err.description())).await;
                 }
             }
+        }
+    }
+
+    /// Asks the cluster how it stands, and reports what is new; with a
+    /// revision `applied`, once its health could be read too. Returns
+    /// whether it answers.
+    async fn read_standing(&mut self, applied: Option<&Assignment>) -> bool {
+        let Some(w) = &self.watch else { return false };
+        let spec = w.spec.clone();
+        let secrets = match applied {
+            Some(a) => Some(a.secrets.clone()),
             None => {
-                let (target, spec) = match &self.watch {
-                    Some(w) => (self.target.clone(), w.spec.clone()),
-                    None => return,
-                };
-                let driver = self.shared.clusters.of(spec.kind);
-                match driver.probe(&target, &spec).await {
-                    Ok(()) => self.set_reachable(true, None).await,
-                    Err(err) => self.set_reachable(false, Some(err.description())).await,
-                }
+                let data = self.shared.data.lock().await;
+                let latest = data.assignments.latest(&self.target);
+                latest.map(|a| a.secrets.clone())
             }
+        };
+        let access = Access {
+            target: &self.target,
+            spec: &spec,
+            revision: applied.map(|a| &a.revision.id),
+            secrets: secrets.as_deref(),
+        };
+        let driver = self.shared.clusters.of(spec.kind);
+        match driver.standing(access).await {
+            Ok(standing) => {
+                self.stands(standing);
+                if applied.is_none() {
+                    self.set_reachable(true, None).await;
+                }
+                true
+            }
+            Err(err) => {
+                self.set_reachable(false, Some(err.description())).await;
+                false
+            }
+        }
+    }
+
+    /// Records what the cluster said of itself. A change goes out with the
+    /// next word that it answers.
+    fn stands(&mut self, standing: Standing) {
+        let Some(w) = &mut self.watch else { return };
+        // What could not be read this time is as it was.
+        let standing = Standing {
+            machines: standing.machines.or_else(|| w.standing.machines.clone()),
+            ..standing
+        };
+        if standing.waiting.is_some() {
+            w.health_due = w.health_due.min(Instant::now() + UNREADY);
+        }
+        if w.standing != standing {
+            if let Some(why) = &standing.waiting {
+                tracing::warn!(target = %self.target, %why, "the cluster cannot take work");
+            }
+            w.standing = standing;
+            w.reachable = w.reachable.filter(|answers| !answers);
         }
     }
 
@@ -694,9 +760,8 @@ impl Lane {
     /// (report-only: nothing is corrected). A whole-cluster pass restarts
     /// the drift timer.
     async fn read_drift(&mut self, workload: Option<&str>) {
-        let Some(w) = &mut self.watch else { return };
         if workload.is_none() {
-            w.drift_due = Instant::now() + w.config.drift;
+            self.drift_later().await;
         }
         let Some(a) = self.applied_assignment().await else {
             return;
@@ -742,9 +807,13 @@ impl Lane {
         } else {
             tracing::warn!(target = %self.target, error = error.as_deref().unwrap_or(""), "the cluster does not answer");
         }
-        self.shared
-            .sink
-            .send(Report::TargetStatus { reachable, error }.about(Some(&self.target)))
-            .await;
+        let standing = w.standing.clone();
+        let status = Report::TargetStatus {
+            reachable,
+            error,
+            standing,
+        };
+        let status = status.about(Some(&self.target));
+        self.shared.sink.send(status).await;
     }
 }

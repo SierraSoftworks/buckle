@@ -5491,6 +5491,7 @@ impl Controller {
         phases: Option<&BTreeSet<usize>>,
         targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
     ) -> Vec<Vec<String>> {
+        self.note_machines(ri, targets);
         let rows: Vec<usize> = (0..self.live[ri].hosts.len()).collect();
         let action = self.live[ri].record.runtime.action.is_some();
         let (fleet, mut runs) = {
@@ -5624,12 +5625,48 @@ impl Controller {
         staged.cycles
     }
 
+    /// Notes which hosts are the machines of each cluster that rollout `ri`
+    /// has work for, once the cluster has said so.
+    fn note_machines(
+        &mut self,
+        ri: usize,
+        targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
+    ) {
+        let live = &self.live[ri];
+        let known = &live.record.runtime.machines;
+        let rows = live.hosts.iter();
+        let clusters: BTreeSet<&String> = rows
+            .filter(|h| h.runtime.kind == TargetKind::Workload && !known.contains_key(&h.host))
+            .map(|h| &h.host)
+            .collect();
+        let listed = |id: &str| {
+            let target = targets.iter().find(|(t, _)| t.id == id)?;
+            target.0.machines.as_ref().filter(|m| !m.is_empty())
+        };
+        let found: Vec<(String, BTreeSet<String>)> = clusters
+            .into_iter()
+            .filter_map(|cluster| {
+                // A part of a cluster runs on what the whole does.
+                let whole = self.family(cluster, &live.revision.fleet);
+                let machines = listed(cluster).or_else(|| listed(&whole))?;
+                let linked = crate::machines::link(machines, targets);
+                let hosts = linked.into_iter().filter_map(|m| m.host).collect();
+                Some((cluster.clone(), hosts))
+            })
+            .collect();
+        if !found.is_empty() {
+            self.live[ri].record.runtime.machines.extend(found);
+            self.live[ri].dirty = true;
+        }
+    }
+
     fn cluster_driver(&self, cluster: &str) -> buckle_core::model::Driver {
         let kind = self.clusters.get(cluster).map(|c| c.kind);
         crate::targets::core_kind(kind.unwrap_or(buckle_api::ClusterKind::Nomad)).into()
     }
 
-    /// The node hosts of `cluster` among `rows`.
+    /// The hosts among `rows` that are machines of `cluster`: those that its
+    /// driver lists, and those that its `hosts` adds.
     fn cluster_nodes(
         &self,
         ri: usize,
@@ -5642,16 +5679,18 @@ impl Controller {
         let fleet = &live.revision.fleet;
         let record = |id: &str| targets.iter().find(|(h, _)| h.id == id);
         let nodes_filter = spec.nodes.as_deref().and_then(crate::fleet::stored_select);
+        let listed = live.record.runtime.machines.get(cluster);
         Some(
             rows.iter()
                 .map(|&i| &live.hosts[i])
                 .filter(|r| r.runtime.kind == TargetKind::Host)
                 .filter(|r| {
-                    nodes_filter.as_ref().is_some_and(|f| {
-                        record(&r.host).is_some_and(|(h, facts)| {
-                            crate::fleet::record_context(h, facts, fleet).matches(f)
+                    listed.is_some_and(|all| all.contains(&r.host))
+                        || nodes_filter.as_ref().is_some_and(|f| {
+                            record(&r.host).is_some_and(|(h, facts)| {
+                                crate::fleet::record_context(h, facts, fleet).matches(f)
+                            })
                         })
-                    })
                 })
                 .map(|r| r.host.clone())
                 .collect(),
@@ -7229,6 +7268,7 @@ impl Controller {
     async fn open_rows(&mut self, ri: usize, p: usize) -> bool {
         let mut changed = false;
         let mut opened: Vec<usize> = Vec::new();
+        let unready = self.await_clusters(ri, p).await;
         // A row that will miss the phase holds what waits for it in turn:
         // repeat until nothing moves.
         loop {
@@ -7244,8 +7284,13 @@ impl Controller {
                 .collect();
             let mut moved = false;
             for hi in rows {
-                let waiting = match self.gate(ri, hi).await {
+                let gate = match self.gate(ri, hi).await {
+                    Gate::Open => self.ready(ri, hi, &unready),
+                    other => other,
+                };
+                let waiting = match gate {
                     Gate::Open => {
+                        self.live[ri].hosts[hi].runtime.unready_since = None;
                         self.live[ri].hosts[hi].runtime.opened = true;
                         self.live[ri].hosts[hi].runtime.waiting = None;
                         self.touch_host(ri, hi);
@@ -7330,6 +7375,82 @@ impl Controller {
             }
         }
         true
+    }
+
+    /// Why each cluster that phase `p` has work for cannot take it now, if it
+    /// cannot: by the cluster's word, or that of the one it is a part of.
+    /// Placements that need nothing else wait for it from here on.
+    async fn await_clusters(&mut self, ri: usize, p: usize) -> BTreeMap<String, String> {
+        if self.live[ri].record.runtime.action.is_some() {
+            return BTreeMap::new();
+        }
+        let live = &self.live[ri];
+        let waiting = |h: &RolloutHostRecord| {
+            h.runtime.kind == TargetKind::Workload
+                && !h.runtime.removal
+                && !h.runtime.opened
+                && matches!(h.state, HostPhase::PlanPending | HostPhase::Planned)
+        };
+        let rows = live.phase_hosts(p);
+        let rows: Vec<usize> = rows
+            .into_iter()
+            .filter(|&i| waiting(&live.hosts[i]))
+            .collect();
+        if rows.is_empty() {
+            return BTreeMap::new();
+        }
+        let clusters: BTreeSet<&String> = rows.iter().map(|&i| &live.hosts[i].host).collect();
+        let clusters: Vec<(String, String)> = clusters
+            .into_iter()
+            .map(|c| (c.clone(), self.family(c, &live.revision.fleet)))
+            .collect();
+        let unready = self.store.read(move |db| {
+            let mut unready = BTreeMap::new();
+            for (cluster, whole) in clusters {
+                let says = |id: &str| {
+                    let target = db.hosts().target(id)?;
+                    Ok::<_, buckle_core::Error>(target.and_then(|t| t.waiting))
+                };
+                let why = match says(&cluster)? {
+                    Some(why) => Some(why),
+                    None => says(&whole)?,
+                };
+                unready.extend(why.map(|why| (cluster, why)));
+            }
+            Ok(unready)
+        });
+        let unready = unready.await.unwrap_or_default();
+        let now = self.now();
+        for hi in rows {
+            let h = &mut self.live[ri].hosts[hi];
+            if unready.contains_key(&h.host) && !h.runtime.has_needs() {
+                h.runtime.unready_since = Some(now);
+                self.touch_host(ri, hi);
+            }
+        }
+        unready
+    }
+
+    /// Whether the cluster of row `hi`, which needs nothing else any more, can
+    /// take its work. It gets as long as a host that is away does; after that
+    /// the row misses its phase.
+    fn ready(&mut self, ri: usize, hi: usize, unready: &BTreeMap<String, String>) -> Gate {
+        let now = self.now();
+        let h = &mut self.live[ri].hosts[hi];
+        if h.runtime.removal || h.runtime.kind != TargetKind::Workload {
+            return Gate::Open;
+        }
+        let Some(why) = unready.get(&h.host) else {
+            h.runtime.unready_since = None;
+            return Gate::Open;
+        };
+        let why = format!("{} is not ready: {why}", h.host);
+        let since = *h.runtime.unready_since.get_or_insert(now);
+        let patience = chrono::Duration::from_std(self.options.disconnect_timeout);
+        match now - since > patience.unwrap_or_default() {
+            true => Gate::Hold(why),
+            false => Gate::Wait(why),
+        }
     }
 
     /// Decides whether what row `hi`'s current step needs lets it start.

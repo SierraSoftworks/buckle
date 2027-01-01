@@ -83,7 +83,9 @@ pub fn log_report(report: &Report) {
             log_report(report)
         }
         Report::Facts(_) => tracing::debug!("facts collected"),
-        Report::TargetStatus { reachable, error } => {
+        Report::TargetStatus {
+            reachable, error, ..
+        } => {
             tracing::info!(
                 reachable,
                 error = error.as_deref().unwrap_or(""),

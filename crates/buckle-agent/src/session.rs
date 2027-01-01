@@ -310,6 +310,9 @@ struct Data {
     stacks: HashMap<String, Vec<stacks::Given>>,
 }
 
+/// When a host that was busy is looked at for drift instead.
+const DRIFT_RETRY: Duration = Duration::from_secs(30);
+
 struct Shared {
     config: AgentConfig,
     options: AgentOptions,
@@ -356,6 +359,9 @@ struct Shared {
     /// what changed while the agent was down (a reboot, a stopped service) is
     /// corrected without waiting a whole `drift.interval`.
     startup_drift: AtomicBool,
+    /// How often this host is looked at for drift: every `drift.interval`, or
+    /// sooner if a unit it runs asks.
+    drift_every: tokio::sync::watch::Sender<Duration>,
     /// Signalled whenever the server acknowledges reports.
     acked: Notify,
     /// The drivers of the clusters this host is a steward of.
@@ -580,6 +586,7 @@ impl Agent {
         });
         let network = Arc::new(crate::cluster::Network);
         let clusters = crate::cluster::Clusters::new(transport.clone(), network);
+        let drift_every = config.drift.interval.max(Duration::from_secs(1));
         let (runs, stop) = (crate::runs::Runs::default(), CancellationToken::new());
         let stacks = crate::stacks::Stacks::new(
             &config.state_dir,
@@ -626,6 +633,7 @@ impl Agent {
                 session_span: Mutex::new(None),
                 boot_id: Mutex::new(None),
                 startup_drift: AtomicBool::new(true),
+                drift_every: tokio::sync::watch::Sender::new(drift_every),
                 acked: Notify::new(),
                 lanes: lanes::Lanes::default(),
                 board: Arc::default(),
@@ -1113,9 +1121,8 @@ impl Shared {
         let mut heartbeat =
             tokio::time::interval_at(start + self.options.heartbeat, self.options.heartbeat);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let drift_every = self.config.drift.interval.max(Duration::from_secs(1));
-        let mut drift = tokio::time::interval_at(start + drift_every, drift_every);
-        drift.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut drift_every = self.drift_every.subscribe();
+        let mut drift_due = start + *drift_every.borrow_and_update();
         let mut facts = tokio::time::interval_at(
             start + self.options.facts_interval,
             self.options.facts_interval,
@@ -1242,12 +1249,21 @@ impl Shared {
                 _ = identity.tick() => if welcomed {
                     self.present_again(&mut shown).await;
                 },
-                _ = drift.tick() => if welcomed
-                    && !self.busy.load(Ordering::SeqCst)
-                    && queue.is_empty()
-                    && self.data.lock().await.agent.applied_revision.is_some()
-                {
-                    queue.push(Op::Drift, None);
+                _ = tokio::time::sleep_until(drift_due) => {
+                    let every = *drift_every.borrow_and_update();
+                    drift_due = Instant::now() + every;
+                    if self.busy.load(Ordering::SeqCst) || !queue.is_empty() {
+                        // Other work, a look at the facts even, puts it off
+                        // and not out.
+                        drift_due = Instant::now() + every.min(DRIFT_RETRY);
+                    } else if welcomed
+                        && self.data.lock().await.agent.applied_revision.is_some()
+                    {
+                        queue.push(Op::Drift, None);
+                    }
+                },
+                Ok(()) = drift_every.changed() => {
+                    drift_due = Instant::now() + *drift_every.borrow_and_update();
                 },
                 _ = facts.tick() => { queue.push(Op::Facts { force_report: false }, None); }
             }
@@ -2148,6 +2164,9 @@ impl Shared {
             }
             data.agent.applied_revision.clone()
         };
+        if record && outcome.succeeded {
+            self.look_every(rev, plan, false);
+        }
         if let Some(reboot) = outcome.reboot.as_mut() {
             reboot.boot_id = self.current_boot();
         }
@@ -2723,6 +2742,23 @@ impl Shared {
         scrub_health(&*self.secrets_for(revision).await, report)
     }
 
+    /// Looks for drift as often as the units of `plan` ask. One that is not
+    /// of all that the host runs can only make that sooner.
+    fn look_every(&self, revision: &Revision, plan: &Plan, all: bool) {
+        let units = plan.modules.iter().map(|m| revision.module(&m.module));
+        let every = DriftPolicy::soonest(
+            self.config.drift.interval.max(Duration::from_secs(1)),
+            units.map(|unit| unit.and_then(|u| u.config.drift.as_ref())),
+        );
+        self.drift_every.send_if_modified(|now| {
+            let change = every < *now || (all && every != *now);
+            if change {
+                *now = every;
+            }
+            change
+        });
+    }
+
     async fn drift(&self) {
         let (applied, paused, rolled_back, resumed) = {
             let data = self.data.lock().await;
@@ -2752,6 +2788,7 @@ impl Shared {
             Ok(planned) => {
                 self.remember_facts(planned.facts.clone()).await;
                 let plan = &planned.plan;
+                self.look_every(&job.revision, plan, true);
                 // A suspended module is held on purpose.
                 let uncertain: Vec<&str> = plan
                     .held

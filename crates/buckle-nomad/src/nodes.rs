@@ -39,6 +39,19 @@ struct Stub {
     node_pool: String,
 }
 
+/// Every node that Nomad knows of by its name, and whether it can take work.
+/// A machine that is back under its name leaves an older node behind for a
+/// while; it is one.
+pub async fn list(nomad: &Nomad) -> Result<Vec<(String, bool)>> {
+    let stubs: Vec<Stub> = nomad.get("/v1/nodes").await?.unwrap_or_default();
+    let mut nodes = std::collections::BTreeMap::new();
+    for n in stubs {
+        let takes = n.status == "ready" && n.scheduling_eligibility == "eligible" && !n.drain;
+        *nodes.entry(n.name).or_insert(false) |= takes;
+    }
+    Ok(nodes.into_iter().collect())
+}
+
 /// The live node that carries one of `names` (the names of one host): one
 /// that is not `down` (a reinstalled host leaves its previous node behind
 /// until Nomad collects it). `None` when there is none; an error when

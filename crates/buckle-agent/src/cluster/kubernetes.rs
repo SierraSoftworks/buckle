@@ -438,10 +438,30 @@ impl Driver for KubernetesDriver {
 
 #[async_trait]
 impl ClusterDriver for KubernetesDriver {
-    async fn probe(&self, target: &str, spec: &TargetSpec) -> buckle_core::Result<()> {
-        let kube = self.clusters.connect.kubernetes(target, spec)?;
+    /// Kubernetes takes work once its API answers, unless it has nodes and
+    /// none of them does: one without any may add them as pods come in.
+    async fn standing(&self, access: Access<'_>) -> buckle_core::Result<Standing> {
+        let clusters = &self.clusters;
+        let kube = clusters.connect.kubernetes(access.target, access.spec)?;
         let resp = kube.send("GET", "/version", None, None).await?;
-        kube.ok("GET", "/version", resp).map(|_| ())
+        kube.ok("GET", "/version", resp)?;
+        let nodes = async {
+            let (kube, _) = clusters.kube_as(access, Purpose::Read, None).await?;
+            buckle_kube::nodes::list(&kube).await
+        };
+        let machines = nodes.await.inspect_err(|err| {
+            tracing::debug!(target = %access.target, error = %err.description(), "could not list the cluster's nodes");
+        });
+        let machines = machines.ok().map(|nodes| {
+            let machine = |(name, available)| Machine { name, available };
+            nodes.into_iter().map(machine).collect::<Vec<_>>()
+        });
+        let none = |all: &Vec<Machine>| !all.is_empty() && !all.iter().any(|m| m.available);
+        let waiting = machines.as_ref().is_some_and(none);
+        Ok(Standing {
+            waiting: waiting.then(|| "No Kubernetes node can take work".to_owned()),
+            machines,
+        })
     }
 
     /// Streams watch events for every kind the cluster's index lists for the

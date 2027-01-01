@@ -479,6 +479,10 @@ message TargetStatus {
   // Why not, when it is not (scrubbed).
   string error = 3;
   google.protobuf.Timestamp at = 4;
+  // It answers, and cannot take work yet; `error` says why.
+  bool waiting = 5;
+  // Absent: as said before.
+  buckle.v3.TargetMachines machines = 6;
 }
 
 // Runs a module's action on the host (or a workload's on a cluster target,
