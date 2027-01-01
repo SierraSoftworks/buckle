@@ -148,6 +148,7 @@ pub async fn run_with(
     )
     .with_outputs(config.data_dir.join("stacks/outputs"));
     let revisions = Arc::new(source::cache::RevisionCache::new(&config.data_dir));
+    revisions.sweep();
     let events = events::EventBus::default();
     let sessions = Arc::new(rollout::Sessions::new());
     let clock: Arc<dyn clock::Clock> = Arc::new(clock::TokioClock::new());
@@ -238,6 +239,7 @@ pub async fn run_with(
 
     tasks.push(tokio::spawn(store::retention::run(
         store.clone(),
+        revisions.clone(),
         cancel.clone(),
     )));
 

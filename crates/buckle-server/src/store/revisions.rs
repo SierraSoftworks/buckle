@@ -1,5 +1,6 @@
 //! Revisions: one row per processed commit, valid or rejected.
 
+use super::kv::keys;
 use super::{db_error, from_json, parse_ts, to_json, ts};
 use buckle_api::RevisionStatus;
 use buckle_core::Result;
@@ -29,7 +30,18 @@ pub struct RevisionRecord {
     pub validated_by: Option<String>,
 }
 
-/// Repository over `revisions` and `revision_blobs`.
+/// How many of the newest revisions stay unpacked, used or not.
+pub const WHOLE_REVISIONS: u32 = 20;
+
+/// A revision that nothing uses ([`Revisions::disposable`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disposable {
+    pub id: String,
+    /// Whether its tarball can go as well as its tree.
+    pub tarball: bool,
+}
+
+/// Repository over `revisions`.
 pub struct Revisions<'c> {
     conn: &'c Connection,
 }
@@ -202,45 +214,36 @@ impl<'c> Revisions<'c> {
             .map_err(db_error)
     }
 
-    /// Records that `digest` is the file at `path` in `revision`.
-    pub fn add_blob(&self, digest: &str, revision: &str, path: &str) -> Result<()> {
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO revision_blobs (digest, revision, path) VALUES (?1, ?2, ?3)",
-                params![digest, revision, path],
-            )
-            .map_err(db_error)?;
-        Ok(())
-    }
-
-    /// Where a blob with this digest can be read from within one of
-    /// `revisions`: `(revision, path)`.
-    pub fn find_blob_in(
-        &self,
-        digest: &str,
-        revisions: &[String],
-    ) -> Result<Option<(String, String)>> {
+    /// What of the revisions nothing uses can go: of each but the
+    /// [`WHOLE_REVISIONS`] newest its tree, and its tarball too where it is
+    /// from before `cutoff`.
+    pub fn disposable(&self, cutoff: DateTime<Utc>) -> Result<Vec<Disposable>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT revision, path FROM revision_blobs WHERE digest = ?1")
-            .map_err(db_error)?;
-        let rows = stmt
-            .query_map(params![digest], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))
-            .map_err(db_error)?
-            .collect::<rusqlite::Result<Vec<(String, String)>>>()
-            .map_err(db_error)?;
-        Ok(rows.into_iter().find(|(rev, _)| revisions.contains(rev)))
-    }
-
-    /// Where a blob with this digest can be read from: `(revision, path)`.
-    pub fn find_blob(&self, digest: &str) -> Result<Option<(String, String)>> {
-        self.conn
-            .query_row(
-                "SELECT revision, path FROM revision_blobs WHERE digest = ?1 LIMIT 1",
-                params![digest],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+            .prepare(
+                "SELECT id, created_at < ?1 FROM revisions
+                 WHERE id NOT IN (SELECT id FROM revisions ORDER BY created_at DESC, rowid DESC LIMIT ?2)
+                 AND id NOT IN (
+                    SELECT applied_revision FROM hosts WHERE applied_revision IS NOT NULL
+                    UNION SELECT settled_revision FROM hosts WHERE settled_revision IS NOT NULL
+                    UNION SELECT revision FROM placements
+                    UNION SELECT value FROM kv WHERE key = ?3
+                    UNION SELECT revision FROM rollouts WHERE live = 1
+                    UNION SELECT json_extract(detail, '$.previous_stable') FROM rollouts
+                        WHERE live = 1 AND json_valid(detail) AND json_extract(detail, '$.previous_stable') IS NOT NULL)",
             )
-            .optional()
-            .map_err(db_error)
+            .map_err(db_error)?;
+        stmt.query_map(
+            params![ts(cutoff), WHOLE_REVISIONS, keys::STABLE_REVISION],
+            |r| {
+                Ok(Disposable {
+                    id: r.get(0)?,
+                    tarball: r.get(1)?,
+                })
+            },
+        )
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db_error)
     }
 }

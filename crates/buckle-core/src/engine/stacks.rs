@@ -9,12 +9,9 @@ use super::{LoadedModule, LoadedWorkload, Revision};
 use crate::model::{Driver, Need, StackConfig, UnitId, selector_labels};
 use crate::secrets::SecretStore;
 use crate::selectors::{HostContext, HostIdentity};
-use crate::stacks::{
-    IDENTITY_TOKEN, OutputRef, StackOutput, output_reference_problem, output_references,
-};
+use crate::stacks::{IDENTITY_TOKEN, OutputRef, output_reference_problem, output_references};
 use crate::task::{DirSource, Source};
 use crate::template::Templater;
-use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -119,20 +116,7 @@ pub(super) fn load(root: &Path, config: StackConfig) -> LoadedStack {
     }
     modules.sort();
 
-    let mut hasher = Sha256::new();
-    let mut tree = Vec::new();
-    for base in std::iter::once(&dir).chain(&modules) {
-        for file in files_in(&root.join(base)) {
-            let path = base.join(&file);
-            let shown = path.to_string_lossy().replace('\\', "/");
-            let content = std::fs::read(root.join(&path)).unwrap_or_default();
-            for part in [shown.as_bytes(), &content] {
-                hasher.update((part.len() as u64).to_le_bytes());
-                hasher.update(part);
-            }
-            tree.push(path);
-        }
-    }
+    let (digest, tree) = super::loader::digest(root, std::iter::once(&dir).chain(&modules));
     LoadedStack {
         config,
         source: Arc::new(DirSource::new(root)),
@@ -140,12 +124,12 @@ pub(super) fn load(root: &Path, config: StackConfig) -> LoadedStack {
         modules,
         tree,
         declared,
-        digest: crate::Digest::from_hex(hex::encode(hasher.finalize())),
+        digest,
     }
 }
 
 /// The files under `dir` a bundle carries, relative to it.
-fn files_in(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn files_in(dir: &Path) -> Vec<PathBuf> {
     super::loader::walk(dir)
         .into_iter()
         .filter_map(|p| Some(p.strip_prefix(dir).ok()?.to_path_buf()))
@@ -421,24 +405,7 @@ impl LoadedStack {
     /// of it, nor is the infrastructure: drift checks look at that.
     pub fn input_digest(&self, revision: &Revision, known: &SecretStore) -> crate::Digest {
         let runner = revision.fleet.fleet.runners.get(&self.config.runner);
-        let outputs: Vec<(String, String)> = self
-            .reads()
-            .into_iter()
-            .map(|r| {
-                let output = known
-                    .outputs()
-                    .stack(&r.stack)
-                    .and_then(|o| o.get(&r.output));
-                let value = match output {
-                    Some(StackOutput::Value(v)) => v.to_string(),
-                    Some(StackOutput::Sensitive) => known
-                        .get(&r.secret_name())
-                        .map_or_else(String::new, crate::secrets::Secret::token),
-                    None => String::new(),
-                };
-                (r.to_string(), value)
-            })
-            .collect();
+        let outputs = super::unit_inputs::output_values(&self.reads(), known);
         let vars: Vec<_> = revision.fleet.vars.iter().map(|o| &o.values).collect();
         let files: Vec<_> = revision
             .var_files
@@ -954,6 +921,7 @@ mod tests {
     use super::*;
     use crate::engine::{loader::load_dir, validate};
     use crate::plan::RevisionId;
+    use crate::stacks::StackOutput;
     use rstest::rstest;
 
     /// A valid repository with two stacks, `dns` and `grey-site` (which

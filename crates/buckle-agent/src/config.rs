@@ -162,17 +162,15 @@ pub struct TlsConfig {
 pub struct DriftConfig {
     #[serde(default = "DriftConfig::default_interval", with = "humantime_serde")]
     pub interval: Duration,
-    /// Apply corrections automatically; false reports only.
-    #[serde(default = "DriftConfig::default_correct")]
-    pub correct: bool,
+    /// Read from the agent.yaml of a 2.x agent and ignored: each unit's own
+    /// `drift.approval` says whether it is put back unasked.
+    #[serde(default, skip_serializing)]
+    pub correct: Option<bool>,
 }
 
 impl DriftConfig {
     fn default_interval() -> Duration {
         Duration::from_secs(15 * 60)
-    }
-    fn default_correct() -> bool {
-        true
     }
 }
 
@@ -180,7 +178,7 @@ impl Default for DriftConfig {
     fn default() -> Self {
         Self {
             interval: Self::default_interval(),
-            correct: true,
+            correct: None,
         }
     }
 }
@@ -204,13 +202,12 @@ mod tests {
 server: https://buckle.example.ts.net:7700
 labels: { role: worker, site: home }
 state_dir: /var/lib/buckle
-drift: { interval: 10m, correct: false }
+drift: { interval: 10m }
 tls: { ca_fingerprint: "sha256:abc" }
 "#;
         let cfg: AgentConfig = serde_yaml::from_str(yaml).unwrap();
         cfg.validate().unwrap();
         assert_eq!(cfg.drift.interval, Duration::from_secs(600));
-        assert!(!cfg.drift.correct);
         assert!(!cfg.is_local());
         assert_eq!(cfg.labels["site"], "home");
     }

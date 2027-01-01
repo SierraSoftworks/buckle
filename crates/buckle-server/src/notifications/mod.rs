@@ -204,7 +204,7 @@ impl Notifier {
                     s.cluster_status =
                         crate::views::cluster_status(db, &h, &facts, fleet.as_deref())?;
                     if s.kind == TargetKind::Host {
-                        checks.push((h.id.clone(), crate::views::running_checks(db, &h)?));
+                        checks.push((h.id.clone(), db.health().checks(&h.id, None)?));
                     }
                     targets.push(s);
                 }

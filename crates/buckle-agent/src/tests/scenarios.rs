@@ -20,7 +20,17 @@ async fn roll_out(
     id: &str,
     plan: &Plan,
 ) -> pb::ApplyResult {
-    let digest = h.fleet.add_revision(id, bundle(FLEET_YAML));
+    roll_out_as(h, session, id, plan, bundle(FLEET_YAML)).await
+}
+
+async fn roll_out_as(
+    h: &Harness,
+    session: &mut ServerSession,
+    id: &str,
+    plan: &Plan,
+    bundle: Vec<u8>,
+) -> pb::ApplyResult {
+    let digest = h.fleet.add_revision(id, bundle);
     session.send(assign(id, &digest)).await;
     session.send(request_plan(id)).await;
     let planned = session.expect(plan_result).await;
@@ -466,10 +476,14 @@ async fn bake_health_repeats_until_the_deadline_then_stops() {
 }
 
 #[rstest]
-#[case::corrects(true)]
-#[case::reports_only(false)]
+#[case::repaired("drift: { approval: auto }\n", true)]
+#[case::repaired_unless_destructive("drift: { approval: if_destructive }\n", true)]
+#[case::reported_only("", false)]
 #[tokio::test(start_paused = true)]
-async fn drift_is_reported_and_corrected_when_configured(#[case] correct: bool) {
+async fn drift_is_reported_and_repaired_where_the_unit_approves(
+    #[case] unit: &str,
+    #[case] repaired: bool,
+) {
     let runner = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 2);
     let drift = plan_with_changes(&rev("rev1"), 1);
@@ -480,13 +494,14 @@ async fn drift_is_reported_and_corrected_when_configured(#[case] correct: bool) 
     );
     let mut h = Harness::start(Setup {
         runner: runner.clone(),
-        yaml: format!("drift: {{ interval: 10m, correct: {correct} }}\n"),
+        yaml: "drift: { interval: 10m }\n".into(),
         ..Default::default()
     })
     .await;
     let mut session = h.sessions.accept().await;
     session.send(welcome(None, None)).await;
-    roll_out(&h, &mut session, "rev1", &plan).await;
+    let files = bundle_files(&[("buckle.yaml", FLEET_YAML), ("host/m/unit.yaml", unit)]);
+    roll_out_as(&h, &mut session, "rev1", &plan, files).await;
 
     let reported = session
         .expect(|m| match m {
@@ -497,22 +512,22 @@ async fn drift_is_reported_and_corrected_when_configured(#[case] correct: bool) 
     assert_eq!(reported.revision, "rev1");
     assert_eq!(reported.plan_digest, drift.digest.to_string());
     assert_eq!(reported.changes, 1);
-    assert_eq!(reported.corrected, correct);
+    assert_eq!(reported.repaired_units == ["m"], repaired);
     let report = session.expect(health_report).await;
     assert_eq!(report.scope, pb::HealthScope::Drift as i32);
     assert_eq!(report.request_id, "");
-    assert_eq!(runner.applies().len(), if correct { 2 } else { 1 });
+    assert_eq!(runner.applies().len(), if repaired { 2 } else { 1 });
     h.stop().await.expect("clean exit");
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_restarted_agent_corrects_drift_as_soon_as_it_connects() {
+async fn a_restarted_agent_repairs_drift_as_soon_as_it_connects() {
     let runner = FakeHost::new();
     let drift = plan_with_changes(&rev("rev1"), 1);
     runner.with_plans(&rev("rev1"), vec![drift.clone()]);
     let mut h = Harness::start(Setup {
         runner: runner.clone(),
-        yaml: "drift: { interval: 1h, correct: true }\n".into(),
+        yaml: "drift: { interval: 1h }\n".into(),
         prepare: Some(Box::new(|state_dir: &Path| {
             let store = Store::new(state_dir);
             store.ensure().expect("ensure");
@@ -547,7 +562,7 @@ async fn a_restarted_agent_corrects_drift_as_soon_as_it_connects() {
         started.elapsed()
     );
     assert_eq!(reported.revision, "rev1");
-    assert!(reported.corrected);
+    assert!(!reported.repaired_units.is_empty());
     assert_eq!(runner.applies().len(), 1);
     h.stop().await.expect("clean exit");
 }
@@ -615,7 +630,7 @@ async fn no_drift_sends_an_empty_drift_report_with_health() {
         })
         .await;
     assert_eq!(reported.plan_digest, "");
-    assert!(!reported.corrected);
+    assert!(reported.repaired_units.is_empty());
     assert_eq!(
         session.expect(health_report).await.scope,
         pb::HealthScope::Drift as i32

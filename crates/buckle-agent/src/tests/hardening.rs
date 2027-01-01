@@ -610,7 +610,7 @@ async fn a_host_paused_while_connected_stops_correcting_drift() {
     fake.with_plans(&rev("rev1"), vec![plan.clone(), drift.clone()]);
     let mut h = Harness::start(Setup {
         runner: fake.clone(),
-        yaml: "drift: { interval: 10m, correct: true }\n".into(),
+        yaml: "drift: { interval: 10m }\n".into(),
         ..Default::default()
     })
     .await;
@@ -633,7 +633,10 @@ async fn a_host_paused_while_connected_stops_correcting_drift() {
         })
         .await;
     assert_eq!(reported.changes, 1, "drift is still reported");
-    assert!(!reported.corrected, "but a paused host does not correct it");
+    assert!(
+        reported.repaired_units.is_empty(),
+        "but a paused host does not repair it"
+    );
     assert_eq!(fake.applies().len(), 1);
     h.stop().await.expect("clean exit");
 }
@@ -648,7 +651,7 @@ async fn a_resumed_module_is_caught_up_by_a_drift_pass_at_once() {
     );
     let mut h = Harness::start(Setup {
         runner: fake.clone(),
-        yaml: "drift: { interval: 10h, correct: true }\n".into(),
+        yaml: "drift: { interval: 10h }\n".into(),
         ..Default::default()
     })
     .await;
@@ -1080,6 +1083,25 @@ async fn the_assigned_revision_stays_cached_across_a_restart() {
     h.stop().await.expect("clean exit");
 }
 
+/// As when a repair runs between two attempts at a commit.
+#[tokio::test(start_paused = true)]
+async fn a_revision_assigned_again_later_has_its_files_again() {
+    let mut h = Harness::start(Setup::default()).await;
+    let session = h.sessions.accept().await;
+    session.send(welcome(None, None)).await;
+    let store = Store::new(h.state_dir());
+    let (one, two) = ("rev1", "rev2");
+    for (now, before) in [(one, None), (two, Some(one)), (one, Some(two))] {
+        let digest = h.fleet.add_revision(now, bundle(FLEET_YAML));
+        session.send(assign(now, &digest)).await;
+        wait_until(|| {
+            store.has_revision(&rev(now)) && before.is_none_or(|b| !store.has_revision(&rev(b)))
+        })
+        .await;
+    }
+    h.stop().await.expect("clean exit");
+}
+
 #[tokio::test(start_paused = true)]
 async fn secrets_of_a_revision_that_never_arrived_are_pruned_once_unwanted() {
     let mut h = Harness::start(Setup::default()).await;
@@ -1300,7 +1322,7 @@ async fn drift_passes_plan_and_correct_in_drift_mode() {
     fake.with_plans(&rev("rev1"), vec![plan.clone(), drift]);
     let mut h = Harness::start(Setup {
         runner: fake.clone(),
-        yaml: "drift: { interval: 10m, correct: true }\n".into(),
+        yaml: "drift: { interval: 10m }\n".into(),
         ..Default::default()
     })
     .await;
@@ -1321,7 +1343,7 @@ async fn drift_passes_plan_and_correct_in_drift_mode() {
             _ => None,
         })
         .await;
-    assert!(reported.corrected);
+    assert!(!reported.repaired_units.is_empty());
     let flags = fake.drift_flags();
     // The approved apply: a normal plan and apply.
     assert_eq!(flags[0], ("plan", rev("rev1"), false));

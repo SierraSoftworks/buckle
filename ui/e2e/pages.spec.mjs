@@ -104,14 +104,14 @@ describe("every page renders in demo mode", () => {
     // The message body is part of the card.
     assert.match(await items.first().textContent(), /allocation GC stall/);
     // One control per card: [Running] for the rollout in progress, [Stable] and
-    // Re-apply for the release the fleet is on, an orange Rollback for every older one, and
+    // Repair for the release the fleet is on, an orange Rollback for every older one, and
     // [Corrupt] for a rejected commit, which cannot be deployed but can be
     // validated again (a newer server may accept it).
     assert.equal(await items.first().locator(".marker", { hasText: "Running" }).count(), 1);
     assert.equal(await page.locator(".marker", { hasText: "Stable" }).count(), 1);
     const stable = page.locator(".gitlog__item--stable");
     assert.equal(await stable.locator(".marker", { hasText: "Stable" }).count(), 1);
-    assert.equal(await stable.getByRole("button", { name: "Re-apply…", exact: true }).count(), 1);
+    assert.equal(await stable.getByRole("button", { name: "Repair…", exact: true }).count(), 1);
     assert.equal(await page.getByRole("button", { name: "Rollback…", exact: true }).count(), 5);
     const rejected = page.locator(".gitlog__item--rejected");
     assert.equal(await rejected.locator(".marker", { hasText: "Corrupt" }).count(), 1);
@@ -302,7 +302,7 @@ describe("every page renders in demo mode", () => {
     assert.match(await page.locator(".page-head").textContent(), /2 clusters · 5 workloads · 1 needs attention/);
     // lab-nomad has a workload and no host to speak for it.
     assert.equal(await rows.first().getAttribute("data-host"), "lab-nomad");
-    assert.match(await rows.first().textContent(), /added through the API/);
+    assert.match(await rows.first().textContent(), /not in buckle.yaml/);
     assert.match(await rows.first().textContent(), /none yet/);
     const home = page.locator('tr[data-host="home-nomad"]');
     assert.match(await home.textContent(), /3 workloads/);
@@ -369,7 +369,7 @@ describe("every page renders in demo mode", () => {
     await page.locator("tr[data-run] button", { hasText: "Report" }).last().click();
     await page.getByRole("button", { name: "Show the newest" }).waitFor();
     assert.match(await postgresql.getByTestId("workload-run").textContent(), /unchanged/);
-    assert.ok(!(await offered(page.getByTestId("cluster-actions"))).menu.includes("Forget…"), "declared in buckle.yaml");
+    assert.ok(!(await offered(page.getByTestId("cluster-actions"))).menu.includes("Remove…"), "declared in buckle.yaml");
     // A host address lands on the cluster's own page, and the reverse.
     await page.goto(page.url().replace("/clusters/home-nomad", "/hosts/home-nomad"));
     await page.waitForURL(/\/clusters\/home-nomad/);
@@ -398,7 +398,7 @@ describe("every page renders in demo mode", () => {
     assert.equal(await grafana.getAttribute("data-state"), "not-applied-yet");
     assert.match(await page.getByTestId("cluster-executors").textContent(), /No active agent matches/);
     // Added through the API, so it can be forgotten; a declared one cannot.
-    assert.ok((await offered(page.getByTestId("cluster-actions"))).menu.includes("Forget…"));
+    assert.ok((await offered(page.getByTestId("cluster-actions"))).menu.includes("Remove…"));
     await close();
   });
 
@@ -477,17 +477,15 @@ describe("every page renders in demo mode", () => {
     await close();
   });
 
-  test("the stable revision's latest rollout re-applies it as a new rollout", async () => {
+  test("the stable revision's latest rollout offers a repair, which goes back to it", async () => {
     const { page, close } = await open("/rollouts/41");
-    assert.equal((await offered(page.getByTestId("rollout-controls"))).face, "Re-apply…");
-    await act(page.getByTestId("rollout-controls"), "Re-apply…");
-    const dialog = page.getByRole("alertdialog", { name: /Re-apply/ });
-    await dialog.getByRole("button", { name: "Re-apply", exact: true }).click();
+    assert.equal((await offered(page.getByTestId("rollout-controls"))).face, "Repair…");
+    await act(page.getByTestId("rollout-controls"), "Repair…");
+    const dialog = page.getByRole("alertdialog", { name: /Repair everything/ });
+    await dialog.getByRole("button", { name: "Plan the repair" }).click();
     await page.waitForURL(/\/rollouts\/43$/);
-    await page.locator(".page-head .badge", { hasText: "re-apply" }).waitFor();
-    // Queued behind the running rollout, it offers no re-apply of its own.
-    await page.locator(".page-head .standing", { hasText: "Queued" }).waitFor();
-    assert.equal(await page.getByRole("button", { name: "Re-apply…" }).count(), 0);
+    await page.getByTestId("rollout-repair").getByText("everything").waitFor();
+    assert.equal(await page.getByRole("button", { name: "Repair…" }).count(), 0);
     await close();
   });
 

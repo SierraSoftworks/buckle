@@ -116,5 +116,5 @@ buckle health     # the applied units' health checks, now
 ## Re-enrolling a host
 
 A host keeps its per-host token in its state directory. A reinstalled host that lost it is refused
-with "already registered": [forget](./hosts.md#forgetting-a-host) the old record, then run
+with "already registered": [remove](./hosts.md#removing-a-host) the old record, then run
 `buckle up` on the host again to enrol it afresh (it waits for approval again).

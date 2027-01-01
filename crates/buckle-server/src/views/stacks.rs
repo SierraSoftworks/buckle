@@ -1,9 +1,8 @@
 //! How Terraform stacks stand, from what the server knows: their rows, its
 //! records of their states and locks, and the rollout in progress.
 
-use crate::rollout::{AppliedStack, view};
+use crate::rollout::view;
 use crate::stacks::{Published, Recorded, recorded};
-use crate::store::kv::keys;
 use crate::store::{Db, HostRecord};
 use crate::targets::{runner_hosts, runner_lacks, stack_name, without_runner};
 use buckle_api::Stands as _;
@@ -151,10 +150,7 @@ fn summary(
         let selector = crate::fleet::stored_trust(&info.runner_hosts, &revision.fleet)?;
         without_runner(&info.runner, &selector, &revision.fleet, hosts, lacks)
     });
-    let applied: Option<AppliedStack> = db
-        .kv()
-        .get(&format!("{}{name}", keys::STACK_APPLIED_PREFIX))?
-        .and_then(|json| serde_json::from_str(&json).ok());
+    let applied = db.placements().of(&row.id)?.pop();
     let online = |id: &str| {
         hosts
             .iter()
@@ -170,7 +166,7 @@ fn summary(
             false => Vec::new(),
         },
         drift_at: row.drift_at,
-        applied_at: applied.map(|a| a.at),
+        applied_at: applied.and_then(|a| a.at),
         applied_revision: row.applied_revision,
         state: record.latest.map(|v| StackStateRef {
             generation: v.generation,

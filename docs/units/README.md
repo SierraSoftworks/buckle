@@ -78,7 +78,29 @@ names the file and the key.
 | `health` | [Checks](./health.md) beside the driver's own. |
 | `removal` | What becomes of what the unit made once it leaves the repository or stops selecting a target: `remove`, `keep` or `purge` ([below](#removal)). |
 | `drift.every` | How often a `terraform` unit is compared with what exists (default `24h`). The other drivers look as often as their target does. |
+| `drift.approval` | When [drift](#drift) is put back without asking: `required` (the default, never), `if_destructive` or `auto`. |
 | `spec` | The driver's own keys. |
+
+## Drift
+
+What was changed outside Buckle since a unit was applied. Buckle compares, reports it on the
+target's page, and leaves it alone until someone
+[repairs](../operations/rollouts.md#repair-what-drifted) it. A unit that should always be put back
+says so:
+
+```yaml
+drift:
+  approval: auto       # if_destructive: unless that would delete or replace something
+```
+
+Without asking, a unit is put back at most once an hour on a cluster, and on every drift pass on a
+host.
+
+- **The mark is the last check's.** It clears when a check finds the unit as configured again, or an
+  apply of it succeeds.
+- **A label or a secret changed in Buckle** shows as drift too, since the target no longer has what
+  the configuration gives it. A `terraform` unit sees a changed secret at its own check only.
+- **Not drift**: a step that runs every time, and a cluster's unit that is still on another revision.
 
 ## Needs
 

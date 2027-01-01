@@ -3,8 +3,7 @@
 //!
 //! Each new commit is exported to `data_dir/revisions/<id>/`, loaded and
 //! validated. Valid revisions get a deterministic tarball (what agents
-//! fetch) and an index of their files by digest (for `FetchBlob`); invalid
-//! ones are stored as rejected with their errors so the UI can show what
+//! fetch); invalid ones are stored as rejected with their errors so the UI can show what
 //! broke while the fleet stays on the last valid revision.
 
 pub mod cache;
@@ -16,8 +15,8 @@ pub mod validate;
 use crate::events::EventBus;
 use crate::store::{RevisionRecord, Store, kv::keys};
 use buckle_api::{LiveEvent, RevisionStatus, RevisionSummary};
+use buckle_core::Result;
 use buckle_core::plan::RevisionId;
-use buckle_core::{Digest, Result};
 use cache::RevisionCache;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
@@ -211,7 +210,8 @@ impl RevisionBuilder {
                     if !tar.is_file() {
                         return Ok(None);
                     }
-                    tarball::extract(&tar, &dir)?;
+                    let _ = std::fs::remove_dir_all(&dir);
+                    tarball::extract(&tar, &scratch_dir(&cache, &i), &dir)?;
                 }
                 let r = buckle_core::engine::loader::load_dir(&dir, RevisionId::new(i))?;
                 Ok(Some(r.workloads.len() as u32))
@@ -245,27 +245,20 @@ impl RevisionBuilder {
             .await
     }
 
-    /// Stores a validated record (with its blobs), publishes it and, when
+    /// Stores a validated record, publishes it and, when
     /// `announce` is set, hands it to the `on_added` callback.
     async fn store_validated(
         &self,
         record: RevisionRecord,
-        outcome: Outcome,
+        revision: Option<buckle_core::engine::Revision>,
         announce: bool,
     ) -> Result<RevisionRecord> {
-        let Outcome { revision, blobs } = outcome;
         if let Some(revision) = revision {
             self.cache.insert(&record.id, Arc::new(revision));
         }
         let rec = record.clone();
         self.store
-            .transaction(move |db| {
-                db.revisions().upsert(&rec)?;
-                for (digest, path) in &blobs {
-                    db.revisions().add_blob(digest, &rec.id, path)?;
-                }
-                Ok(())
-            })
+            .call(move |db| db.revisions().upsert(&rec))
             .await?;
         tracing::info!(revision = %record.id, status = ?record.status, errors = record.errors.len(), "revision stored");
         self.events.publish(LiveEvent::RevisionAdded {
@@ -281,30 +274,23 @@ impl RevisionBuilder {
 /// The server version recorded on each revision it validates.
 pub const VALIDATOR: &str = env!("CARGO_PKG_VERSION");
 
-/// What validating a tree produced besides its record.
-struct Outcome {
-    revision: Option<buckle_core::engine::Revision>,
-    blobs: Vec<(String, String)>,
-}
-
 /// Loads and validates the tree of `record` under `cache`, filling in its
-/// status, errors and module count. A valid tree gets its tarball and the
-/// index of its files.
-fn validate_tree(cache: &RevisionCache, record: &mut RevisionRecord) -> Result<Outcome> {
+/// status, errors and module count. A valid tree gets its tarball and is
+/// returned.
+fn validate_tree(
+    cache: &RevisionCache,
+    record: &mut RevisionRecord,
+) -> Result<Option<buckle_core::engine::Revision>> {
     let dir = cache.dir(&record.id);
     record.validated_by = Some(VALIDATOR.to_owned());
     record.status = RevisionStatus::Rejected;
     record.tarball_digest = None;
     record.errors.clear();
-    let none = || Outcome {
-        revision: None,
-        blobs: Vec::new(),
-    };
     let revision =
         match buckle_core::engine::loader::load_dir(&dir, RevisionId::new(record.id.clone())) {
             Err(e) => {
                 record.errors = buckle_core::engine::loader::problems(&e);
-                return Ok(none());
+                return Ok(None);
             }
             Ok(r) => r,
         };
@@ -313,23 +299,12 @@ fn validate_tree(cache: &RevisionCache, record: &mut RevisionRecord) -> Result<O
     let errors = validate::validate(&revision);
     if !errors.is_empty() {
         record.errors = errors;
-        return Ok(none());
+        return Ok(None);
     }
     let digest = tarball::create(&dir, &cache.tarball(&record.id))?;
     record.tarball_digest = Some(digest.to_string());
     record.status = RevisionStatus::Valid;
-    let mut blobs = Vec::new();
-    for rel in tarball::files(&dir)? {
-        let bytes = std::fs::read(dir.join(&rel)).map_err(io_error)?;
-        blobs.push((
-            Digest::of(&bytes).to_string(),
-            rel.to_string_lossy().replace('\\', "/"),
-        ));
-    }
-    Ok(Outcome {
-        revision: Some(revision),
-        blobs,
-    })
+    Ok(Some(revision))
 }
 
 /// Runs `f` on the blocking pool; `what` names it if it panics.

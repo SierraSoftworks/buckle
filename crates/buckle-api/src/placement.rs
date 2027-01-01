@@ -1,0 +1,92 @@
+//! Placements: one unit on one target, and how it stands there. They are
+//! listed a page at a time, since a fleet can have thousands.
+
+use crate::{State, Status};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// A unit on a target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementState {
+    pub target: String,
+    /// The unit's path (`nomad/web`).
+    pub unit: String,
+    pub standing: Status,
+    /// The revision it last applied from, or that is being applied where it
+    /// never did.
+    pub revision: String,
+    /// The rollout that did; none for what an upgrade from 2.x found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_id: Option<String>,
+    /// When it last applied; none where it never did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_at: Option<DateTime<Utc>>,
+}
+
+/// How many there are in one state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateCount {
+    pub state: State,
+    pub count: u32,
+}
+
+/// A page of placements (`GET /placements`), the most pressing first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementList {
+    pub items: Vec<PlacementState>,
+    /// What to pass as `after` for the next page; none on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    /// All that the filters but `state` leave, by state.
+    pub counts: Vec<StateCount>,
+}
+
+/// A unit and where it is (`GET /units`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitState {
+    pub unit: String,
+    /// The most pressing of its placements'.
+    pub standing: Status,
+    /// How many targets it is on.
+    pub targets: u32,
+    /// Its placements by state.
+    pub counts: Vec<StateCount>,
+}
+
+/// A page of units, the most pressing first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitList {
+    pub items: Vec<UnitState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    pub counts: Vec<StateCount>,
+}
+
+/// What changed since a page last asked (`GET /changes?since=`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Changes {
+    /// What to pass as `since` next time.
+    pub next: String,
+    /// What was asked for is too long ago to say: the page has to be loaded
+    /// again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<PlacementState>,
+    /// The targets that changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<crate::HostSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollouts: Vec<crate::RolloutSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<Gone>,
+}
+
+/// A record that is there no more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum Gone {
+    Placement { target: String, unit: String },
+    Target { id: String },
+    Rollout { id: String },
+}

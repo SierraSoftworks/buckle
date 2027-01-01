@@ -54,21 +54,19 @@ async fn an_approved_host_learns_its_status_and_labels_without_reconnecting() {
     world.shutdown().await;
 }
 
-/// Design §08 "Registration": a paused host is excluded from drift
-/// correction. The agent decides from the status in its last Welcome, which a
-/// pause does not refresh, so it keeps correcting.
+/// A paused host is left alone, also by units that approve repairs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_paused_host_stops_correcting_drift() {
-    let mut world = World::start(common::app(ONE_PHASE, 1)).await;
+async fn a_paused_host_repairs_nothing() {
+    let mut world = World::start(common::app(ONE_PHASE, 1).repaired_unasked("app")).await;
     let v1 = world.source_revision();
-    let host = world.spawn(common::host("drift-1").drift(Duration::from_secs(1), true));
+    let host = world.spawn(common::host("drift-1").drift(Duration::from_secs(1)));
     world.converge(&v1, &["drift-1"]).await;
     world
         .api()
         .post_ok("/api/v1/hosts/drift-1/pause", serde_json::json!({}))
         .await;
     // The pause reaches the agent as a HostUpdate after the API has answered;
-    // a drift pass before it arrives would still correct the edit.
+    // a drift pass before it arrives would still put the file back.
     eventually("the agent to learn it is paused", WAIT, async || {
         let status = host.agent_state().status;
         (status.as_deref() == Some("paused"))
@@ -81,7 +79,7 @@ async fn a_paused_host_stops_correcting_drift() {
     assert_eq!(
         host.file(APP_CONF),
         Some("hand edit\n".to_owned()),
-        "a paused host corrected drift"
+        "a paused host repaired drift"
     );
     world.shutdown().await;
 }

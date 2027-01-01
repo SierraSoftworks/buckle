@@ -3,7 +3,7 @@
 //! it and, at the right of the commit hash, the one control (or marker)
 //! that fits where it stands.
 
-use buckle_api::{RevisionStatus, RevisionSummary, RolloutSummary};
+use buckle_api::{RepairScope, RevisionStatus, RevisionSummary, RolloutSummary};
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 
@@ -30,11 +30,11 @@ use crate::logic::tone::{rollout_active, rollout_finished, rollout_state_label};
 pub enum RevisionAsk {
     Start(RevisionSummary),
     RollBack(RevisionSummary),
-    /// Roll the stable revision out again, to correct drift.
-    Reapply(RevisionSummary),
+    /// Put what drifted back to the stable revision.
+    Repair(RepairScope),
 }
 
-/// The state behind a revision's Start, Roll back and Re-apply buttons and the dialog
+/// The state behind the Start, Roll back and Repair buttons and the dialog
 /// that confirms them.
 pub struct RevisionActions {
     ask: Option<RevisionAsk>,
@@ -68,17 +68,9 @@ pub fn use_revision_actions() -> RevisionActions {
         let (ask, busy, error) = (ask.clone(), busy.clone(), error.clone());
         Callback::from(move |note: String| {
             let Some(what) = (*ask).clone() else { return };
-            let rev = match &what {
-                RevisionAsk::Start(r) | RevisionAsk::RollBack(r) | RevisionAsk::Reapply(r) => {
-                    r.clone()
-                }
-            };
             let note = match &what {
-                RevisionAsk::RollBack(_) if note.is_empty() => {
+                RevisionAsk::RollBack(rev) if note.is_empty() => {
                     format!("Roll the fleet back to {}", commit(&rev.commit))
-                }
-                RevisionAsk::Reapply(_) if note.is_empty() => {
-                    format!("Re-apply {}", commit(&rev.commit))
                 }
                 _ => note,
             };
@@ -91,13 +83,19 @@ pub fn use_revision_actions() -> RevisionActions {
             );
             busy.set(true);
             wasm_bindgen_futures::spawn_local(async move {
-                match api::start_rollout(&rev.id, &note).await {
+                let (started, of) = match what {
+                    RevisionAsk::Start(rev) | RevisionAsk::RollBack(rev) => (
+                        api::start_rollout(&rev.id, &note).await,
+                        commit(&rev.commit).to_string(),
+                    ),
+                    RevisionAsk::Repair(scope) => {
+                        let what = format!("a repair of {scope}");
+                        (api::repair(scope, note).await, what)
+                    }
+                };
+                match started {
                     Ok(r) => {
-                        toast.ok(format!(
-                            "Rollout {} of {} started.",
-                            rollout_label(&r.id),
-                            commit(&rev.commit)
-                        ));
+                        toast.ok(format!("Rollout {} of {of} started.", rollout_label(&r.id)));
                         ask.set(None);
                         if let Some(n) = navigator {
                             n.push(&Route::rollout(&r.id));
@@ -153,12 +151,13 @@ impl RevisionActions {
                     if let Some(q) = queued { <Note>{ q }</Note> }
                 </Confirm>
             },
-            RevisionAsk::Reapply(r) => html! {
-                <Confirm title={format!("Re-apply {}", commit(&r.commit))} confirm_label="Re-apply" note=true
+            RevisionAsk::Repair(scope) => html! {
+                <Confirm title={format!("Repair {scope}")} confirm_label="Plan the repair" note=true
                     busy={self.busy} error={self.error.clone()} on_confirm={self.run.clone()} on_cancel={cancel}>
-                    <p>{ format!("Starts a new rollout of the stable revision “{}”. Every target plans again against it, so only what drifted changes; those changes go through the phases' gates, approvals and bakes as usual.", first_line(&r.message)) }</p>
-                    <p class="muted">{ "Targets with nothing to change finish without a bake. A re-apply has nothing to roll back to: pause or abort it instead." }</p>
-                    if let Some(q) = queued { <Note>{ q }</Note> }
+                    <p>{ "Plans what would put it back to the revision that already runs, and shows the difference. Nothing changes until that plan is approved, unless the unit approves its own repairs." }</p>
+                    if scope.target.is_none() {
+                        <p class="muted">{ "This plans every unit on every target. To repair one, start from its own page." }</p>
+                    }
                 </Confirm>
             },
         }
@@ -173,7 +172,7 @@ pub struct RevisionControlsProps {
     pub open: Callback<RevisionAsk>,
 }
 
-/// The rollout controls of a revision card: Re-apply and [Stable] for the
+/// The rollout controls of a revision card: Repair and [Stable] for the
 /// current stable release, a red [Corrupt] for a revision that failed validation, an orange
 /// Rollback for an older one, a blue Review for a
 /// proposed rollout awaiting approval, and a blue [Running] marker for a
@@ -199,8 +198,8 @@ pub fn revision_controls(props: &RevisionControlsProps) -> Html {
         Some(Stance::Stable) => html! {
             <>
                 if admin && props.rollout.as_ref().is_none_or(|r| rollout_finished(r.state)) {
-                    <Button small=true title="Roll this revision out again, to correct drift"
-                        onclick={ask(RevisionAsk::Reapply(rev.clone()))}>{ "Re-apply…" }</Button>
+                    <Button small=true title="Put everything that was changed outside Buckle back to this revision"
+                        onclick={ask(RevisionAsk::Repair(RepairScope::default()))}>{ "Repair…" }</Button>
                 }
                 <span class="marker tone-ok" title="The release the fleet is on">{ "Stable" }</span>
             </>

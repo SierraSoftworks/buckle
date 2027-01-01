@@ -1723,8 +1723,16 @@ impl<'a> Executor<'a> {
                 // Forget modules that are neither selected nor own anything.
                 let owners: BTreeSet<String> =
                     s.resources.values().map(|r| r.key.module.clone()).collect();
+                let carried = &self.inputs.carried;
                 s.module_revisions
-                    .retain(|m, _| order.contains(m) || owners.contains(m));
+                    .retain(|m, _| order.contains(m) || owners.contains(m) || carried.contains(m));
+                for name in carried {
+                    if !s.failed_modules.contains_key(name)
+                        && let Some(at) = s.module_revisions.get_mut(name)
+                    {
+                        *at = revision.clone();
+                    }
+                }
             }
             s.push_run(
                 RunRecord {

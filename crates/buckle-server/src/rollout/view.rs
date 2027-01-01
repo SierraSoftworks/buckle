@@ -1,11 +1,11 @@
 //! Converts persisted rollout records into the `buckle-api` DTOs the UI reads.
 
-use super::model::{HostPhase, HostRuntime, PhaseRuntime, RolloutHostRecord, RolloutRecord};
+use super::model::{HostPhase, PhaseRuntime, RolloutHostRecord, RolloutRecord};
 use crate::store::{ApprovalRecord, Db, PlanDoc, Progress};
 use buckle_api::RolloutNodeState as NodeState;
 use buckle_api::{
     AuditEntry, PlanGroup, RolloutDetail, RolloutEvent, RolloutHost, RolloutPhase, RolloutSummary,
-    Stands, State, Status, TargetKind,
+    Stands, State, Status,
 };
 use buckle_core::model::{ApprovalPolicy, Parallelism};
 use std::borrow::Cow;
@@ -41,6 +41,10 @@ pub fn needs_approval(
     }
     let Some(phase) = phase else { return false };
     let policy = match &host.runtime.stack {
+        _ if host.runtime.repair => match super::limits::unchanged(host) {
+            true => ApprovalPolicy::Auto,
+            false => host.runtime.unit_approval,
+        },
         // A plan that changes nothing asks only where the phase always does.
         Some(_) if super::limits::unchanged(host) => match phase.approval {
             ApprovalPolicy::Required => ApprovalPolicy::Required,
@@ -281,6 +285,20 @@ pub fn rollout_plan<'a>(
             None => out = Some(Cow::Borrowed(earlier)),
         }
     }
+    // A repair is all drift: marking each of its steps would say nothing.
+    if let Some(plan) = &mut out
+        && !h.runtime.drifted.is_empty()
+        && !h.runtime.repair
+    {
+        for module in &mut plan.to_mut().modules {
+            for step in module.steps.iter_mut().filter(|s| s.is_change()) {
+                step.drifted =
+                    h.runtime.drifted.iter().any(|d| {
+                        d.module == module.module && d.kind == step.kind && d.key == step.key
+                    });
+            }
+        }
+    }
     out
 }
 
@@ -293,53 +311,8 @@ pub fn total(h: &RolloutHostRecord, plans: &PlanViews) -> Option<buckle_api::Cha
     rollout_plan(h, plans).map(|p| buckle_api::ChangeCounts::of_plan(&p))
 }
 
-/// The stacks `record` has nothing to apply to, as targets of phase `index`
-/// that were done from the start: they have no row of their own.
-fn settled(record: &RolloutRecord, index: usize) -> Vec<RolloutHost> {
-    let Some(phase) = record.runtime.phases.get(index) else {
-        return Vec::new();
-    };
-    record
-        .runtime
-        .settled_stacks
-        .iter()
-        .filter(|s| s.phase_index == Some(index))
-        .map(|stack| {
-            let row = RolloutHostRecord {
-                rollout: record.id.clone(),
-                host: buckle_core::stacks::target(&stack.name),
-                workload: String::new(),
-                phase: phase.name.clone(),
-                wave: None,
-                state: HostPhase::Healthy,
-                plan_digest: None,
-                plan: None,
-                result: None,
-                health: None,
-                created_at: record.started_at,
-                updated_at: record.started_at,
-                runtime: HostRuntime {
-                    phase_index: Some(index),
-                    kind: TargetKind::Stack,
-                    plan_changes: Some(0),
-                    plan_removals: Some(0),
-                    ..Default::default()
-                },
-            };
-            host(record, &row, &[])
-        })
-        .collect()
-}
-
-/// The rollout summary. The stacks it has nothing to apply to count as
-/// done, like any other target it does not change.
+/// The rollout summary: what it changes, and how far it is with that.
 pub fn summary(record: &RolloutRecord, progress: Progress) -> RolloutSummary {
-    let settled = record
-        .runtime
-        .settled_stacks
-        .iter()
-        .filter(|s| s.phase_index.is_some())
-        .count() as u32;
     let mut summary = RolloutSummary {
         id: record.id.clone(),
         name: buckle_api::rollout_name(&record.id),
@@ -350,8 +323,8 @@ pub fn summary(record: &RolloutRecord, progress: Progress) -> RolloutSummary {
         started_at: record.started_at,
         finished_at: record.finished_at,
         triggered_by: record.triggered_by.clone(),
-        hosts_total: progress.total + settled,
-        hosts_done: progress.done + settled,
+        hosts_total: progress.total,
+        hosts_done: progress.done,
         hosts_failed: progress.failed,
         current_phase: record
             .runtime
@@ -376,7 +349,7 @@ pub fn summary(record: &RolloutRecord, progress: Progress) -> RolloutSummary {
                 schedule: a.schedule.clone(),
             }),
         changes: None,
-        reapply: record.runtime.reapply,
+        repair: record.runtime.repair.clone(),
     }
     .stand();
     if record.state == buckle_api::RolloutState::Aborted && record.runtime.refused {
@@ -412,19 +385,6 @@ pub fn row_key(h: &RolloutHostRecord) -> String {
     buckle_api::placement_key(&h.host, Some(&h.workload))
 }
 
-/// Whether a finished row changed nothing: its plan had no changes and no
-/// removals, nor had any plan it applied before, so it was counted rather
-/// than rolled.
-fn unchanged(h: &RolloutHostRecord) -> bool {
-    h.runtime.plan_changes == Some(0)
-        && h.runtime.plan_removals == Some(0)
-        && h.runtime.deferred_modules.is_empty()
-        && h.runtime
-            .earlier
-            .iter()
-            .all(|a| a.changes == Some(0) && a.removals == Some(0))
-}
-
 /// The full rollout as the detail page shows it, less what takes its plans
 /// ([`fill_plans`]). `audit` is the audit trail whose subject is this
 /// rollout, newest first.
@@ -454,18 +414,13 @@ pub fn detail(
                     .iter()
                     .filter(|h| h.runtime.phase_index == Some(i))
                     .map(|h| host(record, h, approvals))
-                    .chain(settled(record, i))
                     .collect(),
                 approved_by: approval.map(|a| a.approver.clone()),
                 approved_at: approval.map(|a| a.at),
                 bake_until: p.bake_until,
                 health_checks: Vec::new(),
                 stages: p.stages,
-                unchanged: hosts
-                    .iter()
-                    .filter(|h| h.runtime.phase_index == Some(i) && unchanged(h))
-                    .count() as u32
-                    + settled(record, i).len() as u32,
+                unchanged: p.unchanged,
             }
             .stand()
         })

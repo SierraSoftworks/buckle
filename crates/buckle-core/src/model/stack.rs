@@ -123,7 +123,7 @@ impl Default for StackTimeouts {
 #[serde(deny_unknown_fields, default)]
 pub struct StackWatch {
     /// How often the runner compares the stack with what exists. Drift is
-    /// reported, never corrected.
+    /// reported, and put back by a repair.
     #[serde(with = "humantime_serde")]
     pub drift: Duration,
 }

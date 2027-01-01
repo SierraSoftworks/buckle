@@ -175,8 +175,8 @@ pub fn apply_revisions(list: &mut Vec<RevisionSummary>, event: &LiveEvent) {
                 None => list.insert(0, revision.clone()),
             }
         }
-        // An action rollout runs under a revision without rolling it out.
-        LiveEvent::RolloutChanged { rollout } if rollout.action.is_none() => {
+        // An action or a repair runs under a revision without rolling it out.
+        LiveEvent::RolloutChanged { rollout } if rollout.of_commit() => {
             if let Some(r) = list.iter_mut().find(|r| r.id == rollout.revision) {
                 r.rollout_id = Some(rollout.id.clone());
             }
@@ -452,7 +452,7 @@ mod tests {
             trace_url: None,
             action: None,
             changes: None,
-            reapply: false,
+            repair: None,
         }
     }
 
@@ -838,6 +838,7 @@ mod tests {
         )]);
         report.host = "pi-1".into();
         let mut detail = HostDetail {
+            partial: false,
             summary: host("pi-1", HealthSummary::Healthy),
             facts: serde_json::Value::Null,
             facts_at: None,

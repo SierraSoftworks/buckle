@@ -122,6 +122,10 @@ pub struct StepView {
     /// Handlers notified when the step changes something.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notifies: Vec<String>,
+    /// The resource was changed outside Buckle since the unit last applied:
+    /// the step puts that back too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drifted: bool,
     /// Runs on every apply (a command with no idempotency guard).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always_runs: bool,

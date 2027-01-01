@@ -28,7 +28,7 @@ use crate::components::{
 };
 use crate::hooks::{use_debounced, use_fetch, use_live_value, use_now, use_rollout_runs};
 use crate::logic::areas::areas;
-use crate::logic::controls::{Decision, Standing, decisions, reapplicable, replan_label};
+use crate::logic::controls::{Decision, Standing, decisions, repairable, replan_label};
 use crate::logic::fleet_plan::{fleet_tally, unit_label};
 use crate::logic::format::{count, relative, rollout_label, short, since, timestamp};
 use crate::logic::live::{apply_rollout, rollout_refetch_at};
@@ -251,14 +251,18 @@ pub fn rollout_page(props: &Props) -> Html {
                 } }</span>
             </p>
         } else {
+            if let Some(scope) = &s.repair {
+                <p class="rollout-action" data-testid="rollout-repair">
+                    <Badge>{ "repair" }</Badge>{ " " }
+                    <span class="strong">{ scope.to_string() }</span>
+                    <span class="muted">{ " goes back to what this revision says" }</span>
+                </p>
+            }
             <CommitCard commit={Commit::of_rollout(s, revisions.value().map(|v| v.as_slice()).unwrap_or(&[]))}
                 link=false body=true boxed=true {now} />
         }
         <div class="rollout-meta">
             <StatusLine of={s.standing.clone()} />
-            if s.reapply {
-                <Badge title="A rollout of the revision the fleet was already on, to correct drift">{ "re-apply" }</Badge>
-            }
             if let Some(f) = &d.fleet { <Changes tally={fleet_tally(f)} /> }
             <span class="muted">{ format!("{} · started {}", s.triggered_by, relative(s.started_at, now)) }</span>
             if let Some(f) = s.finished_at { <span class="muted">{ format!("finished {}", relative(f, now)) }</span> }
@@ -277,7 +281,7 @@ pub fn rollout_page(props: &Props) -> Html {
         <Refresh loading={detail.loading} reload={{ let (a, b) = (detail.reload.clone(), plans.reload.clone()); Callback::from(move |_| { a.emit(()); b.emit(()); }) }} />
         if admin && let Some(p) = next { { approve_button(&d, p, &plan_groups, &open) } }
         if admin { { controls(&d, None, &open) } }
-        if admin { { reapply_control(&d.summary, revisions.value().map(|v| v.as_slice()).unwrap_or(&[]), &revision_actions.open) } }
+        if admin { { repair_control(&d.summary, revisions.value().map(|v| v.as_slice()).unwrap_or(&[]), &revision_actions.open) } }
     </> };
 
     // A link may name a target the rollout does not have.
@@ -377,6 +381,8 @@ pub fn rollout_page(props: &Props) -> Html {
                 let unchanged = all().filter(|h| units::unchanged(h)).count();
                 let mut line = format!("{} in {} stages · {}/{} done", parts.join(", "), d.phases.len(), s.hosts_done, s.hosts_total);
                 if unchanged > 0 { line.push_str(&format!(" · {unchanged} unchanged")); }
+                let alone: u32 = d.phases.iter().map(|p| p.unchanged).sum();
+                if alone > 0 { line.push_str(&format!(" · {} left alone", count(alone as usize, "unit", "units"))); }
                 line
             }}>
                 <Pipeline detail={d.clone()} {fleet} runs={runs.clone()} {highlight}
@@ -395,24 +401,24 @@ pub fn rollout_page(props: &Props) -> Html {
     }
 }
 
-/// Re-apply for the latest finished rollout of the stable revision: a new
-/// rollout of it, to correct drift.
-fn reapply_control(
+/// Repair, for the latest finished rollout of the stable revision: what was
+/// changed outside Buckle goes back to it.
+fn repair_control(
     s: &buckle_api::RolloutSummary,
     revisions: &[buckle_api::RevisionSummary],
     open: &Callback<RevisionAsk>,
 ) -> Html {
     let rev = revisions.iter().find(|r| r.id == s.revision);
-    let Some(rev) = rev.filter(|r| reapplicable(s, Some(r))).cloned() else {
+    if !repairable(s, rev) {
         return html! {};
-    };
+    }
     let open = open.clone();
     let items = vec![
         MenuItem::new(
-            "Re-apply…",
-            Callback::from(move |_: MouseEvent| open.emit(RevisionAsk::Reapply(rev.clone()))),
+            "Repair…",
+            Callback::from(move |_: MouseEvent| open.emit(RevisionAsk::Repair(Default::default()))),
         )
-        .title("Roll this revision out again, to correct drift"),
+        .title("Put everything that was changed outside Buckle back to this revision"),
     ];
     html! {
         <SplitButton {items} menu_label="More rollout actions" testid="rollout-controls" />
@@ -610,7 +616,7 @@ pub(crate) fn controls(
     let standing = Standing {
         failed: failed(detail).len(),
         baking: baking(detail).len(),
-        no_rollback: detail.summary.action.is_some() || detail.summary.reapply,
+        no_rollback: !detail.summary.of_commit(),
     };
     let Some(d) = decisions(detail.summary.state, approve, standing) else {
         return html! {};

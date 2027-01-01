@@ -5,6 +5,7 @@ use super::stages::Step;
 use crate::store::PlanDoc;
 use buckle_api::{HostRolloutState, PhaseState, RolloutState, TargetKind};
 use buckle_core::model::{ApprovalPolicy, FleetConfig, Parallelism, StackApproval, StackConfig};
+use buckle_core::plan::ResourceKey;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -180,6 +181,9 @@ pub struct PhaseRuntime {
     /// An operator ended the phase's window early.
     #[serde(default)]
     pub window_ended: bool,
+    /// The placements the phase selects and has nothing new for.
+    #[serde(default)]
+    pub unchanged: u32,
 }
 
 fn one() -> u32 {
@@ -242,10 +246,9 @@ pub struct RolloutRuntime {
     /// An action rollout: what each target runs in place of an apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<RolloutAction>,
-    /// It re-applies the revision that was already stable when it froze
-    /// (correcting drift), so it has nothing to roll back to.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reapply: bool,
+    /// A repair: what it puts back to the stable revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<buckle_api::RepairScope>,
     /// Stacks of the revision with no row, because nothing they are given
     /// changed since they last applied: they count as on it once it
     /// completes, and are shown as done in their phase.
@@ -379,6 +382,10 @@ pub struct HostRuntime {
     /// The revision this host is being moved to (the rollout's, or the
     /// stable one in the stragglers stage).
     pub revision: String,
+    /// The target was removed since. One that comes back under its name has
+    /// its own part in the rollout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub former: bool,
     #[serde(default)]
     pub plan_changes: Option<u32>,
     #[serde(default)]
@@ -387,12 +394,19 @@ pub struct HostRuntime {
     /// ([`super::bake::planned`]); `None` without a plan that says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planned: Option<BTreeSet<String>>,
+    /// What of it had drifted when it was planned, in the units it changes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub drifted: BTreeSet<ResourceKey>,
     #[serde(default)]
     pub destructive: bool,
     /// The strictest `approval` among the units the plan changes: the
     /// stricter of it and the phase's holds.
     #[serde(default)]
     pub unit_approval: ApprovalPolicy,
+    /// A repair's row: `unit_approval` is what its units say of repairs, and
+    /// decides alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repair: bool,
     /// Outstanding RunHealth request (baseline).
     #[serde(default)]
     pub request_id: Option<String>,
@@ -531,6 +545,19 @@ pub struct HostRuntime {
     /// the fresh plan arrives and is compared with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previewed: Option<String>,
+    /// On a host: the units the rollout has something new for, its others
+    /// being left alone. `None` for all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<Vec<String>>,
+    /// What its plans give each unit, by path (see
+    /// [`crate::store::PlacementRecord::inputs`]): kept with the placement
+    /// once the row is healthy.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
+    /// The placements that ended with what it applied: a rollback brings
+    /// their units back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<crate::store::PlacementRecord>,
     /// The preview digest the current plan drifted from: the plan changed
     /// between the rollout's start and its stage opening.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -614,10 +641,6 @@ pub struct StackRow {
     /// The hosts the runner selects, as selector text.
     #[serde(default)]
     pub hosts: String,
-    /// What it is given, as of the Apply sent last (see
-    /// [`AppliedStack::inputs`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inputs: Option<String>,
 }
 
 impl StackRow {
@@ -638,20 +661,8 @@ impl StackRow {
                     .as_ref()
                     .map_or_else(String::new, |f| f.raw().to_owned())
             }),
-            inputs: None,
         }
     }
-}
-
-/// What a stack last applied (kv `stack.applied/NAME`). There is none from
-/// the moment an apply is sent until one succeeds: until then the stack may
-/// be anywhere between the two.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppliedStack {
-    /// [`buckle_core::engine::LoadedStack::input_digest`] of what it was
-    /// given: while that is unchanged there is nothing to plan.
-    pub inputs: String,
-    pub at: DateTime<Utc>,
 }
 
 /// A host's node of a cluster that drains it around disruptive runs
@@ -799,6 +810,27 @@ impl HostRuntime {
             .get(self.step)
             .cloned()
             .unwrap_or_else(super::stages::whole)
+    }
+
+    /// Everything the row covers, as one step.
+    pub fn covered(&self) -> Step {
+        Step {
+            modules: self.units.clone(),
+            ..super::stages::whole()
+        }
+    }
+
+    /// Takes what a fresh plan of the current step gives its units, in place
+    /// of what an earlier plan of it gave them.
+    pub fn take_inputs(&mut self, inputs: BTreeMap<String, String>) {
+        match self.current_step().modules {
+            Some(step) => self.inputs.retain(|path, _| {
+                let id = path.split_once('/').map_or(path.as_str(), |(_, id)| id);
+                !step.iter().any(|unit| unit == id)
+            }),
+            None => self.inputs.clear(),
+        }
+        self.inputs.extend(inputs);
     }
 
     /// The step after the current one, if any.

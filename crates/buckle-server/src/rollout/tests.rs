@@ -23,7 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+mod repair;
 mod stacks;
+mod unchanged;
 
 #[derive(Debug, Clone, Default)]
 struct Script {
@@ -104,8 +106,15 @@ struct Script {
     target_changes: Option<Vec<String>>,
     /// Every health report for a cluster target has this workload failing.
     failing_workload: Option<String>,
+    /// The units the host has: its plans are real plans changing those asked
+    /// for, as are those of its cluster's workloads.
+    units: Vec<String>,
     /// The agent's own plans are real plans changing these modules.
     host_changes: Option<Vec<String>>,
+    /// With `units`: those a plan has nothing to change of, and those it
+    /// holds as they are.
+    still: Vec<String>,
+    held: Vec<String>,
     /// Never answer an Apply of this workload (a deployment still followed).
     silent_workload: Option<String>,
     /// The JSON of the agent's own plans, in place of the default.
@@ -388,6 +397,24 @@ impl Harness {
         );
     }
 
+    /// An operator removes `host` and its history.
+    async fn remove(&mut self, host: &str) {
+        let name = host.to_owned();
+        self.store
+            .call(move |db| db.hosts().remove(&name, chrono::Utc::now()).map(|_| ()))
+            .await
+            .unwrap();
+        self.disconnect(host);
+        self.handle.host_removed(host);
+    }
+
+    /// The agent of a removed `host` registers it again.
+    async fn come_back(&mut self, host: &str, tier: &str, on: Option<&str>) {
+        self.enrol(host, tier).await;
+        self.handle.host_changed(host);
+        self.connect(host, on);
+    }
+
     /// An in-cluster executor of `cluster`, enrolled by workload identity.
     async fn enrol_executor(&mut self, host: &str, cluster: &str) {
         let now = self.clock.now();
@@ -464,6 +491,26 @@ impl Harness {
                                 .clone()
                                 .or(s.target_plan_error.clone())
                                 .unwrap_or_default(),
+                            ..Default::default()
+                        }))
+                    }
+                    SMsg::Plan(p) if !s.units.is_empty() => {
+                        let units = match p.workload.is_empty() {
+                            true => asked_for(&s.units, &p.select),
+                            false => vec![p.workload.clone()],
+                        };
+                        let there = |u: &&String| !s.held.contains(u) && !s.still.contains(u);
+                        let changes: Vec<String> = units.iter().filter(there).cloned().collect();
+                        reply(AMsg::Plan(PlanResult {
+                            digest: format!("{}:{}", p.revision, units.join(",")),
+                            changes: changes.len() as u32,
+                            plan_json: match p.workload.is_empty() {
+                                true => plan_json_of(&s.units, &changes, &s.held),
+                                false => plan_json_changing(&changes),
+                            },
+                            target: p.target,
+                            workload: p.workload,
+                            revision: p.revision,
                             ..Default::default()
                         }))
                     }
@@ -659,6 +706,8 @@ impl Harness {
                         }
                         let changed = if s.unchanged && a.target.is_empty() {
                             vec![]
+                        } else if !s.units.is_empty() && a.target.is_empty() {
+                            asked_for(&s.units, &a.select)
                         } else {
                             // A placement's run changes its workload.
                             s.changed.clone().unwrap_or_else(|| {
@@ -814,6 +863,7 @@ impl Harness {
         self.handle.connected(Connected {
             host: host.to_owned(),
             applied_revision: applied.map(str::to_owned),
+            known_revision: applied.map(str::to_owned),
             last_plan_digest: None,
             unreported_apply_revisions: unreported,
             new_session: true,
@@ -1004,6 +1054,12 @@ impl Harness {
     }
 }
 
+/// Those of `units` that `select`, a step's, asks for.
+fn asked_for(units: &[String], select: &str) -> Vec<String> {
+    let asked = |unit: &&String| select.is_empty() || select.contains(&format!("\"{unit}\""));
+    units.iter().filter(asked).cloned().collect()
+}
+
 /// A plan's JSON changing one resource of each of `modules`.
 fn plan_json_changing(modules: &[String]) -> Vec<u8> {
     let modules: Vec<_> = modules
@@ -1020,6 +1076,23 @@ fn plan_json_changing(modules: &[String]) -> Vec<u8> {
         &serde_json::json!({"revision": "r1", "host": "c", "digest": "d", "modules": modules}),
     )
     .unwrap()
+}
+
+/// A host's plan as its agent makes it: it lists each of `units`, those it
+/// was not asked about too, and holds `held`.
+fn plan_json_of(units: &[String], changing: &[String], held: &[String]) -> Vec<u8> {
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&plan_json_changing(changing)).unwrap();
+    let still = units
+        .iter()
+        .filter(|u| !held.contains(u) && !changing.contains(u));
+    let still = still.map(|unit| serde_json::json!({"module": unit, "steps": []}));
+    plan["modules"].as_array_mut().unwrap().extend(still);
+    let held = held
+        .iter()
+        .map(|u| serde_json::json!({"module": u, "reason": "it is paused"}));
+    plan["held"] = held.collect();
+    serde_json::to_vec(&plan).unwrap()
 }
 
 /// An agent's `ApplyOutcome` JSON for a run that changed `changed`.
@@ -1688,27 +1761,21 @@ async fn continue_waives_the_failed_checks_and_finishes() {
     assert_eq!(host(&hosts, "a").runtime.waived_checks, vec!["web/http"]);
 }
 
+/// Starting the stable revision again brings there what is not on it, and
+/// leaves the rest as it is, drift too.
 #[tokio::test(start_paused = true)]
-async fn a_reapply_of_the_stable_revision_has_nothing_to_roll_back_to() {
+async fn a_rollout_of_the_stable_revision_plans_what_is_not_on_it() {
     let mut h = Harness::new().await;
     h.revision("r1", "  health: { bake: 30s }\n").await;
     h.enrol("a", "web").await;
     h.connect("a", None);
+    h.script("a", |s| s.units = vec!["web".into()]);
     let first = h.start("r1").await;
-    let (r, _) = h.wait_state(&first, RolloutState::Completed).await;
-    assert!(!r.runtime.reapply);
-    h.script("a", |s| s.apply_fail = Some(vec![]));
+    h.wait_state(&first, RolloutState::Completed).await;
     let id = h.start("r1").await;
-    let (r, _) = h.wait_state(&id, RolloutState::Paused).await;
-    assert!(r.runtime.reapply);
+    let (r, rows) = h.wait_state(&id, RolloutState::Completed).await;
     assert_eq!(r.runtime.previous_stable, None);
-    let refused = h
-        .command(Command::Rollback {
-            rollout: id.clone(),
-            note: String::new(),
-        })
-        .await;
-    assert!(refused.is_err(), "a re-apply cannot be rolled back");
+    assert!(rows.is_empty(), "{rows:#?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -3571,10 +3638,10 @@ async fn a_plan_error_in_a_later_phase_is_charged_when_that_phase_starts() {
     assert!(hosts.iter().all(|x| x.state == HostPhase::Healthy));
 }
 
-/// Forgetting a host mid-rollout skips it (it is neither waited for nor a
+/// Removing a host mid-rollout skips it (it is neither waited for nor a
 /// failure), and when it registers again it is no longer excluded.
 #[tokio::test(start_paused = true)]
-async fn a_host_forgotten_mid_rollout_is_skipped_and_can_register_again() {
+async fn a_host_removed_mid_rollout_is_skipped_and_can_register_again() {
     let mut h = Harness::new().await;
     let policy = "  health: { bake: 30s }\n  phases:\n    - { name: web, select: 'true', parallel: 2, max_failures: 0 }\n";
     h.revision("r1", policy).await;
@@ -3590,15 +3657,15 @@ async fn a_host_forgotten_mid_rollout_is_skipped_and_can_register_again() {
     })
     .await;
     h.store
-        .call(|db| db.hosts().delete("a").map(|_| ()))
+        .call(|db| db.hosts().remove("a", chrono::Utc::now()).map(|_| ()))
         .await
         .unwrap();
     h.disconnect("a");
-    h.handle.host_changed("a");
+    h.handle.host_removed("a");
     let (_, hosts) = h.wait_state(&id, RolloutState::Completed).await;
     let a = host(&hosts, "a");
     assert_eq!(a.state, HostPhase::Skipped);
-    assert!(a.runtime.error.as_deref().unwrap().contains("forgotten"));
+    assert!(a.runtime.error.as_deref().unwrap().contains("removed"));
 
     // It registers afresh (the gRPC layer tells the controller).
     h.enrol("a", "web").await;
@@ -3608,6 +3675,79 @@ async fn a_host_forgotten_mid_rollout_is_skipped_and_can_register_again() {
     let (_, hosts) = h.wait_state(&second, RolloutState::Completed).await;
     assert_eq!(host(&hosts, "a").state, HostPhase::Healthy);
     assert_eq!(host(&hosts, "a").phase, "web");
+}
+
+/// A host removed after its rollout and enrolled again is a new host to it:
+/// what the former one did does not count as its configuration, whatever its
+/// agent says it is on.
+#[rstest::rstest]
+#[case::with_no_revision(None)]
+#[case::on_the_stable_revision(Some("r2"))]
+#[tokio::test(start_paused = true)]
+async fn a_host_that_comes_back_after_its_removal_is_configured_again(#[case] on: Option<&str>) {
+    let mut h = on_stable_r1("").await;
+    let id = h.start("r2").await;
+    h.wait_state(&id, RolloutState::Completed).await;
+    h.remove("w1").await;
+    h.come_back("w1", "web", on).await;
+    h.wait(&id, "w1 configured again", |_, hosts| {
+        let w1 = host(hosts, "w1");
+        w1.phase == STRAGGLERS && w1.state == HostPhase::Healthy
+    })
+    .await;
+}
+
+/// The same while the rollout that configured the former one goes on: until
+/// that is done, the host has the stable revision.
+#[tokio::test(start_paused = true)]
+async fn a_host_removed_and_back_in_one_rollout_is_configured_by_it() {
+    let mut h = on_stable_r1("").await;
+    h.script("w1", |s| s.silent_apply = true);
+    let id = h.start("r2").await;
+    h.wait(&id, "w1 applying", |_, hs| {
+        host(hs, "w1").state == HostPhase::Applying
+    })
+    .await;
+    h.log.lock().unwrap().clear();
+    h.remove("c1").await;
+    h.come_back("c1", "canary", None).await;
+    h.idle(120).await;
+    let on =
+        |(_, host, apply): &(_, String, pb::Apply)| (host == "c1").then(|| apply.revision.clone());
+    assert_eq!(
+        h.applies().iter().filter_map(on).collect::<Vec<_>>(),
+        ["r1"]
+    );
+    h.script("w1", |s| s.silent_apply = false);
+    h.disconnect("w1");
+    h.connect("w1", Some("r1"));
+    let before = h.applies().iter().filter(|a| a.1 == "c1").count();
+    h.wait(&id, "c1 configured again", |r, _| {
+        r.state == RolloutState::Completed
+            && h.applies().iter().filter(|a| a.1 == "c1").count() > before
+    })
+    .await;
+}
+
+/// A removed host has nothing to roll back, and holds no rollback up.
+#[tokio::test(start_paused = true)]
+async fn a_rollback_leaves_a_removed_host_out() {
+    let mut h = on_stable_r1("").await;
+    h.script("d1", |s| s.apply_fail = Some(vec![]));
+    let id = h.start("r2").await;
+    h.wait_state(&id, RolloutState::Paused).await;
+    h.remove("c1").await;
+    h.command(Command::Rollback {
+        rollout: id.clone(),
+        note: String::new(),
+    })
+    .await
+    .unwrap();
+    h.wait_state(&id, RolloutState::RolledBack).await;
+    let asked = h.sent(|_, m| matches!(m, SMsg::Rollback(_)));
+    let asked: std::collections::BTreeSet<String> =
+        asked.into_iter().map(|(_, host, _)| host).collect();
+    assert_eq!(asked, ["d1".to_owned(), "w1".to_owned()].into());
 }
 
 const THREE_PHASES: &str = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.groups contains \"canary\"' }\n    - { name: web, select: 'target.groups contains \"web\"' }\n    - { name: db, select: 'target.groups contains \"db\"' }\n";

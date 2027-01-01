@@ -30,14 +30,19 @@ With `rollout.trigger: manual`, or to re-run a revision, use **Start rollout…*
 Rollouts. A revision that arrives while another rollout is running waits for it or replaces it,
 according to `rollout.supersede`.
 
-### Re-apply the stable revision
+### Repair what drifted
 
-**Re-apply…** on the stable revision's row (or on the page of its latest finished rollout) starts
-a new rollout of the revision the fleet is already on, to correct drift or redo manual changes.
+A rollout plans only the units its commit changed, and those that a new label has since given to a
+target, changed there or taken from it. What was changed outside Buckle elsewhere stays as it is. **Repair…** puts it back to the stable revision:
 
-- Every target plans again; only what drifted changes, through the usual phases, approvals and bakes.
-- Targets with nothing to change finish without a baseline, gate or bake.
-- A re-apply has nothing to roll back to: pause or abort it instead.
+- **Where.** On the **Drift** panel of a host, cluster or stack for one unit or the target, and on
+  the stable revision's row for everything. `POST /api/v1/repairs` takes the same scope:
+  `{"target": "pi-1", "units": ["host/sysctl"]}`, without `units` all of the target, `{}` everything.
+- **What it asks.** Each target shows what would change and waits for approval, unless the unit's
+  [`drift.approval`](../units/README.md#drift) allows it. The phases' own approvals do not apply;
+  their order, `parallel` and bakes do.
+- **Beside other rollouts.** It starts when none is under way, and a new commit takes over from it:
+  what is being applied finishes, the rest stays as it was. It has nothing to roll back to: pause or abort it instead.
 
 ## 2. Watch the pipeline
 

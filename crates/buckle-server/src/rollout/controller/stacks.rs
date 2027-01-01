@@ -20,7 +20,7 @@
 //!
 //! [`LoadedStack::input_digest`]: buckle_core::engine::LoadedStack::input_digest
 
-use super::super::model::{AppliedStack, SettledStack, StackRow};
+use super::super::model::{SettledStack, StackRow};
 use super::*;
 use buckle_core::model::Driver;
 use buckle_core::stacks::{OutputRef, of_target};
@@ -61,16 +61,28 @@ impl Controller {
                     .push(buckle_core::stacks::target(&stack.config.name)),
             }
         }
-        // A re-apply plans everything again: it is there to correct drift.
+        // A repair is of what it was asked for, and of nothing else.
+        if let Some(scope) = &live.record.runtime.repair {
+            selected.retain(|(stack, _)| {
+                let name = &stack.config.name;
+                scope.covers(&buckle_core::stacks::target(name), name)
+                    && self.applied_stack(name).is_some()
+            });
+            out.untargeted.retain(|target| scope.covers_target(target));
+            let rows = selected
+                .iter()
+                .map(|(s, phase)| self.planned_row(ri, s, *phase, phases));
+            out.rows = rows.collect();
+            return out;
+        }
         let mut going: BTreeSet<&str> = selected
             .iter()
             .filter(|(stack, _)| {
                 let given = self.secrets.outputs.pick(&stack.reads());
-                live.record.runtime.reapply
-                    || self
-                        .applied_stacks
-                        .get(&stack.config.name)
-                        .is_none_or(|a| a.inputs != stack.input_digest(revision, &given).as_str())
+                self.applied_stack(&stack.config.name)
+                    .is_none_or(|applied| {
+                        applied.inputs != stack.input_digest(revision, &given).as_str()
+                    })
             })
             .map(|(stack, _)| stack.config.name.as_str())
             .collect();
@@ -98,24 +110,32 @@ impl Controller {
                 });
                 continue;
             }
-            let target = buckle_core::stacks::target(name);
-            let first = self
-                .stacks
-                .get(&target)
-                .is_none_or(|known| known.applied.is_none());
-            out.rows.push(self.stack_row(
-                ri,
-                target,
-                (*phase, &phases[*phase].name),
-                HostRuntime {
-                    revision: live.record.revision.clone(),
-                    stack: Some(StackRow::new(&stack.config, &revision.fleet, first)),
-                    ..Default::default()
-                },
-            ));
+            out.rows.push(self.planned_row(ri, stack, *phase, phases));
         }
         out.rows.extend(self.removal_rows(ri, phases).await);
         out
+    }
+
+    /// The row of `stack`, to be planned in `phases[phase]`.
+    fn planned_row(
+        &self,
+        ri: usize,
+        stack: &buckle_core::engine::LoadedStack,
+        phase: usize,
+        phases: &[buckle_core::model::PhasePolicy],
+    ) -> RolloutHostRecord {
+        let live = &self.live[ri];
+        let target = buckle_core::stacks::target(&stack.config.name);
+        let first = self
+            .stacks
+            .get(&target)
+            .is_none_or(|known| known.applied.is_none());
+        let runtime = HostRuntime {
+            revision: live.record.revision.clone(),
+            stack: Some(StackRow::new(&stack.config, &live.revision.fleet, first)),
+            ..Default::default()
+        };
+        self.stack_row(ri, target, (phase, &phases[phase].name), runtime)
     }
 
     /// What becomes of stack `name` once it leaves the repository: what the
@@ -322,46 +342,20 @@ impl Controller {
         }
     }
 
-    /// Row `hi`'s Apply went out: a stack may be anywhere from now on, so
-    /// what it last applied no longer describes it.
-    pub(super) fn stack_apply_sent(&mut self, ri: usize, hi: usize) {
-        let inputs = match self.stack_of(ri, hi) {
-            Some(stack) => {
-                let given = self.secrets.outputs.pick(&stack.reads());
-                Some(stack.input_digest(&self.live[ri].revision, &given))
-            }
-            None => None,
-        };
-        let row = &mut self.live[ri].hosts[hi];
-        let Some(stack) = &mut row.runtime.stack else {
-            return;
-        };
-        stack.inputs = inputs.map(|d| d.to_string());
-        if let Some(name) = of_target(&row.host).map(str::to_owned)
-            && self.applied_stacks.remove(&name).is_some()
-        {
-            self.applied_dirty.insert(name);
-        }
+    /// What stack `name` last applied.
+    pub(super) fn applied_stack(&self, name: &str) -> Option<&crate::store::PlacementRecord> {
+        let unit = buckle_core::model::UnitId::new(Driver::Terraform, name);
+        self.applied
+            .get(&buckle_core::stacks::target(name), &unit.to_string())
+            .filter(|applied| !applied.inputs.is_empty())
     }
 
-    /// Row `hi` applied: a stack is on what it was given, or destroyed.
+    /// Row `hi` applied: a stack that was removed is there no more.
     pub(super) fn stack_applied(&mut self, ri: usize, hi: usize) {
-        let now = self.now();
         let row = &self.live[ri].hosts[hi];
-        let (Some(stack), Some(name)) = (&row.runtime.stack, of_target(&row.host)) else {
-            return;
-        };
-        if row.runtime.removal {
+        if row.runtime.kind == TargetKind::Stack && row.runtime.removal {
             self.destroyed.push(row.host.clone());
-            return;
         }
-        let Some(inputs) = stack.inputs.clone() else {
-            return;
-        };
-        let name = name.to_owned();
-        self.applied_stacks
-            .insert(name.clone(), AppliedStack { inputs, at: now });
-        self.applied_dirty.insert(name);
     }
 
     /// Whether removed stack `hi` may be destroyed: it goes last, once every
@@ -709,9 +703,7 @@ impl Controller {
         self.stewards_dirty.remove(target);
         self.stacks.remove(target);
         self.no_runner.remove(target);
-        if self.applied_stacks.remove(&name).is_some() {
-            self.applied_dirty.insert(name.clone());
-        }
+        self.applied.forget(target);
         self.audit(
             "controller",
             "stack.removed",
@@ -753,8 +745,8 @@ impl Controller {
         // Leases come and go more often than that: the check is due an
         // interval after the stack was last known to match, whoever held it.
         let last = of_target(target)
-            .and_then(|name| self.applied_stacks.get(name))
-            .map(|a| a.at)
+            .and_then(|name| self.applied_stack(name))
+            .and_then(|a| a.at)
             .max(record.drift_at);
         let now = self.now();
         let seconds = |seconds| prost_types::Duration { seconds, nanos: 0 };

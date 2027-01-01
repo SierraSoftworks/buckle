@@ -50,8 +50,8 @@ The repository moves by hand, in one commit.
    unit**: a `nomad`, `kubernetes` or `terraform` unit would stay where it runs, since the server
    cannot read the old commit to tell that it was there, and a host would undo its own at once.
 5. **Check** the plan of its first rollout, waiting for approval: no changes. What Buckle stamps on
-   jobs and objects, and what it remembers of each unit, keeps its name, so only a `terraform` unit
-   is planned again, to an empty plan. `buckle plan --config .` on a host shows less: it lacks the
+   jobs and objects, and what it remembers of each unit, keeps its name, so every unit is planned
+   once more, to an empty plan. `buckle plan --config .` on a host shows less: it lacks the
    labels, secrets and outputs that the server holds.
 
 ### What the server holds itself
@@ -63,6 +63,11 @@ The repository moves by hand, in one commit.
   `trust` before the upgrade.
 - **An executor inside a cluster** is refused between the upgrade and the merge, since who may serve
   the cluster is written in the repository. It connects by itself once that is read.
+
+- **The database** is rewritten on the first start, which needs free disk of about 2.3 times its
+  size. The server snapshots it first and does not start the upgrade without one. What runs now and
+  every run that changed something carry over.
+- **Files of old revisions** go: those in use and the newest 20 stay, and their archives for 90 days.
 
 ## The server
 
@@ -98,11 +103,11 @@ it is seven days old, when it could no longer be restored).
 
 The server sweeps its database hourly and returns the space it frees to the file system.
 
-- **Health readings**: stored as runs of identical readings, kept 30 days after last seen.
+- **Health**: a check is written when what it reads changes, and what it read before is kept 90 days.
 - **Facts**: the latest report per target only.
 - **Rollouts and runs**: after 90 days a finished rollout's plans and a run's outcome and step
-  events are dropped; the rows and their summaries stay. Each target's newest row, newest healthy
-  row and newest run keep everything.
+  events are dropped; the rows and their summaries stay for as long as the target does (see
+  [Removing a host](./hosts.md#removing-a-host)). What each unit last applied from keeps everything.
 
 The first start of a release with this sweep compacts the database once (a `VACUUM`), which needs
 free space for a copy of it.

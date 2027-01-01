@@ -557,6 +557,10 @@ session cookie or behind the same ACLs. Useful endpoints:
 | `POST /api/v1/rollouts/{id}/hosts/{host}/retry`, `…/expedite`, `…/force`, `…/skip`, `…/continue` | Host decisions within a rollout (admin, CSRF-protected, audited). |
 | `POST /api/v1/rollouts/{id}/phases/{phase}/expedite` | End the bake of every baking host in one phase (admin, CSRF-protected, audited). |
 | `POST /api/v1/targets/{id}/steward` | Moves a cluster's lease to the host in the body (`{"host": …, "note": …}`), which must qualify now (admin, CSRF-protected, audited). |
+| `GET /api/v1/placements` | Each unit on each target with its state, the most pressing first, 100 at a time (`after` takes an answer's `next`). Narrow with `target`, `unit`, `driver`, `state` and `q`; `sort=unit` lists by name. |
+| `GET /api/v1/units` | The same, one row for each unit with its placements counted by state. |
+| `GET /api/v1/changes?since=` | The placements, targets and rollouts that changed since an earlier answer's `next`, and what is gone. `reset` means too much did: load the page again. |
+| `POST /api/v1/repairs` | Starts a [repair](../operations/rollouts.md#repair-what-drifted) of `{"target": …, "units": […]}`; without `units` the whole target, without `target` the fleet (admin, CSRF-protected, audited). |
 | `POST /api/v1/targets/{id}/drift` | Asks a host, a cluster's steward or a stack's runner to check for drift now; a body of `{"workload": …}` checks one placement (admin, CSRF-protected, audited). Needs agents that announce `check_drift`. |
 | `POST /api/v1/units/suspend`, `POST /api/v1/units/resume` | Suspends or resumes a unit on hosts or clusters, by `target` or `selector`, with a required `note` ([suspending](../operations/hosts.md#suspending-a-unit); admin, CSRF-protected, audited). Needs agents that announce `unit_pause`. |
 | `GET /api/v1/units/paused` | The suspended units, with their notes and review dates; one target's are `paused_units` of `GET /api/v1/hosts/{id}`. |

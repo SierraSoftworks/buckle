@@ -273,6 +273,11 @@ impl DriftPolicy {
     fn default_approval() -> ApprovalPolicy {
         ApprovalPolicy::Required
     }
+
+    /// The approval a repair of a unit takes, whose `drift` is `policy`.
+    pub fn approval_of(policy: Option<&Self>) -> ApprovalPolicy {
+        policy.map_or_else(Self::default_approval, |p| p.approval)
+    }
 }
 
 /// `unit.yaml`, with the `spec` of the driver `S` belongs to.

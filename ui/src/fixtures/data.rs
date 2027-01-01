@@ -794,7 +794,7 @@ pub fn active_rollout(now: DateTime<Utc>) -> RolloutDetail {
             trace_url: Some(trace_url(TRACE)),
             action: None,
             changes: None,
-            reapply: false,
+            repair: None,
         },
         phases,
         plans: plans(),
@@ -1142,6 +1142,7 @@ pub(super) fn step(
         unified: None,
         preview: None,
         destructive: matches!(diff, Some((DiffKind::Delete, _))),
+        drifted: false,
         locks: if kind.starts_with("apt.") {
             vec!["apt".into()]
         } else {
@@ -1177,15 +1178,18 @@ fn common_module() -> ModuleView {
                 "/etc/ssh/sshd_config:PasswordAuthentication",
                 Some((DiffKind::Update, "append line PasswordAuthentication no")),
             ),
-            with_diff(
-                step(
-                    "common",
-                    "sysctl.param",
-                    "vm.swappiness",
-                    Some((DiffKind::Update, "1 → 1 (drift: current 60)")),
-                ),
-                "--- current\n+++ planned\n@@ -1 +1 @@\n-vm.swappiness = 60\n+vm.swappiness = 1\n",
-            ),
+            StepView {
+                drifted: true,
+                ..with_diff(
+                    step(
+                        "common",
+                        "sysctl.param",
+                        "vm.swappiness",
+                        Some((DiffKind::Update, "60 → 1")),
+                    ),
+                    "--- current\n+++ planned\n@@ -1 +1 @@\n-vm.swappiness = 60\n+vm.swappiness = 1\n",
+                )
+            },
         ],
         handlers: vec![],
         deferred: false,
@@ -1718,7 +1722,7 @@ fn finished(
             trace_url: Some(trace_url(&fake_trace(id.parse().unwrap_or(0)))),
             action: None,
             changes: None,
-            reapply: false,
+            repair: None,
         },
         phases,
         fleet: None,
@@ -1760,7 +1764,7 @@ fn skipped(id: &str, rev: &str, message: &str, by: &str, at: DateTime<Utc>) -> R
             trace_url: None,
             action: None,
             changes: None,
-            reapply: false,
+            repair: None,
         },
         phases: vec![],
         fleet: None,
@@ -2622,6 +2626,7 @@ fn cluster_detail(host: &HostSummary, now: DateTime<Utc>) -> HostDetail {
         .find(|r| r.local.is_none())
         .map(|r| super::runs::report_for(&host.id, r, now));
     HostDetail {
+        partial: false,
         summary: host.clone(),
         facts: json!({"cluster": {"kind": "nomad", "nodes": if home { 8 } else { 0 }}}),
         facts_at: home.then(|| now - Duration::minutes(2)),
@@ -2879,6 +2884,7 @@ pub fn host_detail(host: &HostSummary, now: DateTime<Utc>) -> HostDetail {
         }
     }
     HostDetail {
+        partial: false,
         summary: host.clone(),
         facts: if pending {
             json!({"os": {"family": "debian"}, "net": {"hostname": host.id}})
@@ -2908,6 +2914,7 @@ pub(super) fn stack_record(
 ) -> HostDetail {
     let recent_runs = super::runs::summaries(&summary, now);
     HostDetail {
+        partial: false,
         latest_run: recent_runs
             .first()
             .map(|r| super::runs::report_for(&summary.id, r, now)),
@@ -3042,7 +3049,6 @@ fn host_checks(results: &[HealthResultDto], host: &str) -> Vec<HostCheck> {
                     status: "pass".into(),
                     worst: worst.into(),
                     reason: None,
-                    readings: 40,
                     first_at: r.at - Duration::days(days),
                     last_at: r.at - Duration::days(days - 1),
                 };
@@ -3076,7 +3082,6 @@ fn host_checks(results: &[HealthResultDto], host: &str) -> Vec<HostCheck> {
                     status: r.status.clone(),
                     worst: r.status.clone(),
                     reason: r.reason.clone(),
-                    readings: 0,
                     first_at: r.at,
                     last_at: r.at,
                 },
@@ -3085,7 +3090,6 @@ fn host_checks(results: &[HealthResultDto], host: &str) -> Vec<HostCheck> {
         let e = &mut c.history[0];
         e.status = r.status.clone();
         e.reason = r.reason.clone();
-        e.readings += 1;
         e.last_at = r.at;
         if rank(&r.status) > rank(&e.worst) {
             e.worst = r.status.clone();

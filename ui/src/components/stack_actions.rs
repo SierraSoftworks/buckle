@@ -1,7 +1,7 @@
 //! A Terraform stack's actions behind one split button, the same on the
 //! list and on its page, with the dialogs they open.
 
-use buckle_api::{RolloutSummary, StackSummary};
+use buckle_api::{RepairScope, StackSummary};
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -55,14 +55,13 @@ pub fn use_stack_actions(on_done: Callback<()>) -> StackActions {
     let navigator = use_navigator();
     let check = use_drift_check(on_done.clone());
     let revisions = use_revision_actions();
-    let rollouts = use_state(Vec::<RolloutSummary>::new);
     let ask = use_state(|| None::<(StackSummary, StackAction)>);
     let busy = use_state(|| false);
     let error = use_state(|| None::<String>);
 
     let on_ask = {
-        let (ask, error, toast) = (ask.clone(), error.clone(), toast.clone());
-        let (open, rollouts) = (revisions.open.clone(), rollouts.clone());
+        let (ask, error) = (ask.clone(), error.clone());
+        let open = revisions.open.clone();
         Callback::from(
             move |(s, action): (StackSummary, StackAction)| match action {
                 StackAction::Approve => {
@@ -72,19 +71,10 @@ pub fn use_stack_actions(on_done: Callback<()>) -> StackActions {
                     }
                 }
                 StackAction::CheckDrift => check.emit((vec![stack_target(&s.name)], None)),
-                StackAction::Reapply => {
-                    let (toast, open, rollouts) = (toast.clone(), open.clone(), rollouts.clone());
-                    spawn_local(async move {
-                        let (found, running) =
-                            futures::future::join(api::revisions(0), api::rollouts(0)).await;
-                        rollouts.set(running.map(|p| p.items).unwrap_or_default());
-                        match found.map(|p| p.items.into_iter().find(|r| r.is_stable)) {
-                            Ok(Some(stable)) => open.emit(RevisionAsk::Reapply(stable)),
-                            Ok(None) => toast.error("There is no stable revision to re-apply yet."),
-                            Err(e) => toast.error(format!("The stable revision is unknown: {e}")),
-                        }
-                    });
-                }
+                StackAction::Repair => open.emit(RevisionAsk::Repair(RepairScope {
+                    target: Some(stack_target(&s.name)),
+                    units: Vec::new(),
+                })),
                 StackAction::Unlock | StackAction::PushState => {
                     error.set(None);
                     ask.set(Some((s, action)));
@@ -137,7 +127,7 @@ pub fn use_stack_actions(on_done: Callback<()>) -> StackActions {
         on_ask,
         dialog: html! { <>
             { own.unwrap_or_default() }
-            { revisions.dialog(&rollouts) }
+            { revisions.dialog(&[]) }
         </> },
     }
 }

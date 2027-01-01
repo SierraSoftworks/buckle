@@ -330,7 +330,7 @@ impl Shared {
         let drift = Report::Drift {
             revision: plan.revision.clone(),
             plan: drifted.then_some(plan),
-            corrected: false,
+            repaired: Vec::new(),
         };
         self.sink.send(about.report(drift)).await;
     }

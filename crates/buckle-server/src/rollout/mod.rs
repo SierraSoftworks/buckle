@@ -19,7 +19,7 @@ pub use controller::{
     encode_pending_report, pending_report_key, spawn,
 };
 pub use link::{HostLink, Sessions};
-pub use model::{AppliedStack, RolloutAction};
+pub use model::RolloutAction;
 
 #[cfg(test)]
 mod tests;

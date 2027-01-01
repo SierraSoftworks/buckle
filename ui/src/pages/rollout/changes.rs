@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use buckle_api::{
-    DiffKind, FleetPlan, FleetStep, HostSummary, PlanGroup, RemovalView, RolloutDetail, Shared,
-    State, StepOutcome, StepView,
+    DiffKind, FleetPlan, FleetStep, HostSummary, PlanGroup, RemovalView, RolloutDetail,
+    RolloutState, Shared, State, StepOutcome, StepView,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -136,7 +136,7 @@ pub(super) fn changes_pane(props: &ChangesProps) -> Html {
                 }
                 <div class="areas__pane" id="changes-pane" data-testid="area-pane">{ pane }</div>
             </div>
-            { foot(d, areas) }
+            { foot(props) }
         </ContextProvider<Phases>>
         </ContextProvider<FactExemplars>>
     }
@@ -518,6 +518,9 @@ fn change_row(props: &ChangeRowProps) -> Html {
                 if chosen.destructive && !matches!(chosen.diff, Some(DiffKind::Delete | DiffKind::Replace)) {
                     <Badge tone={Tone::Danger}>{ icons::alert() }{ "destructive" }</Badge>
                 }
+                if chosen.drifted {
+                    <Badge title="This was changed outside Buckle since it was last applied. Applying puts it back.">{ "drifted" }</Badge>
+                }
                 if chosen.always_runs { <Badge tone={Tone::Warn}>{ "always runs" }</Badge> }
                 if s.variants.len() > 1 { <span class="change__scope">{ format!("{} versions", s.variants.len()) }</span> }
                 { scope(&props.targets, &changed, &phases) }
@@ -658,10 +661,16 @@ fn nothing(props: &ChangesProps) -> Html {
             <div class="plans">{ for props.plans.iter().map(|g| html! { <PlanGroupView group={g.clone()} /> }) }</div>
         };
     }
-    let text = if !props.areas.unplanned.is_empty() && !rollout_finished(d.summary.state) {
-        "Nothing is planned yet. What changes shows here as the targets answer with their plans."
-    } else {
-        "This rollout changes nothing: every target is already as configured."
+    let s = &d.summary;
+    let waits = matches!(s.state, RolloutState::Detected | RolloutState::Planning);
+    let unplanned = waits || s.state == RolloutState::Skipped || !props.areas.unplanned.is_empty();
+    let text = match (unplanned, rollout_finished(s.state)) {
+        (true, false) => {
+            "Nothing is planned yet. What changes shows here as the targets answer with their plans."
+        }
+        (true, true) => "It ended before anything was planned.",
+        _ if s.repair.is_some() => "Nothing to repair: every target is as configured.",
+        _ => "This rollout changes nothing.",
     };
     html! { <p class="muted">{ text }</p> }
 }
@@ -681,7 +690,8 @@ fn listed(names: &[impl AsRef<str>]) -> String {
 }
 
 /// What the rollout leaves alone, and what is not known yet.
-fn foot(d: &RolloutDetail, areas: &Areas) -> Html {
+fn foot(props: &ChangesProps) -> Html {
+    let (d, areas) = (&props.detail, &props.areas);
     let held: Vec<String> = d
         .fleet
         .iter()
@@ -689,10 +699,38 @@ fn foot(d: &RolloutDetail, areas: &Areas) -> Html {
         .map(|n| n.value.module.clone())
         .collect();
     let is = |n: usize| if n == 1 { "is" } else { "are" };
+    // A repair of some units did not look at the others.
+    let asked = |name: &String| match &d.summary.repair {
+        Some(r) => r.units.is_empty() || r.units.contains(name),
+        None => true,
+    };
+    let (found, others): (Vec<String>, Vec<String>) =
+        areas.unchanged.iter().cloned().partition(asked);
+    let why = match d.summary.of_commit() {
+        true => "not changed by this commit and left alone",
+        false => "as configured",
+    };
+    let alone = [(found, why), (others, "not part of this repair")];
+    // What a commit leaves alone stays as someone changed it.
+    let mut drifted: Vec<&str> = Vec::new();
+    if d.summary.of_commit() && !rollout_finished(d.summary.state) {
+        let here = d.phases.iter().flat_map(|p| &p.hosts);
+        drifted.extend(
+            here.filter_map(|h| props.hosts.get(units::cluster(h).unwrap_or(&h.host)))
+                .filter(|h| h.drifted)
+                .map(|h| h.id.as_str()),
+        );
+        drifted.sort_unstable();
+        drifted.dedup();
+    }
     html! {
         <div class="areas__foot" data-testid="areas-foot">
-            if !areas.unchanged.is_empty() {
-                <p title={areas.unchanged.join(", ")}>{ format!("{} {} already as configured.", listed(&areas.unchanged), is(areas.unchanged.len())) }</p>
+            { for alone.iter().filter(|(names, _)| !names.is_empty()).map(|(names, why)| html! {
+                <p title={names.join(", ")}>{ format!("{} {} {why}.", listed(names), is(names.len())) }</p>
+            }) }
+            if !drifted.is_empty() {
+                <p title={drifted.join(", ")} data-testid="areas-drift">{ format!("{} {} drifted. What this commit does not change there stays as it is until a repair.",
+                    listed(&drifted), if drifted.len() == 1 { "has" } else { "have" }) }</p>
             }
             if !held.is_empty() {
                 <p title={held.join(", ")}>{ format!("{} {} left alone: not applied at this revision.", listed(&held), is(held.len())) }</p>

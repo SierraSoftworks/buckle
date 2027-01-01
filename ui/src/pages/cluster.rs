@@ -20,9 +20,9 @@ use super::modules_card::ModulesPanel;
 use crate::api;
 use crate::app::{Route, use_auth};
 use crate::components::{
-    Button, Confirm, ErrorState, Kind, Loading, PageHead, Panel, Refresh, RouteLink, SplitButton,
-    icons, target_items, use_drift_check, use_target_actions, use_toast, use_unit_changes,
-    use_unit_pause,
+    Button, Confirm, DriftPanel, ErrorState, Kind, Loading, PageHead, Panel, Refresh, RouteLink,
+    SplitButton, icons, target_items, use_drift_check, use_revision_actions, use_target_actions,
+    use_toast, use_unit_changes, use_unit_pause,
 };
 use crate::hooks::{use_fetch, use_live_value, use_now};
 use crate::logic::controls::{TargetAction, TargetStanding, head_actions};
@@ -40,7 +40,7 @@ pub struct Props {
 enum Ask {
     Pause,
     Resume,
-    Forget,
+    Remove,
     MoveSteward,
 }
 
@@ -85,6 +85,7 @@ pub fn cluster_page(props: &Props) -> Html {
     };
     let check_drift = use_drift_check(detail.reload.clone());
     let unit_pause = use_unit_pause(detail.reload.clone());
+    let repairs = use_revision_actions();
     let store = use_live();
     let newest = live.as_ref().and_then(|d| {
         let events = detail
@@ -191,9 +192,9 @@ pub fn cluster_page(props: &Props) -> Html {
                     Ask::Resume => api::host_action(&id, "resume")
                         .await
                         .map(|_| format!("{id} resumed.")),
-                    Ask::Forget => api::forget_host(&id)
+                    Ask::Remove => api::remove_target(&id)
                         .await
-                        .map(|_| format!("{id} forgotten.")),
+                        .map(|_| format!("{id} removed.")),
                     Ask::MoveSteward => api::move_steward(&id, &to, note)
                         .await
                         .map(|_| format!("{to} now holds {id}'s lease.")),
@@ -203,7 +204,7 @@ pub fn cluster_page(props: &Props) -> Html {
                     Ok(message) => {
                         toast.ok(message);
                         ask.set(None);
-                        if what == Ask::Forget {
+                        if what == Ask::Remove {
                             if let Some(n) = navigator {
                                 n.push(&Route::Clusters);
                             }
@@ -228,7 +229,7 @@ pub fn cluster_page(props: &Props) -> Html {
                     paused: c.status == HostStatus::Paused,
                     approval_wanted: review.is_some(),
                     checkable: steward_online && c.applied_revision.is_some(),
-                    forgettable: !declared,
+                    removable: !declared,
                     ..Default::default()
                 });
                 target_items(&own, primary, vec![crate::components::actions::audit_item(navigator.clone(), &c.id)], |a| match a {
@@ -245,7 +246,7 @@ pub fn cluster_page(props: &Props) -> Html {
                         Callback::from(move |_: MouseEvent| check.emit((vec![id.clone()], None)))
                     }
                     TargetAction::Resume => open(Ask::Resume),
-                    TargetAction::Forget => open(Ask::Forget),
+                    TargetAction::Remove => open(Ask::Remove),
                     TargetAction::Pause => open(Ask::Pause),
                     // Clusters have no registration or agent of their own.
                     TargetAction::ApproveRegistration | TargetAction::UpgradeAgent => Callback::noop(),
@@ -261,7 +262,7 @@ pub fn cluster_page(props: &Props) -> Html {
         .unwrap_or("cluster");
     let subtitle = html! {
         <div class="rollout-meta">
-            <Badge title={if declared { "declared in buckle.yaml" } else { "created through the API" }}>{ format!("{kind} cluster") }</Badge>
+            <Badge title={if declared { "declared in buckle.yaml" } else { "Not in buckle.yaml: it was taken out of it, or created through the API. Remove it once nothing uses it." }}>{ format!("{kind} cluster") }</Badge>
             <StatusLine of={c.standing.clone()} />
             <span class="muted">
                 { match &status.steward {
@@ -281,8 +282,8 @@ pub fn cluster_page(props: &Props) -> Html {
             Ask::Resume => (format!("Resume {}", c.id), html! {
                 <p>{ "The cluster rejoins rollouts." }</p>
             }, false, None),
-            Ask::Forget => (format!("Forget {}", c.id), html! { <>
-                <p>{ "Forgetting removes the cluster target and its history from the server: runs and health. Nothing in the cluster changes; its workloads keep running." }</p>
+            Ask::Remove => (format!("Remove {}", c.id), html! { <>
+                <p>{ "Removes the cluster and everything recorded about it: its state, changes, plans, runs and health. This cannot be undone. Nothing in the cluster changes, and its workloads keep running." }</p>
             </> }, true, Some(AttrValue::from(c.id.clone()))),
             Ask::MoveSteward => {
                 let chosen = (*steward_to).clone().or_else(|| candidates.first().cloned()).unwrap_or_default();
@@ -448,6 +449,13 @@ pub fn cluster_page(props: &Props) -> Html {
                 <LabelsEditor detail={d.clone()} admin={admin} rollout_active={active.is_some()} on_saved={detail.reload.clone()}
                     aside={executors} />
             </div>
+            if !d.drift.is_empty() {
+                <DriftPanel target={c.id.clone()} drift={d.drift.clone()} {now} on_repair={admin.then(|| repairs.open.clone())}
+                    subtitle="What differs from the revision applied here" />
+            }
+            if d.partial {
+                <p class="muted" data-testid="partial">{ "This cluster has too many workloads to show what each one manages here. Open one under Workloads for that." }</p>
+            }
             <ModulesPanel detail={d.clone()} cluster=true on_action={on_action.clone()} on_check_drift={on_check_drift.clone()} newest={newest.clone()} picked={(*picked).clone()}
                 on_pause={admin.then(|| unit_pause.on_ask.clone())} reachable={can_act}
                 on_pick={{ let picked = picked.clone(); Callback::from(move |run| picked.set(run)) }} />
@@ -455,6 +463,7 @@ pub fn cluster_page(props: &Props) -> Html {
             { dialog.unwrap_or_default() }
             { target_actions.dialog }
             { unit_pause.dialog }
+            { repairs.dialog(&[]) }
         </div>
     }
 }

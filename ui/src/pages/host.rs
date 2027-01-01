@@ -4,7 +4,7 @@
 //! module by module and step by step (live while it applies, with any older
 //! run a pick away), and, for admins, the controls: server labels with a live preview of the
 //! groups and phase they produce, registration approval, pause and resume,
-//! agent upgrades, notes, and forget.
+//! agent upgrades, notes, and removal.
 
 use std::collections::BTreeMap;
 
@@ -23,11 +23,11 @@ use super::modules_card::ModulesPanel;
 use crate::api::{self, ApiError};
 use crate::app::{Route, use_auth};
 use crate::components::{
-    Button, Confirm, DiffView, Empty, ErrorBlock, ErrorState, JsonTree, Kind, Loading, MenuItem,
+    Button, Confirm, DriftPanel, Empty, ErrorBlock, ErrorState, JsonTree, Kind, Loading, MenuItem,
     PageHead, Panel, Pill, Refresh, RouteLink, SplitButton, TraceLink, action_items,
     changes::{RunChanges, Took},
-    target_items, use_drift_check, use_host_approval, use_target_actions, use_toast,
-    use_unit_changes, use_unit_pause,
+    target_items, use_drift_check, use_host_approval, use_revision_actions, use_target_actions,
+    use_toast, use_unit_changes, use_unit_pause,
 };
 use crate::hooks::{use_debounced, use_fetch, use_live_value, use_now};
 use crate::logic::controls::{TargetAction, TargetStanding, head_actions};
@@ -52,7 +52,7 @@ enum Ask {
     Pause,
     Resume,
     Upgrade,
-    Forget,
+    Remove,
 }
 
 #[function_component(HostPage)]
@@ -99,6 +99,7 @@ pub fn host_page(props: &Props) -> Html {
     let check_drift = use_drift_check(detail.reload.clone());
     let unit_pause = use_unit_pause(detail.reload.clone());
     let approval = use_host_approval(detail.reload.clone());
+    let repairs = use_revision_actions();
     let store = use_live();
     // A run that started since the detail was fetched is the newest.
     let newest = live.as_ref().and_then(|d| {
@@ -171,7 +172,7 @@ pub fn host_page(props: &Props) -> Html {
                 navigator.clone(),
             );
             busy.set(true);
-            let forgot = what == Ask::Forget;
+            let removed = what == Ask::Remove;
             wasm_bindgen_futures::spawn_local(async move {
                 let result = match what {
                     Ask::Pause => api::host_action(&id, "pause").await.map(|_| {
@@ -191,16 +192,16 @@ pub fn host_page(props: &Props) -> Html {
                                 None => format!("{id} was asked to upgrade its agent."),
                             })
                     }
-                    Ask::Forget => api::forget_host(&id)
+                    Ask::Remove => api::remove_target(&id)
                         .await
-                        .map(|_| format!("{id} forgotten.")),
+                        .map(|_| format!("{id} removed.")),
                 };
                 busy.set(false);
                 match result {
                     Ok(message) => {
                         toast.ok(message);
                         ask.set(None);
-                        if forgot {
+                        if removed {
                             if let Some(n) = navigator {
                                 n.push(&Route::Hosts);
                             }
@@ -239,7 +240,7 @@ pub fn host_page(props: &Props) -> Html {
             checkable: h.connection == Connection::Online
                 && h.status != HostStatus::Pending
                 && h.applied_revision.is_some(),
-            forgettable: true,
+            removable: true,
         });
         let mut modules: Vec<MenuItem> = if can_act {
             action_items(
@@ -274,7 +275,7 @@ pub fn host_page(props: &Props) -> Html {
             }
             TargetAction::Pause => open(Ask::Pause),
             TargetAction::Resume => open(Ask::Resume),
-            TargetAction::Forget => open(Ask::Forget),
+            TargetAction::Remove => open(Ask::Remove),
         });
         html! { <SplitButton {items} menu_label="More host actions" testid="host-actions" /> }
     } else {
@@ -319,9 +320,13 @@ pub fn host_page(props: &Props) -> Html {
 </yewi::Field>
                 </> }, None)
             }
-            Ask::Forget => (format!("Forget {}", h.id), format!("Forget {}", h.id), true, html! { <>
-                <p>{ "Forgetting removes the host and its history from the server: facts, state, runs and health. Nothing on the host itself changes." }</p>
-                <p>{ "If the agent is still installed it can enrol again, and will need approving again." }</p>
+            Ask::Remove => (format!("Remove {}", h.id), format!("Remove {}", h.id), true, html! { <>
+                <p>{ "Removes the host and everything recorded about it: its state, changes, plans, runs and health. This cannot be undone. Removing it changes nothing on the host itself." }</p>
+                <p>{ match h.connection {
+                    Connection::Online => format!("The agent is connected: within seconds it registers again as a new host and is configured again. To prevent that, stop the agent on {} first{}.", h.id,
+                        if on_systemd(h) { " (`sudo systemctl disable --now buckle-agent`)" } else { "" }),
+                    _ => "If its agent connects again, it registers as a new host and is configured again.".to_owned(),
+                } }</p>
             </> }, Some(AttrValue::from(h.id.clone()))),
         };
         html! {
@@ -365,21 +370,15 @@ pub fn host_page(props: &Props) -> Html {
                 <LabelsEditor detail={d.clone()} admin={admin} rollout_active={active.is_some()} on_saved={detail.reload.clone()} />
             </div>
             if !d.drift.is_empty() || h.drifted {
-                <Panel title="Drift" subtitle="What the latest drift check found different from the applied revision">
+                <DriftPanel target={h.id.clone()} drift={d.drift.clone()} {now} on_repair={admin.then(|| repairs.open.clone())}
+                    subtitle="What differs from the revision applied here">
                     if d.drift.is_empty() {
                         <p class="muted">{ "The host reported drift; the server did not include the differences." }</p>
                     }
-                    { for d.drift.iter().map(|item| html! {
-                        <div class="drift">
-                            <p class="drift__head">
-                                <span class="mono">{ format!("{}/{}[{}]", item.module, item.kind, item.key) }</span>
-                                <span>{ crate::components::secret_text(&item.summary) }</span>
-                                if let Some(at) = item.detected_at { <span class="muted small">{ relative(at, now) }</span> }
-                            </p>
-                            if let Some(u) = &item.unified { <DiffView unified={u.clone()} /> }
-                        </div>
-                    }) }
-                </Panel>
+                </DriftPanel>
+            }
+            if d.partial {
+                <p class="muted" data-testid="partial">{ "This host has too many units to show what each one manages here." }</p>
             }
             <ModulesPanel detail={d.clone()} on_action={module_actions.clone()} newest={newest.clone()} picked={(*picked).clone()}
                 on_pause={admin.then(|| unit_pause.on_ask.clone())} reachable={can_act}
@@ -405,8 +404,15 @@ pub fn host_page(props: &Props) -> Html {
             { target_actions.dialog }
             { unit_pause.dialog }
             { approval.dialog }
+            { repairs.dialog(&[]) }
         </div>
     }
+}
+
+/// Whether the installer set the agent up as a systemd service.
+fn on_systemd(h: &buckle_api::HostSummary) -> bool {
+    let platform = h.platform.as_deref().unwrap_or_default();
+    !["macos", "windows"].iter().any(|p| platform.starts_with(p))
 }
 
 /// The agent's version, with the upgrade it was asked for (or that one is
@@ -463,9 +469,8 @@ pub(super) fn check_row(c: &HostCheck, now: DateTime<Utc>) -> Html {
                         None => format!("revision {}", commit(&e.revision)),
                     };
                     let title = format!(
-                        "{label}: worst {}, last {} · {} {} from {} to {}",
-                        e.worst, e.status, e.readings,
-                        if e.readings == 1 { "reading" } else { "readings" },
+                        "{label}: worst {}, last {} · from {} to {}",
+                        e.worst, e.status,
                         timestamp(e.first_at), timestamp(e.last_at),
                     );
                     html! {

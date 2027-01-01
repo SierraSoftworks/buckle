@@ -350,7 +350,7 @@ async fn drift_is_planned_every_interval_and_reported_only_as_a_report() {
         .filter_map(|(_, m)| drift(m))
         .find(|d| d.changes > 0)
         .unwrap();
-    assert!(!drifted.corrected);
+    assert!(drifted.repaired_units.is_empty());
     assert!(!drifted.plan_digest.is_empty() && !drifted.plan_json.is_empty());
     let image = kube
         .object("apps/v1", "Deployment", "monitoring", "grafana")
@@ -414,7 +414,10 @@ async fn a_drift_check_the_server_asks_for_runs_on_the_lane_at_once(
     );
     assert_eq!(reported.target, KUBE);
     assert_eq!(reported.workload, workload.unwrap_or_default());
-    assert!(reported.changes > 0 && !reported.corrected, "{reported:?}");
+    assert!(
+        reported.changes > 0 && reported.repaired_units.is_empty(),
+        "{reported:?}"
+    );
     h.stop().await.expect("clean exit");
 }
 

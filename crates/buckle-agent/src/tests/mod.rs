@@ -30,11 +30,13 @@ use tokio_util::sync::CancellationToken;
 /// A minimal buckle.yaml with the rollout policy the watchdog reads.
 pub const FLEET_YAML: &str = "version: 3\nrollout:\n  settle: 2m\n  local_rollback: { enabled: true, after: 5m, on_health: true }\n";
 
-/// A revision bundle with `yaml` as its buckle.yaml.
+/// A revision bundle with `yaml` as its buckle.yaml, and the unit that the
+/// fake host's plans change, put back unasked when it drifts.
 pub fn bundle(yaml: &str) -> Vec<u8> {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("buckle.yaml"), yaml).expect("write");
-    crate::bundle::pack_dir(dir.path()).expect("pack")
+    bundle_files(&[
+        ("buckle.yaml", yaml),
+        ("host/m/unit.yaml", "drift: { approval: auto }\n"),
+    ])
 }
 
 pub struct Harness {

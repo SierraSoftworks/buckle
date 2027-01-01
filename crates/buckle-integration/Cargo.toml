@@ -16,6 +16,7 @@ publish = false
 
 [dependencies]
 buckle-core = { workspace = true, features = ["testing"] }
+buckle-nomad = { workspace = true, features = ["testing"] }
 buckle-std.workspace = true
 buckle-agent.workspace = true
 buckle-server.workspace = true

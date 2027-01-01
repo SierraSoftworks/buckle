@@ -15,10 +15,10 @@ use buckle_api::Stands as _;
 use buckle_api::{Connection as LinkState, HealthSummary, HostStatus, LiveEvent, RevisionStatus};
 use buckle_proto::v1::fleet_server::{Fleet, FleetServer};
 use buckle_proto::v1::{
-    Ack, AgentMessage, Chunk, CloseStackRequest, ClosedStack, FetchBlobRequest,
-    FetchRevisionRequest, FetchSecretsRequest, Hello, IssueIdentityRequest, IssuedIdentity,
-    OpenStackRequest, OpenedStack, Rejected, SecretBundle, ServerMessage, StackRun, StackStateKept,
-    StackStatePart, Welcome, agent_message, server_message,
+    Ack, AgentMessage, Chunk, CloseStackRequest, ClosedStack, FetchRevisionRequest,
+    FetchSecretsRequest, Hello, IssueIdentityRequest, IssuedIdentity, OpenStackRequest,
+    OpenedStack, Rejected, SecretBundle, ServerMessage, StackRun, StackStateKept, StackStatePart,
+    Welcome, agent_message, server_message,
 };
 use futures::{Stream, StreamExt};
 use std::collections::{BTreeMap, BTreeSet};
@@ -256,6 +256,66 @@ impl FleetService {
                     message: e.message,
                 },
             });
+        }
+    }
+
+    /// What drift report `d` says changed, and its plan. A cluster is watched
+    /// at one revision, and a unit that is not as that revision has it (one
+    /// held back, or ahead of the others) has not drifted from it.
+    async fn drift_of(&self, d: &buckle_proto::v1::Drift) -> (bool, Vec<u8>) {
+        let drifted = !d.plan_digest.is_empty() && (d.changes + d.removals) > 0;
+        let whole = (drifted, d.plan_json.clone());
+        if !drifted || d.target.is_empty() || buckle_core::stacks::of_target(&d.target).is_some() {
+            return whole;
+        }
+        let Ok(mut plan) = serde_json::from_slice::<buckle_core::plan::Plan>(&d.plan_json) else {
+            return whole;
+        };
+        let units: BTreeSet<String> = plan
+            .changed_units()
+            .into_keys()
+            .map(str::to_owned)
+            .collect();
+        let target = d.target.clone();
+        let found = self
+            .store
+            .read(move |db| {
+                let of = |unit: &String| db.placements().named(&target, unit);
+                units
+                    .iter()
+                    .map(|unit| Ok((unit.clone(), of(unit)?)))
+                    .collect::<buckle_core::Result<Vec<_>>>()
+            })
+            .await;
+        let mut elsewhere = BTreeSet::new();
+        for (unit, placements) in found.unwrap_or_default() {
+            for p in placements.iter().filter(|p| p.revision != d.revision) {
+                let same =
+                    !p.inputs.is_empty() && self.same_unit(&unit, &p.revision, &d.revision).await;
+                if !same {
+                    elsewhere.insert(unit.clone());
+                }
+            }
+        }
+        if elsewhere.is_empty() {
+            return whole;
+        }
+        plan.modules.retain(|m| !elsewhere.contains(&m.module));
+        plan.removals
+            .retain(|r| !elsewhere.contains(&r.resource.module));
+        plan.deferred.retain(|d| !elsewhere.contains(&d.module));
+        let json = serde_json::to_vec(&plan).unwrap_or_default();
+        (!plan.is_empty(), json)
+    }
+
+    /// Whether revisions `a` and `b` give cluster unit `name` the same.
+    async fn same_unit(&self, name: &str, a: &str, b: &str) -> bool {
+        let (Ok(a), Ok(b)) = (self.revisions.load(a).await, self.revisions.load(b).await) else {
+            return false;
+        };
+        match (a.workload(name), b.workload(name)) {
+            (Some(x), Some(y)) => x.inputs(&a).declares_the_same(&y.inputs(&b)),
+            _ => false,
         }
     }
 
@@ -959,18 +1019,18 @@ impl FleetService {
     /// The revisions `host` may fetch content and secrets for: only an
     /// active host, and only the stable revision and the revisions its
     /// rollouts assign it (design §06: content and secrets are scoped to what
-    /// the host is meant to run). A host that runs stacks fetches the
-    /// revisions they are on and move to as well.
+    /// the host is meant to run). A host that serves clusters or stacks
+    /// fetches the revisions they are on and move to as well.
     async fn entitled(&self, host: &str) -> Result<BTreeSet<String>, Status> {
         let h = host.to_owned();
         let (record, mut revisions, stable) = self
             .store
             .call(move |db| {
                 let mut revisions = db.rollouts().revisions_for_host(&h)?;
-                for stack in db.hosts().stacks()? {
-                    if stack.steward.as_deref() == Some(h.as_str()) {
-                        revisions.extend(db.rollouts().revisions_for_host(&stack.id)?);
-                        revisions.extend(stack.applied_revision);
+                let (clusters, stacks) = (db.hosts().clusters()?, db.hosts().stacks()?);
+                for served in clusters.into_iter().chain(stacks) {
+                    if served.steward.as_deref() == Some(h.as_str()) {
+                        revisions.extend(served.applied_revision);
                     }
                 }
                 Ok((
@@ -1568,6 +1628,10 @@ impl FleetService {
                     action: None,
                     local: None,
                 };
+                let covered = match &outcome {
+                    Some(outcome) if r.succeeded => outcome.units(),
+                    _ => BTreeSet::new(),
+                };
                 // A placement's result speaks for one workload: the cluster
                 // is on the revision once every placement is (the
                 // controller records that).
@@ -1598,7 +1662,10 @@ impl FleetService {
                         let run = finish_run(db, run)?;
                         if let Some(a) = applied {
                             db.hosts().set_applied_revision(&run.host, &a)?;
-                            db.drift().clear(&run.host)?;
+                        }
+                        if !covered.is_empty() {
+                            db.drift()
+                                .clear(&run.host, covered.iter().map(String::as_str))?;
                         }
                         Ok(Some(run))
                     })
@@ -1623,8 +1690,9 @@ impl FleetService {
                     .results
                     .iter()
                     .map(|r| HealthEventRecord {
-                        host: h.clone(),
                         rollout: None,
+                        revision: String::new(),
+                        until: None,
                         scope: scope.clone(),
                         module: r.module.clone(),
                         check: r.check.clone(),
@@ -1644,24 +1712,26 @@ impl FleetService {
                         at: now,
                     })
                     .collect();
-                let failing: Vec<(String, bool)> = report
-                    .results
-                    .iter()
-                    .map(|r| (r.module.clone(), r.required && !r.passed && !r.unknown))
-                    .collect();
+                // A drift pass reads every check there is, and so does any
+                // reading of a stack; a bake may read one unit's. Checks that
+                // could not run say so in place of the rest.
+                let whole = report.workload.is_empty()
+                    && (matches!(scope.as_str(), "drift" | "manual")
+                        || buckle_core::stacks::of_target(&h).is_some())
+                    && !events.iter().any(|e| e.kind == "agent");
                 let revision = report.revision.clone();
                 self.store
-                    .call(move |db| {
+                    .transaction(move |db| {
                         // A workload whose removal applied is gone: a reading
                         // of it (one taken at the revision still applied while
                         // the rest of its rollout finishes) is not a failure.
-                        let removed = db.rollouts().removed_workloads(&h)?;
-                        events.retain(|e| !removed.contains(&e.module));
-                        let summary = if failing.iter().any(|(m, f)| *f && !removed.contains(m)) {
-                            HealthSummary::Failing
-                        } else {
-                            HealthSummary::Healthy
-                        };
+                        let placed = db
+                            .placements()
+                            .placed(&h, &events.iter().map(|e| e.module.as_str()).collect())?;
+                        events.retain(|e| {
+                            e.kind == "agent"
+                                || placed.as_ref().is_none_or(|p| p.contains(&e.module))
+                        });
                         // The readings belong to the epoch of the revision
                         // they ran against: its newest run's rollout.
                         let run = if revision.is_empty() {
@@ -1675,23 +1745,57 @@ impl FleetService {
                             _ => revision,
                         };
                         for e in &mut events {
-                            e.rollout = rollout.clone();
+                            e.rollout.clone_from(&rollout);
+                            e.revision.clone_from(&revision);
                         }
-                        db.health().record(&revision, &events)?;
+                        db.health().record(&h, whole, &events)?;
+                        let summary = match db.health().failing(&h)? {
+                            true => HealthSummary::Failing,
+                            false => HealthSummary::Healthy,
+                        };
                         db.hosts().set_health(&h, summary, now)
                     })
                     .await
                     .map(|()| true)
             }
             agent_message::Msg::Drift(d) => {
-                let drifted =
-                    !d.plan_digest.is_empty() && (d.changes + d.removals) > 0 && !d.corrected;
-                let plan = d.plan_json.clone();
+                let (drifted, plan) = self.drift_of(d).await;
+                let repaired = d.repaired_units.clone();
                 let workload = Some(d.workload.clone()).filter(|w| !w.is_empty());
+                // A host's agent repairs what may be repaired unasked; for
+                // the rest the controller does.
+                if !target.is_empty()
+                    && let Ok(plan) = serde_json::from_slice::<buckle_core::plan::Plan>(&plan)
+                {
+                    let units = plan.drifted_units().into_iter();
+                    self.controller.drifted(
+                        &target,
+                        workload.clone(),
+                        units
+                            .map(|(unit, deletes)| (unit.to_owned(), deletes))
+                            .collect(),
+                    );
+                }
+                if !repaired.is_empty() {
+                    let on = match target.is_empty() {
+                        true => host,
+                        false => &*target,
+                    };
+                    let units = repaired.join(", ");
+                    let message =
+                        format!("{units} on {on} differed from the configuration and was put back");
+                    self.audit("controller", "unit.repaired", on, message).await;
+                }
                 self.store
-                    .call(move |db| {
-                        db.drift()
-                            .record_for(&h, workload.as_deref(), drifted, &plan, now)
+                    .transaction(move |db| {
+                        db.drift().record_for(
+                            &h,
+                            workload.as_deref(),
+                            drifted,
+                            &plan,
+                            &repaired,
+                            now,
+                        )
                     })
                     .await
                     .map(|()| true)
@@ -2034,7 +2138,6 @@ pub(super) fn chunks(bytes: &[u8], digest: String) -> ChunkStream {
 impl Fleet for FleetService {
     type SessionStream = ServerStream;
     type FetchRevisionStream = ChunkStream;
-    type FetchBlobStream = ChunkStream;
     type ReadStackStateStream = ChunkStream;
 
     async fn open_stack(
@@ -2121,13 +2224,14 @@ impl Fleet for FleetService {
         };
         let host = authed.host.clone();
         let now = self.now();
-        let abandoned = {
+        let (abandoned, known) = {
             let (h, hello2) = (host.clone(), hello.clone());
             let labels: BTreeMap<String, String> = hello.labels.clone().into_iter().collect();
             let tags = authed.tags.clone();
             self.store
                 .call(move |db| {
                     db.hosts().set_verified_tags(&h, tags.as_deref())?;
+                    let known = db.hosts().target(&h)?.and_then(|r| r.applied_revision);
                     db.hosts().record_hello(
                         &h,
                         &hello2.agent_version,
@@ -2153,7 +2257,7 @@ impl Fleet for FleetService {
                         &hello2.unreported_local_runs,
                         now,
                     )?);
-                    Ok(closed)
+                    Ok((closed, known))
                 })
                 .await
                 .map_err(internal)?
@@ -2177,6 +2281,7 @@ impl Fleet for FleetService {
             host: host.clone(),
             applied_revision: (!hello.applied_revision.is_empty())
                 .then(|| hello.applied_revision.clone()),
+            known_revision: known,
             last_plan_digest: (!hello.last_plan_digest.is_empty())
                 .then(|| hello.last_plan_digest.clone()),
             unreported_apply_revisions: hello.unreported_apply_revisions.clone(),
@@ -2254,24 +2359,6 @@ impl Fleet for FleetService {
         Ok(Response::new(
             file_chunks(self.revisions.tarball(&id), digest).await?,
         ))
-    }
-
-    async fn fetch_blob(
-        &self,
-        request: Request<FetchBlobRequest>,
-    ) -> Result<Response<Self::FetchBlobStream>, Status> {
-        let host = self.caller(&request).await?;
-        let digest = request.into_inner().digest;
-        let allowed: Vec<String> = self.entitled(&host).await?.into_iter().collect();
-        let d2 = digest.clone();
-        let (revision, path) = self
-            .store
-            .call(move |db| db.revisions().find_blob_in(&d2, &allowed))
-            .await
-            .map_err(internal)?
-            .ok_or_else(|| Status::not_found("no such blob"))?;
-        let full = self.revisions.dir(&revision).join(&path);
-        Ok(Response::new(file_chunks(full, digest).await?))
     }
 
     async fn fetch_secrets(

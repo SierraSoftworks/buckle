@@ -372,6 +372,7 @@ pub fn step_line(s: &StepView, extra: Html) -> Html {
         if s.destructive { <Badge tone={Tone::Danger}>{ icons::alert() }{ "destructive" }</Badge> }
         if !s.locks.is_empty() { <Badge title="resource locks">{ format!("lock: {}", s.locks.join(", ")) }</Badge> }
         if !s.notifies.is_empty() { <span class="muted small">{ format!("→ notify {}", s.notifies.join(", ")) }</span> }
+        if s.drifted { <Badge title="Changed outside Buckle since it was last applied">{ "drifted" }</Badge> }
         if s.always_runs { <Badge tone={Tone::Warn}>{ "always runs" }</Badge> }
         { extra }
     </> }

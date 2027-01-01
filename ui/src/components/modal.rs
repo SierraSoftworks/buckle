@@ -1,5 +1,5 @@
 //! Dialogs: yewi's modal `Dialog`, and the confirmation every irreversible
-//! action goes through (design §12: approval, forget, abort and rollback).
+//! action goes through (design §12: approval, removal, abort and rollback).
 //!
 //! The confirmation names what is about to happen to what, can require a
 //! checkbox ("I have reviewed the 4 destructive steps") or the name of the
@@ -41,7 +41,7 @@ pub struct ConfirmProps {
     /// What will happen, to what.
     #[prop_or_default]
     pub children: Html,
-    /// The action, as the button says it: "Approve 12 hosts", "Forget pi-1".
+    /// The action, as the button says it: "Approve 12 hosts", "Remove pi-1".
     pub confirm_label: AttrValue,
     #[prop_or_default]
     pub danger: bool,

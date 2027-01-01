@@ -9,7 +9,7 @@ recorded in the **Audit** log with its actor and note.
 | [Bootstrapping hosts](./bootstrapping.md) | A new host joins the fleet. |
 | [Rolling out changes](./rollouts.md) | A commit lands and moves through the phases. |
 | [Recovering from failures](./recovery.md) | A host fails, a phase pauses, or a change has to be undone. |
-| [Managing hosts](./hosts.md) | Labels, drift, pausing and forgetting a host. |
+| [Managing hosts](./hosts.md) | Labels, drift, pausing and removing a host. |
 | [Upgrading Buckle](./upgrading.md) | A new release of the server or the agents. |
 
 ## Who can do what

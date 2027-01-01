@@ -56,7 +56,7 @@ impl<'c> PausedUnits<'c> {
                 ],
             )
             .map_err(db_error)?;
-        Ok(())
+        super::Placements::new(self.conn).restate(&unit.target, Some(&unit.unit))
     }
 
     /// Resumes a unit; whether it was suspended.
@@ -68,6 +68,7 @@ impl<'c> PausedUnits<'c> {
                 params![target, unit],
             )
             .map_err(db_error)?;
+        super::Placements::new(self.conn).restate(target, Some(unit))?;
         Ok(n > 0)
     }
 

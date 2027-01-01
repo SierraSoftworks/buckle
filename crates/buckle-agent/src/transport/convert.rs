@@ -305,6 +305,7 @@ pub fn instruction_from_proto(message: pb::ServerMessage) -> Option<Instruction>
             force: a.force,
             traceparent: non_empty(a.traceparent),
             select: non_empty(a.select),
+            carried: a.carried_units,
             rollout_id: non_empty(a.rollout_id),
             phase: non_empty(a.phase),
             target: non_empty(a.target),
@@ -313,6 +314,8 @@ pub fn instruction_from_proto(message: pb::ServerMessage) -> Option<Instruction>
         Msg::Rollback(r) => Instruction::Rollback {
             revision: RevisionId(r.revision),
             reason: r.reason,
+            select: non_empty(r.select),
+            carried: r.carried_units,
             rollout_id: non_empty(r.rollout_id),
             traceparent: non_empty(r.traceparent),
             target: non_empty(r.target),
@@ -703,7 +706,7 @@ pub fn report_to_proto(report: &Report) -> pb::AgentMessage {
         Report::Drift {
             revision,
             plan,
-            corrected,
+            repaired,
         } => Msg::Drift(pb::Drift {
             target: String::new(),
             workload: String::new(),
@@ -714,7 +717,7 @@ pub fn report_to_proto(report: &Report) -> pb::AgentMessage {
                 .unwrap_or_default(),
             changes: plan.as_ref().map(|p| p.changes() as u32).unwrap_or(0),
             removals: plan.as_ref().map(|p| p.removals.len() as u32).unwrap_or(0),
-            corrected: *corrected,
+            repaired_units: repaired.clone(),
             plan_json: plan.as_ref().map(json_bytes).unwrap_or_default(),
         }),
         Report::LocalRollback(record) => Msg::Rollback(local_rollback_to_proto(record)),

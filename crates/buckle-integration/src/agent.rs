@@ -35,8 +35,6 @@ pub struct AgentSpec {
     pub system: FakeSystem,
     /// `drift.interval`.
     pub drift_interval: Duration,
-    /// `drift.correct`.
-    pub drift_correct: bool,
     /// The bootstrap token presented on first contact.
     pub bootstrap_token: String,
     /// The state directory's name under the test directory (default: the id).
@@ -54,7 +52,6 @@ impl AgentSpec {
             labels: Vec::new(),
             system: FakeSystem::new().with_hostname(id),
             drift_interval: Duration::from_secs(3600),
-            drift_correct: true,
             bootstrap_token: crate::server::BOOTSTRAP_TOKEN.to_owned(),
             state: None,
             local_socket: false,
@@ -73,10 +70,9 @@ impl AgentSpec {
         self
     }
 
-    /// Re-plans every `interval`, correcting drift when `correct`.
-    pub fn drift(mut self, interval: Duration, correct: bool) -> Self {
+    /// Re-plans every `interval`.
+    pub fn drift(mut self, interval: Duration) -> Self {
         self.drift_interval = interval;
-        self.drift_correct = correct;
         self
     }
 
@@ -290,13 +286,12 @@ impl RunningAgent {
         let yaml = format!(
             "server: https://localhost:{port}\nhost_id: {id}\nstate_dir: {state}\nbootstrap_token: {token}\n\
              tls: {{ ca_fingerprint: \"{fingerprint}\" }}\nlabels: {{ {labels} }}\n\
-             drift: {{ interval: {interval}ms, correct: {correct} }}\n",
+             drift: {{ interval: {interval}ms }}\n",
             port = server.port(),
             id = spec.id,
             state = serde_json::to_string(&state_dir.display().to_string()).unwrap_or_default(),
             token = spec.bootstrap_token,
             interval = spec.drift_interval.as_millis(),
-            correct = spec.drift_correct,
         );
         let config: AgentConfig = serde_yaml::from_str(&yaml).expect("the agent config parses");
         let transport = Arc::new(Recording {

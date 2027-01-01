@@ -318,9 +318,9 @@ pub struct RolloutPhase {
     /// when no `needs` edge crosses between its targets).
     #[serde(default = "one")]
     pub stages: u32,
-    /// How many of `hosts` finished without changing anything (their plan
-    /// had no changes and no removals, or they are stacks with nothing new
-    /// to plan): they are counted, not rolled.
+    /// How many more units the phase selects on its targets that the
+    /// rollout has nothing new for: they have no plan, and are not in
+    /// `hosts`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unchanged: u32,
 }
@@ -380,10 +380,91 @@ pub struct RolloutSummary {
     /// updates leave it out, so a client keeps the one it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<crate::ChangeCounts>,
-    /// A re-apply: it rolls out the revision the fleet was already on (to
-    /// correct drift), so it has nothing to roll back to.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reapply: bool,
+    /// A repair: it puts drifted units back to `revision`, which already
+    /// runs, so it has nothing to roll back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<RepairScope>,
+}
+
+impl RolloutSummary {
+    /// Whether it rolls out its revision's commit, where an action and a
+    /// repair run under one that is there already.
+    pub fn of_commit(&self) -> bool {
+        self.action.is_none() && self.repair.is_none()
+    }
+}
+
+/// What a repair puts back: the `units` of `target`, all of them when none
+/// is named, or everything there is without a target.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<String>,
+}
+
+impl RepairScope {
+    pub fn covers_target(&self, target: &str) -> bool {
+        self.target.as_deref().is_none_or(|t| t == target)
+    }
+
+    pub fn covers(&self, target: &str, unit: &str) -> bool {
+        self.covers_target(target)
+            && (self.units.is_empty() || self.units.iter().any(|u| u == unit))
+    }
+}
+
+/// `app on pi-1`, `pi-1`, or `everything`.
+impl std::fmt::Display for RepairScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(target) = &self.target else {
+            return f.write_str("everything");
+        };
+        // A stack is a target of its own, with itself as its one unit.
+        if let Some(stack) = target.strip_prefix("stack:") {
+            return f.write_str(stack);
+        }
+        if !self.units.is_empty() {
+            write!(f, "{} on ", self.units.join(", "))?;
+        }
+        f.write_str(target)
+    }
+}
+
+/// `POST /api/v1/repairs`: put units back to the stable revision. Answers
+/// with the rollout that does.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepairRequest {
+    /// As in [`RepairScope`], which can't be flattened here: a misspelt
+    /// `target` would then repair everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// By name or by path: `sysctl` or `host/sysctl`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+impl RepairRequest {
+    pub fn new(RepairScope { target, units }: RepairScope, note: String) -> Self {
+        Self {
+            target,
+            units,
+            note,
+        }
+    }
+
+    pub fn into_parts(self) -> (RepairScope, String) {
+        let Self {
+            target,
+            units,
+            note,
+        } = self;
+        (RepairScope { target, units }, note)
+    }
 }
 
 /// The action an action rollout runs.

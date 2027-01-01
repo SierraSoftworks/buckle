@@ -489,7 +489,12 @@ fn workload_row(
                 if !placement && !r.needs.is_empty() { <span class="cell-sub">{ format!("needs {}", r.needs.join(", ")) }</span> }
             </td>
             <td>
-                { state_pill(r, cluster, now) }
+                if d.partial && r.state == WorkloadState::NotApplied {
+                    // The detail leaves out what would say that it was.
+                    <span class="muted">{ "\u{2013}" }</span>
+                } else {
+                    { state_pill(r, cluster, now) }
+                }
                 if let (WorkloadState::Failing, Some(reason)) = (r.state, &r.reason) {
                     <span class="cell-sub">{ reason.clone() }</span>
                 }

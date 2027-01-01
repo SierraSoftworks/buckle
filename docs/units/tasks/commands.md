@@ -13,7 +13,7 @@ Buckle how to know whether it needs to run:
 
 `changed_when` (`always`, `never`, `output_contains:<text>` or `exit:<code>`) decides whether a run
 counts as a change, which is what fires handlers. `unless` and `only_if` also run while planning, so they must be read-only. A command with none of
-`creates`, `unless`, `only_if` or `changed_when` is planned as **always runs**, which every plan shows.
+`creates`, `unless` or `only_if` is planned as **always runs**, which every plan shows.
 
 While the command runs, the step shows the last line it printed, in the run report and on the
 rollout page, so a long `dpkg --configure -a` says which package it's on. That follows `capture`:
@@ -126,7 +126,7 @@ the host.
 
 ```yaml
 # Hand the node back after a reboot. Its state is read on every plan, so a drift pass
-# corrects a node it finds out of scheduling; `retry` waits for a client that is still starting.
+# finds a node that is out of scheduling; `retry` waits for a client that is still starting.
 - cluster.node: { cluster: home-nomad, op: undrain }
   when: '!(target.labels.maintenance == true)'
   retry: { limit: 6, delay: 10s }

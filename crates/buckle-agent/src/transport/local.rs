@@ -151,12 +151,12 @@ pub fn log_report(report: &Report) {
         Report::Drift {
             revision,
             plan,
-            corrected,
+            repaired,
         } => match plan {
             Some(plan) => tracing::warn!(
                 revision = %revision.short(),
                 changes = plan.changes(),
-                corrected,
+                ?repaired,
                 "drift detected"
             ),
             None => tracing::info!(revision = %revision.short(), "no drift"),
@@ -237,6 +237,7 @@ fn assignment(revision: RevisionId, secrets: Vec<WireSecret>) -> [Instruction; 3
             force: false,
             traceparent: None,
             select: None,
+            carried: Vec::new(),
             rollout_id: None,
             phase: None,
             target: None,

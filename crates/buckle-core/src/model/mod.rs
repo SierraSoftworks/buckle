@@ -582,6 +582,15 @@ impl ApprovalPolicy {
             (Self::Auto, Self::Auto) => Self::Auto,
         }
     }
+
+    /// Whether it approves a plan, which deletes something or not, by itself.
+    pub fn approves(self, destructive: bool) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::Required => false,
+            Self::IfDestructive => !destructive,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

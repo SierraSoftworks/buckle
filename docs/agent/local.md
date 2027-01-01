@@ -102,8 +102,8 @@ change on the lines that use it.
 
 - `--facts FILE` plans against a facts file (from `buckle facts` on another host) instead of this
   machine, so you can preview a change for a host you are not on.
-- `--select 'task.tags contains "network"'` restricts the plan to some tasks. Tasks left out still
-  count as configured, so their resources are never planned for removal.
+- `--select 'unit.id == "sysctl"'` restricts the plan to one unit, `'task.tags contains "network"'`
+  to some tasks. What is left out still counts as configured, so it is never planned for removal.
 - `--output json` prints the plan as data.
 
 ## apply

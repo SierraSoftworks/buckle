@@ -164,7 +164,7 @@ async fn a_stack_applies_before_what_reads_its_outputs() {
 }
 
 /// A stack is planned again only when something it is given changed, itself
-/// or through a stack it reads from; one that is not is shown as done.
+/// or through a stack it reads from; one that is not is counted.
 #[rstest]
 #[case::nothing("", &[])]
 #[case::its_files("vars: { ttl: 60 }\n", &["stack:cdn", "stack:dns"])]
@@ -197,22 +197,10 @@ async fn an_unchanged_stack_has_no_plan(#[case] dns: &str, #[case] planned: &[&s
     stacks.sort_unstable();
     assert_eq!(stacks, planned);
     let detail = view::detail(&record, &rows, &[], &[]);
-    let mut shown: Vec<(&str, buckle_api::HostRolloutState, bool)> = detail
-        .phases
-        .iter()
-        .flat_map(|p| &p.hosts)
-        .filter(|h| h.kind == TargetKind::Stack)
-        .map(|h| (h.host.as_str(), h.state, h.plan_changes == Some(0)))
-        .collect();
-    shown.sort_by_key(|(host, ..)| *host);
-    let unchanged = planned.is_empty();
-    assert_eq!(
-        shown,
-        ["stack:cdn", "stack:dns"].map(|s| (s, buckle_api::HostRolloutState::Healthy, unchanged))
-    );
-    let s = &detail.summary;
-    let targets = detail.phases.iter().map(|p| p.hosts.len()).sum::<usize>() as u32;
-    assert_eq!((s.hosts_total, s.hosts_done), (targets, targets));
+    let left: u32 = detail.phases.iter().map(|p| p.unchanged).sum();
+    let shown = detail.phases.iter().flat_map(|p| &p.hosts);
+    let shown = shown.filter(|h| h.kind == TargetKind::Stack).count();
+    assert_eq!((shown, left as usize), (planned.len(), 2 - planned.len()));
     for stack in ["stack:dns", "stack:cdn"] {
         let record = target(&h, stack).await.unwrap();
         assert_eq!(record.applied_revision.as_deref(), Some("r2"), "{stack}");
@@ -567,4 +555,46 @@ async fn a_new_lease_says_when_drift_is_next_due() {
     assert_eq!(lease.applied_revision, "r1");
     let due = lease.drift_in.as_ref().expect("it applied").seconds;
     assert!((22 * 3600..=23 * 3600).contains(&due), "{due}");
+}
+
+/// A repair of a stack plans that stack, and not what reads its outputs. It
+/// starts unasked where the stack says so.
+#[rstest]
+#[case::asked("", false)]
+#[case::unasked("drift: { approval: auto }\n", true)]
+#[tokio::test(start_paused = true)]
+async fn a_drifted_stack_is_repaired_by_itself(#[case] dns: &str, #[case] unasked: bool) {
+    let h = fleet(Some("1.10.0")).await;
+    let cdn = [
+        (
+            "terraform/cdn/unit.yaml",
+            "vars: { zone: \"{{ units['terraform/dns'].outputs.zone }}\" }\n",
+        ),
+        ("terraform/cdn/main.tf", "variable \"zone\" {}\n"),
+    ];
+    let files = [("terraform/dns/unit.yaml", dns), TF, cdn[0], cdn[1]];
+    h.revision_with("r1", ONE_PHASE, RUNNERS, &files).await;
+    let id = h.start("r1").await;
+    planned_and_approved(&h, &id, "stack:dns").await;
+    planned_and_approved(&h, &id, "stack:cdn").await;
+    h.wait_state(&id, RolloutState::Completed).await;
+    h.log.lock().unwrap().clear();
+    h.script("pi-1", |s| s.target_changes = Some(vec!["dns".into()]));
+
+    let found = [("dns".to_owned(), false)].into();
+    h.handle.drifted("stack:dns", None, found);
+    h.idle(600).await;
+    if !unasked {
+        assert!(applies_to(&h, "stack:dns").is_empty());
+        let scope = buckle_api::RepairScope {
+            target: Some("stack:dns".into()),
+            units: Vec::new(),
+        };
+        let note = String::new();
+        let id = h.command(Command::Repair { scope, note }).await.unwrap();
+        planned_and_approved(&h, &id, "stack:dns").await;
+        h.wait_state(&id, RolloutState::Completed).await;
+    }
+    let applied: Vec<String> = h.applies().into_iter().map(|(.., a)| a.target).collect();
+    assert_eq!(applied, ["stack:dns"]);
 }

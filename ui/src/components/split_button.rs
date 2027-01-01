@@ -152,7 +152,7 @@ mod tests {
             item("Pause…", None),
             item("Reboot…", Some("Actions")),
             item("Restart", Some("Actions")),
-            item("Forget…", None),
+            item("Remove…", None),
         ];
         let got: Vec<(Option<String>, Vec<String>)> = groups(&items)
             .into_iter()
@@ -171,7 +171,7 @@ mod tests {
                     Some("Actions".to_string()),
                     vec!["Reboot…".to_string(), "Restart".to_string()]
                 ),
-                (None, vec!["Forget…".to_string()]),
+                (None, vec!["Remove…".to_string()]),
             ]
         );
         assert!(groups(&[]).is_empty());

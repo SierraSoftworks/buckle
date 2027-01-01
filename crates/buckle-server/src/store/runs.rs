@@ -6,6 +6,7 @@
 //! events were all dropped, or it predates run reports) records a finished
 //! run directly.
 
+use super::RolloutHostRecord;
 use super::{db_error, parse_ts, ts};
 use buckle_core::Result;
 use chrono::{DateTime, Utc};
@@ -560,6 +561,37 @@ impl<'c> Runs<'c> {
                 ids.by_plan.insert((host.clone(), d), id.clone());
             }
             ids.by_host.insert(host, id);
+        }
+        Ok(ids)
+    }
+
+    /// [`Runs::ids_for_rollout`] for the rows `rows` alone, by what each ran.
+    pub fn ids_for_rows(&self, rows: &[RolloutHostRecord]) -> Result<RolloutRunIds> {
+        let mut by_plan = self
+            .conn
+            .prepare_cached("SELECT run_id FROM runs WHERE rollout = ?1 AND host = ?2 AND plan_digest = ?3 ORDER BY id DESC LIMIT 1")
+            .map_err(db_error)?;
+        let mut newest = self
+            .conn
+            .prepare_cached(
+                "SELECT run_id FROM runs WHERE rollout = ?1 AND host = ?2 ORDER BY id DESC LIMIT 1",
+            )
+            .map_err(db_error)?;
+        let mut ids = RolloutRunIds::default();
+        for row in rows {
+            let earlier = row.runtime.earlier.iter().map(|a| &a.digest);
+            for digest in row.plan_digest.iter().chain(earlier) {
+                let id = by_plan.query_row([&row.rollout, &row.host, digest], |r| r.get(0));
+                if let Some(Some(id)) = id.optional().map_err(db_error)? {
+                    ids.by_plan.insert((row.host.clone(), digest.clone()), id);
+                }
+            }
+            if row.workload.is_empty() {
+                let id = newest.query_row([&row.rollout, &row.host], |r| r.get(0));
+                if let Some(Some(id)) = id.optional().map_err(db_error)? {
+                    ids.by_host.insert(row.host.clone(), id);
+                }
+            }
         }
         Ok(ids)
     }

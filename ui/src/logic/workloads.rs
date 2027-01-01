@@ -162,6 +162,7 @@ mod tests {
         }))
         .unwrap();
         HostDetail {
+            partial: false,
             summary,
             facts: serde_json::Value::Null,
             facts_at: None,

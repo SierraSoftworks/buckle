@@ -116,7 +116,7 @@ pub fn host_summary(
         platform: host.platform.clone(),
         arch: host.arch.clone(),
         agent_version: host.agent_version.clone(),
-        applied_revision: host.applied_revision.clone(),
+        applied_revision: host.revision().map(str::to_owned),
         health: host.health,
         health_at: host.health_at,
         drifted: host.drifted,
@@ -155,31 +155,6 @@ pub fn workload_views(
         .collect()
 }
 
-/// Target `host`'s checks, less those of workloads it no longer runs
-/// (their last readings stay in the history, not in its standing).
-pub fn current_checks(
-    db: &crate::store::Db<'_>,
-    host: &str,
-) -> buckle_core::Result<Vec<buckle_api::HostCheck>> {
-    let removed = db.rollouts().removed_workloads(host)?;
-    let mut checks = db.health().checks(host)?;
-    checks.retain(|c| !removed.contains(&c.module));
-    Ok(checks)
-}
-
-/// The checks of the revision `host` runs: one since removed keeps its last
-/// reading, which says nothing about now.
-pub fn running_checks(
-    db: &crate::store::Db<'_>,
-    host: &HostRecord,
-) -> buckle_core::Result<Vec<buckle_api::HostCheck>> {
-    let mut checks = db.health().checks(&host.id)?;
-    if let Some(applied) = &host.applied_revision {
-        checks.retain(|c| c.history.first().is_none_or(|e| &e.revision == applied));
-    }
-    Ok(checks)
-}
-
 /// Adds to `summary` what takes more than `host`'s row: which of its checks
 /// fail, and how a cluster stands.
 pub fn detail_summary(
@@ -193,7 +168,9 @@ pub fn detail_summary(
     if host.kind == buckle_api::TargetKind::Host
         && host.health == buckle_api::HealthSummary::Failing
     {
-        summary.failing = running_checks(db, host)?
+        summary.failing = db
+            .health()
+            .current(&host.id)?
             .into_iter()
             .filter(|c| c.required && c.status == "fail")
             .map(|c| format!("{}/{}", c.module, c.check))
@@ -225,13 +202,7 @@ pub fn cluster_status(
             buckle_core::engine::selected_workloads(r, &ctx).len() as u32
         })
         .unwrap_or_default();
-    let mut failing: Vec<String> = current_checks(db, &host.id)?
-        .into_iter()
-        .filter(|c| c.required && c.status == "fail")
-        .map(|c| c.module)
-        .collect();
-    failing.sort();
-    failing.dedup();
+    let failing = db.health().failing_units(&host.id)?;
 
     // Modules started and not finished in the run in progress, each with
     // its latest progress message.

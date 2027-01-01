@@ -465,8 +465,8 @@ pub async fn upgrade_host(id: &str, version: Option<String>) -> Result<HostSumma
     .await
 }
 
-pub async fn forget_host(id: &str) -> Result<(), ApiError> {
-    demo!(demo_store::forget_host(id));
+pub async fn remove_target(id: &str) -> Result<(), ApiError> {
+    demo!(demo_store::remove_target(id));
     send::<()>(Method::Delete, &format!("/hosts/{}", enc(id)), None)
         .await
         .map(|_| ())
@@ -564,6 +564,16 @@ pub async fn start_rollout(revision: &str, note: &str) -> Result<RolloutSummary,
         Some(&body),
     )
     .await
+}
+
+/// Starts a repair: a rollout that puts `scope` back to the stable revision.
+pub async fn repair(
+    scope: buckle_api::RepairScope,
+    note: String,
+) -> Result<RolloutSummary, ApiError> {
+    demo!(demo_store::repair(scope, &note));
+    let body = buckle_api::RepairRequest::new(scope, note);
+    write(Method::Post, "/repairs", Some(&body)).await
 }
 
 /// Validates a rejected revision again with the server's current rules.

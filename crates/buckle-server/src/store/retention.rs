@@ -9,14 +9,20 @@
 //! * removes the plan documents no row names any more;
 //! * returns free pages to the file (`incremental_vacuum`) and truncates the
 //!   WAL;
-//! * removes schema snapshots too old to restore.
+//! * removes schema snapshots too old to restore;
+//! * deletes the files of revisions nothing uses ([`Revisions::disposable`]):
+//!   their trees, and after [`PAYLOAD_RETENTION`] their tarballs.
+//!
+//! [`Revisions::disposable`]: super::revisions::Revisions::disposable
 
 use super::health::HEALTH_RETENTION;
 use super::{Store, db_error, ts};
-use crate::store::runs::RUNNING;
+use crate::source::cache::RevisionCache;
+use crate::store::{rollouts::ROWS_BEHIND, runs::RUNNING};
 use buckle_core::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -40,8 +46,9 @@ pub struct Swept {
 
 const TERMINAL: &str = "('completed', 'rolled_back', 'aborted', 'skipped')";
 
-/// Rows each target keeps whole: its newest row per workload, and its newest
-/// healthy one (what it last converged to).
+/// Rows each target keeps whole: its newest row per workload, its newest
+/// healthy one (what it last converged to), and those its placements were
+/// last applied by ([`ROWS_BEHIND`]).
 const KEPT_ROWS: &str = "SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY host, workload ORDER BY created_at DESC, rowid DESC) AS n FROM rollout_hosts) WHERE n = 1
      UNION SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY host, workload ORDER BY updated_at DESC, rowid DESC) AS n FROM rollout_hosts WHERE state = 'healthy') WHERE n = 1";
 
@@ -61,7 +68,7 @@ fn trim_rollouts(conn: &Connection, cutoff: DateTime<Utc>) -> Result<usize> {
              WHERE rollout IN (SELECT id FROM rollouts WHERE finished_at < ?1 AND state IN {TERMINAL}
                                AND NOT COALESCE(json_extract(detail, '$.stragglers_open'), 0))
                AND (plan IS NOT NULL OR json_type(detail, '$.earlier[0].plan') IS NOT NULL)
-               AND rowid NOT IN ({KEPT_ROWS})"
+               AND rowid NOT IN ({KEPT_ROWS} UNION {ROWS_BEHIND})"
         ),
         params![ts(cutoff)],
     )
@@ -119,6 +126,7 @@ impl Store {
         let cutoff = now - PAYLOAD_RETENTION;
         let (rollout_rows, plans) = self
             .transaction(move |db| {
+                db.hosts().purge_removed()?;
                 let rows = trim_rollouts(db.conn(), cutoff)?;
                 Ok((rows, super::plans::sweep(db.conn())?))
             })
@@ -147,8 +155,26 @@ impl Store {
     }
 }
 
+/// Deletes the files of revisions nothing uses; how many trees and tarballs
+/// went.
+pub async fn dispose(
+    store: &Store,
+    revisions: &Arc<RevisionCache>,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let unused = store
+        .read(move |db| db.revisions().disposable(now - PAYLOAD_RETENTION))
+        .await?;
+    let revisions = revisions.clone();
+    Ok(
+        tokio::task::spawn_blocking(move || revisions.dispose(&unused))
+            .await
+            .unwrap_or_default(),
+    )
+}
+
 /// Sweeps the store shortly after start and every [`SWEEP_EVERY`].
-pub async fn run(store: Store, cancel: CancellationToken) {
+pub async fn run(store: Store, revisions: Arc<RevisionCache>, cancel: CancellationToken) {
     let mut every = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(60),
         SWEEP_EVERY,
@@ -175,6 +201,11 @@ pub async fn run(store: Store, cancel: CancellationToken) {
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "the store could not be swept"),
         }
+        match dispose(&store, &revisions, Utc::now()).await {
+            Ok(0) => {}
+            Ok(files) => tracing::info!(files, "deleted the files of revisions nothing uses"),
+            Err(e) => tracing::warn!(error = %e, "old revisions could not be deleted"),
+        }
     }
 }
 
@@ -182,6 +213,7 @@ pub async fn run(store: Store, cancel: CancellationToken) {
 mod tests {
     use super::*;
     use crate::store::HealthEventRecord;
+    use crate::store::revisions::WHOLE_REVISIONS;
 
     fn days_ago(now: DateTime<Utc>, days: i64) -> String {
         ts(now - chrono::Duration::days(days))
@@ -242,8 +274,8 @@ mod tests {
 
     fn reading(at: DateTime<Utc>, check: &str) -> HealthEventRecord {
         HealthEventRecord {
-            host: "superseded".into(),
             rollout: None,
+            revision: "r".into(),
             scope: "drift".into(),
             module: "m".into(),
             check: check.into(),
@@ -252,6 +284,7 @@ mod tests {
             status: "pass".into(),
             reason: None,
             at,
+            until: None,
         }
     }
 
@@ -262,13 +295,12 @@ mod tests {
         store
             .call(move |db| {
                 seed(db.conn(), now);
-                db.health().record(
-                    "r",
-                    &[
-                        reading(now - HEALTH_RETENTION - chrono::Duration::days(1), "stale"),
-                        reading(now, "fresh"),
-                    ],
-                )
+                let old = now - HEALTH_RETENTION - chrono::Duration::days(1);
+                for (at, check) in [(old, "stale"), (old, "fresh"), (now, "fresh")] {
+                    db.health()
+                        .record("superseded", true, &[reading(at, check)])?;
+                }
+                Ok(())
             })
             .await
             .unwrap();
@@ -376,8 +408,10 @@ mod tests {
         store
             .call(move |db| {
                 let old = now - HEALTH_RETENTION - chrono::Duration::days(1);
-                let readings: Vec<_> = (0..2000).map(|i| reading(old, &format!("c{i}"))).collect();
-                db.health().record("r", &readings)
+                let readings: Vec<_> = (0..2001).map(|i| reading(old, &format!("c{i}"))).collect();
+                db.health().record("superseded", true, &readings)?;
+                db.health()
+                    .record("superseded", true, &[reading(old, "c0")])
             })
             .await
             .unwrap();
@@ -411,5 +445,61 @@ mod tests {
         assert_eq!(free, 0, "freed pages went back to the file system");
         assert_eq!(swept.snapshots, 1);
         assert!(!stale.exists() && fresh.exists());
+    }
+
+    /// The files of a revision go once nothing uses it and newer ones came:
+    /// its tree first, which its tarball brings back, and later that too.
+    #[tokio::test]
+    async fn revisions_nothing_uses_lose_their_files() {
+        let store = Store::in_memory().await.unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let cache = Arc::new(RevisionCache::new(data.path()));
+        let now = Utc::now();
+        let id = |i: u32| format!("rev{i:02}");
+        for i in 0..WHOLE_REVISIONS + 4 {
+            let dir = cache.dir(&id(i));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("buckle.yaml"), "version: 3\n").unwrap();
+            crate::source::tarball::create(&dir, &cache.tarball(&id(i))).unwrap();
+            // The first two are old enough for their tarballs to go.
+            let days = if i < 2 { 200 } else { 1 };
+            let at = days_ago(now, days);
+            let name = id(i);
+            store
+                .call(move |db| {
+                    db.conn()
+                        .execute(
+                            "INSERT INTO revisions (id, commit_id, author, message, committed_at, created_at, status, errors, module_count, source) VALUES (?1, ?1, '', '', ?2, ?2, 'valid', '[]', 0, 'path')",
+                            params![name, at],
+                        )
+                        .map_err(db_error)
+                })
+                .await
+                .unwrap();
+        }
+        // The second still runs somewhere.
+        let placed = crate::store::PlacementRecord {
+            target: "pi-1".into(),
+            unit: "host/web".into(),
+            inputs: "digest".into(),
+            revision: id(1),
+            rollout: None,
+            at: Some(now),
+        };
+        store
+            .call(move |db| db.placements().put(&placed))
+            .await
+            .unwrap();
+
+        dispose(&store, &cache, now).await.unwrap();
+        let has = |i: u32| (cache.dir(&id(i)).exists(), cache.tarball(&id(i)).exists());
+        assert_eq!(has(0), (false, false), "old and unused");
+        assert_eq!(has(1), (true, true), "in use");
+        assert_eq!(has(2), (false, true), "unused");
+        assert_eq!(has(4), (true, true), "one of the newest");
+        assert!(cache.load(&id(2)).await.is_ok());
+        let gone = cache.load(&id(0)).await.unwrap_err();
+        assert!(gone.to_string().contains("no longer kept"), "{gone}");
+        assert_eq!(dispose(&store, &cache, now).await.unwrap(), 1, "again");
     }
 }
