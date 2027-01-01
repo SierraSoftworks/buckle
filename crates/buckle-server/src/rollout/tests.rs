@@ -3697,7 +3697,8 @@ async fn a_host_that_comes_back_after_its_removal_is_configured_again(#[case] on
     .await;
 }
 
-/// The same while the rollout that configured the former one goes on.
+/// The same while the rollout that configured the former one goes on: until
+/// that is done, the host has the stable revision.
 #[tokio::test(start_paused = true)]
 async fn a_host_removed_and_back_in_one_rollout_is_configured_by_it() {
     let mut h = on_stable_r1("").await;
@@ -3707,8 +3708,16 @@ async fn a_host_removed_and_back_in_one_rollout_is_configured_by_it() {
         host(hs, "w1").state == HostPhase::Applying
     })
     .await;
+    h.log.lock().unwrap().clear();
     h.remove("c1").await;
     h.come_back("c1", "canary", None).await;
+    h.idle(120).await;
+    let on =
+        |(_, host, apply): &(_, String, pb::Apply)| (host == "c1").then(|| apply.revision.clone());
+    assert_eq!(
+        h.applies().iter().filter_map(on).collect::<Vec<_>>(),
+        ["r1"]
+    );
     h.script("w1", |s| s.silent_apply = false);
     h.disconnect("w1");
     h.connect("w1", Some("r1"));

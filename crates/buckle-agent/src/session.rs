@@ -1925,6 +1925,8 @@ impl Shared {
             let keep = self.keep_list(&data);
             let refs: Vec<&RevisionId> = keep.iter().collect();
             self.store.prune_revisions(&refs);
+            // One assigned again later is fetched again with its files.
+            data.revisions.retain(|id, _| keep.contains(id));
             data.secrets.retain(|id, _| keep.contains(id));
         }
         match fetched {

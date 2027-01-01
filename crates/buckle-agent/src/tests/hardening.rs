@@ -1083,6 +1083,25 @@ async fn the_assigned_revision_stays_cached_across_a_restart() {
     h.stop().await.expect("clean exit");
 }
 
+/// As when a repair runs between two attempts at a commit.
+#[tokio::test(start_paused = true)]
+async fn a_revision_assigned_again_later_has_its_files_again() {
+    let mut h = Harness::start(Setup::default()).await;
+    let session = h.sessions.accept().await;
+    session.send(welcome(None, None)).await;
+    let store = Store::new(h.state_dir());
+    let (one, two) = ("rev1", "rev2");
+    for (now, before) in [(one, None), (two, Some(one)), (one, Some(two))] {
+        let digest = h.fleet.add_revision(now, bundle(FLEET_YAML));
+        session.send(assign(now, &digest)).await;
+        wait_until(|| {
+            store.has_revision(&rev(now)) && before.is_none_or(|b| !store.has_revision(&rev(b)))
+        })
+        .await;
+    }
+    h.stop().await.expect("clean exit");
+}
+
 #[tokio::test(start_paused = true)]
 async fn secrets_of_a_revision_that_never_arrived_are_pruned_once_unwanted() {
     let mut h = Harness::start(Setup::default()).await;

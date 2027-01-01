@@ -33,7 +33,7 @@ according to `rollout.supersede`.
 ### Repair what drifted
 
 A rollout plans only the units its commit changed, and those that a new label has since given to a
-target or taken from it. What was changed outside Buckle elsewhere stays as it is. **Repair…** puts it back to the stable revision:
+target, changed there or taken from it. What was changed outside Buckle elsewhere stays as it is. **Repair…** puts it back to the stable revision:
 
 - **Where.** On the **Drift** panel of a host, cluster or stack for one unit or the target, and on
   the stable revision's row for everything. `POST /api/v1/repairs` takes the same scope:

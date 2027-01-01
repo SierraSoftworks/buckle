@@ -8615,7 +8615,8 @@ impl Controller {
             .live
             .iter()
             .filter(|l| l.record.is_active())
-            .flat_map(|l| l.hosts.iter().map(|h| h.host.clone()))
+            .flat_map(|l| l.hosts.iter().filter(|h| !h.runtime.former))
+            .map(|h| h.host.clone())
             .collect();
         let mut inflight = hosts.iter().filter(|&&i| self.takes_slot(ri, i)).count();
         let mut usage = self.usage(ri);

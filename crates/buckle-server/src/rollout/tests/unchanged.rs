@@ -331,6 +331,11 @@ async fn a_rollback_covers_what_the_rollout_changed() {
         assert_eq!(r.select, "unit.id == \"web\"", "{to}");
         assert_eq!(r.carried_units, ["app", "logs"], "{to}");
     }
+    let placed = placements(&h, "pi-1").await;
+    assert!(
+        placed.contains(&("host/web".into(), "r1".into())),
+        "{placed:?}"
+    );
 
     h.script("n1", |s| s.bake_fail = false);
     let changed = [

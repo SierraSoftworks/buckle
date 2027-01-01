@@ -66,6 +66,17 @@ impl Applied {
             .insert(record.unit.clone(), record);
     }
 
+    /// `unit` goes back from revision `undone` to `previous`.
+    fn revert(&mut self, target: &str, unit: &str, undone: &str, previous: &str) {
+        let units = self.targets.get_mut(target);
+        if let Some(record) = units.and_then(|units| units.get_mut(unit))
+            && record.revision == undone
+        {
+            record.revision = previous.to_owned();
+            self.dirty.insert((target.to_owned(), unit.to_owned()));
+        }
+    }
+
     /// What `unit` has of what it was given is not known from now on.
     pub fn unsettle(&mut self, target: &str, unit: &str) {
         let units = self.targets.get_mut(target);
@@ -643,8 +654,13 @@ impl Controller {
                 .collect(),
             _ => self.applied.units(&target).map(str::to_owned).collect(),
         };
+        let live = &self.live[ri].record;
+        let (undone, previous) = (live.revision.clone(), live.runtime.previous_stable.clone());
         for unit in units {
             self.applied.unsettle(&target, &unit);
+            if let Some(previous) = &previous {
+                self.applied.revert(&target, &unit, &undone, previous);
+            }
         }
         for record in removed {
             if self.applied.get(&target, &record.unit).is_none() {
