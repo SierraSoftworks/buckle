@@ -2,8 +2,11 @@
 //! ordering, health and credentials.
 
 use super::*;
+use crate::driver::Act;
 use crate::identity::IssuedIdentity;
 use crate::transport::{Hello, RevisionSource, Session, WireSecret};
+use buckle_core::engine::task_actions::{Instances, TaskAction};
+use buckle_core::health::HealthScope;
 use buckle_core::secrets::Secret;
 use buckle_nomad::testing::FakeNomad;
 use rstest::rstest;
@@ -51,6 +54,78 @@ struct Fake(FakeNomad);
 impl Connect for Fake {
     fn nomad(&self, _target: &str, _spec: &TargetSpec) -> buckle_core::Result<Nomad> {
         Ok(self.0.client())
+    }
+}
+
+/// The drivers as their session calls them, by the cluster's kind.
+struct Executor(Clusters);
+
+impl Executor {
+    fn new(transport: Arc<dyn Transport>, connect: Arc<dyn Connect>) -> Self {
+        Self(Clusters::new(transport, connect))
+    }
+
+    fn of(&self, a: &Assignment, unit: Option<&str>) -> (&dyn ClusterDriver, Job) {
+        let job = Job {
+            assignment: a.clone(),
+            unit: unit.map(str::to_owned),
+        };
+        (&**self.0.of(a.spec.kind), job)
+    }
+
+    async fn plan(
+        &self,
+        a: &Assignment,
+        rollout: Option<&str>,
+        unit: Option<&str>,
+    ) -> buckle_core::Result<ClusterPlan> {
+        let (driver, job) = self.of(a, unit);
+        let cx = Cx {
+            rollout: rollout.map(str::to_owned),
+            ..Cx::default()
+        };
+        driver.plan(&job, &cx).await
+    }
+
+    async fn apply(&self, planned: &ClusterPlan, events: mpsc::Sender<ApplyEvent>) -> ApplyOutcome {
+        planned.apply(&events).await
+    }
+
+    async fn health(
+        &self,
+        a: &Assignment,
+        scope: HealthScope,
+        units: Option<&[String]>,
+    ) -> buckle_core::Result<HealthReport> {
+        let (driver, job) = self.of(a, None);
+        driver.check(&job, &Checks { scope, units }).await
+    }
+
+    async fn run_action(
+        &self,
+        a: &Assignment,
+        unit: &str,
+        action: &str,
+        instances: Option<Instances>,
+        events: mpsc::Sender<ApplyEvent>,
+    ) -> ApplyOutcome {
+        let (driver, job) = self.of(a, Some(unit));
+        let act = Act {
+            unit,
+            action,
+            instances,
+        };
+        let acted = driver
+            .act(&job, &act, &Cx::default().reporting(events))
+            .await;
+        match acted {
+            Ok(acted) => acted.outcome,
+            Err(e) => crate::driver::action_failed(&e, tokio::time::Instant::now()),
+        }
+    }
+
+    async fn node(&self, access: Access<'_>, task: NodeTask<'_>) -> buckle_core::Result<NodeReply> {
+        self.0.node(access, task).await
     }
 }
 
@@ -226,7 +301,7 @@ async fn plans_deploy_and_health_checks_read() {
     let a = assignment(revision("r1", &paste()), ClusterIdentity::BuckleJwt, 7);
     ex.plan(&a, None, None).await.unwrap();
     assert_eq!(fake.logins(), vec![format!("jwt:{TARGET}:Deploy")]);
-    ex.health(&a, HealthScope::Bake, None, None).await.unwrap();
+    ex.health(&a, HealthScope::Bake, None).await.unwrap();
     assert!(
         fake.logins().contains(&format!("jwt:{TARGET}:Read")),
         "{:?}",
@@ -499,7 +574,7 @@ async fn resources_apply_in_list_order_and_every_job_is_health_checked() {
     assert!(outcome.succeeded, "{:?}", outcome.error);
 
     // Both jobs run, so both report; a count another tool sets is not a change.
-    let report = ex.health(&a, HealthScope::Bake, None, None).await.unwrap();
+    let report = ex.health(&a, HealthScope::Bake, None).await.unwrap();
     assert_eq!(
         report
             .results
@@ -595,7 +670,7 @@ async fn health_checks_the_jobs_of_the_selected_workloads() {
     );
     files.extend(workload_files("atuin", ""));
     let a = assignment(revision("r2", &files), ClusterIdentity::Local, 7);
-    let report = ex.health(&a, HealthScope::Bake, None, None).await.unwrap();
+    let report = ex.health(&a, HealthScope::Bake, None).await.unwrap();
     let by = |module: &str, check: &str| {
         report
             .results
@@ -610,7 +685,7 @@ async fn health_checks_the_jobs_of_the_selected_workloads() {
     assert!(matches!(by("atuin", "job"), HealthStatus::Fail { .. }));
 
     let only = ex
-        .health(&a, HealthScope::Manual, Some(&["paste".to_owned()]), None)
+        .health(&a, HealthScope::Manual, Some(&["paste".to_owned()]))
         .await
         .unwrap();
     assert!(only.results.iter().all(|r| r.module == "paste"));
@@ -743,7 +818,7 @@ async fn a_kubernetes_workload_plans_applies_and_then_plans_as_a_no_op() {
     let changed = ex.plan(&next, None, None).await.unwrap().plan;
     assert_eq!(changed.changes(), 1, "only the Deployment's image changes");
 
-    let health = ex.health(&a, HealthScope::Bake, None, None).await.unwrap();
+    let health = ex.health(&a, HealthScope::Bake, None).await.unwrap();
     assert!(health.healthy(&[]), "{:?}", health.results);
     assert!(
         health
@@ -1416,10 +1491,7 @@ async fn a_suspended_workload_is_stopped_and_then_left_alone() {
     let held: Vec<&str> = plan.held.iter().map(|h| h.module.as_str()).collect();
     assert_eq!(held, vec!["paste"]);
 
-    let report = ex
-        .health(&next, HealthScope::Drift, None, None)
-        .await
-        .unwrap();
+    let report = ex.health(&next, HealthScope::Drift, None).await.unwrap();
     assert!(
         report
             .results
@@ -1451,4 +1523,48 @@ async fn suspending_a_workload_with_nothing_registered_succeeds() {
 
     assert!(outcome.succeeded, "{:?}", outcome.error);
     assert_eq!(outcome.changes, 0);
+}
+
+// ------------------------------------------------------------ promises
+
+#[tokio::test]
+async fn nomad_keeps_every_drivers_promises() {
+    let fake = FakeNomad::new();
+    let ex = executor(&fake);
+    let a = assignment(revision("r1", &paste()), ClusterIdentity::BuckleJwt, 7);
+    let (driver, job) = ex.of(&a, None);
+    let holds = || {
+        let job = fake.job("apps", "paste");
+        let variable = fake.variable("apps", "nomad/jobs/paste");
+        format!(
+            "{job:?} {variable:?} {:?}",
+            fake.entity("namespace", "apps")
+        )
+    };
+    let broken = crate::driver::promises::broken(driver, &job, SECRET, holds).await;
+    assert!(broken.is_empty(), "{broken:?}");
+}
+
+#[tokio::test]
+async fn kubernetes_keeps_every_drivers_promises() {
+    let fake = buckle_kube::testing::FakeKube::new();
+    let ex = Executor::new(Arc::new(Issuing), Arc::new(KubeFake(fake.clone())));
+    let a = kube_assignment(
+        revision("r1", &grafana("11.3.1")),
+        ClusterIdentity::BuckleJwt,
+    );
+    let (driver, job) = ex.of(&a, None);
+    let holds = || {
+        let objects = [
+            ("v1", "Namespace", "", "monitoring"),
+            ("v1", "Secret", "monitoring", "grafana"),
+            ("v1", "ConfigMap", "monitoring", "grafana"),
+            ("apps/v1", "Deployment", "monitoring", "grafana"),
+            ("v1", "Service", "monitoring", "grafana"),
+        ];
+        let read = objects.map(|(version, kind, ns, name)| fake.object(version, kind, ns, name));
+        format!("{read:?}")
+    };
+    let broken = crate::driver::promises::broken(driver, &job, SECRET, holds).await;
+    assert!(broken.is_empty(), "{broken:?}");
 }

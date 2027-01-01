@@ -5,6 +5,8 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 use super::{Op, Shared, WeakQueue};
+use crate::driver::host::{HostPlan, Job};
+use crate::driver::{Checks, Cx};
 use crate::local::{Actor, Choice, Event, PlainState, Request, Status};
 use crate::stacks::{Left, RunState, StackOperation, StackRun};
 use crate::transport::{ApplyPolicy, LocalOrigin, Report, WireSecret};
@@ -385,7 +387,8 @@ impl Shared {
                     ctx.drift = true;
                     ctx.catch_up = self.data.lock().await.agent.resumed_modules.clone();
                 }
-                let (plan, facts) = self.runner.plan(rev, &ctx).await?;
+                let job = Job { revision: rev, ctx };
+                let HostPlan { plan, facts } = self.host.plan(&job, &Cx::default()).await?;
                 let tree = facts.tree.clone();
                 self.remember_facts(facts).await;
                 tracing::info!(digest = %plan.digest.short(), changes = plan.changes(), "planned for a local caller");
@@ -399,10 +402,12 @@ impl Shared {
             Request::Health { modules, .. } => {
                 let ctx = self.context(&revision, None, Vec::new(), false).await;
                 let only = (!modules.is_empty()).then_some(modules.as_slice());
-                let report = self
-                    .runner
-                    .health(rev, &ctx, HealthScope::Manual, only)
-                    .await?;
+                let job = Job { revision: rev, ctx };
+                let checks = Checks {
+                    scope: HealthScope::Manual,
+                    units: only,
+                };
+                let report = self.host.check(&job, &checks).await?;
                 let report = self.scrub_report(&revision, report).await;
                 let exit_code = if report.healthy(&[]) { 0 } else { 1 };
                 // Every check of the applied revision is a reading of the
@@ -517,8 +522,8 @@ impl Shared {
         state: Arc<RunState>,
         import: Option<&PlainState>,
     ) -> buckle_core::Result<Option<PlainState>> {
-        let secrets = Arc::new(self.import_secrets(secrets));
-        let state_key = super::stacks::state_key(rev, &secrets)?;
+        let secrets = Arc::new(super::import_secrets(secrets, &self.install_key));
+        let state_key = crate::driver::terraform::state_key(rev, &secrets)?;
         if import.is_none() && state.read().await?.is_none() {
             return Err(buckle_core::error::user(
                 "The stack has no state yet.",
@@ -602,9 +607,11 @@ impl Shared {
         ctx.drift = true;
         let catching_up = !resumed.is_empty();
         ctx.catch_up = resumed;
-        let (plan, facts) = self.runner.plan(rev.clone(), &ctx).await?;
-        let tree = facts.tree.clone();
-        self.remember_facts(facts).await;
+        let job = Job { revision: rev, ctx };
+        let planned = self.host.plan(&job, &Cx::default()).await?;
+        let plan = &planned.plan;
+        let tree = planned.facts.tree.clone();
+        self.remember_facts(planned.facts.clone()).await;
         run.tell(Event::Plan {
             plan: Box::new(plan.clone()),
             facts: tree,
@@ -625,7 +632,7 @@ impl Shared {
         }
         tracing::info!(digest = %plan.digest.short(), changes = plan.changes(), "applying for a local caller");
         let outcome = self
-            .run_apply_for(rev, &ctx, &plan, true, true, Some(run))
+            .run_apply_for(&job, &planned, true, true, Some(run))
             .await;
         if whole {
             // As after a drift pass: what was found, and whether it is gone.
@@ -633,7 +640,7 @@ impl Shared {
                 .send(Report::Drift {
                     revision: revision.clone(),
                     corrected: !plan.is_empty() && outcome.succeeded,
-                    plan: (!plan.is_empty()).then_some(plan),
+                    plan: (!plan.is_empty()).then(|| plan.clone()),
                 })
                 .await;
         }

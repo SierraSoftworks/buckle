@@ -590,6 +590,7 @@ dependencies = [
  "buckle-kube",
  "buckle-nomad",
  "buckle-proto",
+ "buckle-std",
  "buckle-tofu",
  "chrono",
  "ciborium",

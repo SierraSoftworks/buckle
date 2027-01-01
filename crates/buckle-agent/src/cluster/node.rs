@@ -2,9 +2,8 @@
 //! nodes when that node's host asks through the server. The steward acts
 //! with a `node` credential; the host holds none.
 
-use super::{Access, Executor};
+use super::{Access, Connections};
 use crate::identity::Purpose;
-use buckle_core::model::ClusterKind;
 use buckle_core::task::{NodeOp, NodeReply};
 use std::time::Duration;
 
@@ -40,140 +39,130 @@ impl<'a> NodeTask<'a> {
     }
 }
 
-impl Executor {
-    /// Carries out `task` on the cluster `access` reaches.
-    pub(crate) async fn node(
-        &self,
-        access: Access<'_>,
-        task: NodeTask<'_>,
-    ) -> buckle_core::Result<NodeReply> {
-        if access.spec.bounds.scoped() {
-            return Err(buckle_core::error::user(
-                format!(
-                    "{} is a scoped target; nodes belong to its cluster.",
-                    access.target
-                ),
-                &["Name the cluster itself in `cluster.node`."],
-            ));
-        }
-        match access.spec.kind {
-            ClusterKind::Nomad => self.nomad_node(access, task).await,
-            ClusterKind::Kubernetes => self.kube_node(access, task).await,
-        }
+/// Refuses a node operation where there are no nodes to speak of.
+pub(super) fn check(access: &Access<'_>) -> buckle_core::Result<()> {
+    if !access.spec.bounds.scoped() {
+        return Ok(());
     }
+    Err(buckle_core::error::user(
+        format!(
+            "{} is a scoped target; nodes belong to its cluster.",
+            access.target
+        ),
+        &["Name the cluster itself in `cluster.node`."],
+    ))
+}
 
-    async fn nomad_node(
-        &self,
-        access: Access<'_>,
-        task: NodeTask<'_>,
-    ) -> buckle_core::Result<NodeReply> {
-        use buckle_nomad::nodes;
-        let nomad = self.nomad_as(access, Purpose::Node, None).await?;
-        let name = task.node;
-        if task.op == NodeOp::Join {
-            let token = nodes::introduction_token(&nomad, name, task.pool, JOIN_TTL).await?;
-            return Ok(NodeReply {
-                changed: true,
-                summary: format!("issued an introduction token for {name}"),
-                pool: task.pool.unwrap_or_default().to_owned(),
-                token: Some(token),
-                ..Default::default()
-            });
-        }
-        let names = task.names();
-        let Some(node) = nodes::find(&nomad, &names).await? else {
-            return Ok(unregistered(access.target, &names));
-        };
-        let changed = match task.op {
-            NodeOp::Undrain => nodes::undrain(&nomad, &node).await?,
-            NodeOp::Drain => {
-                nodes::drain(&nomad, &node, task.deadline.unwrap_or(DRAIN_DEADLINE)).await?
-            }
-            NodeOp::Status | NodeOp::Join => false,
-        };
-        let node = match changed {
-            true => nodes::find(&nomad, &[node.name.as_str()])
-                .await?
-                .unwrap_or(node),
-            false => node,
-        };
-        Ok(NodeReply {
-            registered: true,
-            eligible: node.eligible,
-            draining: node.draining,
-            changed,
-            summary: summary(task.op, changed, &node.name, access.target),
-            pool: node.pool,
-            token: None,
-        })
+pub(super) async fn nomad(
+    clusters: &Connections,
+    access: Access<'_>,
+    task: NodeTask<'_>,
+) -> buckle_core::Result<NodeReply> {
+    use buckle_nomad::nodes;
+    let nomad = clusters.nomad_as(access, Purpose::Node, None).await?;
+    let name = task.node;
+    if task.op == NodeOp::Join {
+        let token = nodes::introduction_token(&nomad, name, task.pool, JOIN_TTL).await?;
+        return Ok(NodeReply {
+            changed: true,
+            summary: format!("issued an introduction token for {name}"),
+            pool: task.pool.unwrap_or_default().to_owned(),
+            token: Some(token),
+            ..Default::default()
+        });
     }
+    let names = task.names();
+    let Some(node) = nodes::find(&nomad, &names).await? else {
+        return Ok(unregistered(access.target, &names));
+    };
+    let changed = match task.op {
+        NodeOp::Undrain => nodes::undrain(&nomad, &node).await?,
+        NodeOp::Drain => {
+            nodes::drain(&nomad, &node, task.deadline.unwrap_or(DRAIN_DEADLINE)).await?
+        }
+        NodeOp::Status | NodeOp::Join => false,
+    };
+    let node = match changed {
+        true => nodes::find(&nomad, &[node.name.as_str()])
+            .await?
+            .unwrap_or(node),
+        false => node,
+    };
+    Ok(NodeReply {
+        registered: true,
+        eligible: node.eligible,
+        draining: node.draining,
+        changed,
+        summary: summary(task.op, changed, &node.name, access.target),
+        pool: node.pool,
+        token: None,
+    })
+}
 
-    async fn kube_node(
-        &self,
-        access: Access<'_>,
-        task: NodeTask<'_>,
-    ) -> buckle_core::Result<NodeReply> {
-        use buckle_kube::nodes;
-        let (kube, _) = self.kube_as(access, Purpose::Node, None).await?;
-        let name = task.node;
-        if task.op == NodeOp::Join {
-            let id = format!("{:06x}", rand::random::<u32>() & 0x00ff_ffff);
-            let secret = format!("{:016x}", rand::random::<u64>());
-            let token =
-                nodes::bootstrap_token(&kube, name, task.pool, JOIN_TTL, &id, &secret).await?;
-            return Ok(NodeReply {
-                changed: true,
-                summary: format!("issued a bootstrap token for {name}"),
-                pool: task.pool.unwrap_or_default().to_owned(),
-                token: Some(token),
-                ..Default::default()
-            });
-        }
-        let names = task.names();
-        let mut found = None;
-        for candidate in &names {
-            if let Some(node) = nodes::find(&kube, candidate).await? {
-                found = Some(node);
-                break;
-            }
-        }
-        let Some(node) = found else {
-            return Ok(unregistered(access.target, &names));
-        };
-        let name = node.name.as_str();
-        // A drain Buckle has under way goes on whenever the node is read,
-        // as Nomad's drainer carries on its own (`nodes::proceed`).
-        let (changed, drained) = match task.op {
-            NodeOp::Undrain => (nodes::uncordon(&kube, &node).await?, None),
-            NodeOp::Drain => {
-                let deadline = task.deadline.unwrap_or(DRAIN_DEADLINE);
-                match nodes::drain(&kube, &node, deadline).await? {
-                    Some(d) => (true, Some(d)),
-                    None => (false, nodes::proceed(&kube, &node).await?),
-                }
-            }
-            NodeOp::Status => (false, nodes::proceed(&kube, &node).await?),
-            NodeOp::Join => (false, None),
-        };
-        let schedulable = match changed {
-            true => task.op == NodeOp::Undrain,
-            false => node.schedulable,
-        };
-        let summary = match (drained, changed) {
-            (Some(d), false) => format!("draining {name} on {}{}", access.target, progress(&d)),
-            (Some(d), true) => summary(task.op, changed, name, access.target) + &progress(&d),
-            (None, _) => summary(task.op, changed, name, access.target),
-        };
-        Ok(NodeReply {
-            registered: true,
-            eligible: schedulable,
-            draining: drained.is_some_and(|d| !d.done()),
-            changed,
-            summary,
-            pool: String::new(),
-            token: None,
-        })
+pub(super) async fn kubernetes(
+    clusters: &Connections,
+    access: Access<'_>,
+    task: NodeTask<'_>,
+) -> buckle_core::Result<NodeReply> {
+    use buckle_kube::nodes;
+    let (kube, _) = clusters.kube_as(access, Purpose::Node, None).await?;
+    let name = task.node;
+    if task.op == NodeOp::Join {
+        let id = format!("{:06x}", rand::random::<u32>() & 0x00ff_ffff);
+        let secret = format!("{:016x}", rand::random::<u64>());
+        let token = nodes::bootstrap_token(&kube, name, task.pool, JOIN_TTL, &id, &secret).await?;
+        return Ok(NodeReply {
+            changed: true,
+            summary: format!("issued a bootstrap token for {name}"),
+            pool: task.pool.unwrap_or_default().to_owned(),
+            token: Some(token),
+            ..Default::default()
+        });
     }
+    let names = task.names();
+    let mut found = None;
+    for candidate in &names {
+        if let Some(node) = nodes::find(&kube, candidate).await? {
+            found = Some(node);
+            break;
+        }
+    }
+    let Some(node) = found else {
+        return Ok(unregistered(access.target, &names));
+    };
+    let name = node.name.as_str();
+    // A drain Buckle has under way goes on whenever the node is read,
+    // as Nomad's drainer carries on its own (`nodes::proceed`).
+    let (changed, drained) = match task.op {
+        NodeOp::Undrain => (nodes::uncordon(&kube, &node).await?, None),
+        NodeOp::Drain => {
+            let deadline = task.deadline.unwrap_or(DRAIN_DEADLINE);
+            match nodes::drain(&kube, &node, deadline).await? {
+                Some(d) => (true, Some(d)),
+                None => (false, nodes::proceed(&kube, &node).await?),
+            }
+        }
+        NodeOp::Status => (false, nodes::proceed(&kube, &node).await?),
+        NodeOp::Join => (false, None),
+    };
+    let schedulable = match changed {
+        true => task.op == NodeOp::Undrain,
+        false => node.schedulable,
+    };
+    let summary = match (drained, changed) {
+        (Some(d), false) => format!("draining {name} on {}{}", access.target, progress(&d)),
+        (Some(d), true) => summary(task.op, changed, name, access.target) + &progress(&d),
+        (None, _) => summary(task.op, changed, name, access.target),
+    };
+    Ok(NodeReply {
+        registered: true,
+        eligible: schedulable,
+        draining: drained.is_some_and(|d| !d.done()),
+        changed,
+        summary,
+        pool: String::new(),
+        token: None,
+    })
 }
 
 /// How a Kubernetes drain stands, for the reply's summary.

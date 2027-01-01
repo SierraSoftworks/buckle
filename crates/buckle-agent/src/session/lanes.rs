@@ -17,8 +17,10 @@
 //! reported as it changes. A [`Instruction::Release`] (or the agent's
 //! shutdown) ends the lane once the instruction it is running finishes.
 
+use super::work::About;
 use super::{Report, Shared};
-use crate::cluster::{Assignment, TargetSpec};
+use crate::cluster::{Assignment, Job, TargetSpec, WatchEvent};
+use crate::driver::{Checks, Cx, Planned};
 use crate::transport::{Instruction, WatchConfig, WireCluster};
 use buckle_core::health::HealthScope;
 use buckle_core::plan::RevisionId;
@@ -31,17 +33,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-/// How long a Nomad blocking query waits for a change (under the client's
-/// request timeout, with room for Nomad's jitter).
-const BLOCKING_WAIT: Duration = Duration::from_secs(50);
 /// How long the lane waits after a change (or an instruction) before
 /// reading health, so a burst of events is read once.
 pub(super) const SETTLE: Duration = Duration::from_secs(2);
-/// How long a watcher waits before retrying after the cluster did not answer.
-const RETRY: Duration = Duration::from_secs(15);
-/// How often a Kubernetes watch re-lists when the credential never expires
-/// (`local`, `workload`, `secret://`): the identity TTL it mirrors.
-const RESYNC: Duration = Duration::from_secs(15 * 60);
 
 /// What a lane is asked to do.
 pub(super) enum LaneOp {
@@ -192,16 +186,6 @@ impl Drop for Decrement {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
-}
-
-/// What wakes a lane's watch.
-enum WatchEvent {
-    /// The cluster changed (an index moved, an object event arrived).
-    Changed,
-    /// The cluster did not answer (or refused the credential).
-    Unreachable(String),
-    /// It answers again.
-    Reachable,
 }
 
 /// A running watcher task.
@@ -610,23 +594,14 @@ impl Lane {
             return;
         }
         let cancel = CancellationToken::new();
-        let shared = self.shared.clone();
         let tx = w.events_tx.clone();
         let kind = a.spec.kind;
+        let driver = self.shared.clusters.of(kind).clone();
         let span = tracing::info_span!("agent.watch", buckle.target = %self.target, kind = ?kind);
         let task = tokio::spawn(
             {
                 let cancel = cancel.clone();
-                async move {
-                    match kind {
-                        buckle_core::model::ClusterKind::Nomad => {
-                            watch_nomad(shared, a, tx, cancel).await
-                        }
-                        buckle_core::model::ClusterKind::Kubernetes => {
-                            watch_kubernetes(shared, a, tx, cancel).await
-                        }
-                    }
-                }
+                async move { driver.watch(&a, tx, cancel).await }
             }
             .instrument(span),
         );
@@ -647,10 +622,14 @@ impl Lane {
             Some(a) => {
                 let span = tracing::info_span!(parent: None, "agent.health", buckle.host = %self.shared.host_id, buckle.target = %self.target, buckle.revision = %a.revision.id.0, scope = ?HealthScope::Drift);
                 self.shared.follow_session(&span);
-                let read = self
-                    .shared
-                    .executor
-                    .health(&a, HealthScope::Drift, None, None)
+                let revision = a.revision.id.clone();
+                let driver = self.shared.clusters.of(a.spec.kind);
+                let job = Job {
+                    assignment: a,
+                    unit: None,
+                };
+                let read = driver
+                    .check(&job, &Checks::all(HealthScope::Drift))
                     .instrument(span)
                     .await;
                 match read {
@@ -661,7 +640,7 @@ impl Lane {
                             .send(
                                 Report::Health {
                                     request_id: None,
-                                    revision: Some(a.revision.id.clone()),
+                                    revision: Some(revision),
                                     report,
                                 }
                                 .about(Some(&self.target)),
@@ -679,7 +658,8 @@ impl Lane {
                     Some(w) => (self.target.clone(), w.spec.clone()),
                     None => return,
                 };
-                match self.shared.executor.probe(&target, &spec).await {
+                let driver = self.shared.clusters.of(spec.kind);
+                match driver.probe(&target, &spec).await {
                     Ok(()) => self.set_reachable(true, None).await,
                     Err(err) => self.set_reachable(false, Some(err.description())).await,
                 }
@@ -701,32 +681,25 @@ impl Lane {
         };
         let span = tracing::info_span!(parent: None, "agent.drift", buckle.host = %self.shared.host_id, buckle.target = %self.target, buckle.workload = workload.unwrap_or(""), buckle.revision = %a.revision.id.0, buckle.plan.digest = tracing::field::Empty);
         self.shared.follow_session(&span);
-        match self
-            .shared
-            .executor
-            .plan(&a, None, workload)
+        let driver = self.shared.clusters.of(a.spec.kind);
+        let about = About {
+            target: self.target.clone(),
+            unit: workload.map(str::to_owned),
+        };
+        let job = Job {
+            assignment: a,
+            unit: about.unit.clone(),
+        };
+        let planned = driver
+            .plan(&job, &Cx::default())
             .instrument(span.clone())
-            .await
-        {
+            .await;
+        match planned {
             Ok(planned) => {
-                let plan = planned.plan;
+                let plan = planned.into_plan();
                 span.record("buckle.plan.digest", plan.digest.to_string().as_str());
-                let drifted = !plan.is_empty();
-                if drifted {
-                    tracing::warn!(target = %self.target, changes = plan.changes(), removals = plan.removals.len(), "cluster drift detected");
-                }
                 self.set_reachable(true, None).await;
-                self.shared
-                    .sink
-                    .send(
-                        Report::Drift {
-                            revision: a.revision.id.clone(),
-                            plan: drifted.then_some(plan),
-                            corrected: false,
-                        }
-                        .about_placement(Some(&self.target), workload),
-                    )
-                    .await;
+                self.shared.report_drift(&about, plan).await;
             }
             Err(err) => {
                 tracing::warn!(target = %self.target, error = %err.description(), "the cluster's drift pass could not plan");
@@ -751,232 +724,5 @@ impl Lane {
             .sink
             .send(Report::TargetStatus { reachable, error }.about(Some(&self.target)))
             .await;
-    }
-}
-
-/// Long polls Nomad's jobs, allocations and deployments (every namespace)
-/// and wakes the lane whenever one of their indexes moves. A dropped poll
-/// is covered by the lane's health timer.
-async fn watch_nomad(
-    shared: Arc<Shared>,
-    a: Assignment,
-    tx: mpsc::Sender<WatchEvent>,
-    cancel: CancellationToken,
-) {
-    let mut polls = tokio::task::JoinSet::new();
-    for path in [
-        "/v1/jobs?namespace=*",
-        "/v1/allocations?namespace=*",
-        "/v1/deployments?namespace=*",
-    ] {
-        let shared = shared.clone();
-        let a = a.clone();
-        let tx = tx.clone();
-        let cancel = cancel.clone();
-        polls.spawn(async move {
-            let mut index = 0u64;
-            let mut failed = false;
-            loop {
-                if cancel.is_cancelled() {
-                    return;
-                }
-                let read = async {
-                    let nomad = shared.executor.read_nomad(&a).await?;
-                    nomad
-                        .get_blocking::<serde_json::Value>(path, index, BLOCKING_WAIT)
-                        .await
-                };
-                let read = tokio::select! {
-                    r = read => r,
-                    _ = cancel.cancelled() => return,
-                };
-                match read {
-                    Ok(answer) => {
-                        if failed {
-                            failed = false;
-                            let _ = tx.send(WatchEvent::Reachable).await;
-                        }
-                        let Some(answer) = answer else {
-                            // Nothing served at this path (a 404 answers at
-                            // once, not after `wait`): the health timer
-                            // covers it; look again later.
-                            tokio::select! {
-                                _ = tokio::time::sleep(BLOCKING_WAIT) => continue,
-                                _ = cancel.cancelled() => return,
-                            }
-                        };
-                        if answer.index > index || index == 0 {
-                            index = answer.index.max(1);
-                            if tx.send(WatchEvent::Changed).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        failed = true;
-                        if tx
-                            .send(WatchEvent::Unreachable(err.description()))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        tokio::select! {
-                            _ = tokio::time::sleep(RETRY) => {}
-                            _ = cancel.cancelled() => return,
-                        }
-                    }
-                }
-            }
-        });
-    }
-    tokio::select! {
-        _ = cancel.cancelled() => polls.abort_all(),
-        _ = async { while polls.join_next().await.is_some() {} } => {}
-    }
-}
-
-/// Streams Kubernetes watch events for every kind the cluster's index lists
-/// for the target and wakes the lane on each. The stream is trusted on its
-/// own; the full re-sync (a fresh list, which the lane reads as a health
-/// pass) happens when the credential is re-issued, every identity TTL.
-async fn watch_kubernetes(
-    shared: Arc<Shared>,
-    a: Assignment,
-    tx: mpsc::Sender<WatchEvent>,
-    cancel: CancellationToken,
-) {
-    use futures::StreamExt;
-    let mut failed = false;
-    loop {
-        if cancel.is_cancelled() {
-            return;
-        }
-        let opened = async {
-            let (kube, expires) = shared.executor.read_kube(&a).await?;
-            let index = buckle_kube::index::read(&kube, &a.target).await?;
-            // A scoped target's credential can watch only inside its own
-            // namespaces, so it watches each kind there; a whole cluster
-            // watches each kind once, everywhere.
-            let scoped = a.spec.bounds.scoped();
-            let mut kinds: Vec<(String, String, String)> = index
-                .entries
-                .iter()
-                .map(|e| {
-                    let namespace = if scoped {
-                        e.key.namespace.clone()
-                    } else {
-                        String::new()
-                    };
-                    (e.key.api_version.clone(), e.key.kind.clone(), namespace)
-                })
-                .collect();
-            kinds.sort();
-            kinds.dedup();
-            let selector = format!(
-                "{}={}",
-                buckle_kube::object::TARGET_LABEL,
-                buckle_kube::object::label_value(&a.target)
-            );
-            let mut streams = Vec::new();
-            for (api_version, kind, namespace) in kinds {
-                let Some(resource) = kube.resource(&api_version, &kind).await? else {
-                    continue;
-                };
-                let path = buckle_kube::client::with_query(
-                    &resource.path(&namespace, None),
-                    "labelSelector",
-                    &selector,
-                );
-                streams.push(kube.watch(&path, "").await?);
-            }
-            Ok::<_, buckle_core::Error>((streams, expires))
-        };
-        let opened = tokio::select! {
-            r = opened => r,
-            _ = cancel.cancelled() => return,
-        };
-        let (streams, expires) = match opened {
-            Ok(v) => v,
-            Err(err) => {
-                failed = true;
-                if tx
-                    .send(WatchEvent::Unreachable(err.description()))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(RETRY) => {}
-                    _ = cancel.cancelled() => return,
-                }
-                continue;
-            }
-        };
-        if failed {
-            failed = false;
-            let _ = tx.send(WatchEvent::Reachable).await;
-        }
-        // A fresh list: read everything once.
-        if tx.send(WatchEvent::Changed).await.is_err() {
-            return;
-        }
-        let resync = expires
-            .and_then(|at| {
-                (at - chrono::Utc::now() - crate::identity::RENEW_BEFORE)
-                    .to_std()
-                    .ok()
-            })
-            .filter(|d| !d.is_zero())
-            .unwrap_or(RESYNC);
-        let deadline = tokio::time::sleep(resync);
-        tokio::pin!(deadline);
-        let mut events = futures::stream::select_all(streams);
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = &mut deadline => {
-                    tracing::debug!(target = %a.target, "re-syncing the Kubernetes watch with a fresh identity");
-                    break;
-                }
-                event = events.next() => match event {
-                    Some(Ok(event)) => {
-                        if event["type"].as_str() == Some("BOOKMARK") {
-                            continue;
-                        }
-                        if event["type"].as_str() == Some("ERROR") {
-                            tracing::debug!(target = %a.target, status = %event["object"], "the Kubernetes watch reported an error; reopening it");
-                            break;
-                        }
-                        if tx.send(WatchEvent::Changed).await.is_err() {
-                            return;
-                        }
-                    }
-                    Some(Err(err)) => {
-                        failed = true;
-                        if tx.send(WatchEvent::Unreachable(err.description())).await.is_err() {
-                            return;
-                        }
-                        tokio::select! {
-                            _ = tokio::time::sleep(RETRY) => {}
-                            _ = cancel.cancelled() => return,
-                        }
-                        break;
-                    }
-                    // The API server closed the watches (it does so on its
-                    // own schedule) or none were open: reopen them.
-                    None => {
-                        if events.is_empty() {
-                            tokio::select! {
-                                _ = &mut deadline => {}
-                                _ = cancel.cancelled() => return,
-                            }
-                        }
-                        break;
-                    }
-                },
-            }
-        }
     }
 }

@@ -22,8 +22,8 @@ fn request(delay: u64) -> RebootRequest {
 }
 
 /// A runner whose applies of `plan` ask for a reboot.
-fn rebooting_runner(plan: &Plan) -> Arc<FakeRunner> {
-    let runner = FakeRunner::new();
+fn rebooting_runner(plan: &Plan) -> Arc<FakeHost> {
+    let runner = FakeHost::new();
     runner.with_plans(&plan.revision, vec![plan.clone()]);
     let digest = plan.digest.clone();
     runner.with_outcome(move |p| {
@@ -36,7 +36,7 @@ fn rebooting_runner(plan: &Plan) -> Arc<FakeRunner> {
     runner
 }
 
-async fn start(runner: Arc<FakeRunner>, yaml: &str) -> (Harness, ServerSession) {
+async fn start(runner: Arc<FakeHost>, yaml: &str) -> (Harness, ServerSession) {
     let mut h = Harness::start(Setup {
         runner,
         yaml: yaml.into(),
@@ -67,7 +67,7 @@ async fn ack(session: &ServerSession, result: &pb::ApplyResult) {
         .await;
 }
 
-async fn wait_for_reboot(runner: &FakeRunner) -> Instant {
+async fn wait_for_reboot(runner: &FakeHost) -> Instant {
     tokio::time::timeout(
         Duration::from_secs(3600),
         runner.wait_for(|calls| calls.contains(&crate::testing::Call::Reboot)),
@@ -158,7 +158,7 @@ async fn a_reboot_that_cannot_start_is_reported_and_forgotten() {
 async fn a_drift_correction_never_reboots() {
     let plan = plan_with_changes(&rev("rev1"), 2);
     let drift = plan_with_changes(&rev("rev1"), 1);
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     runner.with_plans(
         &rev("rev1"),
         vec![plan.clone(), plan.clone(), drift.clone()],
