@@ -77,12 +77,10 @@ impl Applied {
         }
     }
 
-    pub fn remove(&mut self, target: &str, unit: &str) {
-        if let Some(units) = self.targets.get_mut(target)
-            && units.remove(unit).is_some()
-        {
-            self.dirty.insert((target.to_owned(), unit.to_owned()));
-        }
+    pub fn remove(&mut self, target: &str, unit: &str) -> Option<PlacementRecord> {
+        let record = self.targets.get_mut(target)?.remove(unit)?;
+        self.dirty.insert((target.to_owned(), unit.to_owned()));
+        Some(record)
     }
 
     pub fn forget(&mut self, target: &str) {
@@ -110,6 +108,19 @@ impl Applied {
 pub(super) struct Given {
     units: Arc<HashMap<String, UnitInputs>>,
     known: Arc<SecretStore>,
+}
+
+impl Given {
+    /// What `target`'s units are rendered with.
+    pub fn context(
+        &self,
+        target: &HostRecord,
+        facts: &Arc<serde_json::Value>,
+        revision: &Revision,
+    ) -> HostContext {
+        crate::fleet::record_context(target, facts, &revision.fleet)
+            .with_secrets(self.known.clone())
+    }
 }
 
 /// What a rollout has to do on a host.
@@ -212,8 +223,7 @@ impl Controller {
         if self.applied.units(&host.id).next().is_none() {
             return (HostWork::Everything, 0);
         }
-        let ctx = crate::fleet::record_context(host, facts, &revision.fleet)
-            .with_secrets(given.known.clone());
+        let ctx = given.context(host, facts, revision);
         let mut left: BTreeSet<&str> = self.applied.units(&host.id).collect();
         let (mut changed, mut settled) = (Vec::new(), 0);
         for module in &revision.modules {
@@ -318,8 +328,9 @@ impl Controller {
     }
 
     /// What the units in `plan`, the one that arrived for row `hi`, are
-    /// given. A unit the plan left out (suspended, or not for this target
-    /// after all) is not among them.
+    /// given: nothing where the plan holds the unit as it is (suspended, or
+    /// its `when` can't be decided yet). One that is not for this target
+    /// after all is not among them.
     pub(super) async fn plan_inputs(
         &mut self,
         ri: usize,
@@ -363,17 +374,30 @@ impl Controller {
             return BTreeMap::new();
         };
         let given = self.given(&revision).await;
-        let ctx = crate::fleet::record_context(&host, &facts, &revision.fleet);
+        let ctx = given.context(&host, &facts, &revision);
+        // A plan of some units lists the others too, with nothing to do.
+        let some = self.live[ri].hosts[hi].runtime.units.as_ref();
+        let covers = |name: &String| some.is_none_or(|units| units.contains(name));
+        let held = doc.held.iter().map(|h| &h.module);
+        let uncertain = doc.indeterminate.iter().map(|i| &i.module);
+        let mut inputs: BTreeMap<String, String> = held
+            .chain(uncertain)
+            .filter(|name| covers(name))
+            .map(|name| (self.unit_path(kind, &host.id, name), String::new()))
+            .collect();
         let planned = doc.modules.iter().map(|m| &m.module);
         let deferred = doc.deferred.iter().map(|d| &d.module);
-        planned
-            .chain(deferred)
-            .filter_map(|name| {
-                let path = self.unit_path(kind, &host.id, name);
-                let digest = given.units.get(&path)?.on(&ctx, &given.known);
-                Some((path, digest.to_string()))
-            })
-            .collect()
+        inputs.extend(
+            planned
+                .chain(deferred)
+                .filter(|name| covers(name))
+                .filter_map(|name| {
+                    let path = self.unit_path(kind, &host.id, name);
+                    let digest = given.units.get(&path)?.on(&ctx, &given.known);
+                    Some((path, digest.to_string()))
+                }),
+        );
+        inputs
     }
 
     /// Forgets what a host applied when its agent, just connected, does not
@@ -435,31 +459,41 @@ impl Controller {
         }
     }
 
-    /// Row `hi` as its units' placements have it: each one it changes, and
+    /// Row `hi` as its units' placements have it: each one it covers, and
     /// what it says of it while that is more than what is known of the unit
     /// itself.
     pub(super) fn words_of(&self, ri: usize, hi: usize) -> Vec<((String, String), Option<Status>)> {
         let live = &self.live[ri];
         let row = &live.hosts[hi];
         let (kind, target) = (row.runtime.kind, row.host.clone());
-        let units: Vec<String> = match (kind, &row.runtime.planned, &row.runtime.units) {
-            (TargetKind::Workload, ..) => vec![row.workload.clone()],
-            (TargetKind::Stack, ..) => buckle_core::stacks::of_target(&target)
-                .map_or_else(Vec::new, |n| vec![n.to_owned()]),
-            (_, Some(planned), _) if !row.runtime.force_plan => planned.iter().cloned().collect(),
-            (_, _, Some(units)) => units.clone(),
+        let mut units: BTreeSet<String> = match (kind, &row.runtime.units) {
+            (TargetKind::Workload, _) => [row.workload.clone()].into(),
+            (TargetKind::Stack, _) => buckle_core::stacks::of_target(&target)
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
+            (_, Some(units)) => units.iter().cloned().collect(),
             _ => self
                 .applied
                 .units(&target)
                 .filter_map(|path| Some(path.split_once('/')?.1.to_owned()))
                 .collect(),
         };
+        // It has nothing to say of those its plan leaves as they are.
+        let planned = match kind {
+            TargetKind::Host | TargetKind::Cluster if !row.runtime.force_plan => {
+                row.runtime.planned.as_ref()
+            }
+            _ => None,
+        };
+        units.extend(planned.into_iter().flatten().cloned());
+        let of = planned.map_or(units.len(), BTreeSet::len);
         let action = live.record.runtime.action.is_some();
         let over = live.record.is_terminal() && !live.record.runtime.stragglers_open;
         let standing = {
             let mut row = row.clone();
             // They are of the whole row.
-            if units.len() > 1 {
+            if of > 1 {
                 row.runtime.plan_changes = None;
                 row.runtime.plan_removals = None;
             }
@@ -480,7 +514,8 @@ impl Controller {
                         .failed_module
                         .as_ref()
                         .is_some_and(|m| *m != unit);
-                let word = (says && !other).then(|| standing.clone());
+                let left = planned.is_some_and(|planned| !planned.contains(&unit));
+                let word = (says && !other && !left).then(|| standing.clone());
                 ((target.clone(), self.unit_path(kind, &target, &unit)), word)
             })
             .collect()
@@ -493,21 +528,27 @@ impl Controller {
         &self,
         applied: &[((String, String), Option<PlacementRecord>)],
     ) -> Vec<((String, String), Option<Status>)> {
-        // Of a unit in several rollouts, the newest under way has the say.
-        let several = self.live.len() > 1;
-        type Said = ((bool, usize), Option<Status>);
-        let mut words: BTreeMap<(String, String), Said> = BTreeMap::new();
-        if !self
-            .live
-            .iter()
-            .any(|l| l.dirty || !l.dirty_hosts.is_empty())
-        {
+        // Where the rollout itself moved on, each of its rows may say
+        // something else.
+        let mut moved: HashSet<(&str, &str)> = HashSet::new();
+        for live in &self.live {
+            let all = live.told != Some(live.stands());
+            let rows = live.hosts.iter().enumerate();
+            moved.extend(
+                rows.filter(|(hi, _)| all || live.dirty_hosts.contains(hi))
+                    .map(|(_, row)| (row.host.as_str(), row.workload.as_str())),
+            );
+        }
+        if moved.is_empty() {
             return Vec::new();
         }
+        // Of a unit in several rollouts, the newest under way has the say.
+        type Said = ((bool, usize), Option<Status>);
+        let mut words: BTreeMap<(String, String), Said> = BTreeMap::new();
         for (ri, live) in self.live.iter().enumerate() {
             let weight = (!live.record.is_terminal(), ri);
-            for hi in 0..live.hosts.len() {
-                if !(several || live.dirty || live.dirty_hosts.contains(&hi)) {
+            for (hi, row) in live.hosts.iter().enumerate() {
+                if !moved.contains(&(row.host.as_str(), row.workload.as_str())) {
                     continue;
                 }
                 for (key, word) in self.words_of(ri, hi) {
@@ -552,18 +593,66 @@ impl Controller {
                 .collect(),
             None => self.applied.units(&target).map(str::to_owned).collect(),
         };
+        let mut removed = Vec::new();
         for unit in covered.iter().filter(|unit| !inputs.contains_key(*unit)) {
-            self.applied.remove(&target, unit);
+            // Suspended, it keeps all it has until it is resumed.
+            match self.suspended(&target, unit) {
+                true => self.applied.unsettle(&target, unit),
+                false => removed.extend(self.applied.remove(&target, unit)),
+            }
         }
+        self.live[ri].hosts[hi].runtime.removed = removed;
         for (unit, inputs) in inputs {
+            if inputs.is_empty() {
+                let placed = self.applied.get(&target, &unit).is_some();
+                self.applied.unsettle(&target, &unit);
+                if placed || !self.suspended(&target, &unit) {
+                    continue;
+                }
+            }
+            let at = (!inputs.is_empty()).then_some(at);
             self.applied.put(PlacementRecord {
                 target: target.clone(),
                 unit,
                 inputs,
                 revision: revision.clone(),
                 rollout: Some(rollout.clone()),
-                at: Some(at),
+                at,
             });
+        }
+    }
+
+    fn suspended(&self, target: &str, path: &str) -> bool {
+        let unit = path.split_once('/').map_or(path, |(_, unit)| unit);
+        self.paused.contains(&(target.to_owned(), unit.to_owned()))
+    }
+
+    /// Row `hi` goes back to the previous stable revision: what it applied
+    /// describes its units no more, and what it removed comes back.
+    pub(super) fn placements_rolling_back(&mut self, ri: usize, hi: usize) {
+        let row = &mut self.live[ri].hosts[hi];
+        let removed = std::mem::take(&mut row.runtime.removed);
+        let (kind, target) = (row.runtime.kind, row.host.clone());
+        let units: Vec<String> = match (kind, row.runtime.units.clone()) {
+            (TargetKind::Workload, _) => {
+                vec![self.unit_path(kind, &target, &self.live[ri].hosts[hi].workload)]
+            }
+            (TargetKind::Host, Some(units)) => units
+                .iter()
+                .map(|unit| self.unit_path(kind, &target, unit))
+                .collect(),
+            _ => self.applied.units(&target).map(str::to_owned).collect(),
+        };
+        for unit in units {
+            self.applied.unsettle(&target, &unit);
+        }
+        for record in removed {
+            if self.applied.get(&target, &record.unit).is_none() {
+                self.applied.put(PlacementRecord {
+                    inputs: String::new(),
+                    ..record
+                });
+            }
         }
     }
 

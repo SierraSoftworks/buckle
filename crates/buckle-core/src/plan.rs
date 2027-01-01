@@ -697,6 +697,23 @@ impl Plan {
         units
     }
 
+    /// [`Self::changed_units`] of a plan for drift: a step that always runs
+    /// says nothing of what is there.
+    pub fn drifted_units(&self) -> BTreeMap<&str, bool> {
+        let mut units = self.changed_units();
+        units.retain(|unit, _| {
+            let deferred = self.deferred.iter().map(|d| &d.module);
+            let removed = self.removals.iter().map(|r| &r.resource.module);
+            deferred.chain(removed).any(|module| module == unit)
+                || self.steps().any(|s| {
+                    s.resource.module == *unit
+                        && !s.always_runs
+                        && matches!(s.planned, Planned::Change { .. })
+                })
+        });
+        units
+    }
+
     pub fn steps(&self) -> impl Iterator<Item = &Step> {
         self.modules.iter().flat_map(|m| m.steps.iter())
     }
@@ -977,5 +994,19 @@ mod tests {
         let json = serde_json::to_string(&plan).unwrap();
         let back: Plan = serde_json::from_str(&json).unwrap();
         assert_eq!(plan, back);
+    }
+
+    /// A step that runs every time says nothing of what is there.
+    #[rstest::rstest]
+    #[case::changed(false, true)]
+    #[case::runs_every_time(true, false)]
+    fn only_what_is_not_as_configured_has_drifted(
+        #[case] always_runs: bool,
+        #[case] drifted: bool,
+    ) {
+        let mut plan = one_step(update("1 → 2", ""));
+        plan.modules[0].steps[0].always_runs = always_runs;
+        assert_eq!(plan.drifted_units().contains_key("m"), drifted);
+        assert!(plan.changed_units().contains_key("m"));
     }
 }

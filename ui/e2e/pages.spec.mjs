@@ -302,7 +302,7 @@ describe("every page renders in demo mode", () => {
     assert.match(await page.locator(".page-head").textContent(), /2 clusters · 5 workloads · 1 needs attention/);
     // lab-nomad has a workload and no host to speak for it.
     assert.equal(await rows.first().getAttribute("data-host"), "lab-nomad");
-    assert.match(await rows.first().textContent(), /added through the API/);
+    assert.match(await rows.first().textContent(), /not in buckle.yaml/);
     assert.match(await rows.first().textContent(), /none yet/);
     const home = page.locator('tr[data-host="home-nomad"]');
     assert.match(await home.textContent(), /3 workloads/);

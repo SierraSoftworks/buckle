@@ -435,11 +435,36 @@ impl std::fmt::Display for RepairScope {
 /// `POST /api/v1/repairs`: put units back to the stable revision. Answers
 /// with the rollout that does.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RepairRequest {
-    #[serde(flatten)]
-    pub scope: RepairScope,
+    /// As in [`RepairScope`], which can't be flattened here: a misspelt
+    /// `target` would then repair everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// By name or by path: `sysctl` or `host/sysctl`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<String>,
     #[serde(default)]
     pub note: String,
+}
+
+impl RepairRequest {
+    pub fn new(RepairScope { target, units }: RepairScope, note: String) -> Self {
+        Self {
+            target,
+            units,
+            note,
+        }
+    }
+
+    pub fn into_parts(self) -> (RepairScope, String) {
+        let Self {
+            target,
+            units,
+            note,
+        } = self;
+        (RepairScope { target, units }, note)
+    }
 }
 
 /// The action an action rollout runs.

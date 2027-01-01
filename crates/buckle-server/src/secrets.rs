@@ -15,8 +15,8 @@ use buckle_core::secrets::{InstallKey, Resolver, Secret, SecretStore};
 use buckle_core::selectors::{HostContext, PluginIdentity};
 use buckle_core::stacks::OutputRef;
 use buckle_proto::v1::{SecretBundle, SecretValue};
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
 /// Resolves and scopes secrets for hosts.
 #[derive(Clone)]
@@ -28,7 +28,13 @@ pub struct ServerSecrets {
     /// What applied stacks published. A target is given the outputs it reads
     /// with its secrets, of which the sensitive ones are more.
     pub outputs: Published,
+    /// What each workload of a revision mentions: a rollout asks once for
+    /// every placement.
+    mentioned: Arc<Mutex<Mentioned>>,
 }
+
+/// A revision's id, and the secrets its workloads mention by their path.
+type Mentioned = (String, HashMap<String, BTreeSet<String>>);
 
 impl std::fmt::Debug for ServerSecrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -74,6 +80,7 @@ impl ServerSecrets {
             resolver: Arc::new(resolver),
             outputs: Published::in_memory(derive_from.clone()),
             key: derive_from,
+            mentioned: Arc::default(),
         }
     }
 
@@ -101,7 +108,19 @@ impl ServerSecrets {
         executor: &PluginIdentity,
         identity: Option<&str>,
     ) -> SecretBundle {
-        let mut names = buckle_core::engine::secret_names_for_cluster(revision, ctx, identity);
+        let mentioned = |workload: &buckle_core::engine::LoadedWorkload| {
+            let mut known = self.mentioned.lock().unwrap();
+            if known.0 != revision.id.0 {
+                *known = (revision.id.0.clone(), HashMap::new());
+            }
+            known
+                .1
+                .entry(workload.config.path().to_string())
+                .or_insert_with(|| buckle_core::engine::workload_secrets(workload))
+                .clone()
+        };
+        let mut names =
+            buckle_core::engine::secret_names_for_cluster(revision, ctx, identity, mentioned);
         Self::cap(revision, executor, &mut names);
         let reads = buckle_core::engine::outputs_for_cluster(revision, ctx);
         self.bundle(revision, &names, &reads).await

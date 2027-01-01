@@ -68,7 +68,7 @@ describe("hosts table", () => {
     await row.getByRole("link", { name: "hz-3", exact: true }).hover();
     const card = page.getByTestId("host-card");
     await card.waitFor();
-    for (const want of [/needs you/, /changed outside buckle/i, /debian\/bookworm/]) assert.match(await card.textContent(), want);
+    for (const want of [/needs you/, /differs from the configuration/i, /debian\/bookworm/]) assert.match(await card.textContent(), want);
     await row.locator("td").nth(3).click();
     assert.equal(await heading(page), "hz-3");
     await close();

@@ -45,7 +45,7 @@ pub use validate::{
     HostSummary, ValidationIssue, ValidationReport, cluster_context, host_context,
     outputs_for_cluster, outputs_for_host, placement_context, reads_unknown_facts,
     secret_names_for_cluster, secret_names_for_host, template_text, validate, validate_host,
-    validate_with_facts, with_groups,
+    validate_with_facts, with_groups, workload_secrets,
 };
 
 use crate::error::ErrorReport;

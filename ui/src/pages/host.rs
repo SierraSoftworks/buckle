@@ -322,7 +322,10 @@ pub fn host_page(props: &Props) -> Html {
             }
             Ask::Remove => (format!("Remove {}", h.id), format!("Remove {}", h.id), true, html! { <>
                 <p>{ "Removes the host and everything recorded about it: its state, changes, plans, runs and health. This cannot be undone. Nothing on the host itself changes." }</p>
-                <p>{ "If its agent connects again, it registers as a new host." }</p>
+                <p>{ match h.connection {
+                    Connection::Online => format!("The agent is connected and registers again as a new host within seconds. Stop it first (`sudo systemctl disable --now buckle-agent` on {}).", h.id),
+                    _ => "If its agent connects again, it registers as a new host.".to_owned(),
+                } }</p>
             </> }, Some(AttrValue::from(h.id.clone()))),
         };
         html! {
@@ -367,11 +370,14 @@ pub fn host_page(props: &Props) -> Html {
             </div>
             if !d.drift.is_empty() || h.drifted {
                 <DriftPanel target={h.id.clone()} drift={d.drift.clone()} {now} on_repair={admin.then(|| repairs.open.clone())}
-                    subtitle="Changed outside Buckle since the revision was applied">
+                    subtitle="What differs from the revision applied here">
                     if d.drift.is_empty() {
                         <p class="muted">{ "The host reported drift; the server did not include the differences." }</p>
                     }
                 </DriftPanel>
+            }
+            if d.partial {
+                <p class="muted" data-testid="partial">{ "This host has too many units to show what each one manages here." }</p>
             }
             <ModulesPanel detail={d.clone()} on_action={module_actions.clone()} newest={newest.clone()} picked={(*picked).clone()}
                 on_pause={admin.then(|| unit_pause.on_ask.clone())} reachable={can_act}

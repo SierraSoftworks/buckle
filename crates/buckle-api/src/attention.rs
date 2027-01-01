@@ -115,7 +115,8 @@ pub enum AttentionKind {
     StackLocked,
     /// No host can run a stack.
     NoRunner,
-    /// A stack was changed outside Buckle, which does not correct it.
+    /// What is on a target is not as configured, and stays so until someone
+    /// repairs it.
     Drifted,
     /// A rollout is paused.
     RolloutPaused,
@@ -254,6 +255,17 @@ pub struct AttentionInputs<'a> {
     pub watching_since: Option<DateTime<Utc>>,
 }
 
+/// A host or a cluster that is not as configured.
+fn drifted(h: &HostSummary) -> AttentionItem {
+    AttentionItem::new(
+        AttentionKind::Drifted,
+        AttentionTone::Warn,
+        AttentionSubject::of(h),
+        "",
+        "differs from the configuration".to_owned(),
+    )
+}
+
 /// The attention list as of `now`.
 pub fn build(inputs: &AttentionInputs<'_>, now: DateTime<Utc>) -> Vec<AttentionItem> {
     use AttentionKind as K;
@@ -318,6 +330,7 @@ pub fn build(inputs: &AttentionInputs<'_>, now: DateTime<Utc>) -> Vec<AttentionI
                 ),
                 _ => {}
             }
+            out.extend(h.drifted.then(|| drifted(h)));
         }
         if let (Some(running), Some(expected)) =
             (h.agent_version.as_deref(), inputs.expected_version)
@@ -352,6 +365,7 @@ pub fn build(inputs: &AttentionInputs<'_>, now: DateTime<Utc>) -> Vec<AttentionI
                 ),
             ));
         }
+        out.extend(c.drifted.then(|| drifted(c)));
     }
 
     for s in inputs.stacks {
@@ -376,7 +390,8 @@ pub fn build(inputs: &AttentionInputs<'_>, now: DateTime<Utc>) -> Vec<AttentionI
             let n = s.drift.len();
             let resources = if n == 1 { "resource" } else { "resources" };
             let summary = format!("{n} {resources} changed outside Buckle");
-            item(K::Drifted, T::Warn, summary, s.drift_at);
+            let since = s.drift.iter().filter_map(|d| d.detected_at).min();
+            item(K::Drifted, T::Warn, summary, since);
         }
         if s.health == HealthSummary::Failing {
             let summary = "health checks failing".to_owned();
@@ -982,13 +997,17 @@ mod tests {
         let mut stale = host("pi-3");
         stale.connection = Connection::Offline;
         stale.health = HealthSummary::Failing;
+        stale.drifted = true;
+        let mut drifted = host("pi-4");
+        drifted.drifted = true;
         let mut cluster = host("home-nomad");
         cluster.kind = TargetKind::Cluster;
+        cluster.drifted = true;
         cluster.cluster_status = Some(ClusterStatus {
             failing: vec!["api".into(), "web".into()],
             ..Default::default()
         });
-        let hosts = [failing, held, stale];
+        let hosts = [failing, held, stale, drifted];
         let clusters = [cluster];
         let list = build(
             &AttentionInputs {
@@ -1001,13 +1020,15 @@ mod tests {
         assert_eq!(
             ids(&list),
             vec![
-                "host/pi-1/unhealthy",
                 "cluster/home-nomad/workloads_failing",
+                "cluster/home-nomad/drifted",
+                "host/pi-1/unhealthy",
                 "host/pi-2/health_held",
+                "host/pi-4/drifted",
             ]
         );
-        assert!(list[1].summary.contains("api, web"));
-        assert_eq!(list[1].path().as_deref(), Some("/clusters/home-nomad"));
+        assert!(list[0].summary.contains("api, web"));
+        assert_eq!(list[0].path().as_deref(), Some("/clusters/home-nomad"));
     }
 
     #[test]

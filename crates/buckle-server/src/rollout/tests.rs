@@ -111,6 +111,10 @@ struct Script {
     units: Vec<String>,
     /// The agent's own plans are real plans changing these modules.
     host_changes: Option<Vec<String>>,
+    /// With `units`: those a plan has nothing to change of, and those it
+    /// holds as they are.
+    still: Vec<String>,
+    held: Vec<String>,
     /// Never answer an Apply of this workload (a deployment still followed).
     silent_workload: Option<String>,
     /// The JSON of the agent's own plans, in place of the default.
@@ -477,10 +481,15 @@ impl Harness {
                             true => asked_for(&s.units, &p.select),
                             false => vec![p.workload.clone()],
                         };
+                        let there = |u: &&String| !s.held.contains(u) && !s.still.contains(u);
+                        let changes: Vec<String> = units.iter().filter(there).cloned().collect();
                         reply(AMsg::Plan(PlanResult {
                             digest: format!("{}:{}", p.revision, units.join(",")),
-                            changes: units.len() as u32,
-                            plan_json: plan_json_changing(&units),
+                            changes: changes.len() as u32,
+                            plan_json: match p.workload.is_empty() {
+                                true => plan_json_of(&s.units, &changes, &s.held),
+                                false => plan_json_changing(&changes),
+                            },
                             target: p.target,
                             workload: p.workload,
                             revision: p.revision,
@@ -1049,6 +1058,23 @@ fn plan_json_changing(modules: &[String]) -> Vec<u8> {
         &serde_json::json!({"revision": "r1", "host": "c", "digest": "d", "modules": modules}),
     )
     .unwrap()
+}
+
+/// A host's plan as its agent makes it: it lists each of `units`, those it
+/// was not asked about too, and holds `held`.
+fn plan_json_of(units: &[String], changing: &[String], held: &[String]) -> Vec<u8> {
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&plan_json_changing(changing)).unwrap();
+    let still = units
+        .iter()
+        .filter(|u| !held.contains(u) && !changing.contains(u));
+    let still = still.map(|unit| serde_json::json!({"module": unit, "steps": []}));
+    plan["modules"].as_array_mut().unwrap().extend(still);
+    let held = held
+        .iter()
+        .map(|u| serde_json::json!({"module": u, "reason": "it is paused"}));
+    plan["held"] = held.collect();
+    serde_json::to_vec(&plan).unwrap()
 }
 
 /// An agent's `ApplyOutcome` JSON for a run that changed `changed`.
@@ -3617,7 +3643,7 @@ async fn a_host_removed_mid_rollout_is_skipped_and_can_register_again() {
         .await
         .unwrap();
     h.disconnect("a");
-    h.handle.host_changed("a");
+    h.handle.host_removed("a");
     let (_, hosts) = h.wait_state(&id, RolloutState::Completed).await;
     let a = host(&hosts, "a");
     assert_eq!(a.state, HostPhase::Skipped);
@@ -3631,6 +3657,30 @@ async fn a_host_removed_mid_rollout_is_skipped_and_can_register_again() {
     let (_, hosts) = h.wait_state(&second, RolloutState::Completed).await;
     assert_eq!(host(&hosts, "a").state, HostPhase::Healthy);
     assert_eq!(host(&hosts, "a").phase, "web");
+}
+
+/// A host removed after its rollout and enrolled again is a new host to it:
+/// what the former one did does not count as its configuration.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_comes_back_after_its_removal_is_configured_again() {
+    let mut h = on_stable_r1("").await;
+    let id = h.start("r2").await;
+    h.wait_state(&id, RolloutState::Completed).await;
+    h.store
+        .call(|db| db.hosts().remove("w1", chrono::Utc::now()).map(|_| ()))
+        .await
+        .unwrap();
+    h.disconnect("w1");
+    h.handle.host_removed("w1");
+
+    h.enrol("w1", "web").await;
+    h.handle.host_changed("w1");
+    h.connect("w1", None);
+    h.wait(&id, "w1 configured again", |_, hosts| {
+        let w1 = host(hosts, "w1");
+        w1.phase == STRAGGLERS && w1.state == HostPhase::Healthy
+    })
+    .await;
 }
 
 const THREE_PHASES: &str = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.groups contains \"canary\"' }\n    - { name: web, select: 'target.groups contains \"web\"' }\n    - { name: db, select: 'target.groups contains \"db\"' }\n";

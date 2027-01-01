@@ -381,6 +381,8 @@ pub fn rollout_page(props: &Props) -> Html {
                 let unchanged = all().filter(|h| units::unchanged(h)).count();
                 let mut line = format!("{} in {} stages · {}/{} done", parts.join(", "), d.phases.len(), s.hosts_done, s.hosts_total);
                 if unchanged > 0 { line.push_str(&format!(" · {unchanged} unchanged")); }
+                let alone: u32 = d.phases.iter().map(|p| p.unchanged).sum();
+                if alone > 0 { line.push_str(&format!(" · {} left alone", count(alone as usize, "unit", "units"))); }
                 line
             }}>
                 <Pipeline detail={d.clone()} {fleet} runs={runs.clone()} {highlight}

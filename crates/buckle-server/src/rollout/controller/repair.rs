@@ -57,7 +57,7 @@ impl Controller {
         path: &str,
     ) -> bool {
         record.revision() == Some(revision.id.0.as_str()) || {
-            let ctx = crate::fleet::record_context(record, facts, &revision.fleet);
+            let ctx = given.context(record, facts, revision);
             record.kind != TargetKind::Host
                 && !self.has_work(given, &record.id, path, &ctx, &BTreeSet::new())
         }
@@ -89,7 +89,7 @@ impl Controller {
     pub(super) async fn repair(
         &mut self,
         actor: &str,
-        scope: RepairScope,
+        mut scope: RepairScope,
         note: &str,
     ) -> Result<String, CommandError> {
         self.nothing_under_way(&["Repair it once that has finished, or abort it."])?;
@@ -104,7 +104,7 @@ impl Controller {
             .load(&stable)
             .await
             .map_err(CommandError::internal)?;
-        self.check_scope(&rev, &scope).await?;
+        self.check_scope(&rev, &mut scope).await?;
 
         let now = self.now();
         let id = self.new_rollout_id().await?;
@@ -144,11 +144,12 @@ impl Controller {
     }
 
     /// Refuses a `scope` that names what is not there, or is not on the
-    /// stable revision `rev`.
+    /// stable revision `rev`. Units given by their path are named in it
+    /// afterwards.
     async fn check_scope(
         &mut self,
         rev: &Arc<Revision>,
-        scope: &RepairScope,
+        scope: &mut RepairScope,
     ) -> Result<(), CommandError> {
         let Some(target) = &scope.target else {
             return match scope.units.is_empty() {
@@ -191,20 +192,36 @@ impl Controller {
             ));
         }
         let ctx = crate::fleet::record_context(&record, &facts, &rev.fleet);
-        let there: Vec<String> = match (record.kind, stack) {
-            (_, Some(name)) => rev
-                .stack(name)
-                .map(|s| s.config.name.clone())
+        let of_driver = |driver, names: Vec<String>| {
+            names
                 .into_iter()
-                .collect(),
-            (TargetKind::Host, _) => {
-                crate::views::selected_modules(rev, None, Some((&record, &facts)))
-            }
+                .map(|name| (UnitId::new(driver, &name).to_string(), name))
+                .collect::<Vec<_>>()
+        };
+        let there: Vec<(String, String)> = match (record.kind, stack) {
+            (_, Some(name)) => of_driver(
+                Driver::Terraform,
+                rev.stack(name)
+                    .map(|s| s.config.name.clone())
+                    .into_iter()
+                    .collect(),
+            ),
+            (TargetKind::Host, _) => of_driver(
+                Driver::Host,
+                crate::views::selected_modules(rev, None, Some((&record, &facts))),
+            ),
             _ => buckle_core::engine::selected_workloads(rev, &ctx)
                 .iter()
-                .map(|w| w.config.name.clone())
+                .map(|w| (w.config.path().to_string(), w.config.name.clone()))
                 .collect(),
         };
+        for unit in &mut scope.units {
+            if let Some((_, name)) = there.iter().find(|(path, _)| path == unit) {
+                *unit = name.clone();
+            }
+        }
+        let scope = &*scope;
+        let there: Vec<String> = there.into_iter().map(|(_, name)| name).collect();
         if let Some(unit) = scope.units.iter().find(|u| !there.contains(u)) {
             return Err(CommandError::not_found(format!(
                 "The stable revision has no unit '{unit}' on {target}."

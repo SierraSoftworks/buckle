@@ -429,6 +429,7 @@ enum Input {
     Agent(String, agent_message::Msg),
     RevisionAdded(String),
     HostChanged(String),
+    HostRemoved(String),
     HostRegistered(String),
     /// A drift check of `target` (a cluster or a stack; of one `unit` when
     /// it names one) found `units`, and whether putting each back deletes
@@ -499,7 +500,13 @@ impl ControllerHandle {
         let _ = self.tx.send(Input::RevisionAdded(id.to_owned()));
     }
 
-    /// An operator changed a host's status, labels, or forgot it.
+    /// An operator removed a target and its history. One may come back under
+    /// its name before the controller gets to this.
+    pub fn host_removed(&self, host: &str) {
+        let _ = self.tx.send(Input::HostRemoved(host.to_owned()));
+    }
+
+    /// An operator changed a host's status or labels.
     pub fn host_changed(&self, host: &str) {
         let _ = self.tx.send(Input::HostChanged(host.to_owned()));
     }
@@ -661,6 +668,18 @@ struct Live {
     host_spans: HashMap<String, Span>,
     dirty: bool,
     dirty_hosts: BTreeSet<usize>,
+    /// How the rollout stood when its rows last told their placements.
+    told: Option<Stands>,
+}
+
+/// What a row's own words depend on besides the row
+/// ([`Controller::words_of`]).
+#[derive(Debug, PartialEq)]
+struct Stands {
+    state: RolloutState,
+    stragglers_open: bool,
+    phases: Vec<PhaseState>,
+    approvals: usize,
 }
 
 impl Live {
@@ -709,10 +728,44 @@ impl Live {
             .collect()
     }
 
+    /// Whether `host` has a part in the rollout already. What a removed
+    /// target did is not a part of one that came back under its name.
+    fn takes_part(&self, host: &str) -> bool {
+        self.hosts
+            .iter()
+            .any(|h| h.host == host && !h.runtime.former)
+    }
+
+    /// Adds `row`, in the place of what a removed target of its name left.
+    fn place(&mut self, row: RolloutHostRecord) -> usize {
+        let hi = match self.find_row(&row.host, &row.workload) {
+            Some(hi) => {
+                self.hosts[hi] = row;
+                hi
+            }
+            None => {
+                self.hosts.push(row);
+                self.hosts.len() - 1
+            }
+        };
+        self.dirty_hosts.insert(hi);
+        hi
+    }
+
     /// The revision cluster `cluster` has converged on through this rollout,
     /// once every placement row of it is healthy (or every one rolled back:
     /// the previous stable revision). `None` while they are still going, or
     /// when the cluster is rolled as one row (its result says so itself).
+    fn stands(&self) -> Stands {
+        let runtime = &self.record.runtime;
+        Stands {
+            state: self.record.state,
+            stragglers_open: runtime.stragglers_open,
+            phases: runtime.phases.iter().map(|p| p.state).collect(),
+            approvals: self.approvals.len(),
+        }
+    }
+
     fn cluster_converged(&self, cluster: &str) -> Option<String> {
         let rows: Vec<&RolloutHostRecord> = self
             .hosts
@@ -756,6 +809,8 @@ enum Out {
         workload: String,
         revision: String,
         stable: bool,
+        /// The units to plan (see [`Controller::row_select`]).
+        select: String,
     },
     /// Work for a cluster over its executor's session, sent behind a
     /// targeted Assign of the revision it concerns: the executor keeps
@@ -1454,6 +1509,7 @@ impl Controller {
                 host_spans: HashMap::new(),
                 dirty: false,
                 dirty_hosts,
+                told: None,
             });
         }
         if !unloadable.is_empty() {
@@ -1950,6 +2006,10 @@ impl Controller {
             },
             Input::RevisionAdded(id) => self.on_revision_added(&id).await,
             Input::HostChanged(host) => self.on_host_changed(&host).await,
+            Input::HostRemoved(host) => {
+                self.on_host_removed(&host);
+                self.on_host_changed(&host).await;
+            }
             Input::HostRegistered(host) => self.on_host_registered(&host).await,
             Input::Drifted {
                 target,
@@ -2856,6 +2916,15 @@ impl Controller {
             .insert(host.to_owned(), (record.status, record.effective_labels()));
     }
 
+    fn on_host_removed(&mut self, host: &str) {
+        self.excluded.insert(host.to_owned());
+        self.host_seen.remove(host);
+        self.paused.retain(|(t, _)| t != host);
+        self.applied.forget(host);
+        self.said.retain(|(t, _), _| t != host);
+        self.forget_host(host);
+    }
+
     async fn on_host_changed(&mut self, host: &str) {
         self.leases_dirty = true;
         let h = host.to_owned();
@@ -2874,11 +2943,6 @@ impl Controller {
             }
         }
         if record.is_none() {
-            self.host_seen.remove(host);
-            self.paused.retain(|(t, _)| t != host);
-            self.applied.forget(host);
-            self.said.retain(|(t, _), _| t != host);
-            self.forget_host(host);
             return;
         }
         if let Some(r) = &record
@@ -2965,8 +3029,14 @@ impl Controller {
                     gated |= g.pending.len() != before;
                 }
             }
+            let untargeted = &mut self.live[ri].record.runtime.untargeted;
+            let before = untargeted.len();
+            untargeted.retain(|t| buckle_api::split_placement_key(t).0 != host);
+            gated |= untargeted.len() != before;
             self.live[ri].dirty |= gated;
             for hi in self.live[ri].rows_of(host) {
+                self.live[ri].hosts[hi].runtime.former = true;
+                self.live[ri].dirty_hosts.insert(hi);
                 let state = self.live[ri].hosts[hi].state;
                 if matches!(
                     state,
@@ -3031,6 +3101,17 @@ impl Controller {
         }
         self.link
             .send(&record.id, msg(server_message::Msg::HostUpdate(update)));
+    }
+
+    /// Tells each connected host what is stable now: a unit that fails goes
+    /// back to it.
+    async fn tell_stable(&mut self) {
+        for host in self.online.clone() {
+            let found = self.store.read(move |db| db.hosts().get(&host)).await;
+            if let Ok(Some(record)) = found {
+                self.push_host_update(&record).await;
+            }
+        }
     }
 
     // ------------------------------------------------------------ commands
@@ -3759,6 +3840,7 @@ impl Controller {
             host_spans: HashMap::new(),
             dirty: true,
             dirty_hosts: BTreeSet::new(),
+            told: None,
         });
         self.live.len() - 1
     }
@@ -5121,7 +5203,7 @@ impl Controller {
                 },
                 None => rollout_revision.clone(),
             };
-            let mut ctx = crate::fleet::record_context(host, facts, &revision.fleet);
+            let mut ctx = given.context(host, facts, &revision);
             // A cluster is rolled one workload placement at a time, each in
             // the phase its labels select, when its executors take placements.
             if only.is_none()
@@ -5845,12 +5927,14 @@ impl Controller {
         let workload = self.live[ri].hosts[hi].workload.clone();
         let revision = self.live[ri].hosts[hi].runtime.revision.clone();
         let stable = self.stable.as_deref() == Some(revision.as_str());
+        let select = self.row_select(ri, hi);
         self.outbox.push(Out::AssignAndPlan {
             session,
             target,
             workload,
             revision,
             stable,
+            select,
         });
     }
 
@@ -7101,19 +7185,21 @@ impl Controller {
     /// revision's `supersede` policy picks which: the oldest (`sequential`),
     /// or the newest with the rest skipped (`latest`).
     async fn start_next_queued(&mut self) -> bool {
-        if self.live.iter().any(|l| l.record.is_active()) {
-            return false;
-        }
         let queued: Vec<usize> = (0..self.live.len())
             .filter(|&i| self.live[i].record.state == RolloutState::Detected)
             .collect();
         let (Some(&oldest), Some(&newest)) = (queued.first(), queued.last()) else {
             return false;
         };
+        // A repair was applying when they came, and now waits for something.
+        let newest_id = self.live[newest].record.id.clone();
+        self.yield_repairs(&newest_id);
+        if self.live.iter().any(|l| l.record.is_active()) {
+            return false;
+        }
         let next = match self.live[newest].record.policy.supersede {
             SupersedePolicy::Sequential => oldest,
             SupersedePolicy::Latest | SupersedePolicy::Replace => {
-                let newest_id = self.live[newest].record.id.clone();
                 self.skip_queued(0..newest, &newest_id);
                 newest
             }
@@ -7785,6 +7871,7 @@ impl Controller {
             workload: self.live[ri].hosts[hi].workload.clone(),
             stable: self.stable.as_deref() == Some(revision.as_str()),
             revision,
+            select: self.row_select(ri, hi),
         });
     }
 
@@ -8313,24 +8400,26 @@ impl Controller {
         let whole = self.live[ri]
             .rows_of(&record.id)
             .into_iter()
-            .any(|i| self.live[ri].hosts[i].runtime.kind == TargetKind::Cluster);
+            .map(|i| &self.live[ri].hosts[i].runtime)
+            .any(|r| r.kind == TargetKind::Cluster && !r.former);
         if whole {
             return;
         }
         let revision = self.live[ri].revision.clone();
         let phases = crate::fleet::effective_phases(&self.live[ri].record.policy);
-        let ctx = crate::fleet::record_context(record, facts, &revision.fleet);
+        let given = self.given(&revision).await;
+        let ctx = given.context(record, facts, &revision);
         let placements = self
             .placements(&revision, &ctx, record, facts, &phases)
             .await;
-        let given = self.given(&revision).await;
         let now = self.now();
         let (id, rev) = (
             self.live[ri].record.id.clone(),
             self.live[ri].record.revision.clone(),
         );
         for p in placements {
-            if self.live[ri].find_row(&record.id, &p.workload).is_some()
+            let there = self.live[ri].find_row(&record.id, &p.workload);
+            if there.is_some_and(|hi| !self.live[ri].hosts[hi].runtime.former)
                 || (!carried && p.phase.is_none())
                 || !self.placement_work(&given, &revision, &ctx, record, &p, &BTreeSet::new())
             {
@@ -8409,9 +8498,7 @@ impl Controller {
         let key = view::row_key(&row);
         let (host, workload) = (row.host.clone(), row.workload.clone());
         let id = self.live[ri].record.id.clone();
-        self.live[ri].hosts.push(row);
-        let hi = self.live[ri].hosts.len() - 1;
-        self.live[ri].dirty_hosts.insert(hi);
+        let hi = self.live[ri].place(row);
         let trace = self.live[ri].record.runtime.trace_id.clone();
         self.audit(
             "controller",
@@ -8484,7 +8571,7 @@ impl Controller {
                 return;
             }
         }
-        if self.live[ri].find(host).is_some() {
+        if self.live[ri].takes_part(host) {
             return;
         }
         let ctx = crate::fleet::record_context(&record, &facts, &self.live[ri].revision.fleet);
@@ -8603,7 +8690,6 @@ impl Controller {
                 .collect();
             for &hi in &targets {
                 let state = self.live[ri].hosts[hi].state;
-                let host = self.live[ri].hosts[hi].host.clone();
                 let attempted = matches!(state, HostPhase::RollingBack | HostPhase::RolledBack)
                     || (state == HostPhase::Failed
                         && self.live[ri].hosts[hi]
@@ -8611,7 +8697,9 @@ impl Controller {
                             .error
                             .as_deref()
                             .is_some_and(|e| e.starts_with("rollback failed")));
-                let _ = &host;
+                if !attempted {
+                    self.placements_rolling_back(ri, hi);
+                }
                 if !attempted && self.row_connected(ri, hi) {
                     self.set_host_state(ri, hi, HostPhase::RollingBack, "rolling back");
                     self.send_rollback(ri, hi);
@@ -9156,14 +9244,14 @@ impl Controller {
         let candidate = |this: &Self, host: &crate::store::HostRecord| {
             host.status == HostStatus::Active
                 && host.executor_of().is_none()
-                && this.live[ri].find(&host.id).is_none()
+                && !this.live[ri].takes_part(&host.id)
                 && !this.live[ri].record.runtime.untargeted.contains(&host.id)
                 && host.applied_revision.as_deref() != Some(revision.as_str())
                 && !this.spoken_for_elsewhere(ri, &host.id)
         };
         let candidates: Vec<(crate::store::HostRecord, Arc<serde_json::Value>)> = match only {
             Some(host) => {
-                if self.live[ri].find(host).is_some() || self.spoken_for_elsewhere(ri, host) {
+                if self.live[ri].takes_part(host) || self.spoken_for_elsewhere(ri, host) {
                     return;
                 }
                 let h = host.to_owned();
@@ -9203,7 +9291,8 @@ impl Controller {
             if !candidate(self, host) {
                 continue;
             }
-            let ctx = crate::fleet::record_context(host, facts, &rev.fleet);
+            let given = self.given(&rev).await;
+            let ctx = given.context(host, facts, &rev);
             let mut rows = Vec::new();
             if crate::targets::is_cluster(host) {
                 if targets.is_none() {
@@ -9211,7 +9300,6 @@ impl Controller {
                 }
                 let all = targets.as_deref().unwrap_or_default();
                 if self.placements_supported(&host.id, &rev.fleet, all) {
-                    let given = self.given(&rev).await;
                     for p in self.placements(&rev, &ctx, host, facts, &phases).await {
                         let going = BTreeSet::new();
                         if !self.placement_work(&given, &rev, &ctx, host, &p, &going) {
@@ -9306,9 +9394,7 @@ impl Controller {
             if let Some(pi) = row.runtime.phase_index {
                 touched.insert(pi);
             }
-            self.live[ri].hosts.push(row);
-            let hi = self.live[ri].hosts.len() - 1;
-            self.live[ri].dirty_hosts.insert(hi);
+            self.live[ri].place(row);
             let trace = self.live[ri].record.runtime.trace_id.clone();
             self.audit(
                 "controller",
@@ -9341,14 +9427,18 @@ impl Controller {
             if l.dirty {
                 rollouts.push(l.record.clone());
             }
+            let mut clusters = BTreeSet::new();
             for &hi in &l.dirty_hosts {
                 if let Some(h) = l.hosts.get(hi) {
                     hosts.push(h.clone());
-                    if h.runtime.kind == TargetKind::Workload
-                        && let Some(rev) = l.cluster_converged(&h.host)
-                    {
-                        converged.insert(h.host.clone(), (rev, l.record.id.clone()));
+                    if h.runtime.kind == TargetKind::Workload {
+                        clusters.insert(h.host.as_str());
                     }
+                }
+            }
+            for cluster in clusters {
+                if let Some(rev) = l.cluster_converged(cluster) {
+                    converged.insert(cluster.to_owned(), (rev, l.record.id.clone()));
                 }
             }
         }
@@ -9407,6 +9497,7 @@ impl Controller {
                 stewards.clone(),
             );
             let said = words.clone();
+            let moved: BTreeSet<String> = converged.iter().map(|(c, _)| c.clone()).collect();
             let result = self
                 .store
                 .transaction(move |db| {
@@ -9449,13 +9540,9 @@ impl Controller {
                         entries.push(db.audit().add(a)?);
                     }
                     // The run each changed host is on, for its live row.
-                    let mut run_ids = std::collections::BTreeMap::new();
-                    for rollout in h2
-                        .iter()
-                        .map(|h| h.rollout.as_str())
-                        .collect::<BTreeSet<_>>()
-                    {
-                        run_ids.insert(rollout.to_owned(), db.runs().ids_for_rollout(rollout)?);
+                    let mut run_ids = BTreeMap::new();
+                    for rows in h2.chunk_by(|a, b| a.rollout == b.rollout) {
+                        run_ids.insert(rows[0].rollout.clone(), db.runs().ids_for_rows(rows)?);
                     }
                     // What each has changed in all, where it had more than
                     // one plan.
@@ -9486,10 +9573,25 @@ impl Controller {
                         }
                     }
                     self.stewards_dirty.clear();
-                    self.stable_dirty = false;
+                    // What is watched follows what is applied, and where
+                    // that can't be read, what is stable.
+                    for (cluster, steward) in &self.executors {
+                        let due = self.stable_dirty || moved.contains(cluster);
+                        let sent = |out: &Out| matches!(out, Out::Lease { target, .. } if target == cluster);
+                        if due && self.connected(steward) && !self.outbox.iter().any(sent) {
+                            self.outbox.push(Out::Lease {
+                                session: steward.clone(),
+                                target: cluster.clone(),
+                            });
+                        }
+                    }
+                    if std::mem::take(&mut self.stable_dirty) {
+                        self.tell_stable().await;
+                    }
                     for l in &mut self.live {
                         l.dirty = false;
                         l.dirty_hosts.clear();
+                        l.told = Some(l.stands());
                     }
                     for r in &rollouts {
                         if let Some(l) = self.live.iter().find(|l| l.record.id == r.id) {
@@ -9562,9 +9664,10 @@ impl Controller {
                     workload,
                     revision,
                     stable,
+                    select,
                 } => {
                     if !self
-                        .assign_and_plan(&session, &target, &workload, &revision, stable)
+                        .assign_and_plan(&session, &target, &workload, &revision, stable, select)
                         .await
                     {
                         undeliverable.insert(session);
@@ -9621,20 +9724,11 @@ impl Controller {
         workload: &str,
         revision: &str,
         stable: bool,
+        select: String,
     ) -> bool {
         let Some(assign) = self.assign_message(host, target, revision, stable).await else {
             return true;
         };
-        let select = self
-            .live
-            .iter()
-            .enumerate()
-            .find_map(|(ri, l)| {
-                l.find_target(host, target, workload)
-                    .filter(|&hi| l.hosts[hi].runtime.revision == revision)
-                    .map(|hi| self.row_select(ri, hi))
-            })
-            .unwrap_or_default();
         let assigned = self.link.send(host, assign);
         let planned = self.link.send(
             host,
@@ -10145,10 +10239,22 @@ impl Controller {
                         return false;
                     }
                 }
-                // The applied revision cannot be loaded any more: the lane
-                // only probes reachability until the next apply.
+                // The applied revision cannot be loaded any more, as one from
+                // before an upgrade: what is on the stable one is watched.
                 None => applied.clear(),
             }
+        }
+        if applied.is_empty()
+            && let Some(stable) = self.stable.clone()
+            && let Some(assign) = self.assign_message(session, target, &stable, true).await
+        {
+            if let Some(server_message::Msg::Assign(a)) = &assign.msg {
+                cluster = a.cluster.clone();
+            }
+            if !self.link.send(session, assign) {
+                return false;
+            }
+            applied = stable;
         }
         let cluster = match cluster {
             Some(c) => c,

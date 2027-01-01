@@ -36,12 +36,13 @@ A rollout plans only the units its commit changed, so what was changed outside B
 stays as it is. **Repair…** puts it back to the stable revision:
 
 - **Where.** On the **Drift** panel of a host, cluster or stack for one unit or the target, and on
-  the stable revision's row for everything. `POST /api/v1/repairs` takes the same scope.
+  the stable revision's row for everything. `POST /api/v1/repairs` takes the same scope:
+  `{"target": "pi-1", "units": ["host/sysctl"]}`, without `units` all of the target, `{}` everything.
 - **What it asks.** Each target shows what would change and waits for approval, unless the unit's
   [`drift.approval`](../units/README.md#drift) allows it. The phases' own approvals do not apply;
   their order, `parallel` and bakes do.
-- **Beside other rollouts.** It starts when none is under way, and a new commit replaces it as long
-  as nothing of it is being applied. It has nothing to roll back to: pause or abort it instead.
+- **Beside other rollouts.** It starts when none is under way, and a new commit takes over from it:
+  what is being applied finishes, the rest stays as it was. It has nothing to roll back to: pause or abort it instead.
 
 ## 2. Watch the pipeline
 

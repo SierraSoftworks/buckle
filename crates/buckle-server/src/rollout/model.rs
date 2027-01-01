@@ -382,6 +382,10 @@ pub struct HostRuntime {
     /// The revision this host is being moved to (the rollout's, or the
     /// stable one in the stragglers stage).
     pub revision: String,
+    /// The target was removed since. One that comes back under its name has
+    /// its own part in the rollout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub former: bool,
     #[serde(default)]
     pub plan_changes: Option<u32>,
     #[serde(default)]
@@ -550,6 +554,10 @@ pub struct HostRuntime {
     /// once the row is healthy.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
+    /// The placements that ended with what it applied: a rollback brings
+    /// their units back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<crate::store::PlacementRecord>,
     /// The preview digest the current plan drifted from: the plan changed
     /// between the rollout's start and its stage opening.
     #[serde(default, skip_serializing_if = "Option::is_none")]

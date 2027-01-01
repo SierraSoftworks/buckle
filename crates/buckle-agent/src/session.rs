@@ -2737,8 +2737,8 @@ impl Shared {
                 if !uncertain.is_empty() {
                     tracing::warn!(held = ?uncertain, "drift held units whose selection is uncertain");
                 }
-                let drifted = plan.changed_units();
-                if !plan.is_empty() {
+                let drifted = plan.drifted_units();
+                if !drifted.is_empty() {
                     tracing::warn!(
                         changes = plan.changes(),
                         removals = plan.removals.len(),

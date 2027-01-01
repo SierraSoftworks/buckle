@@ -44,8 +44,10 @@ fn rows_with_units(rows: &[RolloutHostRecord]) -> Vec<(String, Option<Vec<String
 
 #[rstest]
 #[case::one_unit(scope(Some("pi-1"), &["web"]), &[("pi-1", Some("web"))])]
+#[case::one_unit_by_its_path(scope(Some("pi-1"), &["host/web"]), &[("pi-1", Some("web"))])]
 #[case::one_host(scope(Some("pi-1"), &[]), &[("pi-1", None)])]
 #[case::one_workload(scope(Some(CLUSTER), &["app"]), &[("home-nomad/app", None)])]
+#[case::one_workload_by_its_path(scope(Some(CLUSTER), &["nomad/app"]), &[("home-nomad/app", None)])]
 #[case::one_cluster(
     scope(Some(CLUSTER), &[]),
     &[("home-nomad/app", None), ("home-nomad/postgres", None)]
@@ -86,6 +88,7 @@ async fn a_repair_plans_what_it_was_asked_for(
 #[rstest]
 #[case::no_such_target(scope(Some("pi-9"), &[]), "pi-9")]
 #[case::no_such_unit(scope(Some("pi-1"), &["dns"]), "dns")]
+#[case::a_unit_of_another_driver(scope(Some("pi-1"), &["nomad/web"]), "nomad/web")]
 #[case::units_of_no_target(scope(None, &["web"]), "which target")]
 #[case::an_offline_host(scope(Some("n1"), &["web"]), "offline")]
 #[tokio::test(start_paused = true)]
@@ -95,6 +98,30 @@ async fn a_repair_that_could_do_nothing_is_refused(#[case] scope: RepairScope, #
     h.idle(5).await;
     let refused = repair(&h, scope).await.unwrap_err();
     assert!(refused.to_string().contains(why), "{refused}");
+}
+
+/// A repair covers what it was asked for, whatever the last commit changed.
+#[tokio::test(start_paused = true)]
+async fn a_repair_after_a_small_rollout_plans_everything() {
+    let h = on_r1().await;
+    revision(&h, "r2", &[("host/web/unit.yaml", CHANGED)]).await;
+    complete(&h, &h.start("r2").await).await;
+    h.applied("pi-1", "r2").await;
+    h.log.lock().unwrap().clear();
+    let id = repair(&h, scope(Some("pi-1"), &[])).await.unwrap();
+    complete(&h, &id).await;
+    let plans = h.sent(|_, m| matches!(m, SMsg::Plan(_)));
+    let asked: Vec<String> = plans
+        .into_iter()
+        .map(|(_, _, m)| match m {
+            SMsg::Plan(p) => p.select,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert!(
+        !asked.is_empty() && asked.iter().all(String::is_empty),
+        "{asked:?}"
+    );
 }
 
 /// What is there is not drift where the host runs something else.
@@ -134,6 +161,42 @@ async fn a_commit_takes_over_from_a_repair_that_waits() {
     assert_eq!(waited.state, RolloutState::Aborted);
     assert_eq!(waited.runtime.superseded_by.as_deref(), Some(&*next));
     complete(&h, &next).await;
+}
+
+/// One that is applying finishes what it is doing, no more.
+#[tokio::test(start_paused = true)]
+async fn a_commit_takes_over_from_a_repair_part_way() {
+    let h = on_r1().await;
+    h.script("pi-1", |s| s.silent_baseline = true);
+    let id = repair(&h, scope(None, &[])).await.unwrap();
+    h.wait(&id, "a plan to approve", |_, rows| {
+        host(rows, "pi-1").state == HostPhase::Planned
+    })
+    .await;
+    h.idle(5).await;
+    h.command(Command::Approve {
+        target: None,
+        rollout: id.clone(),
+        phase: "canary".into(),
+        digests: vec!["r1:web,app,logs".into()],
+        note: String::new(),
+    })
+    .await
+    .unwrap();
+    h.wait(&id, "it to apply", |_, rows| {
+        host(rows, "pi-1").state.in_flight()
+    })
+    .await;
+    revision(&h, "r2", &[("host/web/unit.yaml", CHANGED)]).await;
+    let next = h.start("r2").await;
+    let (applying, _) = h.snapshot(&id).await;
+    assert!(applying.is_active());
+    h.script("pi-1", |s| s.silent_baseline = false);
+    answer_baseline(&h, "pi-1");
+    complete(&h, &next).await;
+    let (ended, rows) = h.snapshot(&id).await;
+    assert_eq!(ended.state, RolloutState::Aborted);
+    assert_eq!(host(&rows, "pi-1").state, HostPhase::Healthy);
 }
 
 /// Each unit's own `drift.approval` says whether a cluster's drift is put

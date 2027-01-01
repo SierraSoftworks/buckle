@@ -15,10 +15,10 @@ use buckle_api::Stands as _;
 use buckle_api::{Connection as LinkState, HealthSummary, HostStatus, LiveEvent, RevisionStatus};
 use buckle_proto::v1::fleet_server::{Fleet, FleetServer};
 use buckle_proto::v1::{
-    Ack, AgentMessage, Chunk, CloseStackRequest, ClosedStack, FetchBlobRequest,
-    FetchRevisionRequest, FetchSecretsRequest, Hello, IssueIdentityRequest, IssuedIdentity,
-    OpenStackRequest, OpenedStack, Rejected, SecretBundle, ServerMessage, StackRun, StackStateKept,
-    StackStatePart, Welcome, agent_message, server_message,
+    Ack, AgentMessage, Chunk, CloseStackRequest, ClosedStack, FetchRevisionRequest,
+    FetchSecretsRequest, Hello, IssueIdentityRequest, IssuedIdentity, OpenStackRequest,
+    OpenedStack, Rejected, SecretBundle, ServerMessage, StackRun, StackStateKept, StackStatePart,
+    Welcome, agent_message, server_message,
 };
 use futures::{Stream, StreamExt};
 use std::collections::{BTreeMap, BTreeSet};
@@ -256,6 +256,66 @@ impl FleetService {
                     message: e.message,
                 },
             });
+        }
+    }
+
+    /// What drift report `d` says changed, and its plan. A cluster is watched
+    /// at one revision, and a unit that is not as that revision has it (one
+    /// held back, or ahead of the others) has not drifted from it.
+    async fn drift_of(&self, d: &buckle_proto::v1::Drift) -> (bool, Vec<u8>) {
+        let drifted = !d.plan_digest.is_empty() && (d.changes + d.removals) > 0;
+        let whole = (drifted, d.plan_json.clone());
+        if !drifted || d.target.is_empty() || buckle_core::stacks::of_target(&d.target).is_some() {
+            return whole;
+        }
+        let Ok(mut plan) = serde_json::from_slice::<buckle_core::plan::Plan>(&d.plan_json) else {
+            return whole;
+        };
+        let units: BTreeSet<String> = plan
+            .changed_units()
+            .into_keys()
+            .map(str::to_owned)
+            .collect();
+        let target = d.target.clone();
+        let found = self
+            .store
+            .read(move |db| {
+                let of = |unit: &String| db.placements().named(&target, unit);
+                units
+                    .iter()
+                    .map(|unit| Ok((unit.clone(), of(unit)?)))
+                    .collect::<buckle_core::Result<Vec<_>>>()
+            })
+            .await;
+        let mut elsewhere = BTreeSet::new();
+        for (unit, placements) in found.unwrap_or_default() {
+            for p in placements.iter().filter(|p| p.revision != d.revision) {
+                let same =
+                    !p.inputs.is_empty() && self.same_unit(&unit, &p.revision, &d.revision).await;
+                if !same {
+                    elsewhere.insert(unit.clone());
+                }
+            }
+        }
+        if elsewhere.is_empty() {
+            return whole;
+        }
+        plan.modules.retain(|m| !elsewhere.contains(&m.module));
+        plan.removals
+            .retain(|r| !elsewhere.contains(&r.resource.module));
+        plan.deferred.retain(|d| !elsewhere.contains(&d.module));
+        let json = serde_json::to_vec(&plan).unwrap_or_default();
+        (!plan.is_empty(), json)
+    }
+
+    /// Whether revisions `a` and `b` give cluster unit `name` the same.
+    async fn same_unit(&self, name: &str, a: &str, b: &str) -> bool {
+        let (Ok(a), Ok(b)) = (self.revisions.load(a).await, self.revisions.load(b).await) else {
+            return false;
+        };
+        match (a.workload(name), b.workload(name)) {
+            (Some(x), Some(y)) => x.inputs(&a).declares_the_same(&y.inputs(&b)),
+            _ => false,
         }
     }
 
@@ -1661,7 +1721,7 @@ impl FleetService {
                     && !events.iter().any(|e| e.kind == "agent");
                 let revision = report.revision.clone();
                 self.store
-                    .call(move |db| {
+                    .transaction(move |db| {
                         // A workload whose removal applied is gone: a reading
                         // of it (one taken at the revision still applied while
                         // the rest of its rollout finishes) is not a failure.
@@ -1699,8 +1759,7 @@ impl FleetService {
                     .map(|()| true)
             }
             agent_message::Msg::Drift(d) => {
-                let drifted = !d.plan_digest.is_empty() && (d.changes + d.removals) > 0;
-                let plan = d.plan_json.clone();
+                let (drifted, plan) = self.drift_of(d).await;
                 let repaired = d.repaired_units.clone();
                 let workload = Some(d.workload.clone()).filter(|w| !w.is_empty());
                 // A host's agent repairs what may be repaired unasked; for
@@ -1708,7 +1767,7 @@ impl FleetService {
                 if !target.is_empty()
                     && let Ok(plan) = serde_json::from_slice::<buckle_core::plan::Plan>(&plan)
                 {
-                    let units = plan.changed_units().into_iter();
+                    let units = plan.drifted_units().into_iter();
                     self.controller.drifted(
                         &target,
                         workload.clone(),
@@ -1717,8 +1776,18 @@ impl FleetService {
                             .collect(),
                     );
                 }
+                if !repaired.is_empty() {
+                    let on = match target.is_empty() {
+                        true => host,
+                        false => &*target,
+                    };
+                    let units = repaired.join(", ");
+                    let message =
+                        format!("{units} on {on} differed from the configuration and was put back");
+                    self.audit("controller", "unit.repaired", on, message).await;
+                }
                 self.store
-                    .call(move |db| {
+                    .transaction(move |db| {
                         db.drift().record_for(
                             &h,
                             workload.as_deref(),
@@ -2069,7 +2138,6 @@ pub(super) fn chunks(bytes: &[u8], digest: String) -> ChunkStream {
 impl Fleet for FleetService {
     type SessionStream = ServerStream;
     type FetchRevisionStream = ChunkStream;
-    type FetchBlobStream = ChunkStream;
     type ReadStackStateStream = ChunkStream;
 
     async fn open_stack(
@@ -2291,24 +2359,6 @@ impl Fleet for FleetService {
         Ok(Response::new(
             file_chunks(self.revisions.tarball(&id), digest).await?,
         ))
-    }
-
-    async fn fetch_blob(
-        &self,
-        request: Request<FetchBlobRequest>,
-    ) -> Result<Response<Self::FetchBlobStream>, Status> {
-        let host = self.caller(&request).await?;
-        let digest = request.into_inner().digest;
-        let allowed: Vec<String> = self.entitled(&host).await?.into_iter().collect();
-        let d2 = digest.clone();
-        let (revision, path) = self
-            .store
-            .call(move |db| db.revisions().find_blob_in(&d2, &allowed))
-            .await
-            .map_err(internal)?
-            .ok_or_else(|| Status::not_found("no such blob"))?;
-        let full = self.revisions.dir(&revision).join(&path);
-        Ok(Response::new(file_chunks(full, digest).await?))
     }
 
     async fn fetch_secrets(

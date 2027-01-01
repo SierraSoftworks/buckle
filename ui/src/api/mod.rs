@@ -572,7 +572,7 @@ pub async fn repair(
     note: String,
 ) -> Result<RolloutSummary, ApiError> {
     demo!(demo_store::repair(scope, &note));
-    let body = buckle_api::RepairRequest { scope, note };
+    let body = buckle_api::RepairRequest::new(scope, note);
     write(Method::Post, "/repairs", Some(&body)).await
 }
 

@@ -6,7 +6,7 @@
 
 use crate::common::{self, APP_CONF, ONE_PHASE};
 use buckle_agent::transport::Report;
-use buckle_api::{FleetCounts, HealthResultDto, HostDetail};
+use buckle_api::{AuditEntry, FleetCounts, HealthResultDto, HostDetail, Page};
 use buckle_integration::{Fleet, WAIT, World, eventually};
 use rstest::rstest;
 use std::time::Duration;
@@ -83,6 +83,9 @@ async fn a_hand_edit_is_reported_as_drift_and_repaired_where_its_unit_approves(
             .ok_or(format!("{drifted:?}"))
     })
     .await;
+    let audit: Page<AuditEntry> = world.api().get("/api/v1/audit?limit=1000").await;
+    let logged = audit.items.iter().any(|e| e.action == "unit.repaired");
+    assert_eq!(logged, !repairs.is_empty(), "a repair nobody asked for");
     let counts: FleetCounts = world
         .api()
         .get::<buckle_api::Fleet>("/api/v1/fleet")

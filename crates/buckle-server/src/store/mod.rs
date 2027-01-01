@@ -41,7 +41,7 @@ pub use paused::PausedUnits;
 pub use placements::{PlacementQuery, PlacementRecord, Placements};
 pub use plans::{PlanDoc, Plans};
 pub use reports::AgentReports;
-pub use revisions::{RevisionRecord, Revisions};
+pub use revisions::{Disposable, RevisionRecord, Revisions};
 pub use rollouts::{Progress, RolloutHostRecord, RolloutRecord, Rollouts};
 pub use runs::{ABANDONED, ActionRunRecord, RUNNING, RolloutRunIds, RunEvent, RunRecord, Runs};
 
@@ -569,6 +569,14 @@ INSERT INTO health (host, module, check_name, kind, required, scope, status, rea
 SELECT host, module, check_name, kind, required, scope, status, reason, NULLIF(rollout, ''), revision, first_at,
     CASE WHEN ROW_NUMBER() OVER (PARTITION BY host, module, check_name ORDER BY last_at DESC, rowid DESC) > 1 THEN last_at END
 FROM health_status;
+-- What was last read of a unit that is gone since is not how it stands: one a
+-- cluster no longer runs, or a failure from before a host's newest revision.
+UPDATE health SET until = (SELECT MAX(s.last_at) FROM health_status s WHERE s.host = health.host AND s.module = health.module AND s.check_name = health.check_name)
+WHERE until IS NULL AND CASE (SELECT kind FROM hosts WHERE host_id = health.host)
+    WHEN 'cluster' THEN NOT EXISTS (SELECT 1 FROM placements p JOIN hosts h ON h.host_id = p.target
+        WHERE p.target = health.host AND p.unit = json_extract(h.cluster, '$.kind') || '/' || health.module)
+    WHEN 'host' THEN status != 'pass' AND revision IS NOT (SELECT s.revision FROM health_status s WHERE s.host = health.host ORDER BY s.last_at DESC LIMIT 1)
+    ELSE 0 END;
 DROP TABLE health_status;
 DROP TABLE health_events;
 CREATE UNIQUE INDEX health_now ON health(host, module, check_name) WHERE until IS NULL;
@@ -586,7 +594,8 @@ AND json_extract(r.detail, '$.plan_changes') = 0 AND COALESCE(json_extract(r.det
 AND NOT COALESCE(json_extract(r.detail, '$.removal'), 0) AND json_type(r.detail, '$.earlier[0]') IS NULL
 AND r.rowid NOT IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY host, workload ORDER BY created_at DESC, rowid DESC) AS n FROM rollout_hosts) WHERE n = 1)
 AND r.rowid NOT IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY host, workload ORDER BY updated_at DESC, rowid DESC) AS n FROM rollout_hosts WHERE state = 'healthy') WHERE n = 1)
-AND NOT EXISTS (SELECT 1 FROM placements p WHERE p.target = r.host AND p.rollout = r.rollout AND p.unit LIKE '%/' || r.workload);
+AND NOT EXISTS (SELECT 1 FROM placements p JOIN hosts h ON h.host_id = p.target
+    WHERE p.target = r.host AND p.unit = json_extract(h.cluster, '$.kind') || '/' || r.workload AND p.rollout = r.rollout);
 CREATE INDEX temp.idle_rollout ON idle(rollout, phase);
 UPDATE rollouts SET detail = json_set(detail, '$.phases', json((
     SELECT json_group_array(json(json_set(p.value, '$.unchanged', COALESCE(json_extract(p.value, '$.unchanged'), 0)
@@ -604,6 +613,13 @@ DELETE FROM plans WHERE id NOT IN (
     UNION
     SELECT json_extract(e.value, '$.plan') FROM rollout_hosts h, json_each(CASE WHEN json_valid(h.detail) THEN h.detail ELSE '{}' END, '$.earlier') e
     WHERE json_extract(e.value, '$.plan') IS NOT NULL);
+
+-- Nothing ever asked for a revision's files one by one.
+DROP TABLE revision_blobs;
+
+-- A rollout's rows find their runs by their plans.
+DROP INDEX runs_rollout;
+CREATE INDEX runs_rollout ON runs(rollout, host, plan_digest);
 
 -- The targets someone removed, until all that was recorded about them before
 -- then is gone: a rollout still under way keeps its row until it has ended.

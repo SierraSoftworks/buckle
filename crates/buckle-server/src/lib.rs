@@ -238,6 +238,7 @@ pub async fn run_with(
 
     tasks.push(tokio::spawn(store::retention::run(
         store.clone(),
+        revisions.clone(),
         cancel.clone(),
     )));
 

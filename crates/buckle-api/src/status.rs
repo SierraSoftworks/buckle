@@ -468,7 +468,7 @@ impl Stands for HostSummary {
             return Status::new(
                 state,
                 match self.drifted {
-                    true => "Offline, and changed outside Buckle before that",
+                    true => "Offline, and differed from the configuration before that",
                     false => "Offline",
                 },
             );
@@ -482,7 +482,7 @@ impl Stands for HostSummary {
         }
         if let Some(failing) = failing("Health checks failing") {
             let also = match self.drifted {
-                true => "; changed outside Buckle too",
+                true => "; differs from the configuration too",
                 false => "",
             };
             return Status::new(State::Failed, format!("{failing}{also}"));
@@ -501,7 +501,7 @@ impl Stands for HostSummary {
             };
         }
         if self.drifted {
-            return Status::new(State::NeedsYou, "Changed outside Buckle");
+            return Status::new(State::NeedsYou, "Differs from the configuration");
         }
         if let Some(c) = cluster.filter(|c| !c.deploying.is_empty()) {
             let all: Vec<_> = c.deploying.iter().map(|d| d.workload.clone()).collect();
@@ -708,9 +708,9 @@ mod tests {
     )]
     #[case::failing_before_drifted(
         json!({"health": "failing", "drifted": true}),
-        State::Failed, "Health checks failing; changed outside Buckle too"
+        State::Failed, "Health checks failing; differs from the configuration too"
     )]
-    #[case::drifted(json!({"drifted": true}), State::NeedsYou, "Changed outside Buckle")]
+    #[case::drifted(json!({"drifted": true}), State::NeedsYou, "Differs from the configuration")]
     #[case::new(
         json!({"health": "unknown", "applied_revision": null}),
         State::Waiting, "Nothing applied yet"

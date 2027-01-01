@@ -32,6 +32,7 @@ use crate::app::Route;
 use crate::hooks::{Fetch, use_fetch, use_live_value};
 use crate::logic::areas::Runs;
 use crate::logic::format::config_duration;
+use crate::logic::format::count;
 use crate::logic::live::apply_fleet;
 use crate::logic::pipeline::{Gate, GateKind, GateState, OUTSIDE_STAGE, Stage, fleet_map, layout};
 use crate::logic::run::doing;
@@ -393,10 +394,15 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
     if c.plan_pending > 0 {
         tally.push(format!("{} plan pending", c.plan_pending));
     }
-    // Those a plan found nothing for, and those left alone without one.
-    let unchanged = c.unchanged + phase.unchanged as usize;
-    if unchanged > 0 {
-        tally.push(format!("{unchanged} unchanged"));
+    if c.unchanged > 0 {
+        tally.push(format!("{} unchanged", c.unchanged));
+    }
+    // Units the commit did not change have no block here.
+    if phase.unchanged > 0 {
+        tally.push(format!(
+            "{} left alone",
+            count(phase.unchanged as usize, "unit", "units")
+        ));
     }
     if c.total == 0 {
         tally.remove(0);

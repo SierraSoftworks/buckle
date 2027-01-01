@@ -96,6 +96,12 @@ drift:
 Without asking, a unit is put back at most once an hour on a cluster, and on every drift pass on a
 host.
 
+- **The mark is the last check's.** It clears when a check finds the unit as configured again, or an
+  apply of it succeeds.
+- **A label or a secret changed in Buckle** shows as drift too, since the target no longer has what
+  the configuration gives it. A `terraform` unit sees a changed secret at its own check only.
+- **Not drift**: a step that runs every time, and a cluster's unit that is still on another revision.
+
 ## Needs
 
 A need is a unit's path, or a group of targets:

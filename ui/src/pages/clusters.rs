@@ -212,7 +212,7 @@ fn row(
                 <span class="cell-sub">
                     { kind }
                     if let Some(parent) = spec.and_then(|s| s.cluster.as_deref()) { { format!(" · part of {parent}") } }
-                    if !c.cluster.as_ref().is_some_and(|i| i.declared) { { " · added through the API" } }
+                    if !c.cluster.as_ref().is_some_and(|i| i.declared) { { " · not in buckle.yaml" } }
                 </span>
             </td>
             <td class="cell-state nowrap"><StatusLine of={c.standing.clone()} /></td>

@@ -12,7 +12,7 @@ use rusqlite::{Connection, params, params_from_iter};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A unit as it last applied on a target.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlacementRecord {
     /// The target's id (`stack:NAME` for a Terraform unit).
     pub target: String,
@@ -28,6 +28,11 @@ pub struct PlacementRecord {
     /// None until an apply first succeeds.
     pub at: Option<DateTime<Utc>>,
 }
+
+/// The unit is called ?2, whichever driver it is of: its path said this way
+/// is found through the key.
+pub(super) const CALLED: &str =
+    "unit IN ('host/' || ?2, 'nomad/' || ?2, 'kubernetes/' || ?2, 'terraform/' || ?2)";
 
 /// Repository over `placements`.
 pub struct Placements<'c> {
@@ -81,7 +86,7 @@ impl<'c> Placements<'c> {
     /// The units called `name` on `target`.
     pub fn named(&self, target: &str, name: &str) -> Result<Vec<PlacementRecord>> {
         self.select(
-            "WHERE target = ?1 AND substr(unit, instr(unit, '/') + 1) = ?2 ORDER BY unit",
+            &format!("WHERE target = ?1 AND {CALLED} ORDER BY unit"),
             [target, name],
         )
     }
@@ -176,13 +181,13 @@ impl<'c> Placements<'c> {
         type Row = (String, bool, i64, String, Option<i64>, Option<String>);
         let rows: Vec<Row> = {
             let only = match unit {
-                Some(path) if path.contains('/') => " AND unit = ?2",
-                Some(_) => " AND substr(unit, instr(unit, '/') + 1) = ?2",
-                None => "",
+                Some(path) if path.contains('/') => "AND unit = ?2".to_owned(),
+                Some(_) => format!("AND {CALLED}"),
+                None => String::new(),
             };
             let mut query = self
                 .conn
-                .prepare_cached(&format!("SELECT unit, inputs != '', state, message, row_state, row_message FROM placements WHERE target = ?1{only}"))
+                .prepare_cached(&format!("SELECT unit, inputs != '', state, message, row_state, row_message FROM placements WHERE target = ?1 {only}"))
                 .map_err(db_error)?;
             let args = params_from_iter([Some(target), unit].into_iter().flatten());
             let rows = query.query_map(args, |r| {
@@ -208,10 +213,10 @@ impl<'c> Placements<'c> {
                 Status::new(State::Failed, format!("{} failing", checks.join(", ")))
             } else if let Some(items) = drift.get(unit) {
                 let n = match items.len() {
-                    1 => "1 resource".to_owned(),
-                    n => format!("{n} resources"),
+                    1 => "1 resource differs".to_owned(),
+                    n => format!("{n} resources differ"),
                 };
-                Status::new(State::NeedsYou, format!("{n} changed outside Buckle"))
+                Status::new(State::NeedsYou, format!("{n} from the configuration"))
             } else if !known {
                 Status::new(State::Waiting, "Planned again by the next rollout")
             } else {
@@ -263,17 +268,29 @@ impl<'c> Placements<'c> {
     /// Which of `units` (names) are on `target`; `None` where it is not known
     /// what is.
     pub fn placed(&self, target: &str, units: &BTreeSet<&str>) -> Result<Option<HashSet<String>>> {
+        let mut any = self
+            .conn
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM placements WHERE target = ?1)")
+            .map_err(db_error)?;
+        if !any.query_row([target], |r| r.get(0)).map_err(db_error)? {
+            return Ok(None);
+        }
         let mut query = self
             .conn
-            .prepare_cached("SELECT unit FROM placements WHERE target = ?1")
+            .prepare_cached(&format!(
+                "SELECT EXISTS (SELECT 1 FROM placements WHERE target = ?1 AND {CALLED})"
+            ))
             .map_err(db_error)?;
-        let rows = query.query_map([target], |r| r.get(0));
-        let all: Vec<String> = rows.and_then(Iterator::collect).map_err(db_error)?;
-        let names = all.iter().map(|unit| name_of(unit));
-        Ok((!all.is_empty()).then(|| {
-            let found = names.filter(|name| units.contains(name));
-            found.map(str::to_owned).collect()
-        }))
+        let mut found = HashSet::new();
+        for unit in units {
+            if query
+                .query_row([target, unit], |r| r.get(0))
+                .map_err(db_error)?
+            {
+                found.insert((*unit).to_owned());
+            }
+        }
+        Ok(Some(found))
     }
 
     /// One page of what `query` asks for.

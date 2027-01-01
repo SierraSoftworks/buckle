@@ -3,6 +3,7 @@
 //! Each valid revision lives at `data_dir/revisions/<id>/` (the exported
 //! tree) next to `data_dir/revisions/<id>.tar.gz` (what agents fetch).
 
+use crate::store::Disposable;
 use buckle_core::Result;
 use buckle_core::engine::Revision;
 use buckle_core::plan::RevisionId;
@@ -48,6 +49,29 @@ impl RevisionCache {
         self.root.join(format!("{}.tar.gz", sanitize(id)))
     }
 
+    /// Deletes what the store has no more use for; how many trees and
+    /// tarballs went. A tree comes back from its tarball when it is loaded.
+    pub fn dispose(&self, revisions: &[Disposable]) -> usize {
+        let mut gone = 0;
+        for revision in revisions {
+            self.loaded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&sanitize(&revision.id));
+            let dir = self.dir(&revision.id);
+            // Out of the way first: nobody must read half of it.
+            let aside = super::scratch_dir(self, &revision.id);
+            if std::fs::rename(&dir, &aside).is_ok() {
+                let _ = std::fs::remove_dir_all(&aside);
+                gone += 1;
+            }
+            if revision.tarball && std::fs::remove_file(self.tarball(&revision.id)).is_ok() {
+                gone += 1;
+            }
+        }
+        gone
+    }
+
     /// Remembers an already-loaded revision.
     pub fn insert(&self, id: &str, revision: Arc<Revision>) {
         self.loaded
@@ -81,7 +105,13 @@ impl RevisionCache {
         let tarball = self.tarball(id);
         let rev_id = key.clone();
         let revision = tokio::task::spawn_blocking(move || -> Result<Revision> {
-            if !dir.join("buckle.yaml").is_file() && tarball.is_file() {
+            if !dir.exists() {
+                if !tarball.is_file() {
+                    return Err(buckle_core::error::user(
+                        format!("The files of revision {rev_id} are no longer kept."),
+                        &["To go back to it, commit what it had again (`git revert`)."],
+                    ));
+                }
                 super::tarball::extract(&tarball, &dir)?;
             }
             buckle_core::engine::loader::load_dir(&dir, RevisionId::new(rev_id))

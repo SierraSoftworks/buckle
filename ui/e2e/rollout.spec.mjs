@@ -143,7 +143,7 @@ describe("what a rollout changes", () => {
       await eventually(async () => assert.match(await area(page, name).textContent(), want));
     }
     assert.equal(await area(page, "tailscale").count(), 0, "a module that changes nothing is no area");
-    assert.match(await page.getByTestId("areas-foot").textContent(), /tailscale.*already as configured.*No plan yet: .*az-1/s);
+    assert.match(await page.getByTestId("areas-foot").textContent(), /tailscale.*not changed by this commit.*No plan yet: .*az-1/s);
     assert.equal(await page.getByTestId("area-name").textContent(), "nomad");
     // Nothing was picked, so nothing in the pipeline is set back.
     assert.equal(await page.locator(".block--dim").count(), 0);

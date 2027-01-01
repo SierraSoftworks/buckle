@@ -262,7 +262,7 @@ pub fn cluster_page(props: &Props) -> Html {
         .unwrap_or("cluster");
     let subtitle = html! {
         <div class="rollout-meta">
-            <Badge title={if declared { "declared in buckle.yaml" } else { "created through the API" }}>{ format!("{kind} cluster") }</Badge>
+            <Badge title={if declared { "declared in buckle.yaml" } else { "Not in buckle.yaml: it was taken out of it, or created through the API. Remove it once nothing uses it." }}>{ format!("{kind} cluster") }</Badge>
             <StatusLine of={c.standing.clone()} />
             <span class="muted">
                 { match &status.steward {
@@ -451,7 +451,7 @@ pub fn cluster_page(props: &Props) -> Html {
             </div>
             if !d.drift.is_empty() {
                 <DriftPanel target={c.id.clone()} drift={d.drift.clone()} {now} on_repair={admin.then(|| repairs.open.clone())}
-                    subtitle="Changed outside Buckle since the revision was applied" />
+                    subtitle="What differs from the revision applied here" />
             }
             if d.partial {
                 <p class="muted" data-testid="partial">{ "This cluster has too many workloads to show what each one manages here. Open one under Workloads for that." }</p>

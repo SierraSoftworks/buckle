@@ -22,6 +22,10 @@ pub fn items_of(plan: &Plan) -> Vec<DriftItem> {
         let Planned::Change { diff } = &s.planned else {
             return None;
         };
+        // It says nothing of what is there.
+        if s.always_runs {
+            return None;
+        }
         let unified = match diff {
             Diff::Update {
                 unified: Some(u), ..

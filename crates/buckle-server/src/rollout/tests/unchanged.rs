@@ -3,6 +3,7 @@
 use super::*;
 use buckle_api::State;
 use rstest::rstest;
+use std::collections::BTreeSet;
 
 pub(super) const PHASES: &str = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.labels.tier == \"canary\"', approval: required }\n    - { name: all, select: 'true', parallel: 4 }\n";
 pub(super) const UNITS: &[&str] = &["web", "app", "logs"];
@@ -290,7 +291,8 @@ async fn a_host_that_lost_its_state_is_planned_whole(
     assert!(found.iter().all(|r| r.runtime.units.is_none()));
 }
 
-/// Rolling back puts back what the rollout changed, no more.
+/// Rolling back puts back what the rollout changed, no more, and the next
+/// commit changes it again where it still has it.
 #[tokio::test(start_paused = true)]
 async fn a_rollback_covers_what_the_rollout_changed() {
     let h = on_r1().await;
@@ -329,6 +331,94 @@ async fn a_rollback_covers_what_the_rollout_changed() {
         assert_eq!(r.select, "unit.id == \"web\"", "{to}");
         assert_eq!(r.carried_units, ["app", "logs"], "{to}");
     }
+
+    h.script("n1", |s| s.bake_fail = false);
+    let changed = [
+        ("host/web/unit.yaml", CHANGED),
+        ("host/logs/unit.yaml", CHANGED),
+    ];
+    revision(&h, "r3", &changed).await;
+    let id = h.start("r3").await;
+    let (_, rows) = complete(&h, &id).await;
+    let asked = host(&rows, "pi-1").runtime.units.clone().unwrap();
+    assert_eq!(
+        BTreeSet::from_iter(asked),
+        BTreeSet::from(["logs".into(), "web".into()])
+    );
+}
+
+/// A suspended unit that a commit changes keeps its record, so that it is
+/// known to be there: it is changed, or removed, once it is resumed.
+#[tokio::test(start_paused = true)]
+async fn a_suspended_unit_stays_known() {
+    let h = on_r1().await;
+    let units = || async {
+        let placed = placements(&h, "pi-1").await.into_iter();
+        placed.map(|(unit, _)| unit).collect::<Vec<_>>()
+    };
+    h.applied("pi-1", "r1").await;
+    h.suspend("pi-1", "web").await.unwrap();
+    h.script("pi-1", |s| s.held = vec!["web".into()]);
+    let changed = [
+        ("host/web/unit.yaml", CHANGED),
+        ("host/app/unit.yaml", CHANGED),
+    ];
+    revision(&h, "r2", &changed).await;
+    complete(&h, &h.start("r2").await).await;
+    assert_eq!(units().await, ["host/app", "host/logs", "host/web"]);
+    assert_eq!(standing(&h, "pi-1", "host/web").await, State::Off);
+
+    h.applied("pi-1", "r2").await;
+    h.resume_unit("pi-1", "web").await.unwrap();
+    h.script("pi-1", |s| s.held.clear());
+    let gone = [("host/web/unit.yaml", ""), ("host/app/unit.yaml", CHANGED)];
+    revision(&h, "r3", &gone).await;
+    let (_, rows) = complete(&h, &h.start("r3").await).await;
+    let asked = host(&rows, "pi-1").runtime.units.clone();
+    assert_eq!(asked, Some(vec!["web".to_owned()]));
+}
+
+/// A unit that its plan has nothing to change of says nothing of the rollout
+/// once it is planned.
+#[tokio::test(start_paused = true)]
+async fn a_unit_whose_plan_is_empty_is_in_sync() {
+    let h = on_r1().await;
+    h.script("pi-1", |s| s.still = vec!["app".into()]);
+    let changed = [
+        ("host/web/unit.yaml", CHANGED),
+        ("host/app/unit.yaml", CHANGED),
+    ];
+    revision(&h, "r2", &changed).await;
+    let id = h.start("r2").await;
+    h.wait(&id, "a plan to approve", |_, rows| {
+        host(rows, "pi-1").state == HostPhase::Planned
+    })
+    .await;
+    assert_eq!(standing(&h, "pi-1", "host/web").await, State::NeedsYou);
+    assert_ne!(standing(&h, "pi-1", "host/app").await, State::NeedsYou);
+    complete(&h, &id).await;
+    for unit in ["host/web", "host/app"] {
+        assert_eq!(standing(&h, "pi-1", unit).await, State::Ok, "{unit}");
+    }
+}
+
+/// A variable set where a secret is there is the same from one commit to
+/// the next.
+#[tokio::test(start_paused = true)]
+async fn what_depends_on_a_secret_being_there_is_left_alone() {
+    let h = on_r1().await;
+    let fleet = format!(
+        "{}vars:\n  - {{ when: 'secrets.TOKEN.present', values: {{ size: 2 }} }}\nsecrets:\n  TOKEN: {{ env: PATH }}\n",
+        fleet_yaml_with(PHASES, NOMAD_CLUSTER)
+    );
+    let web = "spec:\n  tasks:\n    - file.copy: { dest: /etc/web, content: '{{ vars.size }}' }\n";
+    let changed = [("buckle.yaml", &*fleet), ("host/web/unit.yaml", web)];
+    revision(&h, "r2", &changed).await;
+    let (_, rows) = complete(&h, &h.start("r2").await).await;
+    assert_eq!(rows_of(&rows), ["n1", "pi-1"]);
+    revision(&h, "r3", &changed).await;
+    let (_, rows) = complete(&h, &h.start("r3").await).await;
+    assert_eq!(rows_of(&rows), Vec::<String>::new());
 }
 
 /// Suspending a workload stops its jobs, so resuming it applies it although
@@ -378,4 +468,21 @@ async fn a_changed_units_plan_marks_the_drift_it_puts_back() {
         .await
         .unwrap();
     assert_eq!(marked, [("web".into(), true), ("app".into(), false)]);
+}
+
+/// A cluster that is on no revision this server can read, as after an
+/// upgrade, is watched at the stable one.
+#[tokio::test(start_paused = true)]
+async fn a_cluster_is_watched_at_the_stable_revision_after_an_upgrade() {
+    let mut h = on_r1().await;
+    h.applied(CLUSTER, "from-2x").await;
+    h.disconnect("n1");
+    h.idle(5).await;
+    h.connect("n1", None);
+    h.idle(60).await;
+    let leases = h.sent(|_, m| matches!(m, SMsg::Lease(l) if l.target == CLUSTER));
+    let Some((_, _, SMsg::Lease(lease))) = leases.last() else {
+        panic!("no lease")
+    };
+    assert_eq!(lease.applied_revision, "r1");
 }

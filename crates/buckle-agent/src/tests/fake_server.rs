@@ -226,8 +226,7 @@ type ServerStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 impl Fleet for FakeFleet {
     type SessionStream = ServerStream<pb::ServerMessage>;
     type FetchRevisionStream = ServerStream<pb::Chunk>;
-    type ReadStackStateStream = Self::FetchBlobStream;
-    type FetchBlobStream = ServerStream<pb::Chunk>;
+    type ReadStackStateStream = ServerStream<pb::Chunk>;
 
     async fn session(
         &self,
@@ -317,13 +316,6 @@ impl Fleet for FakeFleet {
             })
             .collect();
         Ok(Response::new(Box::pin(futures::stream::iter(chunks))))
-    }
-
-    async fn fetch_blob(
-        &self,
-        _request: Request<pb::FetchBlobRequest>,
-    ) -> Result<Response<Self::FetchBlobStream>, Status> {
-        Err(Status::unimplemented("no blobs in the fake server"))
     }
 
     async fn fetch_secrets(

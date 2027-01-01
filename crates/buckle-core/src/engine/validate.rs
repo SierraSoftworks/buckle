@@ -974,20 +974,28 @@ pub fn outputs_for_cluster(revision: &Revision, ctx: &HostContext) -> BTreeSet<O
         .collect()
 }
 
+/// The secrets a workload's definition and templates mention.
+pub fn workload_secrets(workload: &super::LoadedWorkload) -> BTreeSet<String> {
+    let mut names = secret_references(&template_text(&workload.config));
+    for (_, template) in &workload.templates {
+        names.extend(secret_references(template));
+    }
+    names
+}
+
 /// The declared secrets a cluster target's selected workloads and matching
 /// vars overlays reference, plus the one its `secret://` identity names:
-/// what its executor receives with a targeted Assign.
+/// what its executor receives with a targeted Assign. `of` is
+/// [`workload_secrets`], or what it said before of the same revision.
 pub fn secret_names_for_cluster(
     revision: &Revision,
     ctx: &HostContext,
     identity: Option<&str>,
+    of: impl Fn(&super::LoadedWorkload) -> BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for workload in super::targets::selected_workloads(revision, ctx) {
-        names.extend(secret_references(&template_text(&workload.config)));
-        for (_, template) in &workload.templates {
-            names.extend(secret_references(template));
-        }
+        names.extend(of(workload));
     }
     for overlay in &revision.fleet.vars {
         if let Some(when) = &overlay.when
@@ -1125,9 +1133,10 @@ mod secret_scope_tests {
             },
             crate::model::ClusterKind::Nomad,
         );
-        let names: Vec<String> = secret_names_for_cluster(&rev, &ctx, Some("TOKEN"))
-            .into_iter()
-            .collect();
+        let names: Vec<String> =
+            secret_names_for_cluster(&rev, &ctx, Some("TOKEN"), workload_secrets)
+                .into_iter()
+                .collect();
         assert_eq!(names, vec!["DB", "REGION", "TOKEN"]);
     }
 

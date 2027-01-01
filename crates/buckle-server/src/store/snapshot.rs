@@ -46,10 +46,19 @@ pub(super) fn prepare(path: &Path, known: i64) -> Result<Option<Restored>> {
             Ok(()) => {
                 tracing::info!(snapshot = %to.display(), schema = applied, "kept a snapshot of the database before migrating it")
             }
-            // The upgrade goes ahead as it did before snapshots existed; a
-            // downgrade then needs a backup.
+            // What a migration deletes is only in the snapshot.
             Err(e) => {
-                tracing::error!(error = %e, snapshot = %to.display(), "the database could not be snapshotted before migrating it; a downgrade will need a backup of data_dir")
+                return Err(buckle_core::error::wrap_user(
+                    e,
+                    format!(
+                        "This version changes the database at {}, and it could not be copied to {} first.",
+                        path.display(),
+                        to.display()
+                    ),
+                    &[
+                        "Free up disk space (about twice the size of the database), or check that the server may write there, then start it again.",
+                    ],
+                ));
             }
         }
         return Ok(None);

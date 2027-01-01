@@ -7,11 +7,12 @@
 //! ([`super::hosts::HostRecord::health_at`]). Ended rows are kept for
 //! [`HEALTH_RETENTION`], the newest [`HEALTH_KEPT`] of each check.
 
+use super::placements::CALLED;
 use super::{db_error, parse_ts, parse_ts_opt, ts};
 use buckle_api::{CheckEpoch, HostCheck};
 use buckle_core::Result;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// How long a reading is kept after it ended.
@@ -161,14 +162,19 @@ impl<'c> HealthEvents<'c> {
         host: &str,
         unit: Option<&str>,
     ) -> Result<HashMap<String, (Option<String>, String)>> {
+        let only = match unit {
+            Some(_) => format!("AND {CALLED}"),
+            None => String::new(),
+        };
         let mut query = self
             .conn
-            .prepare_cached("SELECT substr(unit, instr(unit, '/') + 1) AS name, rollout, revision FROM placements WHERE target = ?1 AND inputs != '' AND (?2 IS NULL OR substr(unit, instr(unit, '/') + 1) = ?2)")
+            .prepare_cached(&format!("SELECT substr(unit, instr(unit, '/') + 1) AS name, rollout, revision FROM placements WHERE target = ?1 AND inputs != '' {only}"))
             .map_err(db_error)?;
         query
-            .query_map(params![host, unit], |r| {
-                Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
-            })
+            .query_map(
+                params_from_iter([Some(host), unit].into_iter().flatten()),
+                |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))),
+            )
             .map_err(db_error)?
             .collect::<rusqlite::Result<_>>()
             .map_err(db_error)
@@ -589,6 +595,47 @@ mod tests {
             .unwrap();
         let capped: Vec<&str> = capped.iter().map(|r| r.status.as_str()).collect();
         assert_eq!(capped, ["pass", "fail"], "the newest within the cap");
+    }
+
+    /// An old failure of a unit that is gone since is not how its target
+    /// stands after the upgrade.
+    #[tokio::test]
+    async fn an_upgrade_ends_the_checks_of_units_that_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buckle.db");
+        let before = &crate::store::MIGRATIONS[..23];
+        let store = Store::open_with(&path, before).await.unwrap();
+        store
+            .call(|db| {
+                db.conn()
+                    .execute_batch(
+                        r#"INSERT INTO hosts (host_id, status, first_seen, kind, cluster) VALUES
+                            ('home', 'active', '2026-01-01T00:00:00Z', 'cluster', '{"kind":"nomad"}'),
+                            ('pi-1', 'active', '2026-01-01T00:00:00Z', 'host', NULL);
+                        INSERT INTO rollouts (id, revision, state, policy, started_at, triggered_by, detail) VALUES
+                            ('one', 'r1', 'completed', '{}', '2026-01-01T00:00:00Z', 'alice', '{}');
+                        INSERT INTO rollout_hosts (rollout, host, workload, phase, state, created_at, updated_at, detail) VALUES
+                            ('one', 'home', 'web', 'p', 'healthy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{}'),
+                            ('one', 'home', 'old', 'p', 'healthy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{"removal":true}');
+                        INSERT INTO health_status (host, rollout, revision, module, check_name, kind, required, scope, status, worst, first_at, last_at) VALUES
+                            ('home', 'one', 'r1', 'web', 'api', 'http', 1, 'drift', 'fail', 'fail', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z'),
+                            ('home', 'one', 'r1', 'old', 'api', 'http', 1, 'drift', 'fail', 'fail', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z'),
+                            ('pi-1', 'one', 'r1', 'old', 'api', 'http', 1, 'drift', 'fail', 'fail', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z'),
+                            ('pi-1', '', 'r2', 'web', 'api', 'http', 1, 'drift', 'fail', 'fail', '2026-01-03T00:00:00Z', '2026-01-04T00:00:00Z');"#,
+                    )
+                    .map_err(db_error)
+            })
+            .await
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).await.unwrap();
+        for target in ["home", "pi-1"] {
+            let failing = store
+                .read(move |db| db.health().failing_units(target))
+                .await
+                .unwrap();
+            assert_eq!(failing, ["web"], "{target}");
+        }
     }
 
     #[tokio::test]

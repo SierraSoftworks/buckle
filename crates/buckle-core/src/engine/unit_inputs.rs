@@ -148,6 +148,17 @@ impl UnitInputs {
         &self.outputs
     }
 
+    /// Whether the unit is written the same as in the revision of `other`,
+    /// with the same variables, whatever the secrets and outputs it reads.
+    pub fn declares_the_same(&self, other: &Self) -> bool {
+        let vars = |of: &Self| -> Vec<(Option<String>, String)> {
+            let raw = |when: &Option<Filter>| when.as_ref().map(|w| w.raw().to_owned());
+            let vars = of.vars.iter();
+            vars.map(|(when, d)| (raw(when), d.to_string())).collect()
+        };
+        self.files == other.files && vars(self) == vars(other)
+    }
+
     /// The digest of what the unit is given on the target in `ctx`, with the
     /// secrets and outputs in `known`.
     pub fn on(&self, ctx: &HostContext, known: &SecretStore) -> Digest {
@@ -215,6 +226,16 @@ fn reads_key(text: &str, key: &str) -> bool {
     })
 }
 
+/// Whether `text`, what follows a `[`, is one quoted key and the `]`.
+fn is_key(text: &str) -> bool {
+    let text = text.trim_start();
+    let Some(quote) = text.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return false;
+    };
+    let rest = text[1..].split_once(quote).map(|(_, rest)| rest);
+    rest.is_some_and(|rest| rest.trim_start().starts_with(']'))
+}
+
 /// Whether `text` reaches the object `name` in a way that names none of its
 /// fields: a loop over it, or a key it works out.
 fn reads_whole(text: &str, name: &str) -> bool {
@@ -227,7 +248,7 @@ fn reads_whole(text: &str, name: &str) -> bool {
         let mut after = rest.chars();
         match after.next() {
             Some('.') => false,
-            Some('[') => !matches!(after.as_str().trim_start().chars().next(), Some('"' | '\'')),
+            Some('[') => !is_key(after.as_str()),
             Some(c) => !(c.is_alphanumeric() || matches!(c, '_' | '/' | '-' | '\n')),
             None => false,
         }
@@ -355,6 +376,7 @@ secrets:
     #[case::loop_over_all("{% for k in vars %}{{ k }}{% endfor %}", true)]
     #[case::computed_key("{{ vars[target.id] }}", true)]
     #[case::named_key("{{ vars['zone'] }}", false)]
+    #[case::a_key_it_puts_together("{{ vars['port_' ~ target.id] }}", true)]
     #[case::another_word("/etc/vars/x {{ my_vars }}", false)]
     fn a_unit_that_names_no_variable_reads_them_all(#[case] text: &str, #[case] changes: bool) {
         let template = ("host/web/web.j2", text);

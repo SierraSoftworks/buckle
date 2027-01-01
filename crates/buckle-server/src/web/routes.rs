@@ -1419,6 +1419,7 @@ async fn host_remove(state: Data, admin: Administrative, path: web::Path<String>
     if !removed.await? {
         return Err(ApiError::not_found(format!("No target '{id}'.")));
     }
+    state.controller.host_removed(&id);
     state.upgrades.forget(&id);
     let actor = admin.0.actor();
     audit_action(
@@ -1435,7 +1436,6 @@ async fn host_remove(state: Data, admin: Administrative, path: web::Path<String>
     if state.agent_sessions.close(&id) {
         tracing::info!(buckle.host = %id, "closed the session of a removed host");
     }
-    state.controller.host_changed(&id);
     Ok(HttpResponse::NoContent().finish())
 }
 
@@ -1734,7 +1734,7 @@ async fn repair(
     admin: Administrative,
     body: web::Json<buckle_api::RepairRequest>,
 ) -> ApiResult {
-    let buckle_api::RepairRequest { scope, note } = body.into_inner();
+    let (scope, note) = body.into_inner().into_parts();
     let id = state
         .controller
         .command(&admin.0.actor(), Command::Repair { scope, note })

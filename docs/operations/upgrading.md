@@ -50,8 +50,8 @@ The repository moves by hand, in one commit.
    unit**: a `nomad`, `kubernetes` or `terraform` unit would stay where it runs, since the server
    cannot read the old commit to tell that it was there, and a host would undo its own at once.
 5. **Check** the plan of its first rollout, waiting for approval: no changes. What Buckle stamps on
-   jobs and objects, and what it remembers of each unit, keeps its name, so only a `terraform` unit
-   is planned again, to an empty plan. `buckle plan --config .` on a host shows less: it lacks the
+   jobs and objects, and what it remembers of each unit, keeps its name, so every unit is planned
+   once more, to an empty plan. `buckle plan --config .` on a host shows less: it lacks the
    labels, secrets and outputs that the server holds.
 
 ### What the server holds itself
@@ -63,6 +63,11 @@ The repository moves by hand, in one commit.
   `trust` before the upgrade.
 - **An executor inside a cluster** is refused between the upgrade and the merge, since who may serve
   the cluster is written in the repository. It connects by itself once that is read.
+
+- **The database** is rewritten on the first start, which needs free disk of about 2.3 times its
+  size. The server snapshots it first and does not start the upgrade without one. What runs now and
+  every run that changed something carry over.
+- **Files of old revisions** go: those in use and the newest 20 stay, and their archives for 90 days.
 
 ## The server
 

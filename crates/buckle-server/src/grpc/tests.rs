@@ -819,23 +819,6 @@ async fn revisions_stream_in_chunks_with_total_and_digest() {
     assert_eq!(last_digest, rec.tarball_digest.clone().unwrap());
     assert_eq!(buckle_core::Digest::of(&bytes).to_string(), last_digest);
 
-    let blob_digest = buckle_core::Digest::of(&big).to_string();
-    let mut request = tonic::Request::new(buckle_proto::v1::FetchBlobRequest {
-        digest: blob_digest.clone(),
-    });
-    request
-        .metadata_mut()
-        .insert(buckle_proto::TOKEN_METADATA_KEY, token.parse().unwrap());
-    let mut stream = client.fetch_blob(request).await.unwrap().into_inner();
-    let mut blob = Vec::new();
-    let mut chunks = 0;
-    while let Some(chunk) = stream.message().await.unwrap() {
-        chunks += 1;
-        blob.extend_from_slice(&chunk.data);
-    }
-    assert_eq!(chunks, 3, "1 MiB chunks");
-    assert_eq!(blob, big);
-
     let anonymous = client
         .fetch_revision(FetchRevisionRequest {
             revision: "abc".into(),
@@ -1102,6 +1085,101 @@ async fn readings_of_a_removed_workload_are_not_stored() {
         .unwrap()
         .unwrap();
     assert_eq!(host.health, buckle_api::HealthSummary::Healthy);
+}
+
+/// A cluster is watched at one revision. A unit that has not come to it yet
+/// differs from it without anyone having changed it.
+#[tokio::test]
+async fn a_unit_behind_the_watched_revision_has_not_drifted() {
+    use buckle_core::plan::{
+        Diff, ModulePlan, Plan, Planned, ResourceKey, RevisionId, Step, TaskRef,
+    };
+    let (s, token) = identity_host(&[("role", "server"), ("nomad", "true")]).await;
+    s.store
+        .call(|db| {
+            for (unit, revision) in [("app", "abc"), ("behind", "old")] {
+                db.placements().put(&crate::store::PlacementRecord {
+                    target: "home-nomad".into(),
+                    unit: format!("nomad/{unit}"),
+                    inputs: "digest".into(),
+                    revision: revision.into(),
+                    rollout: None,
+                    at: None,
+                })?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut again = hello("pi-1", &token, "2.0.0");
+    if let Some(agent_message::Msg::Hello(h)) = &mut again.msg {
+        h.capabilities = ["targets", "workloads", "scopes"]
+            .map(String::from)
+            .to_vec();
+    }
+    let (tx, _stream, reply) = open(s.addr, again).await;
+    expect_welcome(reply);
+
+    let changed = |unit: &str| ModulePlan {
+        module: unit.into(),
+        needs: vec![],
+        steps: vec![Step {
+            task: TaskRef {
+                module: unit.into(),
+                id: "job".into(),
+                kind: "nomad.job".into(),
+                name: None,
+            },
+            resource: ResourceKey::new(unit, "nomad.job", unit),
+            planned: Planned::change(Diff::Update {
+                summary: "count".into(),
+                unified: None,
+            }),
+            locks: vec![],
+            notifies: vec![],
+            always_runs: false,
+            removal: Default::default(),
+            facts: None,
+            display: None,
+        }],
+        handlers: vec![],
+        provides_facts: vec![],
+    };
+    let plan = Plan::new(
+        RevisionId::new("abc"),
+        "home-nomad",
+        vec![changed("app"), changed("behind")],
+        vec![],
+        vec![],
+    );
+    let found = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            // Only the steward's report counts, and the lease follows the
+            // Welcome.
+            tx.send(AgentMessage {
+                msg: Some(agent_message::Msg::Drift(buckle_proto::v1::Drift {
+                    revision: "abc".into(),
+                    plan_digest: "digest".into(),
+                    changes: 2,
+                    plan_json: serde_json::to_vec(&plan).unwrap(),
+                    target: "home-nomad".into(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let found = s.store.call(|db| db.drift().for_host("home-nomad"));
+            let found = found.await.unwrap();
+            if !found.is_empty() {
+                return found;
+            }
+        }
+    })
+    .await
+    .expect("the drift is stored");
+    let units: Vec<&str> = found.iter().map(|i| i.module.as_str()).collect();
+    assert_eq!(units, ["app"]);
 }
 
 /// A host hears which of its modules are suspended as soon as it connects,
