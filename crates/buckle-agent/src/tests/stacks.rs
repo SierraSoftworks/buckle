@@ -155,7 +155,6 @@ async fn a_stack_is_planned_applied_and_watched() {
         applied_revision: "r1".into(),
         watch: None,
         cluster: None,
-        until: None,
         drift_in: Some(prost_types::Duration {
             seconds: 0,
             nanos: 1_000_000,

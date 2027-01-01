@@ -696,8 +696,10 @@ WHERE instr(auth_method, '|') > 0;
 UPDATE hosts SET token_hash = NULL WHERE auth_method = 'workload_identity';
 DELETE FROM kv WHERE key LIKE 'trust/%';
 "#,
-    // What a cluster says it runs on, and why it cannot take work yet.
+    // What a cluster says it runs on, and why it cannot take work yet. And the
+    // run that a report is about.
     r#"
+ALTER TABLE agent_reports ADD COLUMN run TEXT NOT NULL DEFAULT '';
 ALTER TABLE hosts ADD COLUMN waiting TEXT;
 ALTER TABLE hosts ADD COLUMN machines TEXT;
 DROP TRIGGER hosts_changed;

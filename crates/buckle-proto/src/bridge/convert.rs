@@ -316,7 +316,6 @@ impl Assigned {
                     health_every: watch.health,
                     drift_every: watch.drift,
                     drift_in: l.drift_in,
-                    until: l.until,
                     ended: false,
                     reason: String::new(),
                 })
@@ -361,6 +360,7 @@ impl Assigned {
                 rollout: r.rollout_id,
                 back: Some(v3::Back { reason: r.reason }),
                 traceparent: r.traceparent,
+                run: r.run_id,
                 ..Default::default()
             }),
             Msg::Health(h) => To::Check(v3::Check {
@@ -1043,7 +1043,6 @@ pub fn from_server(names: &Names, message: v3::ToPlugin) -> Vec<v1::ServerMessag
                         health: l.health_every,
                         drift: l.drift_every,
                     }),
-                    until: l.until,
                     drift_in: l.drift_in,
                 }));
                 messages
@@ -1087,6 +1086,7 @@ pub fn from_server(names: &Names, message: v3::ToPlugin) -> Vec<v1::ServerMessag
                     target: place.target,
                     workload,
                     carried_units,
+                    run_id: a.run,
                 }),
                 None => Msg::Apply(v1::Apply {
                     revision,

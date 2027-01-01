@@ -616,10 +616,7 @@ async fn closing_a_host_ends_its_live_session() {
     expect_welcome(reply);
     assert!(s.guard.sessions.is_live("pi-1"));
     assert!(s.guard.sessions.close("pi-1"));
-    let end = tokio::time::timeout(std::time::Duration::from_secs(5), stream.message())
-        .await
-        .expect("the stream ends");
-    assert!(matches!(end, Ok(None) | Err(_)), "{end:?}");
+    assert!(ends(&mut stream).await);
 }
 
 async fn fetch_revision_code(addr: SocketAddr, token: &str, revision: &str) -> tonic::Code {
@@ -693,6 +690,11 @@ async fn only_active_hosts_fetch_and_only_revisions_meant_for_them() {
     assert_eq!(
         fetch_revision_code(s.addr, &token, "aaa").await,
         tonic::Code::Ok
+    );
+    assert_eq!(
+        fetch_revision_code(s.addr, &token, "").await,
+        tonic::Code::Ok,
+        "none means the one the fleet has settled on"
     );
     assert_eq!(
         fetch_revision_code(s.addr, &token, "bbb").await,
@@ -1713,7 +1715,8 @@ async fn a_resent_report_still_pending_reaches_the_controller_again() {
     let now = chrono::Utc::now();
     s.store
         .call(move |db| {
-            db.reports().first_arrival("pi-1", 9, "apply_result", now)?;
+            db.reports()
+                .first_arrival("pi-1", 9, "", "apply_result", now)?;
             db.kv().set(&key, &value)
         })
         .await
@@ -2660,10 +2663,21 @@ async fn plugins(s: &Server) -> Vec<buckle_api::Plugin> {
 }
 
 /// Waits for the end of a session, which has to come within a few seconds.
+/// Whether the server ends the session soon, and says why.
 async fn ends(stream: &mut Inbound) -> bool {
-    let end = async { while stream.message().await.is_ok_and(|m| m.is_some()) {} };
+    let end = async {
+        loop {
+            match stream.message().await {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the session ended without a word"),
+                Err(why) => return why,
+            }
+        }
+    };
     let most = std::time::Duration::from_secs(5);
-    tokio::time::timeout(most, end).await.is_ok()
+    tokio::time::timeout(most, end)
+        .await
+        .is_ok_and(|why| why.code() == tonic::Code::Unavailable && !why.message().is_empty())
 }
 
 /// A plugin that no target takes stays connected, is listed with what would

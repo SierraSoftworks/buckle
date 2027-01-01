@@ -60,7 +60,6 @@ fn lease(target: &str, kind: &str, applied: &str, health: u64, drift: u64) -> SM
                 nanos: 0,
             }),
         }),
-        until: None,
         drift_in: None,
     })
 }

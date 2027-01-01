@@ -91,6 +91,7 @@ impl Shared {
                 revision,
                 reason,
                 rollout_id,
+                run,
                 traceparent,
                 ..
             } => {
@@ -104,7 +105,7 @@ impl Shared {
                 );
                 set_parent_from_traceparent(&span, traceparent.as_deref());
                 tracing::warn!(%target, workload = workload.as_deref().unwrap_or(""), revision = %revision.short(), %reason, "rolling a cluster back on the server's instruction");
-                let cx = Cx::apply(None, rollout_id, CancellationToken::new());
+                let cx = Cx::apply(run, rollout_id, CancellationToken::new());
                 self.apply_cluster(&about, revision, Approval::default(), cx)
                     .instrument(span)
                     .await

@@ -448,9 +448,7 @@ message Lease {
   // empty when nothing is applied yet (the lane only probes reachability).
   string applied_revision = 3;
   Watch watch = 4;
-  // When the lease lapses unless renewed. Informational for now: a lease
-  // ends with a Release or the session (the server re-leases on reconnect).
-  google.protobuf.Timestamp until = 5;
+  reserved 5;
   // How long until the target is next due a drift check, where that is not
   // the whole interval: a stack is checked daily, by whichever host leases it.
   google.protobuf.Duration drift_in = 6;
@@ -695,6 +693,7 @@ message Rollback {
   repeated string units = 9;
   // As in Apply.
   repeated string carried_units = 8;
+  string run_id = 10;
 }
 
 message RunHealth {

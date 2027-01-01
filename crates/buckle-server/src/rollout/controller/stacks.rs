@@ -862,8 +862,6 @@ impl Controller {
             let due = at + chrono::Duration::seconds(every);
             seconds((due - now).num_seconds().max(0))
         });
-        let until =
-            now + chrono::Duration::from_std(self.options.disconnect_timeout).unwrap_or_default();
         self.link.send(
             session,
             msg(server_message::Msg::Lease(pb::Lease {
@@ -874,7 +872,6 @@ impl Controller {
                     health: Some(seconds(HEALTH_SECONDS)),
                     drift: Some(seconds(every)),
                 }),
-                until: Some(timestamp(until)),
                 drift_in,
             })),
         )

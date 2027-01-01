@@ -22,6 +22,16 @@
 // A driver that keeps state has one more: every version is written before
 // Finished is sent. The server takes the unit's lock before it sends Apply, and
 // gives it back with Finished, or with the Planned that refuses the Apply.
+//
+// Beside that:
+// * The calls beside the session carry the metadata `x-buckle-token`: the token
+//   that the plugin has, or else the one in its Welcome, which a plugin with an
+//   identity gets anew in every session. A host that the server knows by its
+//   address needs none.
+// * The digest of data is its SHA-256 in lower-case hex. That of a plan is the
+//   driver's to choose, and the same only for the same plan.
+// * What a message or a value means that is not known here can be ignored: a
+//   newer server may send it.
 
 syntax = "proto3";
 
@@ -33,9 +43,9 @@ import "google/protobuf/timestamp.proto";
 service Plugins {
   // The session. The plugin sends Register first, and again with a fresh
   // `identity` before the one it presented expires: the session ends with it.
-  // The server answers with
-  // Welcome, or with a status: UNAVAILABLE to try again soon, any other when
-  // trying again changes nothing.
+  // The server answers with Welcome, or with a status: UNAVAILABLE to try again
+  // soon, any other when trying again changes nothing. A session that the
+  // server ends later has such a status too, which says why.
   rpc Connect(stream FromPlugin) returns (stream ToPlugin);
 
   // What a plugin may read: the files of a revision, secrets, and the state of
@@ -102,7 +112,8 @@ message Work {
 }
 
 message Target {
-  // The target's `spec` as JSON.
+  // As JSON, what its driver has to know of the target's `spec`: `api`,
+  // `identity`, `namespaces` and `excluded_namespaces`, where they are set.
   string spec = 1;
   map<string, string> labels = 2;
   // Keys the fingerprints of secret values, which plans show in their place.
@@ -114,6 +125,8 @@ message Target {
 message Secret {
   string name = 1;
   bytes value = 2;
+  // 8 characters of lower-case hex, which change with the value and give
+  // nothing of it away.
   string fingerprint = 3;
 }
 
@@ -125,7 +138,8 @@ message Secrets {
 // From a plugin
 
 message Register {
-  // For an agent, its host.
+  // For an agent, its host. No two plugins share one: who registers with a name
+  // ends the session that had it.
   string name = 1;
   string version = 2;
   // The token that Buckle gave it: the host's own, or one to enrol with.
@@ -153,7 +167,8 @@ message Driver {
 }
 
 // What the server does differently for a driver. Everything else is the
-// driver's own business.
+// driver's own business. It knows this of the drivers that come with Buckle;
+// what another driver says here is shown, and not acted on yet.
 message Traits {
   // One run covers everything on the target. Otherwise each unit has its own.
   bool whole_target = 1;
@@ -169,7 +184,7 @@ message Traits {
   bool machines = 6;
   // Takes a machine out of use, and back, when its host asks.
   bool drains = 7;
-  // Renders the templates of its units. Otherwise the server does.
+  // Renders the templates of its units, as every driver has to so far.
   bool renders = 8;
   // An approval holds for the very plan that was shown, and not for another
   // that means to do the same.
@@ -206,11 +221,14 @@ message Planned {
   // Why there is no plan, or why an Apply was refused.
   string error = 11;
   // Set when this compares the target with what was applied last, so that
-  // any change in it is drift. Without a digest, nothing could be compared.
+  // any change in it is drift. Without a digest the target counts as matching;
+  // a comparison that failed is not sent.
   bool drift = 12;
   // Units that matched again without a rollout's doing.
   repeated string repaired = 13;
-  // The Apply that this refuses.
+  // The Apply that this refuses, and nothing was changed. With a digest, this is
+  // what the target plans now, and the server has it approved. Without one, the
+  // target could not be planned, and the Apply has failed.
   string run = 14;
 }
 
@@ -234,6 +252,8 @@ enum State {
 message Status {
   Scope scope = 1;
   google.protobuf.Timestamp at = 2;
+  // Of a target: OK when it takes work, UNKNOWN when it does not answer, and
+  // WAITING, NEEDS_YOU or FAILED when it answers and cannot take any.
   State state = 3;
   // One sentence.
   string message = 4;
@@ -287,7 +307,7 @@ message Error {
 // How a run ended.
 message Finished {
   // The plugin's number for it, which an Ack names. Zero when it is not
-  // repeated.
+  // repeated. The server takes it once for each number and `run`.
   uint64 report = 1;
   Scope scope = 2;
   // The Apply or Act it answers.
@@ -309,6 +329,7 @@ message Finished {
   Reboot reboot = 15;
   Origin origin = 16;
 
+  // None means Applied.
   oneof what {
     Applied applied = 17;
     Acted acted = 18;
@@ -321,7 +342,8 @@ message UnitResult {
   bool failed = 2;
   bool rolled_back = 3;
   bool not_started = 4;
-  // It was applied, but something it notifies still runs with the old.
+  // It could only be planned once others were applied, and then planned something
+  // else than was approved: it was left alone, and waits for approval.
   bool stale = 5;
   repeated string failed_checks = 6;
 }
@@ -450,11 +472,10 @@ message Lease {
   google.protobuf.Duration drift_every = 4;
   // When to look for drift first, where that is not one interval from now.
   google.protobuf.Duration drift_in = 5;
-  // Without hearing from the server again, until when.
-  google.protobuf.Timestamp until = 6;
-  // Another plugin serves the target now, or none.
-  bool ended = 7;
-  string reason = 8;
+  // Another plugin serves the target now, or none. A lease also ends with the
+  // session, after which the server gives it again, or to another plugin.
+  bool ended = 6;
+  string reason = 7;
 }
 
 // Answered with Planned.

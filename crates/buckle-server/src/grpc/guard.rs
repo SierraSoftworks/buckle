@@ -6,9 +6,10 @@ use crate::store::HostRecord;
 use crate::web::auth::RateLimiter;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+use tonic::Status;
 
 /// How long a new session may stay silent before it must have sent Hello.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -20,10 +21,40 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// The cancellation token of every live agent session, by host.
+/// Ends a session from the server's side, and tells the plugin why.
+#[derive(Debug, Clone, Default)]
+pub struct Ending {
+    token: CancellationToken,
+    why: Arc<OnceLock<String>>,
+}
+
+impl Ending {
+    /// Ends the session; the first reason counts.
+    pub fn end(&self, why: impl Into<String>) {
+        let _ = self.why.set(why.into());
+        self.token.cancel();
+    }
+
+    /// Resolves once the server has ended the session.
+    pub fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.token.clone().cancelled_owned()
+    }
+
+    /// Whether the server has ended the session.
+    pub fn is_ended(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    /// What the plugin is told, unless it ended the session itself.
+    pub fn status(&self) -> Option<Status> {
+        self.why.get().map(Status::unavailable)
+    }
+}
+
+/// How to end every live agent session, by host.
 #[derive(Debug, Default)]
 pub struct LiveSessions {
-    inner: Mutex<HashMap<String, (u64, CancellationToken)>>,
+    inner: Mutex<HashMap<String, (u64, Ending)>>,
 }
 
 impl LiveSessions {
@@ -32,15 +63,17 @@ impl LiveSessions {
         Self::default()
     }
 
-    /// Registers `session` as the live one for `host` and returns the token
-    /// that ends it. A previous session of the same host is cancelled.
-    pub fn register(&self, host: &str, session: u64) -> CancellationToken {
-        let token = CancellationToken::new();
-        if let Some((_, old)) = lock(&self.inner).insert(host.to_owned(), (session, token.clone()))
+    /// Registers `session` as the live one for `host` and returns what ends
+    /// it. A previous session of the same host ends.
+    pub fn register(&self, host: &str, session: u64) -> Ending {
+        let ending = Ending::default();
+        if let Some((_, old)) = lock(&self.inner).insert(host.to_owned(), (session, ending.clone()))
         {
-            old.cancel();
+            old.end(format!(
+                "Another session has registered as '{host}', and a name has one at a time."
+            ));
         }
-        token
+        ending
     }
 
     /// Forgets `session` if it is still the live one for `host`.
@@ -54,8 +87,10 @@ impl LiveSessions {
     /// Ends the live session of `host`, if any. Returns whether there was one.
     pub fn close(&self, host: &str) -> bool {
         match lock(&self.inner).remove(host) {
-            Some((_, token)) => {
-                token.cancel();
+            Some((_, ending)) => {
+                ending.end(format!(
+                    "'{host}' was removed. It is a new one when it registers again."
+                ));
                 true
             }
             None => false,
@@ -202,8 +237,8 @@ mod tests {
         let a = live.register("a", 1);
         let b = live.register("b", 2);
         assert!(live.close("a"));
-        assert!(a.is_cancelled());
-        assert!(!b.is_cancelled());
+        assert!(a.is_ended());
+        assert!(!b.is_ended());
         assert!(!live.close("a"), "already closed");
     }
 
@@ -212,7 +247,7 @@ mod tests {
         let live = LiveSessions::new();
         let first = live.register("a", 1);
         let second = live.register("a", 2);
-        assert!(first.is_cancelled());
+        assert!(first.is_ended());
         live.release("a", 1);
         assert!(
             live.is_live("a"),
@@ -220,6 +255,6 @@ mod tests {
         );
         live.release("a", 2);
         assert!(!live.is_live("a"));
-        assert!(!second.is_cancelled());
+        assert!(!second.is_ended());
     }
 }

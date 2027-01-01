@@ -104,6 +104,11 @@ async fn whole(
             version.digest = next.digest;
         }
     }
+    if version.digest.is_empty() {
+        return Err(Status::invalid_argument(
+            "The last part of a state says the digest of all its data.",
+        ));
+    }
     match Digest::of(&version.data).as_str() == version.digest {
         true => Ok(version),
         false => Err(Status::data_loss("The state did not arrive whole.")),
@@ -386,7 +391,8 @@ impl FleetService {
         let version = match first.what {
             None => return Err(Status::invalid_argument("Say what to keep.")),
             Some(What::Outputs(outputs)) => {
-                let outputs = published(outputs.outputs).map_err(internal)?;
+                let outputs = published(outputs.outputs)
+                    .map_err(|e| Status::invalid_argument(e.description()))?;
                 self.secrets
                     .outputs
                     .save(stack, &outputs)

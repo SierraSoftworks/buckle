@@ -147,6 +147,7 @@ enum Op {
         carried: Vec<String>,
         rollout_id: Option<String>,
         traceparent: Option<String>,
+        run: Option<String>,
     },
     Health {
         request_id: String,
@@ -1643,6 +1644,7 @@ impl Shared {
                 carried,
                 rollout_id,
                 traceparent,
+                run,
             } => {
                 let span = tracing::info_span!(
                     "agent.apply",
@@ -1652,9 +1654,13 @@ impl Shared {
                     rollback = true
                 );
                 set_parent_from_traceparent(&span, traceparent.as_deref());
+                let running = run.as_deref().map(|run| self.runs.begin(run));
+                self.set_applying(Some((revision.clone(), run)));
                 self.rollback(revision, reason, select, carried)
                     .instrument(span)
                     .await;
+                self.set_applying(None);
+                drop(running);
                 self.reboot_if_pending().await;
             }
             Op::Health {
@@ -2461,13 +2467,12 @@ impl Shared {
             }
             Err(err) => {
                 tracing::error!(error = %err.description(), "could not plan the rollback");
-                self.sink
-                    .send(Report::PlanFailed {
-                        revision,
-                        error: err.description(),
-                        target: None,
-                    })
-                    .await;
+                let failed = self.of_apply(Report::PlanFailed {
+                    revision,
+                    error: err.description(),
+                    target: None,
+                });
+                self.sink.send(failed).await;
             }
         }
     }
@@ -3363,6 +3368,7 @@ fn op_for(instruction: Instruction) -> Option<Op> {
             select,
             carried,
             rollout_id,
+            run,
             traceparent,
             target: _,
             workload: _,
@@ -3373,6 +3379,7 @@ fn op_for(instruction: Instruction) -> Option<Op> {
             carried,
             rollout_id,
             traceparent,
+            run,
         },
         Instruction::RunHealth {
             request_id,

@@ -1266,8 +1266,8 @@ async fn removing_a_target_removes_its_history_and_closes_its_session() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    assert!(live.is_cancelled(), "the removed host's stream is closed");
-    assert!(!other.is_cancelled());
+    assert!(live.is_ended(), "the removed host's stream is closed");
+    assert!(!other.is_ended());
     assert_eq!(rows().await, "going");
 
     e.store

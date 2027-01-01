@@ -511,7 +511,7 @@ async fn an_apply_that_cannot_plan_fails_the_stack_and_a_retry_plans_it_again() 
     h.revision_with("r1", ONE_PHASE, RUNNERS, &[DNS, TF, WEB])
         .await;
     h.script("pi-1", |s| {
-        s.stack_apply_error = Some("the provider is down".into())
+        s.apply_plan_error = Some(("stack:dns", "the provider is down".into()))
     });
     let id = h.start("r1").await;
     planned_and_approved(&h, &id, "stack:dns").await;
@@ -528,7 +528,7 @@ async fn an_apply_that_cannot_plan_fails_the_stack_and_a_retry_plans_it_again() 
         !host(&rows, "web-1").runtime.applied,
         "it reads from the stack that failed"
     );
-    h.script("pi-1", |s| s.stack_apply_error = None);
+    h.script("pi-1", |s| s.apply_plan_error = None);
     h.command(Command::Retry {
         rollout: id.clone(),
         host: "stack:dns".into(),

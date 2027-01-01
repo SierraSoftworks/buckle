@@ -433,7 +433,6 @@ fn told((target, workload): (&str, &str), of: Option<ClusterTarget>) -> Vec<(boo
                         health: took(),
                         drift: took(),
                     }),
-                    until: at(),
                     drift_in: took(),
                 }),
             },

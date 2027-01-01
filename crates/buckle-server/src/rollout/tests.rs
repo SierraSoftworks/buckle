@@ -107,8 +107,8 @@ struct Script {
     undrain_error: Option<String>,
     /// As a steward: never answer node operations.
     silent_node_ops: bool,
-    /// As a runner: an Apply of a stack fails to plan, with this error.
-    stack_apply_error: Option<String>,
+    /// An Apply on this target (none for the host) cannot plan, with this error.
+    apply_plan_error: Option<(&'static str, String)>,
     /// As a steward: why the cluster cannot take work yet.
     waiting: Option<String>,
 }
@@ -639,6 +639,7 @@ impl Harness {
                                 revision: a.revision,
                                 digest: fresh.clone(),
                                 changes: 3,
+                                run_id: a.run_id.clone(),
                                 error: format!(
                                     "stale plan: the approved plan was {} but the host now plans {fresh}",
                                     a.plan_digest
@@ -676,9 +677,13 @@ impl Harness {
                         }
                         let failed = s.apply_fail.clone();
                         let stack = buckle_core::stacks::of_target(&a.target);
-                        if let (Some(_), Some(error)) = (stack, &s.stack_apply_error) {
+                        if let Some((target, error)) = &s.apply_plan_error
+                            && a.target == *target
+                        {
                             reply(AMsg::Plan(PlanResult {
                                 target: a.target.clone(),
+                                workload: a.workload.clone(),
+                                run_id: a.run_id.clone(),
                                 revision: a.revision.clone(),
                                 error: error.clone(),
                                 ..Default::default()
@@ -5120,6 +5125,35 @@ async fn an_in_cluster_executor_serves_only_its_cluster() {
             && matches!(m, SMsg::Plan(_) | SMsg::Apply(_))
     });
     assert!(untargeted.is_empty(), "{untargeted:?}");
+}
+
+/// An apply plans again first. One that cannot has applied nothing and sends no
+/// result: its row fails, and the rollout goes no further.
+#[rstest::rstest]
+#[case::of_a_host("  phases:\n    - { name: all, select: 'true' }\n", "", "n1")]
+#[case::of_a_cluster(ONE_PHASE_ALL, NOMAD_CLUSTER, CLUSTER)]
+#[tokio::test(start_paused = true)]
+async fn an_apply_that_cannot_plan_fails(
+    #[case] rollout: &str,
+    #[case] clusters: &str,
+    #[case] row: &str,
+) {
+    let on = if row == CLUSTER { CLUSTER } else { "" };
+    let mut h = Harness::new().await;
+    h.revision_with("r1", rollout, clusters, FLAT).await;
+    h.enrol("n1", "nomad").await;
+    h.script("n1", |s| {
+        s.apply_plan_error = Some((on, "no answer".into()))
+    });
+    h.connect("n1", None);
+    let id = h.start("r1").await;
+    let failed = |hs: &[RolloutHostRecord]| {
+        hs.iter()
+            .any(|h| h.host == row && h.state == HostPhase::Failed)
+    };
+    let (_, rows) = h.wait(&id, "the row failing", |_, hs| failed(hs)).await;
+    let error = host(&rows, row).runtime.error.clone().unwrap();
+    assert!(error.contains("no answer"), "{error}");
 }
 
 /// Between rollouts an applied cluster stays leased to its last executor,

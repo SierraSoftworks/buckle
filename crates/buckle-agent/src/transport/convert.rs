@@ -336,6 +336,7 @@ pub fn instruction_from_proto(message: pb::ServerMessage) -> Option<Instruction>
             select: unit_selector(&r.units),
             carried: r.carried_units,
             rollout_id: non_empty(r.rollout_id),
+            run: non_empty(r.run_id),
             traceparent: non_empty(r.traceparent),
             target: non_empty(r.target),
             workload: non_empty(r.workload),

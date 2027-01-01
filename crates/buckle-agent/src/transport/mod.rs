@@ -342,6 +342,8 @@ pub enum Instruction {
         carried: Vec<String>,
         /// The rollout being rolled back, for tracing.
         rollout_id: Option<String>,
+        /// As in [`Instruction::Apply`].
+        run: Option<String>,
         /// W3C trace context of the span driving the rollback.
         traceparent: Option<String>,
         /// The cluster target to roll back; `None` for the host itself.

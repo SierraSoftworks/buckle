@@ -2355,13 +2355,16 @@ impl Controller {
             let inputs = self.plan_inputs(ri, hi, &plan).await;
             let drifted = self.plan_drifted(ri, hi, &plan).await;
             let h = &self.live[ri].hosts[hi];
-            // The agent refused an Apply because its fresh plan differs from
-            // the approved digest: the fresh plan comes back as a PlanResult
-            // whose error starts with "stale plan". The host returns to
-            // planned with the new digest (re-approval where required).
-            let stale = plan.error.starts_with("stale plan") && !plan.digest.is_empty();
+            // A plan that names the row's Apply refuses it, and nothing was
+            // applied. With a digest it is what the target plans now: the row
+            // returns to planned with it (re-approval where required).
+            // Without one, the target could not be planned.
+            let refused = !plan.run_id.is_empty()
+                && h.runtime.apply_run.as_ref() == Some(&plan.run_id)
+                && matches!(h.state, HostPhase::Applying | HostPhase::Baseline);
+            let stale = refused && !plan.digest.is_empty();
             let mut stale_error = None;
-            if stale && matches!(h.state, HostPhase::Applying | HostPhase::Baseline) {
+            if stale {
                 let approved = h.plan_digest.clone().unwrap_or_default();
                 let refusals = h.runtime.stale_refusals + 1;
                 let phase_index = h.runtime.phase_index;
@@ -2400,7 +2403,16 @@ impl Controller {
                 }
                 h.state = HostPhase::PlanPending;
                 stale_error = Some(message);
-            } else if h.state == HostPhase::Applying && plan.error.is_empty() && !stale {
+            } else if refused {
+                let error = match plan.error.is_empty() {
+                    true => "the apply was refused without a reason".to_owned(),
+                    false => format!("planning failed: {}", plan.error),
+                };
+                self.live[ri].hosts[hi].runtime.applied = false;
+                self.live[ri].hosts[hi].runtime.error = Some(error.clone());
+                self.fail_host(ri, hi, &error);
+                continue;
+            } else if h.state == HostPhase::Applying && plan.error.is_empty() {
                 // The agent is about to run a plan other than the stored one
                 // (a force apply, or content that changed under an approved
                 // intent): record what it really applies.
@@ -2436,16 +2448,6 @@ impl Controller {
                         serde_json::json!({"host": host, "workload": workload, "approved": from, "applied": plan.digest}),
                     );
                 }
-                continue;
-            } else if h.state == HostPhase::Applying
-                && h.runtime.kind == TargetKind::Stack
-                && !plan.error.is_empty()
-            {
-                // An apply of a stack plans first, and could not: nothing
-                // was applied, and no result follows.
-                self.live[ri].hosts[hi].runtime.applied = false;
-                self.live[ri].hosts[hi].runtime.error = Some(plan.error.clone());
-                self.fail_host(ri, hi, &plan.error);
                 continue;
             } else if !matches!(h.state, HostPhase::PlanPending | HostPhase::Planned) {
                 continue;
@@ -6677,6 +6679,11 @@ impl Controller {
                 traceparent: traceparent_of(&span).unwrap_or_default(),
                 units: self.live[ri].hosts[hi].runtime.covered().units(),
                 carried_units: self.carried_units(ri, hi),
+                run_id: self.live[ri].hosts[hi]
+                    .runtime
+                    .apply_run
+                    .clone()
+                    .unwrap_or_default(),
             }),
         );
     }
@@ -8710,6 +8717,8 @@ impl Controller {
                             .as_deref()
                             .is_some_and(|e| e.starts_with("rollback failed")));
                 if !attempted {
+                    self.live[ri].hosts[hi].runtime.apply_run =
+                        Some(crate::store::RunRecord::new_id());
                     self.placements_rolling_back(ri, hi);
                 }
                 if !attempted && self.row_connected(ri, hi) {
@@ -10265,8 +10274,6 @@ impl Controller {
                 nanos: 0,
             }),
         });
-        let until = self.now()
-            + chrono::Duration::from_std(self.options.disconnect_timeout).unwrap_or_default();
         self.link.send(
             session,
             msg(server_message::Msg::Lease(pb::Lease {
@@ -10274,7 +10281,6 @@ impl Controller {
                 cluster: Some(cluster),
                 applied_revision: applied,
                 watch,
-                until: Some(timestamp(until)),
                 drift_in: None,
             })),
         )

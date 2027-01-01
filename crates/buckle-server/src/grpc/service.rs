@@ -199,6 +199,9 @@ fn offered(hello: &Hello) -> Option<Vec<OfferedDriver>> {
 /// More than this, and a plugin is not telling the truth.
 const MOST_DRIVERS: usize = 32;
 
+/// Why a session ended whose plugin did not renew its identity.
+const EXPIRED: &str = "The identity that opened the session has expired. Within a session, send Register with a fresh one before it does.";
+
 /// Waits until `until`, or for ever.
 async fn expiry(until: Option<DateTime<Utc>>, now: DateTime<Utc>) {
     match until {
@@ -516,15 +519,7 @@ impl FleetService {
                 "name a cluster target or an audience, not both",
             ));
         }
-        let revision = if req.revision.is_empty() {
-            self.store
-                .call(|db| db.kv().get(crate::store::kv::keys::STABLE_REVISION))
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| Status::failed_precondition("the fleet has no stable revision"))?
-        } else {
-            req.revision.clone()
-        };
+        let revision = self.or_stable(req.revision.clone()).await?;
         self.entitled_to(&host, &revision).await?;
         let h = host.clone();
         let (record, clusters) = self
@@ -1003,41 +998,40 @@ impl FleetService {
             status: IDLE.into(),
             ..Default::default()
         };
-        let (tx, rx) = tokio::sync::mpsc::channel::<ServerMessage>(1);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<ServerMessage, Status>>(1);
         let svc = self.clone();
         tokio::spawn(async move {
             let _listed = listed;
-            let (_open, mut until) = (tx, verified.until);
+            let mut until = verified.until;
             let mut again = tokio::time::interval(SELECTED_AGAIN);
-            loop {
+            const CHANGED: &str =
+                "Who the plugin is, or what takes it, has changed: connect again.";
+            let why = loop {
                 tokio::select! {
                     message = inbound.next() => match message {
                         Some(Ok(AgentMessage { msg: Some(agent_message::Msg::Hello(h)) })) => {
                             match svc.still_idle(&plugin, Some(&h)).await {
                                 Some(fresh) => until = fresh.unwrap_or(until),
-                                None => break,
+                                None => break CHANGED,
                             }
                         }
                         Some(Ok(_)) => {}
-                        Some(Err(_)) | None => break,
+                        Some(Err(_)) | None => return,
                     },
-                    _ = expiry(Some(until), svc.now()) => break,
+                    _ = expiry(Some(until), svc.now()) => break EXPIRED,
                     _ = again.tick() => if svc.still_idle(&plugin, None).await.is_none() {
-                        break;
+                        break CHANGED;
                     },
                 }
-            }
+            };
+            let _ = tx.send(Err(Status::unavailable(why))).await;
             tracing::info!(plugin = %plugin.id, "the session of a plugin that no target took is over");
         });
         let first = ServerMessage {
             msg: Some(server_message::Msg::Welcome(welcome)),
         };
         let rest = tokio_stream::wrappers::ReceiverStream::new(rx);
-        Box::pin(
-            futures::stream::once(async move { first })
-                .chain(rest)
-                .map(Ok),
-        )
+        Box::pin(futures::stream::once(async move { Ok(first) }).chain(rest))
     }
 
     /// Whether `plugin` is still whom it was and no target takes it. With the
@@ -1360,6 +1354,18 @@ impl FleetService {
     }
 
     /// Checks that `host` may fetch `revision` and that it is valid.
+    /// `revision`, or the one that the fleet has settled on.
+    pub(super) async fn or_stable(&self, revision: String) -> Result<String, Status> {
+        if !revision.is_empty() {
+            return Ok(revision);
+        }
+        self.store
+            .call(|db| db.kv().get(crate::store::kv::keys::STABLE_REVISION))
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| Status::failed_precondition("the fleet has no stable revision"))
+    }
+
     pub(super) async fn entitled_to(&self, host: &str, revision: &str) -> Result<(), Status> {
         if !self.entitled(host).await?.contains(revision) {
             return Err(Status::permission_denied(
@@ -1613,9 +1619,13 @@ impl FleetService {
             .store
             .transaction(move |db| {
                 if report_id != 0
-                    && !db
-                        .reports()
-                        .first_arrival(&agent, report_id, "local_apply_result", now)?
+                    && !db.reports().first_arrival(
+                        &agent,
+                        report_id,
+                        &result.id,
+                        "local_apply_result",
+                        now,
+                    )?
                 {
                     return Ok(None);
                 }
@@ -1957,9 +1967,13 @@ impl FleetService {
                     .store
                     .transaction(move |db| {
                         if let Some(id) = durable_id
-                            && !db
-                                .reports()
-                                .first_arrival(&agent, id, "action_result", now)?
+                            && !db.reports().first_arrival(
+                                &agent,
+                                id,
+                                &result.id,
+                                "action_result",
+                                now,
+                            )?
                         {
                             return Ok(None);
                         }
@@ -2042,13 +2056,18 @@ impl FleetService {
                         crate::rollout::encode_pending_report(host, id, &msg),
                     )
                 });
+                let reported = r.run_id.clone();
                 let stored = self
                     .store
                     .transaction(move |db| {
                         if let Some(id) = durable_id
-                            && !db
-                                .reports()
-                                .first_arrival(&agent, id, "apply_result", now)?
+                            && !db.reports().first_arrival(
+                                &agent,
+                                id,
+                                &reported,
+                                "apply_result",
+                                now,
+                            )?
                         {
                             return Ok(None);
                         }
@@ -2211,11 +2230,12 @@ impl FleetService {
                         crate::rollout::encode_pending_report(host, id, &msg),
                     )
                 });
+                let undone = lr.at.map(|at| at.to_string()).unwrap_or_default();
                 let first = self
                     .store
                     .transaction(move |db| {
                         if let Some(id) = durable_id
-                            && !db.reports().first_arrival(&h, id, kind, now)?
+                            && !db.reports().first_arrival(&h, id, &undone, kind, now)?
                         {
                             return Ok(false);
                         }
@@ -2713,7 +2733,7 @@ impl FleetService {
             true => self.sessions.attach_outdated(&host),
             false => self.sessions.attach(&host),
         };
-        let closed = self.guard.sessions.register(&host, session_id);
+        let ending = self.guard.sessions.register(&host, session_id);
         let welcome = self.welcome(&host, &authed, session_id, protocol).await;
         // Queued behind the Welcome: a re-sent Upgrade reaches the new session.
         if let Some(settled) = self.upgrades.connected(&host, &hello.agent_version) {
@@ -2741,17 +2761,17 @@ impl FleetService {
 
         let svc = self.clone();
         let reader_host = host.clone();
-        let reader_closed = closed.clone();
+        let reader_ending = ending.clone();
         let mut until = authed.until;
         tokio::spawn(async move {
             loop {
                 let next = tokio::select! {
                     _ = expiry(until, svc.now()) => {
                         tracing::info!(buckle.host = %reader_host, session = session_id, "the session ends with the token that it was opened with");
-                        reader_closed.cancel();
+                        reader_ending.end(EXPIRED);
                         break;
                     }
-                    _ = reader_closed.cancelled() => {
+                    _ = reader_ending.ended() => {
                         tracing::info!(buckle.host = %reader_host, session = session_id, "session closed by the server");
                         break;
                     }
@@ -2800,8 +2820,10 @@ impl FleetService {
         };
         let stream = futures::stream::once(async move { Ok(first) })
             .chain(UnboundedReceiverStream::new(rx).map(Ok))
-            .take_until(closed.cancelled_owned());
-        Ok(Response::new(Box::pin(stream)))
+            .take_until(ending.ended());
+        let why = futures::stream::iter([()])
+            .filter_map(move |()| futures::future::ready(ending.status().map(Err)));
+        Ok(Response::new(Box::pin(stream.chain(why))))
     }
 }
 
@@ -2823,7 +2845,7 @@ impl Backend for FleetService {
         request: Request<FetchRevisionRequest>,
     ) -> Result<Response<ChunkStream>, Status> {
         let host = self.caller(&request).await?;
-        let id = request.into_inner().revision;
+        let id = self.or_stable(request.into_inner().revision).await?;
         self.entitled_to(&host, &id).await?;
         let id2 = id.clone();
         let record = self
@@ -2847,7 +2869,8 @@ impl Backend for FleetService {
         request: Request<FetchSecretsRequest>,
     ) -> Result<Response<SecretBundle>, Status> {
         let host = self.caller(&request).await?;
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        req.revision = self.or_stable(req.revision).await?;
         if !req.unit.is_empty() {
             return self.unit_secrets(host, req).await;
         }
@@ -2923,15 +2946,7 @@ impl Backend for FleetService {
             NodeOp::Drain => "drain",
             NodeOp::Join => "join",
         };
-        let revision = if req.revision.is_empty() {
-            self.store
-                .call(|db| db.kv().get(crate::store::kv::keys::STABLE_REVISION))
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| Status::failed_precondition("the fleet has no stable revision"))?
-        } else {
-            req.revision.clone()
-        };
+        let revision = self.or_stable(req.revision.clone()).await?;
         self.entitled_to(&host, &revision).await?;
         let (h, t) = (host.clone(), req.cluster.clone());
         let (record, facts, stored) = self
@@ -3096,15 +3111,7 @@ impl Backend for FleetService {
                 return Err(Status::invalid_argument("name the identity's purpose"));
             }
         };
-        let revision = if req.revision.is_empty() {
-            self.store
-                .call(|db| db.kv().get(crate::store::kv::keys::STABLE_REVISION))
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| Status::failed_precondition("the fleet has no stable revision"))?
-        } else {
-            req.revision.clone()
-        };
+        let revision = self.or_stable(req.revision.clone()).await?;
         self.entitled_to(&host, &revision).await?;
         let (h, rollout, t) = (host.clone(), req.rollout_id.clone(), req.target.clone());
         let (record, facts, rollout_known, stored, clusters) = self
