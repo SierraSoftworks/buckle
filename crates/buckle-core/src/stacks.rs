@@ -1,5 +1,6 @@
 //! Outputs of Terraform stacks: the values a stack published when it last
-//! applied, and how configuration reads them (`stacks.NAME.outputs.KEY`).
+//! applied, and how configuration reads them
+//! (`units['terraform/NAME'].outputs.KEY`).
 //!
 //! A sensitive output never enters [`StackOutputs`]: its value is a
 //! [`Secret`](crate::secrets::Secret) of the reader's
@@ -102,9 +103,10 @@ impl OutputRef {
     }
 
     /// The name a sensitive output's value has among a target's secrets. A
-    /// declared secret cannot take it: `secrets.NAME` has no dots.
+    /// declared secret cannot take it: `secrets.NAME` has no dots. Plans and
+    /// stored outputs hold it, so it is the one 2.x gave.
     pub fn secret_name(&self) -> String {
-        self.to_string()
+        format!("stacks.{}.outputs.{}", self.stack, self.output)
     }
 }
 
@@ -123,62 +125,66 @@ const TARGET: &str = "stack:";
 
 impl std::fmt::Display for OutputRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "stacks.{}.outputs.{}", self.stack, self.output)
+        write!(
+            f,
+            "units['terraform/{}'].outputs.{}",
+            self.stack, self.output
+        )
     }
 }
 
-/// `stacks.NAME.outputs.KEY`, where either name may be a quoted subscript
-/// (`stacks['grey-site'].outputs.zone_id`). `stacks` must begin a word.
+/// `units['DRIVER/ID'].outputs.KEY`; the key may be a quoted subscript too.
+/// `units` must begin a word.
 static OUTPUT_REF: LazyLock<regex::Regex> = LazyLock::new(|| {
-    let name = r#"(?:\.\s*([A-Za-z_][A-Za-z0-9_]*)|\[\s*(?:"([^"]+)"|'([^']+)')\s*\])"#;
+    let quoted = r#"\[\s*(?:"([^"]+)"|'([^']+)')\s*\]"#;
     regex::Regex::new(&format!(
-        r"(?P<before>^|[^A-Za-z0-9_.])stacks\s*{name}\s*\.\s*outputs\s*{name}"
+        r"(?P<before>^|[^A-Za-z0-9_.])units\s*{quoted}\s*\.\s*outputs\s*(?:\.\s*([A-Za-z_][A-Za-z0-9_]*)|{quoted})"
     ))
     .expect("static regex compiles")
 });
 
-/// `stacks.grey-site.…`: a hyphenated name written with a dot, which a
-/// template reads as a subtraction.
-static HYPHENATED: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?:^|[^A-Za-z0-9_.])stacks\.([A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)+)\.outputs")
-        .expect("static regex compiles")
-});
+/// Each `units['PATH'].outputs.KEY` in `text`, as path and key.
+fn written(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    OUTPUT_REF.captures_iter(text).filter_map(|c| {
+        let first = |of: &[usize]| of.iter().find_map(|i| c.get(*i)).map(|m| m.as_str());
+        Some((first(&[2, 3])?, first(&[4, 5, 6])?))
+    })
+}
 
 /// The stack outputs a piece of text reads.
 pub fn output_references(text: &str) -> BTreeSet<OutputRef> {
-    if !text.contains("stacks") {
+    if !text.contains("units") {
         return BTreeSet::new();
     }
-    OUTPUT_REF
-        .captures_iter(text)
-        .filter_map(|c| {
-            let name = |from: usize| (from..from + 3).find_map(|i| c.get(i)).map(|m| m.as_str());
-            Some(OutputRef::new(name(2)?, name(5)?))
-        })
+    written(text)
+        .filter_map(|(path, key)| Some(OutputRef::new(path.strip_prefix("terraform/")?, key)))
         .collect()
 }
 
-/// The problem with how a template reads `stacks`, if it has one. Buckle
-/// orders stacks by the outputs it finds in the text, so an output is always
-/// named in full: no loop over `stacks`, no name from a variable.
+/// The problem with how a template reads `units`, if it has one. Buckle
+/// orders units by the outputs it finds in the text, so an output is always
+/// named in full: no loop over `units`, no name from a variable.
 pub fn output_reference_problem(templater: &Templater, text: &str) -> Option<String> {
-    if !text.contains("stacks") {
+    if !text.contains("units") {
         return None;
     }
-    if let Some(name) = HYPHENATED.captures(text).and_then(|c| c.get(1)) {
-        let name = name.as_str();
-        return Some(format!(
-            "reads `stacks.{name}`, which a template takes as a subtraction; write `stacks['{name}'].outputs.KEY`"
-        ));
+    if let Some((path, key)) = written(text).find(|(path, _)| !path.starts_with("terraform/")) {
+        return Some(if path.contains('/') {
+            format!("reads an output of `{path}`, but only terraform units have outputs")
+        } else {
+            format!(
+                "reads `units['{path}']`, which is not a unit's path; write `units['terraform/{path}'].outputs.{key}`"
+            )
+        });
     }
     let rest = OUTPUT_REF.replace_all(text, "${before}buckle_managed");
     let dynamic = templater
         .referenced_paths(&rest)
         .ok()?
         .iter()
-        .any(|p| p == "stacks" || p.starts_with("stacks."));
+        .any(|p| p == "units" || p.starts_with("units."));
     dynamic.then(|| {
-        "reads `stacks` without naming one output in full; write `stacks.NAME.outputs.KEY`, so that Buckle knows which stack must apply first".to_owned()
+        "reads `units` without naming one output in full; write `units['terraform/NAME'].outputs.KEY`, so that Buckle knows which unit must apply first".to_owned()
     })
 }
 
@@ -188,13 +194,13 @@ mod tests {
     use rstest::rstest;
 
     #[rstest]
-    #[case("{{ stacks.dns.outputs.zone_id }}", &[("dns", "zone_id")])]
-    #[case(r#"{{ stacks['grey-site'].outputs["zone-id"] }}"#, &[("grey-site", "zone-id")])]
+    #[case("{{ units['terraform/dns'].outputs.zone_id }}", &[("dns", "zone_id")])]
+    #[case(r#"{{ units['terraform/grey-site'].outputs["zone-id"] }}"#, &[("grey-site", "zone-id")])]
     #[case(
-        r#"{{ stacks.dns.outputs.zone_ids["example.com"] }}/{{stacks.a.outputs.b}}"#,
+        r#"{{ units['terraform/dns'].outputs.zone_ids["example.com"] }}/{{units['terraform/a'].outputs.b}}"#,
         &[("a", "b"), ("dns", "zone_ids")]
     )]
-    #[case("{{ vars.stacks.dns.outputs.zone }} {{ mystacks.a.outputs.b }}", &[])]
+    #[case("{{ vars.units['terraform/dns'].outputs.zone }} {{ mystacks.a.outputs.b }}", &[])]
     fn references_are_read_from_the_text(#[case] text: &str, #[case] expected: &[(&str, &str)]) {
         let expected: BTreeSet<OutputRef> = expected
             .iter()
@@ -205,11 +211,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::hyphen("{{ stacks.grey-site.outputs.zone }}", "stacks['grey-site']")]
-    #[case::whole_stack("{{ stacks.dns.outputs | tojson }}", "in full")]
-    #[case::variable_name("{{ stacks[vars.which].outputs.zone }}", "in full")]
+    #[case::whole_stack("{{ units['terraform/dns'].outputs | tojson }}", "in full")]
+    #[case::variable_name("{{ units[vars.which].outputs.zone }}", "in full")]
     #[case::beside_a_literal(
-        "{{ stacks.a.outputs.b }}{% for s in stacks %}{% endfor %}",
+        "{{ units['terraform/a'].outputs.b }}{% for s in units %}{% endfor %}",
         "in full"
     )]
     fn references_that_hide_the_stack_are_refused(#[case] text: &str, #[case] hint: &str) {

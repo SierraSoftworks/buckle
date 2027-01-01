@@ -1,0 +1,5 @@
+when: 'target.facts.os.family == "debian"'
+needs: [host/motd]
+spec:
+  tasks:
+    - sysctl.param: { name: vm.swappiness, value: '{{ vars.swappiness }}' }

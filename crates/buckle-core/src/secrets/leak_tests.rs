@@ -59,7 +59,10 @@ fn ctx_with(store: SecretStore) -> HostContext {
     })
     .with_vars(vars)
     .with_secrets(Arc::new(store))
-    .in_module("nomad", &[])
+    .in_unit(crate::selectors::UnitScope {
+        path: "host/nomad".parse().unwrap(),
+        labels: Default::default(),
+    })
     .in_task("file.template", "/etc/nomad.d/nomad.hcl", &[])
 }
 

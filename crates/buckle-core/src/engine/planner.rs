@@ -6,13 +6,13 @@ use super::context;
 use super::graph::Graph;
 use super::{Inputs, LoadedModule, Revision};
 use crate::facts::Facts;
-use crate::model::{ModuleConfig, RemovalPolicy, RetryPolicy, TaskDecl};
+use crate::model::{Driver, ModuleConfig, RemovalPolicy, RetryPolicy, TaskDecl, UnitId};
 use crate::plan::{
     Deferred, HandlerRun, Held, Indeterminate, ModulePlan, Plan, Planned, Rehome, RehomeKind,
     Removal, ResourceKey, Step, TaskRef,
 };
 use crate::secrets::SecretStore;
-use crate::selectors::{HostContext, HostIdentity, Vars};
+use crate::selectors::{HostContext, HostIdentity, UnitScope, Vars};
 use crate::state::{ResourceRecord, State};
 use crate::system::System;
 use crate::task::{Cx, DynTask, EmptySource, ErasedSpec, Mode, Source};
@@ -374,7 +374,10 @@ impl<'a> Planner<'a> {
             .module(module)
             .map(|m| m.source.clone())
             .unwrap_or_else(|| Arc::new(EmptySource));
-        let host = contexts.base.in_module(module, &[]);
+        let host = contexts.base.in_unit(UnitScope {
+            path: UnitId::new(Driver::Host, module),
+            labels: Default::default(),
+        });
         let mut cx = self.cx(module, source, host, Mode::Apply);
         cx.previous = Some(Arc::new(record.clone()));
         cx
@@ -409,7 +412,7 @@ impl<'a> Planner<'a> {
         {
             return Ok(ctx);
         }
-        let scoped = contexts.base.in_module(&module.name, &module.tags);
+        let scoped = contexts.base.in_unit(module.scope());
         let vars = context::resolve_vars(
             self.revision,
             module,
@@ -459,24 +462,13 @@ impl<'a> Planner<'a> {
     /// Evaluates every module's `when`, checks that selected modules only need
     /// selected modules, and orders them along the DAG. A module whose
     /// selection cannot be decided (its `when` errs or reads unavailable facts,
-    /// its vars fail to render, its directory has no module.yaml, or it needs
-    /// such a module) is indeterminate, never "unselected".
+    /// its vars fail to render, or it needs such a module) is indeterminate, never "unselected".
     pub fn select(&self, contexts: &Contexts) -> crate::Result<Selection<'a>> {
         let mut selected: HashMap<&str, &'a LoadedModule> = HashMap::new();
         let mut skipped = Vec::new();
         let mut broken: HashMap<String, String> = HashMap::new();
         let mut unselected: Vec<&'a LoadedModule> = Vec::new();
-        let mut indeterminate: Vec<Indeterminate> = self
-            .revision
-            .unloaded
-            .iter()
-            .map(|name| Indeterminate {
-                module: name.clone(),
-                reason: format!("the directory modules/{name} has no module.yaml"),
-                plan_error: false,
-                error_detail: None,
-            })
-            .collect();
+        let mut indeterminate: Vec<Indeterminate> = Vec::new();
         for module in &self.revision.modules {
             let cfg = &module.config;
             let decision = match self.module_context(contexts, cfg) {
@@ -491,7 +483,7 @@ impl<'a> Planner<'a> {
                             Decision::Unknown(format!("its `when` reads vars, and {reason}"))
                         }
                         when => {
-                            let bare = contexts.base.in_module(&cfg.name, &cfg.tags);
+                            let bare = contexts.base.in_unit(cfg.scope());
                             match contexts.decide(when.as_ref(), &bare) {
                                 Decision::Yes => Decision::Broken(reason),
                                 other => other,

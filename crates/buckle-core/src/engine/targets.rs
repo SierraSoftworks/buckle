@@ -1,143 +1,71 @@
-//! Validation of the cluster layer: `fleet.clusters`, `workloads/*` and the
-//! `needs` edges that cross between modules, workloads and stacks (which
-//! have their own checks in [`super::stacks`]). Nothing here
+//! Validation of what reaches past one host: the `nomad` and `kubernetes`
+//! targets, their units, and the `needs` edges that leave a host unit
+//! (terraform has its own checks in [`super::stacks`]). Nothing here
 //! consults a task, health or fact registry, so the server runs the same
 //! checks as `buckle validate`.
 
 use super::graph::Graph;
-use super::validate::{ValidationReport, secret_references, yaml_strings};
+use super::validate::{Texts, ValidationReport, secret_references, yaml_strings};
 use super::{LoadedWorkload, Revision};
-use crate::model::{AcrossPhases, ClusterDecl, Need, ResourceKind};
-use crate::selectors::{HostContext, selector_namespaces};
+use crate::model::{
+    AcrossPhases, ClusterDecl, Driver, Need, ResourceKind, UnitId, selector_labels,
+};
+use crate::selectors::HostContext;
 use crate::template::Templater;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::Path;
 
-fn workload_file(name: &str) -> String {
-    format!("workloads/{name}/workload.yaml")
-}
-
 fn cluster_location(name: &str) -> String {
-    format!("buckle.yaml fleet.clusters.{name}")
+    format!("buckle.yaml fleet.targets.{name}")
 }
 
-/// The problem with a selector that names the namespaces of different kinds
-/// of target, if it does: it is evaluated against one target at a time (a
-/// host reads only `host.*`, a stack only `stack.*`; a placement reads
-/// `cluster.*` and `workload.*` together), so the other half is always null.
-pub fn mixed_namespaces(raw: &str) -> Option<String> {
-    selector_namespaces(raw).mixed().then(|| {
-        "names more than one of `host.*`, `stack.*` and `cluster.*`/`workload.*`; a selector is evaluated against one target at a time (a host reads only `host.*`, a stack only `stack.*`, a workload placement `cluster.*` and `workload.*`), so the other namespace is always null here".to_owned()
-    })
-}
-
-/// Static validation of the cluster layer, merged into [`super::validate`]:
-/// cluster declarations (identities, scopes, member selectors), workload
-/// names, `when` namespaces, keys, files, templates, secrets, and the `needs`
-/// graph across both layers.
+/// Static validation of clusters and their units, merged into
+/// [`super::validate`]: target declarations (identities, scopes, hosts),
+/// selectors, resources, files, templates, secrets, and the `needs` graph
+/// across every driver.
 pub fn validate_targets(revision: &Revision) -> ValidationReport {
     let mut report = ValidationReport::default();
-    let templater = Templater::new();
-    let declared_secrets: BTreeSet<&str> =
-        revision.fleet.secrets.keys().map(String::as_str).collect();
-    let check_secrets = |report: &mut ValidationReport,
-                         module: Option<&str>,
-                         location: &str,
-                         text: &str| {
-        for name in secret_references(text) {
-            if !declared_secrets.contains(name.as_str()) {
-                report.error(
-                    module,
-                    location,
-                    format!("references the secret '{name}', which buckle.yaml does not declare under `secrets`"),
-                );
-            }
-        }
-    };
-    let check_template =
-        |report: &mut ValidationReport, module: Option<&str>, location: &str, text: &str| {
-            if Templater::needs_render(text)
-                && let Err(e) = templater.check(text)
-            {
-                report.error(
-                    module,
-                    location,
-                    format!("template does not compile: {}", e.message()),
-                );
-            }
-        };
+    let texts = Texts::new(revision);
 
     super::stacks::validate_stacks(&mut report, revision);
 
     for (name, decl) in &revision.fleet.fleet.clusters {
-        validate_cluster(&mut report, revision, name, decl, &declared_secrets);
+        validate_cluster(&mut report, revision, name, decl, &texts);
     }
 
-    for name in &revision.unloaded_workloads {
-        report.warning(
-            Some(name),
-            format!("workloads/{name}"),
-            "the directory has no workload.yaml: nothing is planned for it",
-        );
-    }
-
-    // A module's `workload:`, `stack:` and `group:` edges point out of its
-    // layer.
+    // A host unit's edges to other drivers' units and to groups leave its
+    // host.
     for m in &revision.modules {
-        let file = format!("modules/{}/module.yaml", m.config.name);
-        for need in m.config.needs() {
-            if !matches!(need, Need::Module(_)) {
-                check_need(&mut report, revision, Some(&m.config.name), &file, &need);
+        let file = m.config.path().file();
+        for need in &m.config.needs {
+            if need.on(Driver::Host).is_none() {
+                check_need(&mut report, revision, Some(&m.config.name), &file, need);
             }
-        }
-    }
-
-    let mut seen: HashMap<&str, usize> = HashMap::new();
-    for w in &revision.workloads {
-        *seen.entry(w.config.name.as_str()).or_default() += 1;
-    }
-    for (name, count) in &seen {
-        if *count > 1 {
-            report.error(
-                Some(name),
-                workload_file(name),
-                format!(
-                    "the workload name '{name}' is used {count} times; workload names must be unique"
-                ),
-            );
         }
     }
 
     for w in &revision.workloads {
         let cfg = &w.config;
         let name = cfg.name.as_str();
-        let file = workload_file(name);
+        let path = cfg.path();
+        let file = path.file();
 
         if let Some(when) = &cfg.when {
-            let location = format!("{file} when");
-            let namespaces = selector_namespaces(when.raw());
-            if namespaces.host {
-                report.error(
-                    Some(name),
-                    &location,
-                    "selects on `host.*`, but a workload's `when` is evaluated against cluster targets; select on `cluster.*` (`cluster.kind`, `cluster.labels.*`, `cluster.groups`) instead",
-                );
-            }
-            if namespaces.workload {
-                report.error(
-                    Some(name),
-                    &location,
-                    "selects on `workload.*`, but a workload's `when` decides which clusters run it and is evaluated before any placement exists; `workload.labels.*` and `workload.name` select placements in phase selectors and groups",
-                );
-            }
-            if namespaces.stack {
-                report.error(
-                    Some(name),
-                    &location,
-                    "selects on `stack.*`, which no cluster has; a workload that must follow a stack names it in `needs` (`stack:NAME`)",
-                );
-            }
-            check_secrets(&mut report, Some(name), &location, when.raw());
+            texts.selector(&mut report, Some(name), &format!("{file} when"), when.raw());
+        }
+        if revision
+            .workloads
+            .iter()
+            .any(|o| o.config.name == cfg.name && o.config.kind < cfg.kind)
+        {
+            report.error(
+                Some(name),
+                &file,
+                format!(
+                    "has the id of `{}/{name}`; until Buckle stores units by their path, nomad and kubernetes units cannot share one",
+                    crate::model::ClusterKind::Nomad
+                ),
+            );
         }
         for (key, value) in &cfg.labels {
             if !matches!(
@@ -154,56 +82,20 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
             }
         }
 
-        for need in cfg.needs() {
-            if need == Need::Workload(name.to_owned()) {
-                report.error(Some(name), &file, "a workload cannot need itself");
+        for need in &cfg.needs {
+            if *need == Need::Unit(path.clone()) {
+                report.error(Some(name), &file, "a unit cannot need itself");
             } else {
-                check_need(&mut report, revision, Some(name), &file, &need);
+                check_need(&mut report, revision, Some(name), &file, need);
             }
         }
 
-        if !cfg.legacy_keys.is_empty() {
+        if cfg.resources.is_empty() {
             report.warning(
                 Some(name),
                 &file,
-                format!(
-                    "uses the deprecated key{} {}; list the objects under `resources:` instead (they apply in list order)",
-                    if cfg.legacy_keys.len() == 1 { "" } else { "s" },
-                    cfg.legacy_keys
-                        .iter()
-                        .map(|k| format!("`{k}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
+                "lists no `spec.resources` (jobs, volumes, secrets, manifests, …), so nothing is applied for it",
             );
-        }
-
-        match (cfg.uses_nomad_keys(), cfg.uses_kubernetes_keys()) {
-            (true, true) => report.error(
-                Some(name),
-                format!("{file} resources"),
-                "mixes Nomad resources (jobs, volumes, policies, namespaces, node pools, quotas) with Kubernetes resources (manifests); a workload runs on one kind of cluster",
-            ),
-            (false, false) if cfg.resources.is_empty() => report.warning(
-                Some(name),
-                &file,
-                "lists no resources (a Nomad job, volumes, secrets, …; Kubernetes manifests), so nothing is applied for it",
-            ),
-            _ => {}
-        }
-        if let Some(kind) = cfg.cluster_kind() {
-            for (cluster, decl) in &revision.fleet.fleet.clusters {
-                if decl.kind != kind && selects(revision, w, cluster, decl) {
-                    report.error(
-                        Some(name),
-                        format!("{file} when"),
-                        format!(
-                            "selects the {} cluster '{cluster}', but its resources are for {kind} clusters; narrow `when` to `cluster.kind == \"{kind}\"`",
-                            decl.kind,
-                        ),
-                    );
-                }
-            }
         }
         for (cluster, decl) in &revision.fleet.fleet.clusters {
             if selects(revision, w, cluster, decl) {
@@ -213,15 +105,15 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
         for duplicate in cfg.duplicates() {
             report.error(
                 Some(name),
-                format!("{file} resources"),
-                format!("lists {duplicate} twice; each object may appear once per workload"),
+                format!("{file} spec.resources"),
+                format!("lists {duplicate} twice; each object may appear once per unit"),
             );
         }
         for collision in cfg.item_collisions() {
-            report.error(Some(name), format!("{file} resources"), collision);
+            report.error(Some(name), format!("{file} spec.resources"), collision);
         }
         if let Some(problem) = cfg.ordering_problem() {
-            report.warning(Some(name), format!("{file} resources"), problem);
+            report.warning(Some(name), format!("{file} spec.resources"), problem);
         }
 
         let present: BTreeSet<&Path> = w.files.iter().map(|p| p.as_path()).collect();
@@ -229,16 +121,16 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
             if !present.contains(Path::new(referenced)) {
                 report.error(
                     Some(name),
-                    format!("{file} resources"),
+                    format!("{file} spec.resources"),
                     format!(
-                        "the {kind} entry names the file '{referenced}', which is not under workloads/{name}/files/"
+                        "the {kind} entry names the file '{referenced}', which is not in {path}/"
                     ),
                 );
             }
         }
 
         for entry in &cfg.resources {
-            let location = format!("{file} resources ({})", entry.describe());
+            let location = format!("{file} spec.resources ({})", entry.describe());
             for path in &entry.ignore {
                 if let Err(e) = crate::fieldpath::FieldPath::parse(path) {
                     report.error(Some(name), &location, format!("ignore: {}", e.message()));
@@ -251,29 +143,29 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
             if !ids.contains(&key.as_str()) {
                 report.error(
                     Some(name),
-                    format!("{file} restart_on"),
+                    format!("{file} spec.restart_on"),
                     format!(
-                        "names '{key}', which is not a resource of this workload (name an entry by its file or secret name)"
+                        "names '{key}', which is not a resource of this unit (name an entry by its file or secret name)"
                     ),
                 );
             }
         }
 
         for (aname, action) in &cfg.actions {
-            let location = format!("{file} actions.{aname} ({})", action.task.kind);
+            let location = format!("{file} spec.actions.{aname} ({})", action.task.kind);
             let task = &action.task;
             if crate::model::reserved_action(aname) {
                 report.error(
                     Some(name),
                     &location,
-                    format!("'{aname}' is not declared on a workload: Suspend stops its jobs and Resume lets the next apply start them"),
+                    format!("'{aname}' is not declared: Suspend stops its jobs and Resume lets the next apply start them"),
                 );
             }
             if cfg.implicit_actions().iter().any(|i| i.name == aname) {
                 report.error(
                     Some(name),
                     &location,
-                    format!("'{aname}' is an implicit action of every workload with a job; give the extra another name"),
+                    format!("'{aname}' is an action of every unit with a job; give the extra another name"),
                 );
             }
             if !crate::model::WORKLOAD_ACTION_KINDS.contains(&task.kind.as_str()) {
@@ -281,7 +173,7 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
                     Some(name),
                     &location,
                     format!(
-                        "'{}' is not a workload action kind (use one of: {})",
+                        "'{}' is not an action kind here (use one of: {})",
                         task.kind,
                         crate::model::WORKLOAD_ACTION_KINDS.join(", ")
                     ),
@@ -302,14 +194,14 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
                 report.error(
                     Some(name),
                     &location,
-                    format!("a workload action does not take `{key}`"),
+                    format!("an action here does not take `{key}`"),
                 );
             }
             let mut strings = Vec::new();
             yaml_strings(&task.spec, &mut strings);
             for s in strings {
-                check_secrets(&mut report, Some(name), &location, s);
-                check_template(&mut report, Some(name), &location, s);
+                texts.secrets(&mut report, Some(name), &location, s);
+                texts.template(&mut report, Some(name), &location, s);
             }
         }
 
@@ -318,16 +210,16 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
             yaml_strings(v, &mut strings);
             for s in strings {
                 let loc = format!("{file} vars.{k}");
-                check_secrets(&mut report, Some(name), &loc, s);
-                check_template(&mut report, Some(name), &loc, s);
+                texts.secrets(&mut report, Some(name), &loc, s);
+                texts.template(&mut report, Some(name), &loc, s);
             }
         }
         for entry in cfg.resources.iter().filter(|r| r.kind.is_items()) {
-            let path = entry.id();
+            let id = entry.id();
             for (k, v) in &entry.items {
-                let loc = format!("{file} {path}.{k}");
-                check_secrets(&mut report, Some(name), &loc, v);
-                check_template(&mut report, Some(name), &loc, v);
+                let loc = format!("{file} spec.resources.{id}.{k}");
+                texts.secrets(&mut report, Some(name), &loc, v);
+                texts.template(&mut report, Some(name), &loc, v);
             }
         }
         // A config is stored in clear (a plain variable, a ConfigMap), so its
@@ -348,7 +240,7 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
             if !referenced.is_empty() {
                 report.error(
                     Some(name),
-                    format!("{file} resources ({})", entry.describe()),
+                    format!("{file} spec.resources ({})", entry.describe()),
                     format!(
                         "references the secret{} {}; a config is stored in clear, so put secret values in a `secret` entry instead",
                         if referenced.len() == 1 { "" } else { "s" },
@@ -368,31 +260,25 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
             let mut strings = Vec::new();
             yaml_strings(&h.check.spec, &mut strings);
             for s in strings {
-                check_secrets(&mut report, Some(name), &location, s);
-                check_template(&mut report, Some(name), &location, s);
+                texts.secrets(&mut report, Some(name), &location, s);
+                texts.template(&mut report, Some(name), &location, s);
             }
         }
 
         // Specs the scheduler stores in clear must not carry secret values;
         // those travel through `variables` (Nomad) and `secrets` (Kubernetes).
         let specs: BTreeSet<&str> = cfg.spec_files().into_iter().collect();
-        for (path, source) in &w.templates {
-            let location = format!("workloads/{name}/files/{}", path.display());
-            if let Err(e) = templater.check(source) {
-                report.error(
-                    Some(name),
-                    &location,
-                    format!("template does not compile: {}", e.message()),
-                );
-            }
+        for (rel, source) in &w.templates {
+            let location = format!("{path}/{}", rel.display());
+            texts.template(&mut report, Some(name), &location, source);
             let referenced = secret_references(source);
-            let is_spec = path.to_str().is_some_and(|p| specs.contains(p));
+            let is_spec = rel.to_str().is_some_and(|p| specs.contains(p));
             if is_spec && !referenced.is_empty() {
                 report.error(
                     Some(name),
                     &location,
                     format!(
-                        "references the secret{} {}; a job spec or manifest is stored by the scheduler in clear, so pass secret values through `variables` (Nomad) or `secrets` (Kubernetes) instead",
+                        "references the secret{} {}; a job spec or manifest is stored by the scheduler in clear, so pass secret values through a `secret` resource instead",
                         if referenced.len() == 1 { "" } else { "s" },
                         referenced
                             .iter()
@@ -402,53 +288,55 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
                     ),
                 );
             } else {
-                check_secrets(&mut report, Some(name), &location, source);
+                texts.secrets(&mut report, Some(name), &location, source);
             }
         }
     }
 
-    // The `needs` graph across the layers, once the modules' own is known to
-    // be acyclic (the module graph reports that). A `workload:NAME:CLUSTER`
-    // edge counts as one on the workload, except a workload's on itself (its
-    // placement on another cluster first); `group:` edges depend on the
-    // fleet's facts and are resolved when a rollout starts.
+    // The `needs` graph across drivers, once the host units' own is known to
+    // be acyclic (`validate` reports that). `DRIVER/ID@TARGET` counts as an
+    // edge on the unit, except a unit's on itself (its placement on another
+    // target first); `group:` edges depend on the fleet's facts and are
+    // resolved when a rollout starts.
     let mut graph = Graph::new();
     for m in &revision.modules {
         graph.add(&m.config.name, &m.config.module_needs());
     }
-    let modules_are_acyclic = graph.find_cycle().is_none();
+    let hosts_are_acyclic = graph.find_cycle().is_none();
     let mut graph = Graph::new();
-    let mut add = |node: Need, needs: Vec<Need>| {
+    let mut add = |node: UnitId, needs: Vec<Need>| {
         let edges: Vec<String> = needs
-            .into_iter()
-            .filter_map(|need| match need {
-                Need::Group(_) => None,
-                Need::Module(_) if matches!(node, Need::Module(_)) && !modules_are_acyclic => None,
-                Need::Placement { workload, .. } => {
-                    let to = Need::Workload(workload);
-                    (to != node).then_some(to)
-                }
-                need => Some(need),
+            .iter()
+            .filter(|need| !matches!(need, Need::Placement { unit, .. } if *unit == node))
+            .filter_map(Need::path)
+            .filter(|unit| {
+                hosts_are_acyclic || node.driver != Driver::Host || unit.driver != Driver::Host
             })
-            .map(|need| need.qualified())
+            .map(UnitId::to_string)
             .collect();
-        graph.add(&node.qualified(), &edges);
+        graph.add(&node.to_string(), &edges);
     };
     for m in &revision.modules {
-        add(Need::Module(m.config.name.clone()), m.needs());
+        add(m.config.path(), m.needs());
     }
     for w in &revision.workloads {
-        add(Need::Workload(w.config.name.clone()), w.needs());
+        let mut needs = w.needs();
+        for (cluster, decl) in &revision.fleet.fleet.clusters {
+            if !decl.needs.is_empty() && selects(revision, w, cluster, decl) {
+                needs.extend(w.placement_needs(revision, cluster));
+            }
+        }
+        add(w.config.path(), needs);
     }
     for s in &revision.stacks {
-        add(Need::Stack(s.config.name.clone()), s.needs(revision));
+        add(s.config.path(), s.needs(revision));
     }
     if let Some(cycle) = graph.find_cycle() {
         report.error(
             None,
             "needs",
             format!(
-                "the `needs` across modules, workloads and stacks form a cycle: {}",
+                "the `needs` of units and their targets form a cycle: {}",
                 cycle.join(" -> ")
             ),
         );
@@ -460,10 +348,10 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
 }
 
 /// Reports a `needs` entry of `owner` (declared in `file`) that names
-/// something the revision does not have: an unknown module, workload,
-/// stack or group is an error; `workload:NAME:CLUSTER` on a cluster `buckle.yaml`
-/// does not declare is a warning (clusters can be created through the API),
-/// the need being met there only once the cluster runs the workload.
+/// something the revision does not have: an unknown unit or group is an
+/// error; `DRIVER/ID@TARGET` on a target `buckle.yaml` does not declare is a
+/// warning (clusters can be created through the API), the need being met
+/// there only once the target runs the unit.
 pub(super) fn check_need(
     report: &mut ValidationReport,
     revision: &Revision,
@@ -471,39 +359,41 @@ pub(super) fn check_need(
     file: &str,
     need: &Need,
 ) {
-    let (what, exists) = match need {
-        Need::Module(n) => ("module", revision.module(n).is_some()),
-        Need::Workload(n) | Need::Placement { workload: n, .. } => (
-            "workload",
-            revision.workloads.iter().any(|w| w.config.name == *n),
-        ),
-        Need::Group(n) => ("group", revision.fleet.fleet.groups.contains_key(n)),
-        Need::Stack(n) => ("stack", revision.stack(n).is_some()),
+    let fleet = &revision.fleet.fleet;
+    let unit = match need {
+        Need::Group(name) => {
+            if !fleet.groups.contains_key(name) {
+                report.error(
+                    owner,
+                    file,
+                    format!("needs the group '{name}', which `fleet.groups` in buckle.yaml does not declare"),
+                );
+            }
+            return;
+        }
+        Need::Unit(unit) | Need::Placement { unit, .. } => unit,
     };
-    if !exists {
-        let hint = if matches!(need, Need::Group(_)) {
-            " (groups are declared under `fleet.groups` in buckle.yaml)"
-        } else {
-            ""
-        };
-        report.error(
+    if !revision.has(unit) {
+        report.error(owner, file, format!("needs `{unit}`, which does not exist"));
+        return;
+    }
+    let Need::Placement { target, .. } = need else {
+        return;
+    };
+    match unit.driver {
+        Driver::Host | Driver::Terraform => report.error(
+            owner,
+            file,
+            format!("needs `{need}`, but only a nomad or kubernetes unit can be waited for on one target; write `{unit}`"),
+        ),
+        Driver::Nomad | Driver::Kubernetes if !fleet.clusters.contains_key(target) => report.warning(
             owner,
             file,
             format!(
-                "needs the {what} '{}', which does not exist{hint}",
-                need.name()
+                "needs `{need}`, but buckle.yaml does not declare the target '{target}'; the need holds until a cluster of that id runs the unit"
             ),
-        );
-    } else if let Need::Placement { workload, cluster } = need
-        && !revision.fleet.fleet.clusters.contains_key(cluster)
-    {
-        report.warning(
-            owner,
-            file,
-            format!(
-                "needs '{workload}' on the cluster '{cluster}', which buckle.yaml does not declare; the need holds until a cluster of that id runs the workload"
-            ),
-        );
+        ),
+        _ => {}
     }
 }
 
@@ -532,12 +422,12 @@ fn cross_phase_needs(report: &mut ValidationReport, revision: &Revision) {
             .collect();
         for (w, phase) in &placed {
             let Some(phase) = phase else { continue };
-            for need in w.config.needs() {
-                let Need::Workload(needed) = &need else {
+            for need in w.placement_needs(revision, cluster) {
+                let Some(needed) = need.on(w.config.kind.into()) else {
                     continue;
                 };
                 let Some((_, Some(needed_phase))) =
-                    placed.iter().find(|(x, _)| x.config.name == *needed)
+                    placed.iter().find(|(x, _)| x.config.name == needed)
                 else {
                     continue;
                 };
@@ -546,16 +436,16 @@ fn cross_phase_needs(report: &mut ValidationReport, revision: &Revision) {
                 }
                 let name = w.config.name.as_str();
                 let message = format!(
-                    "needs '{needed}', which the cluster '{cluster}' rolls out in the later phase '{}' (this workload is in '{}'); {}",
+                    "needs '{needed}', which the cluster '{cluster}' rolls out in the later phase '{}' (this unit is in '{}'); {}",
                     phases[*needed_phase].name,
                     phases[*phase].name,
                     if refuse {
                         "`rollout.dependencies.across_phases: refuse` does not allow a dependency on a later phase"
                     } else {
-                        "it waits for '{needed}' to be running (applied and healthy) before it applies, and otherwise finishes in the stragglers stage"
+                        "it waits for that to be running (applied and healthy) before it applies, and otherwise finishes in the stragglers stage"
                     }
                 );
-                let location = workload_file(name);
+                let location = w.config.path().file();
                 if refuse {
                     report.error(Some(name), location, message);
                 } else {
@@ -571,32 +461,25 @@ fn validate_cluster(
     revision: &Revision,
     name: &str,
     decl: &ClusterDecl,
-    declared_secrets: &BTreeSet<&str>,
+    texts: &Texts<'_>,
 ) {
     let location = cluster_location(name);
     if let Some(secret) = decl.identity.secret()
-        && !declared_secrets.contains(secret)
+        && !revision.fleet.secrets.contains_key(secret)
     {
         report.error(
             None,
-            &location,
+            format!("{location}.spec.identity"),
             format!(
-                "uses the identity 'secret://{secret}', but buckle.yaml does not declare the secret '{secret}' under `secrets`"
+                "names the secret '{secret}', which buckle.yaml does not declare under `secrets`"
             ),
         );
     }
-    for (key, selector) in [("nodes", &decl.nodes), ("executors", &decl.executors)] {
-        if let Some(filter) = selector
-            && selector_namespaces(filter.raw()).cluster
-        {
-            report.error(
-                None,
-                format!("{location}.{key}"),
-                format!(
-                    "`{key}` selects on `cluster.*`, but it chooses the hosts that belong to the cluster; select on `host.*` instead"
-                ),
-            );
-        }
+    for need in &decl.needs {
+        check_need(report, revision, None, &location, need);
+    }
+    if let Some(hosts) = &decl.hosts {
+        texts.selector(report, None, &format!("{location}.hosts"), hosts.raw());
     }
     for (key, value) in &decl.labels {
         if !matches!(
@@ -615,7 +498,7 @@ fn validate_cluster(
     if decl.cluster.is_some() && !decl.pools.is_empty() {
         report.error(
             None,
-            format!("{location}.pools"),
+            format!("{location}.spec.pools"),
             "a scoped target has no nodes of its own; declare `pools` on its cluster instead",
         );
     }
@@ -623,26 +506,15 @@ fn validate_cluster(
         if decl.cluster.is_some() {
             report.error(
                 None,
-                format!("{location}.maintenance"),
+                format!("{location}.spec.maintenance"),
                 "a scoped target has no nodes of its own; declare `maintenance` on its cluster instead",
             );
-        } else if decl.nodes.is_none() {
+        } else if decl.hosts.is_none() {
             report.error(
                 None,
-                format!("{location}.maintenance"),
-                "`maintenance` drains the cluster's nodes, but the cluster declares no `nodes`; add the selector choosing them",
+                format!("{location}.spec.maintenance"),
+                "`maintenance` drains the cluster's machines, but the target declares no `hosts`; add the selector choosing them",
             );
-        }
-    }
-    if let Some(trust) = &decl.trust {
-        if decl.cluster.is_some() {
-            report.error(
-                None,
-                format!("{location}.trust"),
-                "a scoped target is served by its cluster's executors; set `trust` on the cluster instead",
-            );
-        } else if let Some(problem) = trust.problem() {
-            report.error(None, format!("{location}.trust"), problem);
         }
     }
     match &decl.cluster {
@@ -650,15 +522,8 @@ fn validate_cluster(
             if !decl.scope.is_empty() {
                 report.error(
                     None,
-                    format!("{location}.scope"),
-                    "sets `scope` without `cluster`; a scope narrows a parent cluster, so name the cluster it is a part of",
-                );
-            }
-            if decl.nodes.is_none() && decl.executors.is_none() {
-                report.warning(
-                    None,
-                    &location,
-                    "declares neither `nodes` nor `executors`: no host can speak for this cluster, so its workloads cannot be applied",
+                    format!("{location}.spec.namespaces"),
+                    "sets `namespaces` without `cluster`; they narrow a cluster, so name the one it is a part of",
                 );
             }
         }
@@ -668,17 +533,17 @@ fn validate_cluster(
         Some(parent) => match revision.fleet.fleet.clusters.get(parent) {
             None => report.error(
                 None,
-                format!("{location}.cluster"),
-                format!("is scoped to the cluster '{parent}', which fleet.clusters does not declare"),
+                format!("{location}.spec.cluster"),
+                format!("is scoped to the cluster '{parent}', which fleet.targets does not declare as one"),
             ),
             Some(p) if p.cluster.is_some() => report.error(
                 None,
-                format!("{location}.cluster"),
+                format!("{location}.spec.cluster"),
                 format!("is scoped to '{parent}', which is itself a scoped target; scope the cluster it belongs to instead"),
             ),
             Some(p) if p.kind != decl.kind => report.error(
                 None,
-                format!("{location}.kind"),
+                format!("{location}.driver"),
                 format!(
                     "is a {} target scoped to '{parent}', which is a {} cluster",
                     decl.kind, p.kind
@@ -688,8 +553,8 @@ fn validate_cluster(
                 if decl.scope.is_empty() {
                     report.error(
                         None,
-                        format!("{location}.scope"),
-                        format!("is scoped to '{parent}' but lists no namespaces; give `scope.namespaces` the namespaces it owns"),
+                        format!("{location}.spec.namespaces"),
+                        format!("is scoped to '{parent}' but lists no `namespaces`; give it the ones it owns"),
                     );
                 }
                 // Reported once per pair, on the later of the two.
@@ -704,7 +569,7 @@ fn validate_cluster(
                         if sibling.scope.namespaces.contains(ns) {
                             report.error(
                                 None,
-                                format!("{location}.scope"),
+                                format!("{location}.spec.namespaces"),
                                 format!("claims the namespace '{ns}', which the scoped target '{other}' already owns; a namespace belongs to one target"),
                             );
                         }
@@ -717,7 +582,7 @@ fn validate_cluster(
 
 /// Reports a workload placed where its objects may not be: outside the
 /// namespaces of a scoped target it selects, or, on a cluster, inside the
-/// namespaces of one of its scoped targets. Only what `workload.yaml` says is
+/// namespaces of one of its scoped targets. Only what `unit.yaml` says is
 /// judged here (its `namespace` and the kinds it lists); the executor holds
 /// every rendered object to the same bounds when it plans.
 fn validate_bounds(
@@ -732,7 +597,7 @@ fn validate_bounds(
     }
     let cfg = &w.config;
     let name = cfg.name.as_str();
-    let file = workload_file(name);
+    let file = cfg.path().file();
     let namespace = cfg
         .namespace
         .as_deref()
@@ -747,9 +612,9 @@ fn validate_bounds(
         {
             report.error(
                 Some(name),
-                format!("{file} namespace"),
+                format!("{file} spec.namespace"),
                 format!(
-                    "is placed on '{cluster}' in the namespace '{ns}', which belongs to the scoped target '{owner}'; place it there (`when: 'cluster.id == \"{owner}\"'`)"
+                    "is placed on '{cluster}' in the namespace '{ns}', which belongs to the scoped target '{owner}'; place it there (`when: 'target.id == \"{owner}\"'`)"
                 ),
             );
         }
@@ -759,14 +624,14 @@ fn validate_bounds(
     match (&cfg.namespace, namespace) {
         (None, _) => report.error(
             Some(name),
-            format!("{file} namespace"),
+            format!("{file} spec.namespace"),
             format!(
-                "is placed on the scoped target '{cluster}' without a `namespace`; set it to one the target owns ({owned}), or narrow `when` to the cluster the workload belongs on"
+                "is placed on the scoped target '{cluster}' without a `namespace`; set it to one the target owns ({owned}), or narrow `when` to the cluster the unit belongs on"
             ),
         ),
         (Some(_), Some(ns)) if !bounds.holds(ns) => report.error(
             Some(name),
-            format!("{file} namespace"),
+            format!("{file} spec.namespace"),
             format!(
                 "is placed on the scoped target '{cluster}' in the namespace '{ns}', which is outside it (it owns: {owned})"
             ),
@@ -790,9 +655,9 @@ fn validate_bounds(
                 .unwrap_or_default();
             report.error(
                 Some(name),
-                format!("{file} resources ({})", entry.describe()),
+                format!("{file} spec.resources ({})", entry.describe()),
                 format!(
-                    "is cluster-wide, but '{cluster}' is a scoped target; manage it from a workload on '{parent}'"
+                    "is cluster-wide, but '{cluster}' is a scoped target; manage it from a unit on '{parent}'"
                 ),
             );
         }
@@ -802,16 +667,11 @@ fn validate_bounds(
 /// The selector context of the declared cluster `name`, with the labels
 /// buckle.yaml gives it (labels added through the API are not known here).
 fn declared_cluster_context(revision: &Revision, name: &str, decl: &ClusterDecl) -> HostContext {
-    let labels = decl
-        .labels
-        .iter()
-        .filter_map(|(k, v)| Some((k.clone(), serde_json::to_value(v).ok()?)))
-        .collect();
     super::validate::cluster_context(
         revision,
         crate::selectors::HostIdentity {
             id: name.to_owned(),
-            labels,
+            labels: selector_labels(&decl.labels),
         },
         decl.kind,
     )
@@ -822,28 +682,25 @@ fn selects(revision: &Revision, w: &LoadedWorkload, name: &str, decl: &ClusterDe
     selects_in(&declared_cluster_context(revision, name, decl), w)
 }
 
-/// Whether `w`'s `when` selects the cluster `ctx` describes.
+/// Whether the cluster `ctx` describes runs `w`: it is its driver's, and
+/// its `when` selects it.
 fn selects_in(ctx: &HostContext, w: &LoadedWorkload) -> bool {
-    match &w.config.when {
-        None => true,
-        Some(when) => ctx.in_module(&w.config.name, &w.config.tags).matches(when),
-    }
+    ctx.driver == w.config.kind.into()
+        && w.config
+            .when
+            .as_ref()
+            .is_none_or(|when| ctx.in_unit(w.config.scope()).matches(when))
 }
 
-/// The names of the cluster targets a workload selects, given the contexts to
-/// decide against. Used by `buckle validate --facts` style dry runs and by
-/// tests; the server decides selection for real targets the same way.
+/// The workloads that the cluster `ctx` describes runs.
 pub fn selected_workloads<'a>(
     revision: &'a Revision,
-    ctx: &crate::selectors::HostContext,
+    ctx: &HostContext,
 ) -> Vec<&'a LoadedWorkload> {
     revision
         .workloads
         .iter()
-        .filter(|w| match &w.config.when {
-            None => true,
-            Some(when) => ctx.in_module(&w.config.name, &w.config.tags).matches(when),
-        })
+        .filter(|w| selects_in(ctx, w))
         .collect()
 }
 
@@ -853,28 +710,26 @@ mod tests {
     use crate::plan::RevisionId;
     use rstest::rstest;
 
-    const FLEET: &str = "version: 2
+    const FLEET: &str = "version: 3
 fleet:
-  clusters:
-    home-nomad:
-      kind: nomad
-      nodes: 'host.groups contains \"nomad\"'
+  targets:
+    home-nomad: { driver: nomad, served_by: 'plugin.host == \"pi\"', hosts: 'target.groups contains \"nomad\"' }
 secrets:
   TOKEN: { env: TOKEN }
 ";
 
-    const MIXED_FLEET: &str = "version: 2
+    const MIXED_FLEET: &str = "version: 3
 fleet:
-  clusters:
-    home-nomad: { kind: nomad, nodes: 'true', labels: { site: home } }
-    lab: { kind: kubernetes, nodes: 'true', labels: { site: lab } }
+  targets:
+    home-nomad: { driver: nomad, labels: { site: home }, served_by: 'true', hosts: 'true' }
+    lab: { driver: kubernetes, labels: { site: lab }, served_by: 'true', hosts: 'true' }
 ";
 
-    const SCOPED_FLEET: &str = "version: 2
+    const SCOPED_FLEET: &str = "version: 3
 fleet:
-  clusters:
-    nomad: { kind: nomad, api: 'http://nomad:4646', nodes: 'true', executors: 'host.id == \"z2\"', identity: local }
-    public: { kind: nomad, cluster: nomad, scope: { namespaces: [edge, public] } }
+  targets:
+    nomad: { driver: nomad, served_by: 'plugin.host == \"z2\"', hosts: 'true', spec: { api: 'http://nomad:4646', identity: local } }
+    public: { driver: nomad, spec: { cluster: nomad, namespaces: [edge, public] } }
 ";
 
     fn load(files: &[(&str, &str)]) -> Revision {
@@ -897,180 +752,168 @@ fleet:
     }
 
     #[rstest]
-    #[case::host_namespace(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nwhen: 'host.labels.x == 1'\nresources: [a.nomad.hcl]\n"), ("workloads/a/files/a.nomad.hcl", "job {}")],
-        "selects on `host.*`"
+    #[case::old_selector(
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "when: 'cluster.kind == \"nomad\"'\nspec:\n  resources: [a.nomad.hcl]\n"), ("nomad/a/a.nomad.hcl", "job {}")],
+        "now `target.driver`"
     )]
-    #[case::workload_namespace(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nwhen: 'workload.name == \"a\"'\nresources: [a.nomad.hcl]\n"), ("workloads/a/files/a.nomad.hcl", "job {}")],
-        "selects on `workload.*`"
+    #[case::old_name_in_a_template(
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources: [a.nomad.hcl.j2]\n"), ("nomad/a/a.nomad.hcl.j2", "job \"{{ workload.name }}\" {}")],
+        "nomad/a/a.nomad.hcl.j2: reads `workload.name`, which is now `unit.id`"
     )]
     #[case::label_not_scalar(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nlabels: { tier: [canary] }\nresources: [a.nomad.hcl]\n"), ("workloads/a/files/a.nomad.hcl", "job {}")],
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "labels: { tier: [canary] }\nspec:\n  resources: [a.nomad.hcl]\n"), ("nomad/a/a.nomad.hcl", "job {}")],
         "labels.tier"
     )]
     #[case::missing_module(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nneeds: ['module:nope']\nresources: [a.nomad.hcl]\n"), ("workloads/a/files/a.nomad.hcl", "job {}")],
-        "needs the module 'nope'"
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "needs: ['host/nope']\nspec:\n  resources: [a.nomad.hcl]\n"), ("nomad/a/a.nomad.hcl", "job {}")],
+        "needs `host/nope`"
     )]
     #[case::missing_workload(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nneeds: [b]\nresources: [a.nomad.hcl]\n"), ("workloads/a/files/a.nomad.hcl", "job {}")],
-        "needs the workload 'b'"
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "needs: [nomad/b]\nspec:\n  resources: [a.nomad.hcl]\n"), ("nomad/a/a.nomad.hcl", "job {}")],
+        "needs `nomad/b`"
     )]
     #[case::module_needs_missing_workload(
-        &[("buckle.yaml", FLEET), ("modules/m/module.yaml", "name: m\nneeds: ['workload:nope']\n")],
-        "needs the workload 'nope'"
+        &[("buckle.yaml", FLEET), ("host/m/unit.yaml", "needs: ['nomad/nope']\n")],
+        "needs `nomad/nope`"
     )]
     #[case::module_needs_missing_group(
-        &[("buckle.yaml", FLEET), ("modules/m/module.yaml", "name: m\nneeds: ['group:nope']\n")],
+        &[("buckle.yaml", FLEET), ("host/m/unit.yaml", "needs: ['group:nope']\n")],
         "needs the group 'nope'"
     )]
     #[case::workload_needs_missing_group(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nneeds: ['group:nope']\nresources: [a.nomad.hcl]\n"), ("workloads/a/files/a.nomad.hcl", "job {}")],
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "needs: ['group:nope']\nspec:\n  resources: [a.nomad.hcl]\n"), ("nomad/a/a.nomad.hcl", "job {}")],
         "needs the group 'nope'"
     )]
-    #[case::module_needs_missing_placement(
-        &[("buckle.yaml", FLEET), ("modules/m/module.yaml", "name: m\nneeds: ['workload:nope:home-nomad']\n")],
-        "needs the workload 'nope'"
+    #[case::placement_of_a_host_unit(
+        &[("buckle.yaml", FLEET), ("host/m/unit.yaml", "needs: ['host/n@home-nomad']\n"), ("host/n/unit.yaml", "")],
+        "can be waited for on one target"
     )]
-    #[case::mixed_kinds(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources: [a.nomad.hcl, a.yaml]\n"), ("workloads/a/files/a.nomad.hcl", ""), ("workloads/a/files/a.yaml", "")],
-        "mixes Nomad resources"
+    #[case::target_needs_what_is_missing(
+        &[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    c: { driver: nomad, needs: [host/nomad] }\n")],
+        "fleet.targets.c: needs `host/nomad`"
+    )]
+    #[case::cycle_through_a_target(
+        &[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    c: { driver: nomad, needs: [host/m] }\n"), ("host/m/unit.yaml", "needs: [nomad/a]\n"), ("nomad/a/unit.yaml", "")],
+        "form a cycle"
+    )]
+    #[case::an_id_two_schedulers_share(
+        &[("buckle.yaml", MIXED_FLEET), ("nomad/a/unit.yaml", ""), ("kubernetes/a/unit.yaml", "")],
+        "cannot share one"
+    )]
+    #[case::module_needs_missing_placement(
+        &[("buckle.yaml", FLEET), ("host/m/unit.yaml", "needs: ['nomad/nope@home-nomad']\n")],
+        "needs `nomad/nope`"
     )]
     #[case::missing_file(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources: [data.volume.hcl, a.nomad.hcl]\n"), ("workloads/a/files/a.nomad.hcl", "")],
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources: [data.volume.hcl, a.nomad.hcl]\n"), ("nomad/a/a.nomad.hcl", "")],
         "names the file 'data.volume.hcl'"
     )]
     #[case::duplicate_entry(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources: [a.nomad.hcl, a.nomad.hcl]\n"), ("workloads/a/files/a.nomad.hcl", "")],
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources: [a.nomad.hcl, a.nomad.hcl]\n"), ("nomad/a/a.nomad.hcl", "")],
         "lists job a.nomad.hcl twice"
     )]
     #[case::bad_ignore_path(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources: [{ file: a.nomad.hcl, ignore: ['Meta['] }]\n"), ("workloads/a/files/a.nomad.hcl", "")],
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources: [{ file: a.nomad.hcl, ignore: ['Meta['] }]\n"), ("nomad/a/a.nomad.hcl", "")],
         "ignore: The field path"
     )]
     #[case::bad_template(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources: [a.nomad.hcl.j2]\n"), ("workloads/a/files/a.nomad.hcl.j2", "{% if %}")],
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources: [a.nomad.hcl.j2]\n"), ("nomad/a/a.nomad.hcl.j2", "{% if %}")],
         "does not compile"
     )]
     #[case::secret_in_job_spec(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources: [a.nomad.hcl.j2]\n"), ("workloads/a/files/a.nomad.hcl.j2", "token = \"{{ secrets.TOKEN }}\"")],
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources: [a.nomad.hcl.j2]\n"), ("nomad/a/a.nomad.hcl.j2", "token = \"{{ secrets.TOKEN }}\"")],
         "stored by the scheduler in clear"
     )]
     #[case::undeclared_secret(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources:\n  - { secret: nomad/jobs/a, items: { token: '{{ secrets.NOPE }}' } }\n  - a.nomad.hcl\n"), ("workloads/a/files/a.nomad.hcl", "")],
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources:\n    - { secret: nomad/jobs/a, items: { token: '{{ secrets.NOPE }}' } }\n    - a.nomad.hcl\n"), ("nomad/a/a.nomad.hcl", "")],
         "does not declare under `secrets`"
     )]
     #[case::config_holding_a_secret(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources:\n  - { config: nomad/jobs/a, items: { token: '{{ secrets.TOKEN }}' } }\n  - a.nomad.hcl\n"), ("workloads/a/files/a.nomad.hcl", "")],
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources:\n    - { config: nomad/jobs/a, items: { token: '{{ secrets.TOKEN }}' } }\n    - a.nomad.hcl\n"), ("nomad/a/a.nomad.hcl", "")],
         "a config is stored in clear"
     )]
     #[case::config_file_holding_a_secret(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources:\n  - { config: nomad/jobs/a, files: [c.toml.j2] }\n  - a.nomad.hcl\n"), ("workloads/a/files/a.nomad.hcl", ""), ("workloads/a/files/c.toml.j2", "token = \"{{ secrets.TOKEN }}\"")],
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources:\n    - { config: nomad/jobs/a, files: [c.toml.j2] }\n    - a.nomad.hcl\n"), ("nomad/a/a.nomad.hcl", ""), ("nomad/a/c.toml.j2", "token = \"{{ secrets.TOKEN }}\"")],
         "a config is stored in clear"
     )]
     #[case::config_item_twice(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources:\n  - { config: c, files: [c.toml] }\n  - { config: c, items: { c.toml: x } }\n  - a.nomad.hcl\n"), ("workloads/a/files/a.nomad.hcl", ""), ("workloads/a/files/c.toml", "")],
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources:\n    - { config: c, files: [c.toml] }\n    - { config: c, items: { c.toml: x } }\n    - a.nomad.hcl\n"), ("nomad/a/a.nomad.hcl", ""), ("nomad/a/c.toml", "")],
         "sets the item 'c.toml' of config c twice"
     )]
     #[case::restart_on_unknown_resource(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources: [a.nomad.hcl]\nrestart_on: [variables]\n"), ("workloads/a/files/a.nomad.hcl", "")],
-        "not a resource of this workload"
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources: [a.nomad.hcl]\n  restart_on: [variables]\n"), ("nomad/a/a.nomad.hcl", "")],
+        "not a resource of this unit"
     )]
     #[case::workload_action_unknown_kind(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources: [a.nomad.hcl]\nactions:\n  backfill: { systemd.restart: { name: x } }\n"), ("workloads/a/files/a.nomad.hcl", "")],
-        "not a workload action kind"
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources: [a.nomad.hcl]\n  actions:\n    backfill: { systemd.restart: { name: x } }\n"), ("nomad/a/a.nomad.hcl", "")],
+        "not an action kind here"
     )]
     #[case::workload_action_shadows_implicit(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources: [a.nomad.hcl]\nactions:\n  restart: { dispatch: { job: a } }\n"), ("workloads/a/files/a.nomad.hcl", "")],
-        "implicit action"
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources: [a.nomad.hcl]\n  actions:\n    restart: { dispatch: { job: a } }\n"), ("nomad/a/a.nomad.hcl", "")],
+        "is an action of every unit with a job"
     )]
     #[case::workload_action_reserved_name(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources: [a.nomad.hcl]\nactions:\n  '@suspend': { dispatch: { job: a } }\n"), ("workloads/a/files/a.nomad.hcl", "")],
-        "not declared on a workload"
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources: [a.nomad.hcl]\n  actions:\n    '@suspend': { dispatch: { job: a } }\n"), ("nomad/a/a.nomad.hcl", "")],
+        "is not declared"
     )]
     #[case::workload_action_bad_spec(
-        &[("buckle.yaml", FLEET), ("workloads/a/workload.yaml", "name: a\nresources: [a.nomad.hcl]\nactions:\n  backfill: { dispatch: { meta: { a: b } } }\n"), ("workloads/a/files/a.nomad.hcl", "")],
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "spec:\n  resources: [a.nomad.hcl]\n  actions:\n    backfill: { dispatch: { meta: { a: b } } }\n"), ("nomad/a/a.nomad.hcl", "")],
         "invalid"
     )]
     #[case::cross_layer_cycle(
-        &[("buckle.yaml", FLEET), ("modules/m/module.yaml", "name: m\nneeds: ['workload:a']\n"), ("workloads/a/workload.yaml", "name: a\nneeds: ['module:m']\nresources: [a.nomad.hcl]\n"), ("workloads/a/files/a.nomad.hcl", "")],
+        &[("buckle.yaml", FLEET), ("host/m/unit.yaml", "needs: ['nomad/a']\n"), ("nomad/a/unit.yaml", "needs: ['host/m']\nspec:\n  resources: [a.nomad.hcl]\n"), ("nomad/a/a.nomad.hcl", "")],
         "form a cycle"
     )]
     #[case::identity_secret_undeclared(
-        &[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    c:\n      kind: nomad\n      nodes: 'true'\n      identity: secret://NOPE\n")],
-        "does not declare the secret 'NOPE'"
-    )]
-    #[case::trust_without_keys(
-        &[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    c:\n      kind: nomad\n      nodes: 'true'\n      trust: { subjects: [default/x] }\n")],
-        "needs `jwks_url` or `keys`"
-    )]
-    #[case::trust_keys_not_a_jwks(
-        &[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    c:\n      kind: nomad\n      nodes: 'true'\n      trust: { keys: { kid: a } }\n")],
-        "must be a JWKS document"
-    )]
-    #[case::trust_on_a_scoped_target(
-        &[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    p: { kind: nomad, nodes: 'true' }\n    c: { kind: nomad, cluster: p, trust: { jwks_url: 'http://p:4646/.well-known/jwks.json' } }\n")],
-        "set `trust` on the cluster instead"
-    )]
-    #[case::nodes_select_clusters(
-        &[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    c:\n      kind: nomad\n      nodes: 'cluster.labels.x == 1'\n")],
-        "`nodes` selects on `cluster.*`"
+        &[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    c: { driver: nomad, served_by: 'true', hosts: 'true', spec: { identity: 'secret://NOPE' } }\n")],
+        "names the secret 'NOPE'"
     )]
     #[case::scope_without_parent(
-        &[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    c:\n      kind: kubernetes\n      nodes: 'true'\n      scope: { namespaces: [a] }\n")],
-        "sets `scope` without `cluster`"
+        &[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    c: { driver: kubernetes, served_by: 'true', hosts: 'true', spec: { namespaces: [a] } }\n")],
+        "sets `namespaces` without `cluster`"
     )]
     #[case::unknown_parent(
-        &[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    c:\n      kind: kubernetes\n      cluster: nope\n")],
-        "which fleet.clusters does not declare"
+        &[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    c: { driver: kubernetes, spec: { cluster: nope } }\n")],
+        "which fleet.targets does not declare"
     )]
     #[case::parent_kind_mismatch(
-        &[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    p: { kind: nomad, nodes: 'true' }\n    c: { kind: kubernetes, cluster: p }\n")],
+        &[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    p: { driver: nomad, served_by: 'true', hosts: 'true' }\n    c: { driver: kubernetes, spec: { cluster: p } }\n")],
         "which is a nomad cluster"
     )]
-    #[case::nomad_workload_on_kubernetes(
-        &[("buckle.yaml", MIXED_FLEET), ("workloads/a/workload.yaml", "name: a\nresources: [a.nomad.hcl]\n"), ("workloads/a/files/a.nomad.hcl", "job {}")],
-        "selects the kubernetes cluster 'lab'"
-    )]
-    #[case::kubernetes_workload_by_label(
-        &[("buckle.yaml", MIXED_FLEET), ("workloads/a/workload.yaml", "name: a\nwhen: 'cluster.labels.site == \"home\"'\nresources: [a.yaml]\n"), ("workloads/a/files/a.yaml", "")],
-        "selects the nomad cluster 'home-nomad'"
-    )]
     #[case::pools_on_a_scoped_target(
-        &[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    p: { kind: nomad, nodes: 'true' }\n    c: { kind: nomad, cluster: p, scope: { namespaces: [edge] }, pools: [edge] }\n")],
+        &[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    p: { driver: nomad, served_by: 'true', hosts: 'true' }\n    c: { driver: nomad, spec: { cluster: p, pools: [edge], namespaces: [edge] } }\n")],
         "declare `pools` on its cluster"
     )]
     #[case::maintenance_on_a_scoped_target(
-        &[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    p: { kind: nomad, nodes: 'true' }\n    c: { kind: nomad, cluster: p, scope: { namespaces: [edge] }, maintenance: { drain: disruptive } }\n")],
+        &[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    p: { driver: nomad, served_by: 'true', hosts: 'true' }\n    c: { driver: nomad, spec: { cluster: p, maintenance: { drain: disruptive }, namespaces: [edge] } }\n")],
         "declare `maintenance` on its cluster"
     )]
     #[case::maintenance_without_nodes(
-        &[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    c: { kind: kubernetes, executors: 'true', maintenance: { drain: always } }\n")],
-        "declares no `nodes`"
+        &[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    c: { driver: kubernetes, served_by: 'true', spec: { maintenance: { drain: always } } }\n")],
+        "declares no `hosts`"
     )]
     #[case::scoped_without_namespaces(
-        &[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    p: { kind: nomad, nodes: 'true' }\n    c: { kind: nomad, cluster: p }\n")],
-        "lists no namespaces"
+        &[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    p: { driver: nomad, served_by: 'true', hosts: 'true' }\n    c: { driver: nomad, spec: { cluster: p } }\n")],
+        "lists no `namespaces`"
     )]
     #[case::scopes_overlap(
-        &[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    p: { kind: nomad, nodes: 'true' }\n    a: { kind: nomad, cluster: p, scope: { namespaces: [edge, public] } }\n    b: { kind: nomad, cluster: p, scope: { namespaces: [public] } }\n")],
+        &[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    p: { driver: nomad, served_by: 'true', hosts: 'true' }\n    a: { driver: nomad, spec: { cluster: p, namespaces: [edge, public] } }\n    b: { driver: nomad, spec: { cluster: p, namespaces: [public] } }\n")],
         "which the scoped target 'a' already owns"
     )]
     #[case::unplaced_workload_reaches_a_scoped_target(
-        &[("buckle.yaml", SCOPED_FLEET), ("workloads/a/workload.yaml", "name: a\nresources: [a.nomad.hcl]\n"), ("workloads/a/files/a.nomad.hcl", "job {}")],
+        &[("buckle.yaml", SCOPED_FLEET), ("nomad/a/unit.yaml", "spec:\n  resources: [a.nomad.hcl]\n"), ("nomad/a/a.nomad.hcl", "job {}")],
         "on the scoped target 'public' without a `namespace`"
     )]
     #[case::namespace_outside_the_scope(
-        &[("buckle.yaml", SCOPED_FLEET), ("workloads/a/workload.yaml", "name: a\nwhen: 'cluster.id == \"public\"'\nnamespace: internal\nresources: [a.nomad.hcl]\n"), ("workloads/a/files/a.nomad.hcl", "job {}")],
+        &[("buckle.yaml", SCOPED_FLEET), ("nomad/a/unit.yaml", "when: 'target.id == \"public\"'\nspec:\n  namespace: internal\n  resources: [a.nomad.hcl]\n"), ("nomad/a/a.nomad.hcl", "job {}")],
         "which is outside it"
     )]
     #[case::cluster_wide_object_on_a_scoped_target(
-        &[("buckle.yaml", SCOPED_FLEET), ("workloads/a/workload.yaml", "name: a\nwhen: 'cluster.id == \"public\"'\nnamespace: edge\nresources: [edge.namespace.hcl]\n"), ("workloads/a/files/edge.namespace.hcl", "namespace {}")],
-        "manage it from a workload on 'nomad'"
+        &[("buckle.yaml", SCOPED_FLEET), ("nomad/a/unit.yaml", "when: 'target.id == \"public\"'\nspec:\n  namespace: edge\n  resources: [edge.namespace.hcl]\n"), ("nomad/a/edge.namespace.hcl", "namespace {}")],
+        "manage it from a unit on 'nomad'"
     )]
     #[case::cluster_workload_inside_a_scope(
-        &[("buckle.yaml", SCOPED_FLEET), ("workloads/a/workload.yaml", "name: a\nwhen: 'cluster.id == \"nomad\"'\nnamespace: edge\nresources: [a.nomad.hcl]\n"), ("workloads/a/files/a.nomad.hcl", "job {}")],
+        &[("buckle.yaml", SCOPED_FLEET), ("nomad/a/unit.yaml", "when: 'target.id == \"nomad\"'\nspec:\n  namespace: edge\n  resources: [a.nomad.hcl]\n"), ("nomad/a/a.nomad.hcl", "job {}")],
         "which belongs to the scoped target 'public'"
     )]
     fn invalid_configurations_are_reported(#[case] files: &[(&str, &str)], #[case] needle: &str) {
@@ -1086,18 +929,15 @@ fleet:
         let rev = load(&[
             ("buckle.yaml", SCOPED_FLEET),
             (
-                "workloads/platform/workload.yaml",
-                "name: platform\nwhen: 'cluster.id == \"nomad\"'\nresources: [edge.namespace.hcl]\n",
+                "nomad/platform/unit.yaml",
+                "when: 'target.id == \"nomad\"'\nspec:\n  resources: [edge.namespace.hcl]\n",
             ),
+            ("nomad/platform/edge.namespace.hcl", "namespace {}"),
             (
-                "workloads/platform/files/edge.namespace.hcl",
-                "namespace {}",
+                "nomad/site/unit.yaml",
+                "when: 'target.id == \"public\"'\nneeds: ['nomad/platform@nomad']\nspec:\n  namespace: edge\n  resources: [site.nomad.hcl]\n",
             ),
-            (
-                "workloads/site/workload.yaml",
-                "name: site\nwhen: 'cluster.id == \"public\"'\nnamespace: edge\nneeds: ['workload:platform:nomad']\nresources: [site.nomad.hcl]\n",
-            ),
-            ("workloads/site/files/site.nomad.hcl", "job {}"),
+            ("nomad/site/site.nomad.hcl", "job {}"),
         ]);
         let report = validate_targets(&rev);
         assert!(report.errors.is_empty(), "{:#?}", report.errors);
@@ -1109,8 +949,8 @@ fleet:
         assert_eq!(scoped.api, parent.api);
         assert_eq!(scoped.identity, parent.identity);
         assert_eq!(
-            scoped.executors().map(|f| f.raw()),
-            parent.executors().map(|f| f.raw())
+            scoped.served_by.as_ref().map(|f| f.raw()),
+            parent.served_by.as_ref().map(|f| f.raw())
         );
         assert_eq!(rev.fleet.bounds("public").namespaces, ["edge", "public"]);
         assert_eq!(rev.fleet.bounds("nomad").excluded, ["edge", "public"]);
@@ -1121,50 +961,42 @@ fleet:
         let rev = load(&[
             (
                 "buckle.yaml",
-                "version: 2
+                "version: 3
 fleet:
   groups:
-    home-cluster: 'cluster.labels.site == \"home\"'
-  clusters:
-    home-nomad:
-      kind: nomad
-      nodes: 'host.groups contains \"nomad\"'
-      executors: 'host.labels.role == \"server\"'
-      identity: secret://NOMAD_TOKEN
-      labels: { site: home }
-    team-a:
-      kind: nomad
-      cluster: home-nomad
-      scope: { namespaces: [team-a] }
+    home-cluster: 'target.labels.site == \"home\"'
+  targets:
+    home-nomad: { driver: nomad, labels: { site: home }, served_by: 'plugin.labels.role == \"server\"', hosts: 'target.groups contains \"nomad\"', spec: { identity: 'secret://NOMAD_TOKEN' } }
+    team-a: { driver: nomad, spec: { cluster: home-nomad, namespaces: [team-a] } }
 secrets:
   NOMAD_TOKEN: { env: NOMAD_TOKEN }
   DB: { env: DB }
 ",
             ),
-            ("modules/docker/module.yaml", "name: docker\n"),
+            ("host/docker/unit.yaml", ""),
             (
-                "modules/proxy/module.yaml",
-                "name: proxy\nneeds: ['workload:paste']\n",
+                "host/proxy/unit.yaml",
+                "needs: ['nomad/paste']\n",
             ),
             (
-                "workloads/paste/workload.yaml",
-                "name: paste
-when: 'cluster.groups contains \"home-cluster\"'
-needs: ['module:docker']
-resources:
-  - paste.volume.hcl
-  - { secret: nomad/jobs/paste, items: { db: '{{ secrets.DB }}' } }
-  - { file: paste.nomad.hcl.j2, live_vars: [version], ignore: ['Meta[autoupdate.*]'] }
-restart_on: [nomad/jobs/paste]
-actions:
-  backfill: { dispatch: { job: paste-maintenance, meta: { task: backfill } }, confirm: true }
+                "nomad/paste/unit.yaml",
+                "when: 'target.groups contains \"home-cluster\"'
+needs: ['host/docker']
+spec:
+  resources:
+    - paste.volume.hcl
+    - { secret: nomad/jobs/paste, items: { db: '{{ secrets.DB }}' } }
+    - { file: paste.nomad.hcl.j2, live_vars: [version], ignore: ['Meta[autoupdate.*]'] }
+  restart_on: [nomad/jobs/paste]
+  actions:
+    backfill: { dispatch: { job: paste-maintenance, meta: { task: backfill } }, confirm: true }
 ",
             ),
             (
-                "workloads/paste/files/paste.nomad.hcl.j2",
+                "nomad/paste/paste.nomad.hcl.j2",
                 "job \"paste\" {}",
             ),
-            ("workloads/paste/files/paste.volume.hcl", "volume {}"),
+            ("nomad/paste/paste.volume.hcl", "volume {}"),
         ]);
         let report = validate_targets(&rev);
         assert_eq!(report.errors, Vec::new(), "{report}");
@@ -1172,95 +1004,59 @@ actions:
     }
 
     #[rstest]
-    #[case::by_kind("name: a\nwhen: 'cluster.kind == \"nomad\"'\nresources: [a.nomad.hcl]\n")]
-    #[case::by_label(
-        "name: a\nwhen: 'cluster.labels.site == \"home\"'\nresources: [a.nomad.hcl]\n"
-    )]
-    #[case::secrets_alone("name: a\nresources: [{ secret: s, items: { A: x } }]\n")]
+    #[case::by_kind("when: 'target.driver == \"nomad\"'\nspec:\n  resources: [a.nomad.hcl]\n")]
+    #[case::by_label("when: 'target.labels.site == \"home\"'\nspec:\n  resources: [a.nomad.hcl]\n")]
+    #[case::secrets_alone("spec:\n  resources: [{ secret: s, items: { A: x } }]\n")]
     fn workloads_narrowed_to_their_scheduler_are_valid(#[case] workload: &str) {
         let errors = errors(&[
             ("buckle.yaml", MIXED_FLEET),
-            ("workloads/a/workload.yaml", workload),
-            ("workloads/a/files/a.nomad.hcl", "job {}"),
+            ("nomad/a/unit.yaml", workload),
+            ("nomad/a/a.nomad.hcl", "job {}"),
         ]);
         assert_eq!(errors, Vec::<String>::new());
     }
 
     #[test]
-    fn empty_workloads_and_bare_directories_warn() {
+    fn a_unit_without_resources_and_a_job_before_its_volume_warn() {
         let rev = load(&[
             ("buckle.yaml", FLEET),
-            ("workloads/a/workload.yaml", "name: a\n"),
-            ("workloads/b/README.md", "later"),
+            ("nomad/a/unit.yaml", ""),
+            (
+                "nomad/b/unit.yaml",
+                "spec:\n  resources: [b.nomad.hcl, b.volume.hcl]\n",
+            ),
+            ("nomad/b/b.nomad.hcl", ""),
+            ("nomad/b/b.volume.hcl", ""),
         ]);
         let report = validate_targets(&rev);
         assert!(report.is_ok(), "{report}");
         let warnings: Vec<String> = report.warnings.iter().map(|w| w.to_string()).collect();
-        assert!(
-            warnings.iter().any(|w| w.contains("nothing is applied")),
-            "{warnings:?}"
-        );
-        assert!(
-            warnings.iter().any(|w| w.contains("workloads/b")),
-            "{warnings:?}"
-        );
-    }
-
-    #[test]
-    fn the_first_schemas_keys_and_a_job_before_its_entities_warn() {
-        let rev = load(&[
-            ("buckle.yaml", FLEET),
-            (
-                "workloads/a/workload.yaml",
-                "name: a\njob: a.nomad.hcl\nvolumes: [a.volume.hcl]\n",
-            ),
-            ("workloads/a/files/a.nomad.hcl", ""),
-            ("workloads/a/files/a.volume.hcl", ""),
-            (
-                "workloads/b/workload.yaml",
-                "name: b\nresources: [b.nomad.hcl, b.volume.hcl]\n",
-            ),
-            ("workloads/b/files/b.nomad.hcl", ""),
-            ("workloads/b/files/b.volume.hcl", ""),
-        ]);
-        let report = validate_targets(&rev);
-        assert!(report.is_ok(), "{report}");
-        let warnings: Vec<String> = report.warnings.iter().map(|w| w.to_string()).collect();
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("deprecated keys `volumes`, `job`")),
-            "{warnings:?}"
-        );
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("job b.nomad.hcl before volume b.volume.hcl")),
-            "{warnings:?}"
-        );
+        for needle in [
+            "nothing is applied",
+            "job b.nomad.hcl before volume b.volume.hcl",
+        ] {
+            assert!(
+                warnings.iter().any(|w| w.contains(needle)),
+                "{needle}: {warnings:?}"
+            );
+        }
     }
 
     #[test]
     fn workloads_select_clusters_by_their_context() {
         let rev = load(&[
             ("buckle.yaml", FLEET),
-            (
-                "workloads/all/workload.yaml",
-                "name: all\nresources: [a.nomad.hcl]\n",
-            ),
-            (
-                "workloads/k8s/workload.yaml",
-                "name: k8s\nwhen: 'cluster.kind == \"kubernetes\"'\nresources: [a.yaml]\n",
-            ),
-            ("workloads/all/files/a.nomad.hcl", ""),
-            ("workloads/k8s/files/a.yaml", ""),
+            ("nomad/all/unit.yaml", "spec:\n  resources: [a.nomad.hcl]\n"),
+            ("kubernetes/k8s/unit.yaml", "spec:\n  resources: [a.yaml]\n"),
+            ("nomad/all/a.nomad.hcl", ""),
+            ("kubernetes/k8s/a.yaml", ""),
         ]);
         let ctx = crate::selectors::HostContext::for_cluster(
             crate::selectors::HostIdentity {
                 id: "home-nomad".into(),
                 labels: Default::default(),
             },
-            crate::model::ClusterKind::Nomad,
+            Driver::Nomad,
         );
         let names: Vec<&str> = selected_workloads(&rev, &ctx)
             .iter()
@@ -1269,36 +1065,29 @@ actions:
         assert_eq!(names, vec!["all"]);
     }
 
-    #[test]
-    fn mixed_namespaces_are_pointed_out() {
-        assert!(mixed_namespaces("host.labels.a == 1 && cluster.kind == \"nomad\"").is_some());
-        assert!(mixed_namespaces("host.labels.a == 1").is_none());
-        assert!(mixed_namespaces("true").is_none());
-    }
-
     /// A placement needing a workload its cluster rolls out in a later phase
     /// is a warning (it waits for the need to be running) or, under
     /// `dependencies.across_phases: refuse`, an error.
     #[test]
     fn needs_reach_groups_and_single_placements() {
-        let fleet = "version: 2
+        let fleet = "version: 3
 fleet:
   groups:
-    servers: 'host.labels.role == \"server\"'
-  clusters:
-    home-nomad: { kind: nomad, nodes: 'true' }
+    servers: 'target.labels.role == \"server\"'
+  targets:
+    home-nomad: { driver: nomad, served_by: 'true', hosts: 'true' }
 ";
         let rev = load(&[
             ("buckle.yaml", fleet),
             (
-                "modules/agent/module.yaml",
-                "name: agent\nneeds: ['group:servers', 'workload:a:home-nomad', 'workload:a:elsewhere']\nparallel: 50%\nmax_failures: 1\n",
+                "host/agent/unit.yaml",
+                "needs: ['group:servers', 'nomad/a@home-nomad', 'nomad/a@elsewhere']\nparallel: 50%\nmax_failures: 1\n",
             ),
             (
-                "workloads/a/workload.yaml",
-                "name: a\nneeds: ['group:servers']\nparallel: 1\nresources: [a.nomad.hcl]\n",
+                "nomad/a/unit.yaml",
+                "needs: ['group:servers']\nparallel: 1\nspec:\n  resources: [a.nomad.hcl]\n",
             ),
-            ("workloads/a/files/a.nomad.hcl", "job {}"),
+            ("nomad/a/a.nomad.hcl", "job {}"),
         ]);
         let report = validate_targets(&rev);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -1329,20 +1118,20 @@ fleet:
     #[case::refuse("  dependencies: { across_phases: refuse }\n", true)]
     fn a_need_on_a_later_phase_warns_or_is_refused(#[case] policy: &str, #[case] refused: bool) {
         let fleet = format!(
-            "version: 2\nfleet:\n  clusters:\n    home-nomad: {{ kind: nomad }}\nrollout:\n  phases:\n    - {{ name: canary, select: 'workload.labels.tier == \"canary\"' }}\n    - {{ name: all, select: 'true' }}\n{policy}"
+            "version: 3\nfleet:\n  targets:\n    home-nomad: {{ driver: nomad }}\nrollout:\n  phases:\n    - {{ name: canary, select: 'unit.labels.tier == \"canary\"' }}\n    - {{ name: all, select: 'true' }}\n{policy}"
         );
         let rev = load(&[
             ("buckle.yaml", fleet.as_str()),
             (
-                "workloads/app/workload.yaml",
-                "name: app\nlabels: { tier: canary }\nneeds: [postgres]\nresources: [app.nomad.hcl]\n",
+                "nomad/app/unit.yaml",
+                "labels: { tier: canary }\nneeds: [nomad/postgres]\nspec:\n  resources: [app.nomad.hcl]\n",
             ),
-            ("workloads/app/files/app.nomad.hcl", "job {}"),
+            ("nomad/app/app.nomad.hcl", "job {}"),
             (
-                "workloads/postgres/workload.yaml",
-                "name: postgres\nresources: [postgres.nomad.hcl]\n",
+                "nomad/postgres/unit.yaml",
+                "spec:\n  resources: [postgres.nomad.hcl]\n",
             ),
-            ("workloads/postgres/files/postgres.nomad.hcl", "job {}"),
+            ("nomad/postgres/postgres.nomad.hcl", "job {}"),
         ]);
         let report = validate_targets(&rev);
         let (found, other) = if refused {

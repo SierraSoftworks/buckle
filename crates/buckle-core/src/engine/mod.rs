@@ -19,6 +19,7 @@ mod checks;
 mod context;
 mod executor;
 mod graph;
+mod legacy;
 pub mod loader;
 pub mod maintenance;
 mod planner;
@@ -69,23 +70,15 @@ pub struct Revision {
     pub id: RevisionId,
     pub fleet: FleetConfig,
     pub modules: Vec<LoadedModule>,
-    /// The workloads under `workloads/`: what the revision's cluster targets
+    /// The units under `nomad/` and `kubernetes/`: what the revision's cluster targets
     /// run. Hosts never plan them; the server hands them to a cluster's
     /// executor.
     pub workloads: Vec<LoadedWorkload>,
     /// Raw contents of every `vars` overlay file referenced by the fleet config.
     pub var_files: indexmap::IndexMap<PathBuf, serde_yaml::Value>,
-    /// Directories under `modules/` that have no `module.yaml`. Their module
-    /// is indeterminate: resources recorded under that name are never treated
-    /// as orphans, because the directory may be a module mid-edit.
-    pub unloaded: Vec<String>,
-    /// Directories under `workloads/` that have no `workload.yaml`.
-    pub unloaded_workloads: Vec<String>,
-    /// The Terraform stacks under `stacks/`, which the server hands to a
+    /// The units under `terraform/`, which the server hands to a
     /// host of their runner.
     pub stacks: Vec<LoadedStack>,
-    /// Directories under `stacks/` that have no `stack.yaml`.
-    pub unloaded_stacks: Vec<String>,
     /// `schedules/<name>.yaml`: actions rolled out on a schedule, by name.
     pub schedules: indexmap::IndexMap<String, crate::model::ScheduleDecl>,
 }
@@ -106,10 +99,21 @@ impl Revision {
         self.stacks.iter().find(|s| s.config.name == name)
     }
 
+    /// Whether the revision has this unit.
+    pub fn has(&self, unit: &crate::model::UnitId) -> bool {
+        use crate::model::Driver;
+        match unit.driver {
+            Driver::Host => self.module(&unit.id).is_some(),
+            Driver::Terraform => self.stack(&unit.id).is_some(),
+            Driver::Nomad | Driver::Kubernetes => self
+                .workload(&unit.id)
+                .is_some_and(|w| w.config.path() == *unit),
+        }
+    }
+
     /// The declared secret stacks' state and plans are encrypted with.
     pub fn state_key(&self) -> Option<&str> {
-        let stacks = self.fleet.fleet.stacks.as_ref()?;
-        Some(stacks.state_key.as_str())
+        Some(self.fleet.fleet.state.as_ref()?.key.as_str())
     }
 
     /// Whether a stack declares the output as sensitive.
@@ -121,15 +125,15 @@ impl Revision {
     }
 }
 
-/// One workload of a revision: its parsed `workload.yaml`, a reader for its
-/// `files/` directory and the templates (`.j2`) found there.
+/// One workload of a revision: its parsed `unit.yaml`, a reader for the
+/// files beside it and the templates (`.j2`) among them.
 pub struct LoadedWorkload {
     pub config: crate::model::WorkloadConfig,
     pub source: Arc<dyn Source>,
-    /// Every file under `files/` by relative path, for validation (the specs
+    /// Every file of the unit by relative path, for validation (the specs
     /// a workload names must exist) and for templates.
     pub files: Vec<PathBuf>,
-    /// Templates under `files/` keyed by relative path.
+    /// Templates keyed by relative path.
     pub templates: Vec<(PathBuf, String)>,
     /// The `action` blocks of its job specs, named: implicit actions of
     /// the workload ([`task_actions`]).
@@ -154,12 +158,12 @@ impl std::fmt::Debug for LoadedModule {
     }
 }
 
-/// One module of a revision: its parsed `module.yaml`, a reader for its
-/// `files/` directory and the templates found there.
+/// One host unit of a revision: its parsed `unit.yaml`, a reader for the
+/// files beside it and the templates (`.j2`) among them.
 pub struct LoadedModule {
     pub config: crate::model::ModuleConfig,
     pub source: Arc<dyn Source>,
-    /// Templates under `files/` keyed by relative path, for includes.
+    /// Templates keyed by relative path, for includes.
     pub templates: Vec<(PathBuf, String)>,
 }
 

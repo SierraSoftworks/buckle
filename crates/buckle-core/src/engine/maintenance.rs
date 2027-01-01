@@ -158,7 +158,7 @@ mod tests {
 
     fn revision(files: &[(&str, &str)]) -> Revision {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("buckle.yaml"), "version: 2\n").unwrap();
+        std::fs::write(dir.path().join("buckle.yaml"), "version: 3\n").unwrap();
         for (path, content) in files {
             let path = dir.path().join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -169,16 +169,16 @@ mod tests {
 
     const MODULES: &[(&str, &str)] = &[
         (
-            "modules/k3s/module.yaml",
-            "name: k3s\ndisrupts: node\ntasks:\n  - file.line: { path: /etc/k3s, line: x }\n",
+            "host/k3s/unit.yaml",
+            "spec:\n  disrupts: node\n  tasks:\n    - file.line: { path: /etc/k3s, line: x }\n",
         ),
         (
-            "modules/os/module.yaml",
-            "name: os\ntasks:\n  - apt.package: { name: [curl] }\n    notify: [reboot]\nhandlers:\n  reboot: { system.reboot: { only_if: test -f /run/reboot-required } }\nactions:\n  upgrade:\n    apt.upgrade: {}\n    notify: [reboot]\n  status: { command.run: { run: uptime } }\n  restart: { system.reboot: {} }\n",
+            "host/os/unit.yaml",
+            "spec:\n  tasks:\n    - apt.package: { name: [curl] }\n      notify: [reboot]\n  handlers:\n    reboot: { system.reboot: { only_if: test -f /run/reboot-required } }\n  actions:\n    upgrade:\n      apt.upgrade: {}\n      notify: [reboot]\n    status: { command.run: { run: uptime } }\n    restart: { system.reboot: {} }\n",
         ),
         (
-            "modules/web/module.yaml",
-            "name: web\ntasks:\n  - file.line: { path: /etc/web, line: x }\n",
+            "host/web/unit.yaml",
+            "spec:\n  tasks:\n    - file.line: { path: /etc/web, line: x }\n",
         ),
     ];
 

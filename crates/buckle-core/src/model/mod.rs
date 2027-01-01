@@ -1,5 +1,6 @@
-//! The configuration model: `buckle.yaml` (fleet), `module.yaml` (module),
-//! `workload.yaml` (workload) and `stack.yaml` (Terraform stack).
+//! The configuration model: `buckle.yaml` (the fleet) and the `unit.yaml` of
+//! each driver's units: [`ModuleConfig`] for `host`, [`WorkloadConfig`] for
+//! `nomad` and `kubernetes`, [`StackConfig`] for `terraform`.
 //!
 //! Everything here is plain data with serde derives. Selectors are
 //! [`filt_rs::Filter`]s; string fields that may contain `{{ }}` are kept as raw
@@ -9,23 +10,28 @@ mod action_decl;
 mod cluster;
 mod schedule;
 mod stack;
+mod target;
 mod task_decl;
+mod unit;
 mod workload;
 
 pub use action_decl::{ActionDecl, RESUME_ACTION, SUSPEND_ACTION, reserved_action};
 pub use cluster::{
-    Bounds, ClusterDecl, ClusterIdentity, ClusterKind, ClusterPool, ClusterScope, ClusterTrust,
-    DrainPolicy, NodeMaintenance, PoolChoice, trust_problem, yaml_scalar_text,
+    Bounds, ClusterDecl, ClusterIdentity, ClusterKind, ClusterPool, ClusterScope, ClusterWatch,
+    DrainPolicy, NodeMaintenance, PoolChoice, yaml_scalar_text,
 };
 pub use schedule::{Parsed as ParsedSchedule, ScheduleApproval, ScheduleDecl};
 pub use stack::{
-    RunnerDecl, StackApproval, StackConfig, StackRemoval, StackTimeouts, StackWatch, StacksSection,
+    RunnerDecl, StackApproval, StackConfig, StackIdentity, StackRemoval, StackTimeouts, StackWatch,
+    StateSection,
 };
+pub use target::{IssuerDecl, keys_problem};
 pub use task_decl::{RetryPolicy, TaskDecl};
+pub(crate) use unit::moved_key;
+pub use unit::{DriftPolicy, Driver, Need, UnitId, UnitRemoval, selector_labels};
 pub use workload::{
-    DispatchSpec, IMPLICIT_ACTIONS, ImplicitAction, Items, Layer, Need, PolicyAttach,
-    ResourceEntry, ResourceKind, WORKLOAD_ACTION_KINDS, WorkloadConfig, WorkloadRemoval,
-    WorkloadTimeouts,
+    DispatchSpec, IMPLICIT_ACTIONS, ImplicitAction, Items, PolicyAttach, ResourceEntry,
+    ResourceKind, WORKLOAD_ACTION_KINDS, WorkloadConfig, WorkloadRemoval, WorkloadTimeouts,
 };
 
 use crate::Filter;
@@ -35,48 +41,79 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// `buckle.yaml` at the root of a configuration repository.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct FleetConfig {
-    /// Configuration schema version. v2 is the only supported value.
+    /// Configuration schema version. v3 is the only supported value.
     pub version: u32,
-    #[serde(default)]
     pub fleet: FleetSection,
     /// Variable overlays applied in order; later entries win. An omitted list is
     /// the empty set.
-    #[serde(default)]
     pub vars: Vec<VarsOverlay>,
     /// Secret references by name. Values are resolved by a provider, never stored here.
-    #[serde(default)]
     pub secrets: IndexMap<String, SecretDecl>,
-    #[serde(default)]
     pub rollout: RolloutPolicy,
 }
+
+/// `buckle.yaml` as written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFleetConfig {
+    version: u32,
+    #[serde(default)]
+    fleet: RawFleetSection,
+    #[serde(default)]
+    vars: Vec<VarsOverlay>,
+    #[serde(default)]
+    secrets: IndexMap<String, SecretDecl>,
+    #[serde(default)]
+    rollout: RolloutPolicy,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawFleetSection {
+    groups: IndexMap<String, Filter>,
+    targets: IndexMap<String, target::TargetDecl>,
+    issuers: IndexMap<String, IssuerDecl>,
+    state: Option<StateSection>,
+    labels: LabelsSection,
+    identities: IndexMap<String, IdentityDecl>,
+}
+
+/// The version of the configuration layout this Buckle reads.
+pub const CONFIG_VERSION: u32 = 3;
 
 impl FleetConfig {
     pub fn parse(yaml: &str) -> crate::Result<Self> {
         use crate::error::HumanizableResult;
-        let mut config: FleetConfig = serde_yaml::from_str(yaml).to_human_error()?;
-        // The typed parse cannot tell an absent key from its default, and a
-        // scoped target takes what it leaves out from its cluster.
-        if config.fleet.clusters.values().any(|c| c.cluster.is_some())
-            && let Ok(raw) = serde_yaml::from_str::<serde_yaml::Value>(yaml)
-        {
-            cluster::inherit(&mut config.fleet.clusters, &raw["fleet"]["clusters"]);
-        }
-        if config.version != 2 {
+        let raw: RawFleetConfig = serde_yaml::from_str(yaml).to_human_error()?;
+        if raw.version != CONFIG_VERSION {
             return Err(crate::error::user(
                 format!(
-                    "This configuration declares version {}, but this Buckle only understands version 2.",
-                    config.version
+                    "This configuration declares version {}, but this Buckle only understands version {CONFIG_VERSION}.",
+                    raw.version
                 ),
                 &[
-                    "Set `version: 2` at the top of buckle.yaml.",
-                    "Use `buckle migrate` to convert a Buckle 1.x package directory.",
+                    "Move the repository to the new layout and set `version: 3` in buckle.yaml: see https://buckle.sierrasoftworks.com/guides/upgrading.",
                 ],
             ));
         }
-        Ok(config)
+        let targets = target::sort(raw.fleet.targets)?;
+        Ok(FleetConfig {
+            version: raw.version,
+            fleet: FleetSection {
+                groups: raw.fleet.groups,
+                clusters: targets.clusters,
+                runners: targets.runners,
+                issuers: raw.fleet.issuers,
+                state: raw.fleet.state,
+                labels: raw.fleet.labels,
+                identities: raw.fleet.identities,
+            },
+            vars: raw.vars,
+            secrets: raw.secrets,
+            rollout: raw.rollout,
+        })
     }
 
     /// The label keys only the server may set (`fleet.labels.reserved`).
@@ -103,27 +140,21 @@ impl FleetConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct FleetSection {
-    /// Derived groups: name → selector over a target's labels and facts
-    /// (`host.*` for hosts, `cluster.*` for clusters, `stack.*` for stacks).
-    #[serde(default)]
+    /// Derived groups: name → selector over `target.*` and `unit.*`.
     pub groups: IndexMap<String, Filter>,
-    /// The clusters this repository declares as targets, by name.
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    /// The targets of the `nomad` and `kubernetes` drivers, by name.
     pub clusters: IndexMap<String, ClusterDecl>,
-    /// The runners stacks name: which hosts may run Terraform, by name.
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    /// The targets of the `terraform` driver, by name.
     pub runners: IndexMap<String, RunnerDecl>,
-    /// What holds for every stack; declared once the repository has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stacks: Option<StacksSection>,
-    #[serde(default, skip_serializing_if = "LabelsSection::is_empty")]
+    /// Whose tokens may say who a plugin is, by name (`plugin.issuer`).
+    pub issuers: IndexMap<String, IssuerDecl>,
+    /// Declared once a unit keeps state.
+    pub state: Option<StateSection>,
     pub labels: LabelsSection,
     /// Identities hosts may ask the server for beyond cluster credentials,
     /// by name: a token for another system (a secrets store, say) to verify.
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub identities: IndexMap<String, IdentityDecl>,
 }
 
@@ -150,9 +181,8 @@ pub struct IdentityDecl {
     /// The token's `aud`. Defaults to the entry's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
-    /// Which hosts may be issued one: a trust selector (it reads `host.id`,
-    /// verified tags and reserved labels only).
-    pub hosts: Filter,
+    /// Who may be issued one: a trust selector over `plugin.*`.
+    pub allow: Filter,
 }
 
 impl IdentityDecl {
@@ -177,23 +207,23 @@ pub struct VarsOverlay {
     pub values: IndexMap<String, serde_yaml::Value>,
 }
 
-/// One entry of `secrets`: where the value comes from, and optionally which
-/// hosts may ever receive it. Written as the reference's one-key map with
-/// `hosts` beside it: `{ env: NAME, hosts: 'host.labels.zone == "home"' }`.
+/// One entry of `secrets`: where the value comes from, and optionally who may
+/// ever receive it. Written as the reference's one-key map with `allow`
+/// beside it: `{ env: NAME, allow: 'plugin.labels.zone == "home"' }`.
 #[derive(Debug, Clone)]
 pub struct SecretDecl {
     pub source: SecretRef,
-    /// A cap on who receives the secret, whatever selects the host: a trust
-    /// selector (it reads `host.id`, verified tags and reserved labels
-    /// only). For a cluster's secrets it is checked against the executor.
-    pub hosts: Option<Filter>,
+    /// A cap on who receives the secret, whatever units reference it: a
+    /// trust selector over `plugin.*`, checked against the plugin that
+    /// would.
+    pub allow: Option<Filter>,
 }
 
 impl From<SecretRef> for SecretDecl {
     fn from(source: SecretRef) -> Self {
         Self {
             source,
-            hosts: None,
+            allow: None,
         }
     }
 }
@@ -208,7 +238,7 @@ struct RawSecretDecl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exec: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    hosts: Option<Filter>,
+    allow: Option<Filter>,
 }
 
 impl Serialize for SecretDecl {
@@ -217,7 +247,7 @@ impl Serialize for SecretDecl {
             env: None,
             file: None,
             exec: None,
-            hosts: self.hosts.clone(),
+            allow: self.allow.clone(),
         };
         match &self.source {
             SecretRef::Env { env } => raw.env = Some(env.clone()),
@@ -243,7 +273,7 @@ impl<'de> Deserialize<'de> for SecretDecl {
         };
         Ok(Self {
             source,
-            hosts: raw.hosts,
+            allow: raw.allow,
         })
     }
 }
@@ -572,68 +602,60 @@ impl Default for StragglersPolicy {
     }
 }
 
-/// `module.yaml`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `host/ID/unit.yaml`.
+#[derive(Debug, Clone, Serialize)]
 pub struct ModuleConfig {
+    /// The unit's id.
     pub name: String,
-    #[serde(default)]
     pub description: String,
+    pub labels: IndexMap<String, serde_yaml::Value>,
     /// Selects the hosts this module applies to. Absent means every host.
-    #[serde(default)]
     pub when: Option<Filter>,
-    /// Modules that must apply before this one (ordering and fact
-    /// dependency), and what a rollout must have deployed before a host
-    /// running this module starts: `workload:NAME` (on the clusters the host
-    /// is a node of, else wherever the workload runs),
-    /// `workload:NAME:CLUSTER` and `group:NAME` (resolved by the rollout
+    /// What must apply before this one: another host unit, on the same host
+    /// (ordering and fact dependency), or what a rollout must have deployed
+    /// before a host running this module starts (resolved by the rollout
     /// controller, not here).
-    #[serde(default)]
-    pub needs: Vec<String>,
+    pub needs: Vec<Need>,
+    /// Module defaults; fleet vars override.
+    pub vars: IndexMap<String, serde_yaml::Value>,
+    /// When a plan that changes this module waits for an operator; the
+    /// stricter of this and the phase's holds.
+    pub approval: Option<ApprovalPolicy>,
     /// How many hosts running this module a rollout changes at once, across
     /// every phase. Absent: only the phase's `parallel` limits them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel: Option<Parallelism>,
     /// Failed hosts whose failure is this module's that a rollout tolerates
     /// before it starts no further host running the module and holds what
     /// needs them. Absent: none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_failures: Option<FailureBudget>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    /// Module defaults; fleet vars override.
-    #[serde(default)]
-    pub vars: IndexMap<String, serde_yaml::Value>,
-    #[serde(default)]
+    /// How long a rollout watches a host after a run that changed this
+    /// module (else one health reading); a run that changed nothing does not
+    /// bake.
+    #[serde(with = "humantime_serde")]
+    pub bake: Option<Duration>,
+    pub drift: Option<DriftPolicy>,
+    pub health: Vec<HealthDecl>,
+    pub removal: RemovalConfig,
     pub tasks: Vec<TaskDecl>,
     /// Handlers are tasks run once at the end of the module when notified.
-    #[serde(default)]
     pub handlers: IndexMap<String, TaskDecl>,
     /// Named tasks an operator runs on demand (from the UI or the API, or
     /// across many hosts as an action rollout), in the order the UI lists
     /// them: the first is the one on the Actions button's face.
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub actions: IndexMap<String, ActionDecl>,
-    #[serde(default)]
-    pub health: Vec<HealthDecl>,
-    /// How long a rollout watches a host after a run that changed this
-    /// module (else one health reading); a run that changed nothing does not
-    /// bake.
-    #[serde(default, with = "humantime_serde")]
-    pub bake: Option<Duration>,
     /// What a run that changes this module disrupts beyond the module
     /// itself: `node`, the work a cluster schedules on the host (the
     /// scheduler's own agent, its container runtime). A rollout drains the
     /// host's node first where the cluster's `maintenance` says so.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub disrupts: Option<Disrupts>,
-    #[serde(default)]
     pub facts: ModuleFacts,
-    #[serde(default)]
-    pub removal: RemovalConfig,
 }
 
-/// What a module's changes disrupt (`disrupts` in `module.yaml`).
+/// What a host unit's changes disrupt (`disrupts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Disrupts {
@@ -642,31 +664,12 @@ pub enum Disrupts {
 }
 
 impl ModuleConfig {
-    pub fn parse(yaml: &str) -> crate::Result<Self> {
-        use crate::error::HumanizableResult;
-        serde_yaml::from_str(yaml).to_human_error()
-    }
-
-    /// The `needs` edges, parsed.
-    pub fn needs(&self) -> Vec<Need> {
+    /// The modules this module needs on its own host: its `needs` of other
+    /// host units, without those that order its host against other targets.
+    pub fn module_needs(&self) -> Vec<String> {
         self.needs
             .iter()
-            .map(|n| Need::parse(n, Layer::Module))
-            .collect()
-    }
-
-    /// The modules this module needs: its `needs` without the `workload:`
-    /// and `group:` edges, which order its host against other targets
-    /// rather than against other modules on the host.
-    pub fn module_needs(&self) -> Vec<String> {
-        self.needs()
-            .into_iter()
-            .filter_map(|n| match n {
-                Need::Module(name) => Some(name),
-                Need::Workload(_) | Need::Placement { .. } | Need::Group(_) | Need::Stack(_) => {
-                    None
-                }
-            })
+            .filter_map(|n| n.on(Driver::Host).map(str::to_owned))
             .collect()
     }
 }
@@ -774,27 +777,23 @@ mod tests {
     use rstest::rstest;
 
     const FLEET: &str = r#"
-version: 2
+version: 3
 fleet:
   groups:
-    nomad: 'host.labels.role == "worker"'
-    home-cluster: 'cluster.labels.cluster == "home"'
-  clusters:
-    home-nomad:
-      kind: nomad
-      api: http://127.0.0.1:4646
-      nodes: 'host.groups contains "nomad"'
-      labels: { cluster: home }
+    nomad: 'target.labels.role == "worker"'
+    home-cluster: 'target.labels.cluster == "home"'
+  targets:
+    home-nomad: { driver: nomad, labels: { cluster: home }, served_by: 'plugin.host == "pi"', hosts: 'target.groups contains "nomad"', spec: { api: 'http://127.0.0.1:4646' } }
 vars:
   - file: vars/defaults.yaml
-  - when: 'host.groups contains "home"'
+  - when: 'target.groups contains "home"'
     values: { swap_mb: 1024 }
 secrets:
   admin_password: { file: /secrets/admin_password }
   rustic_password: { env: RUSTIC_PASSWORD }
 rollout:
   phases:
-    - { name: canary, select: 'host.labels.canary == true', parallel: 1, approval: required, bake: 15m }
+    - { name: canary, select: 'target.labels.canary == true', parallel: 1, approval: required, bake: 15m }
     - { name: rest, select: 'true', parallel: 50%, max_failures: 10% }
   stragglers: { parallel: 2 }
 "#;
@@ -833,15 +832,17 @@ rollout:
         assert_eq!(cfg.rollout.stragglers.parallel, Parallelism::Count(2));
     }
 
-    #[test]
-    fn fleet_config_rejects_other_versions() {
-        let err = FleetConfig::parse("version: 1\n").expect_err("v1 is rejected");
+    #[rstest]
+    #[case("version: 2\n")]
+    #[case("version: 4\n")]
+    fn fleet_config_rejects_other_versions(#[case] yaml: &str) {
+        let err = FleetConfig::parse(yaml).expect_err(yaml);
         assert!(err.is(crate::error::Kind::User));
     }
 
     #[test]
     fn fleet_config_rejects_unknown_fields() {
-        assert!(FleetConfig::parse("version: 2\nbogus: 1\n").is_err());
+        assert!(FleetConfig::parse("version: 3\nbogus: 1\n").is_err());
     }
 
     #[rstest]
@@ -865,45 +866,43 @@ rollout:
     #[case("150%")]
     #[case("many")]
     fn parallelism_rejects_nonsense(#[case] raw: &str) {
-        let yaml = format!("parallel: '{raw}'\nname: x\nselect: 'true'");
+        let yaml = format!("parallel: '{raw}'\nselect: 'true'");
         assert!(serde_yaml::from_str::<PhasePolicy>(&yaml).is_err());
     }
 
-    const MODULE: &str = r#"
-name: nomad
-when: 'host.groups contains "nomad"'
-needs: [tailscale, docker]
+    const MODULE: &str = r#"when: 'target.groups contains "nomad"'
+needs: [host/tailscale, host/docker]
 vars: { nomad_version: "1.9.3" }
-tasks:
-  - apt.package: { name: nomad }
-  - file.template:
-      src: nomad.hcl.j2
-      dest: /etc/nomad.d/nomad.hcl
-    notify: [nomad]
-    when: 'vars.render_config == true'
-  - command.run: { run: ["true"] }
-    removal: leave
-    id: eligibility
-    retry: { limit: 3, delay: 5s }
-handlers:
-  nomad: { systemd.restart: { name: nomad } }
-actions:
-  restart: { systemd.restart: { name: nomad }, description: Restart the Nomad agent }
-  drain: { command.run: { run: [nomad, node, drain, -self, -enable] }, confirm: true }
 health:
   - name: api
     http: { url: 'http://127.0.0.1:4646/v1/agent/health' }
     interval: 30s
   - systemd: { unit: nomad }
     required: false
-facts: { provides: [nomad] }
-removal: { policy: cleanup }
+removal: remove
+spec:
+  tasks:
+    - apt.package: { name: nomad }
+    - file.template:
+        src: nomad.hcl.j2
+        dest: /etc/nomad.d/nomad.hcl
+      notify: [nomad]
+      when: 'vars.render_config == true'
+    - command.run: { run: ["true"] }
+      removal: keep
+      id: eligibility
+      retry: { limit: 3, delay: 5s }
+  handlers:
+    nomad: { systemd.restart: { name: nomad } }
+  actions:
+    restart: { systemd.restart: { name: nomad }, description: Restart the Nomad agent }
+    drain: { command.run: { run: [nomad, node, drain, -self, -enable] }, confirm: true }
+  facts: { provides: [nomad] }
 "#;
 
     #[test]
     fn module_config_parses_tasks_handlers_and_health() {
-        let m = ModuleConfig::parse(MODULE).expect("module parses");
-        assert_eq!(m.needs, vec!["tailscale", "docker"]);
+        let m = ModuleConfig::parse("m", MODULE).expect("module parses");
         assert_eq!(m.module_needs(), vec!["tailscale", "docker"]);
         assert_eq!(m.tasks.len(), 3);
         assert_eq!(m.tasks[0].kind, "apt.package");
@@ -928,34 +927,22 @@ removal: { policy: cleanup }
 
     #[test]
     fn a_module_needs_only_names_modules_on_the_host() {
-        let m = ModuleConfig::parse(
-            "name: backup\nneeds: [docker, workload:postgresql, module:nomad]\n",
-        )
-        .unwrap();
+        let m = ModuleConfig::parse("m", "needs: [host/docker, nomad/postgresql, host/nomad]\n")
+            .unwrap();
         assert_eq!(m.module_needs(), vec!["docker", "nomad"]);
         assert_eq!(
-            m.needs(),
+            m.needs,
             vec![
-                Need::Module("docker".into()),
-                Need::Workload("postgresql".into()),
-                Need::Module("nomad".into())
+                Need::unit(Driver::Host, "docker"),
+                Need::unit(Driver::Nomad, "postgresql"),
+                Need::unit(Driver::Host, "nomad")
             ]
         );
     }
 
     #[test]
-    fn module_round_trips_through_serde() {
-        let m = ModuleConfig::parse(MODULE).unwrap();
-        let yaml = serde_yaml::to_string(&m).unwrap();
-        let again = ModuleConfig::parse(&yaml).unwrap();
-        assert_eq!(again.tasks[1].kind, "file.template");
-        assert_eq!(again.tasks[1].notify, vec!["nomad"]);
-        assert_eq!(again.health[0].check.kind, "http");
-    }
-
-    #[test]
     fn health_decl_requires_exactly_one_kind() {
-        assert!(ModuleConfig::parse("name: x\nhealth:\n  - name: a\n").is_err());
-        assert!(ModuleConfig::parse("name: x\nhealth:\n  - http: {}\n    tcp: {}\n").is_err());
+        assert!(ModuleConfig::parse("m", "health:\n  - name: a\n").is_err());
+        assert!(ModuleConfig::parse("m", "health:\n  - http: {}\n    tcp: {}\n").is_err());
     }
 }

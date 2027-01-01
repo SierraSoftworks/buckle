@@ -1,0 +1,687 @@
+//! `DRIVER/ID/unit.yaml`: one unit of desired state. Buckle's own keys are
+//! the same whatever the driver; what the driver needs is under `spec`.
+//!
+//! A unit is read into the model its driver works with: [`ModuleConfig`] for
+//! `host`, [`WorkloadConfig`] for `nomad` and `kubernetes`, [`StackConfig`]
+//! for `terraform`.
+
+use super::{
+    ActionDecl, ApprovalPolicy, ClusterKind, Disrupts, FailureBudget, HealthDecl, Items,
+    ModuleConfig, ModuleFacts, Parallelism, RemovalConfig, RemovalPolicy, ResourceEntry,
+    StackApproval, StackConfig, StackIdentity, StackRemoval, StackTimeouts, StackWatch, TaskDecl,
+    WorkloadConfig, WorkloadRemoval, WorkloadTimeouts,
+};
+use crate::Filter;
+use crate::selectors::UnitScope;
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// The drivers built into Buckle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Driver {
+    Host,
+    Nomad,
+    Kubernetes,
+    Terraform,
+}
+
+impl Driver {
+    pub const ALL: [Driver; 4] = [
+        Driver::Host,
+        Driver::Nomad,
+        Driver::Kubernetes,
+        Driver::Terraform,
+    ];
+
+    /// The name as written in a path and under `driver:`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Driver::Host => "host",
+            Driver::Nomad => "nomad",
+            Driver::Kubernetes => "kubernetes",
+            Driver::Terraform => "terraform",
+        }
+    }
+
+    /// The names, for messages.
+    pub fn names() -> String {
+        Self::ALL.map(Driver::as_str).join(", ")
+    }
+
+    /// The scheduler, for a driver of clusters.
+    pub fn cluster(self) -> Option<ClusterKind> {
+        match self {
+            Driver::Nomad => Some(ClusterKind::Nomad),
+            Driver::Kubernetes => Some(ClusterKind::Kubernetes),
+            Driver::Host | Driver::Terraform => None,
+        }
+    }
+}
+
+impl From<ClusterKind> for Driver {
+    fn from(kind: ClusterKind) -> Self {
+        match kind {
+            ClusterKind::Nomad => Driver::Nomad,
+            ClusterKind::Kubernetes => Driver::Kubernetes,
+        }
+    }
+}
+
+impl std::fmt::Display for Driver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Driver {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|d| d.as_str() == s)
+            .ok_or_else(|| format!("'{s}' is not a driver; expected {}", Self::names()))
+    }
+}
+
+/// `DRIVER/ID`: what names a unit everywhere, its folder first.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct UnitId {
+    pub driver: Driver,
+    pub id: String,
+}
+
+impl UnitId {
+    pub fn new(driver: Driver, id: impl Into<String>) -> Self {
+        Self {
+            driver,
+            id: id.into(),
+        }
+    }
+
+    /// The unit's file, from the repository's root.
+    pub fn file(&self) -> String {
+        format!("{self}/unit.yaml")
+    }
+}
+
+impl std::fmt::Display for UnitId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.driver, self.id)
+    }
+}
+
+impl std::str::FromStr for UnitId {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().split_once('/') {
+            Some((driver, id)) if !id.is_empty() && !id.contains('/') => {
+                Ok(Self::new(driver.parse()?, id))
+            }
+            _ => Err(format!(
+                "'{s}' is not a unit; write its path, as in `host/docker` or `nomad/grafana`"
+            )),
+        }
+    }
+}
+
+impl Serialize for UnitId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for UnitId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Something that must be in place first: a unit by its path, wherever it
+/// runs or on one target, or every target of a group.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Need {
+    /// `DRIVER/ID`.
+    Unit(UnitId),
+    /// `DRIVER/ID@TARGET`.
+    Placement { unit: UnitId, target: String },
+    /// `group:NAME`: every target of the group (`fleet.groups`).
+    Group(String),
+}
+
+impl Need {
+    pub fn unit(driver: Driver, id: impl Into<String>) -> Self {
+        Need::Unit(UnitId::new(driver, id))
+    }
+
+    /// The unit the edge points at, on any target or on one.
+    pub fn path(&self) -> Option<&UnitId> {
+        match self {
+            Need::Unit(unit) | Need::Placement { unit, .. } => Some(unit),
+            Need::Group(_) => None,
+        }
+    }
+
+    /// The id of the unit, when the edge points at one of `driver` on any
+    /// target.
+    pub fn on(&self, driver: Driver) -> Option<&str> {
+        match self {
+            Need::Unit(unit) if unit.driver == driver => Some(&unit.id),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Need {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Need::Unit(unit) => unit.fmt(f),
+            Need::Placement { unit, target } => write!(f, "{unit}@{target}"),
+            Need::Group(name) => write!(f, "group:{name}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Need {
+    type Err = String;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let raw = raw.trim();
+        if let Some(name) = raw.strip_prefix("group:") {
+            let name = name.trim();
+            return if name.is_empty() {
+                Err("`group:` names no group".to_owned())
+            } else {
+                Ok(Need::Group(name.to_owned()))
+            };
+        }
+        for (old, new) in [
+            ("module:", "host/"),
+            ("workload:", "nomad/"),
+            ("stack:", "terraform/"),
+        ] {
+            if let Some(name) = raw.strip_prefix(old) {
+                let name = name.replacen(':', "@", 1);
+                let hint = match new {
+                    "nomad/" => format!("`nomad/{name}` or `kubernetes/{name}`"),
+                    _ => format!("`{new}{name}`"),
+                };
+                return Err(format!("'{raw}' is how 2.x wrote a need; write {hint}"));
+            }
+        }
+        if !raw.contains('/') {
+            return Err(format!(
+                "'{raw}' does not say which driver's unit it is; write its path, as in `host/{raw}`"
+            ));
+        }
+        match raw.split_once('@') {
+            Some((unit, target)) if !target.trim().is_empty() => Ok(Need::Placement {
+                unit: unit.parse()?,
+                target: target.trim().to_owned(),
+            }),
+            Some(_) => Err(format!("'{raw}' names no target after the `@`")),
+            None => Ok(Need::Unit(raw.parse()?)),
+        }
+    }
+}
+
+impl Serialize for Need {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Need {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// What happens to what a unit made when the unit leaves the repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnitRemoval {
+    /// It stays; Buckle forgets it.
+    Keep,
+    /// What runs is stopped or undone; data stays.
+    Remove,
+    /// The data goes too.
+    Purge,
+}
+
+/// `drift`: how a unit that no longer matches the repository is put back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriftPolicy {
+    /// How often to look; absent: as often as the target does.
+    #[serde(
+        default,
+        with = "humantime_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub every: Option<Duration>,
+    /// Whether a repair waits for an operator.
+    #[serde(default = "DriftPolicy::default_approval")]
+    pub approval: ApprovalPolicy,
+}
+
+impl DriftPolicy {
+    fn default_approval() -> ApprovalPolicy {
+        ApprovalPolicy::Required
+    }
+}
+
+/// `unit.yaml`, with the `spec` of the driver `S` belongs to.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, bound = "S: Deserialize<'de> + Default")]
+struct Unit<S> {
+    /// One line on what the unit is, shown with it.
+    #[serde(default)]
+    description: String,
+    /// Scalars, read as `unit.labels.*` in selectors and templates.
+    #[serde(default)]
+    labels: IndexMap<String, serde_yaml::Value>,
+    /// Which of the driver's targets it applies to. Absent: all of them.
+    #[serde(default)]
+    when: Option<Filter>,
+    /// What must be in place first.
+    #[serde(default)]
+    needs: Vec<Need>,
+    /// Variables of its templates; the fleet's `vars` override them.
+    #[serde(default)]
+    vars: IndexMap<String, serde_yaml::Value>,
+    /// When a plan waits for an operator; the stricter of this and the
+    /// phase's holds.
+    #[serde(default)]
+    approval: Option<ApprovalPolicy>,
+    /// How many of its placements a rollout changes at once, across phases.
+    #[serde(default)]
+    parallel: Option<Parallelism>,
+    /// Failed placements a rollout tolerates before it starts no more.
+    #[serde(default)]
+    max_failures: Option<FailureBudget>,
+    /// How long a rollout watches a placement it changed.
+    #[serde(default, with = "humantime_serde")]
+    bake: Option<Duration>,
+    #[serde(default)]
+    drift: Option<DriftPolicy>,
+    /// Checks beside the driver's own.
+    #[serde(default)]
+    health: Vec<HealthDecl>,
+    /// What happens to what it made when it leaves the repository.
+    #[serde(default)]
+    removal: Option<UnitRemoval>,
+    #[serde(default)]
+    spec: S,
+}
+
+/// `spec` of a `host` unit.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostSpec {
+    #[serde(default)]
+    tasks: Vec<TaskDecl>,
+    /// Tasks run once, at the end of the unit, when notified.
+    #[serde(default)]
+    handlers: IndexMap<String, TaskDecl>,
+    /// Tasks an operator runs on demand, the likeliest first.
+    #[serde(default)]
+    actions: IndexMap<String, ActionDecl>,
+    /// What a change to the unit disrupts beyond itself.
+    #[serde(default)]
+    disrupts: Option<Disrupts>,
+    #[serde(default)]
+    facts: ModuleFacts,
+}
+
+/// `spec` of a `nomad` or `kubernetes` unit.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClusterUnitSpec {
+    /// The objects it consists of, in the order they apply.
+    #[serde(default)]
+    resources: Vec<ResourceEntry>,
+    /// Files every job gets as string variables, by variable name.
+    #[serde(default)]
+    files: Items,
+    /// The namespace its objects live in; created if missing.
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    timeouts: WorkloadTimeouts,
+    /// Resources whose change restarts the jobs.
+    #[serde(default)]
+    restart_on: Vec<String>,
+    /// Actions beside Restart, Stop and Roll back.
+    #[serde(default)]
+    actions: IndexMap<String, ActionDecl>,
+}
+
+/// `spec` of a `terraform` unit.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerraformSpec {
+    /// Environment of the OpenTofu process, over the target's.
+    #[serde(default)]
+    env: IndexMap<String, String>,
+    /// The token the server signs for each run.
+    #[serde(default)]
+    identity: Option<StackIdentity>,
+    #[serde(default)]
+    timeouts: StackTimeouts,
+}
+
+/// What becomes of a key that 2.x wrote in `module.yaml`, `workload.yaml` or
+/// `stack.yaml` and a `unit.yaml` does not take where it stands.
+pub(crate) fn moved_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "name" => "remove it, since the folder names the unit",
+        "tags" => "write each as one of the `labels`, read as `unit.labels.*`",
+        "runner" => "remove it; the unit runs on the `terraform` target its `when` selects",
+        "watch" => "`watch: { drift: … }` is now `drift: { every: … }`",
+        "tasks" | "handlers" | "actions" | "facts" | "disrupts" | "resources" | "namespace"
+        | "files" | "timeouts" | "restart_on" | "env" | "identity" => "goes under `spec`",
+        "job" | "volumes" | "variables" | "policies" | "namespaces" | "node_pools"
+        | "manifests" | "secrets" => "list these under `spec.resources`, in the order they apply",
+        _ => return None,
+    })
+}
+
+fn parse<S: for<'de> Deserialize<'de> + Default>(
+    unit: &UnitId,
+    yaml: &str,
+) -> crate::Result<Unit<S>> {
+    let empty = serde_yaml::from_str(yaml).is_ok_and(|v: serde_yaml::Value| v.is_null());
+    serde_yaml::from_str(if empty { "{}" } else { yaml }).map_err(|e| {
+        let text = e.to_string();
+        let moved = text.split_once("unknown field `").and_then(|(_, rest)| {
+            let key = rest.split('`').next()?;
+            Some(format!("`{key}`: {}", moved_key(key)?))
+        });
+        match moved {
+            Some(moved) => refuse(unit, &format!("{text}; {moved}")),
+            None => refuse(unit, &text),
+        }
+    })
+}
+
+fn refuse(unit: &UnitId, why: &str) -> crate::Error {
+    crate::error::user(
+        format!("{} is not valid: {why}.", unit.file()),
+        &["Fix the file and run `buckle validate` again."],
+    )
+}
+
+impl ModuleConfig {
+    /// Reads `host/ID/unit.yaml`.
+    pub fn parse(id: &str, yaml: &str) -> crate::Result<Self> {
+        let path = UnitId::new(Driver::Host, id);
+        let unit: Unit<HostSpec> = parse(&path, yaml)?;
+        let policy = match unit.removal {
+            None => None,
+            Some(UnitRemoval::Remove) => Some(RemovalPolicy::Cleanup),
+            Some(UnitRemoval::Keep) => Some(RemovalPolicy::Leave),
+            Some(UnitRemoval::Purge) => {
+                return Err(refuse(
+                    &path,
+                    "`removal: purge` is for units that hold data of their own; a host unit takes `remove` or `keep`",
+                ));
+            }
+        };
+        let mut config = ModuleConfig {
+            name: id.to_owned(),
+            description: unit.description,
+            labels: unit.labels,
+            when: unit.when,
+            needs: unit.needs,
+            vars: unit.vars,
+            approval: unit.approval,
+            parallel: unit.parallel,
+            max_failures: unit.max_failures,
+            bake: unit.bake,
+            drift: unit.drift,
+            health: unit.health,
+            removal: RemovalConfig { policy },
+            tasks: unit.spec.tasks,
+            handlers: unit.spec.handlers,
+            actions: unit.spec.actions,
+            disrupts: unit.spec.disrupts,
+            facts: unit.spec.facts,
+        };
+        let tasks = config.tasks.iter_mut().chain(config.handlers.values_mut());
+        let actions = config.actions.values_mut().map(|a| &mut a.task);
+        for notify in tasks.chain(actions).flat_map(|t| &mut t.notify) {
+            *notify = handler(notify).map_err(|why| refuse(&path, &why))?;
+        }
+        Ok(config)
+    }
+
+    pub fn path(&self) -> UnitId {
+        UnitId::new(Driver::Host, &self.name)
+    }
+}
+
+/// A `notify` entry as the host driver keeps it: `restart`, or
+/// `docker:restart` for the handler written `host/docker:restart`.
+fn handler(raw: &str) -> Result<String, String> {
+    match raw.split_once(':') {
+        None => Ok(raw.to_owned()),
+        Some((unit, name)) => match unit.strip_prefix("host/") {
+            Some(id) => Ok(format!("{id}:{name}")),
+            None => Err(format!(
+                "`notify` names the handler '{raw}' of another unit; write that unit's path, as in `host/{unit}:{name}`"
+            )),
+        },
+    }
+}
+
+impl WorkloadConfig {
+    /// Reads the `unit.yaml` of a `nomad` or `kubernetes` unit.
+    pub fn parse(kind: ClusterKind, id: &str, yaml: &str) -> crate::Result<Self> {
+        let path = UnitId::new(kind.into(), id);
+        let unit: Unit<ClusterUnitSpec> = parse(&path, yaml)?;
+        if let Some(entry) = unit
+            .spec
+            .resources
+            .iter()
+            .find(|r| r.kind.scheduler().is_some_and(|k| k != kind))
+        {
+            return Err(refuse(
+                &path,
+                &format!(
+                    "`spec.resources` lists the {}, which the {kind} driver does not apply",
+                    entry.describe()
+                ),
+            ));
+        }
+        Ok(WorkloadConfig {
+            kind,
+            name: id.to_owned(),
+            description: unit.description,
+            labels: unit.labels,
+            when: unit.when,
+            needs: unit.needs,
+            vars: unit.vars,
+            approval: unit.approval,
+            parallel: unit.parallel,
+            max_failures: unit.max_failures,
+            bake: unit.bake,
+            drift: unit.drift,
+            health: unit.health,
+            removal: match unit.removal {
+                None | Some(UnitRemoval::Remove) => WorkloadRemoval::Stop,
+                Some(UnitRemoval::Purge) => WorkloadRemoval::Purge,
+                Some(UnitRemoval::Keep) => WorkloadRemoval::Keep,
+            },
+            files: unit.spec.files,
+            resources: unit.spec.resources,
+            namespace: unit.spec.namespace,
+            timeouts: unit.spec.timeouts,
+            restart_on: unit.spec.restart_on,
+            actions: unit.spec.actions,
+        })
+    }
+
+    pub fn path(&self) -> UnitId {
+        UnitId::new(self.kind.into(), &self.name)
+    }
+}
+
+impl StackConfig {
+    /// Reads `terraform/ID/unit.yaml`.
+    pub fn parse(id: &str, yaml: &str) -> crate::Result<Self> {
+        let path = UnitId::new(Driver::Terraform, id);
+        let unit: Unit<TerraformSpec> = parse(&path, yaml)?;
+        if unit.parallel.is_some() || unit.max_failures.is_some() {
+            return Err(refuse(
+                &path,
+                "`parallel` and `max_failures` are for units that run on several targets, and a terraform unit runs on one",
+            ));
+        }
+        Ok(StackConfig {
+            name: id.to_owned(),
+            description: unit.description,
+            labels: unit.labels,
+            when: unit.when,
+            // Chosen among the fleet's targets once those are known.
+            runner: String::new(),
+            needs: unit.needs,
+            vars: unit.vars,
+            approval: match unit.approval {
+                None | Some(ApprovalPolicy::IfDestructive) => StackApproval::IfDestructive,
+                Some(ApprovalPolicy::Required) => StackApproval::Required,
+                Some(ApprovalPolicy::Auto) => {
+                    return Err(refuse(
+                        &path,
+                        "`approval: auto` is not for terraform units, since Terraform cannot undo a delete; use `if_destructive` or `required`",
+                    ));
+                }
+            },
+            bake: unit.bake,
+            watch: StackWatch {
+                drift: unit
+                    .drift
+                    .and_then(|d| d.every)
+                    .unwrap_or(StackWatch::default().drift),
+            },
+            drift: unit.drift,
+            health: unit.health,
+            removal: match unit.removal {
+                None | Some(UnitRemoval::Keep) => StackRemoval::Keep,
+                Some(UnitRemoval::Purge) => StackRemoval::Destroy,
+                Some(UnitRemoval::Remove) => {
+                    return Err(refuse(
+                        &path,
+                        "`removal: remove` would leave it unclear what becomes of the resources; use `keep`, or `purge` to destroy them",
+                    ));
+                }
+            },
+            env: unit.spec.env,
+            identity: unit.spec.identity,
+            timeouts: unit.spec.timeouts,
+        })
+    }
+
+    pub fn path(&self) -> UnitId {
+        UnitId::new(Driver::Terraform, &self.name)
+    }
+}
+
+macro_rules! scope {
+    ($($config:ty),+) => {$(
+        impl $config {
+            /// The unit as `unit.*` reads it.
+            pub fn scope(&self) -> UnitScope {
+                UnitScope {
+                    path: self.path(),
+                    labels: selector_labels(&self.labels),
+                }
+            }
+        }
+    )+};
+}
+scope!(ModuleConfig, WorkloadConfig, StackConfig);
+
+/// A unit's or target's labels as selector values (`unit.labels.*`).
+pub fn selector_labels(labels: &IndexMap<String, serde_yaml::Value>) -> crate::selectors::Labels {
+    labels
+        .iter()
+        .filter_map(|(k, v)| Some((k.clone(), serde_json::to_value(v).ok()?)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case("nomad/grafana", Need::unit(Driver::Nomad, "grafana"))]
+    #[case("host/docker", Need::unit(Driver::Host, "docker"))]
+    #[case("group: k3s-servers", Need::Group("k3s-servers".into()))]
+    #[case(
+        "nomad/vault@home",
+        Need::Placement { unit: UnitId::new(Driver::Nomad, "vault"), target: "home".into() }
+    )]
+    fn needs_name_units_by_path(#[case] raw: &str, #[case] expected: Need) {
+        let need: Need = raw.parse().unwrap();
+        assert_eq!(need, expected);
+        assert_eq!(need.to_string().parse(), Ok(expected));
+    }
+
+    #[rstest]
+    #[case::bare("docker", "host/docker")]
+    #[case::module("module:docker", "host/docker")]
+    #[case::workload("workload:vault:home", "nomad/vault@home")]
+    #[case::stack("stack:dns", "terraform/dns")]
+    #[case::driver("docker/web", "not a driver")]
+    #[case::deep("nomad/a/b", "not a unit")]
+    #[case::no_target("nomad/a@", "no target")]
+    #[case::no_group("group:", "no group")]
+    fn other_needs_are_refused_with_what_to_write(#[case] raw: &str, #[case] hint: &str) {
+        let why = raw.parse::<Need>().unwrap_err();
+        assert!(why.contains(hint), "{why}");
+    }
+
+    /// Buckle's own keys mean the same in a unit of any driver.
+    #[test]
+    fn every_driver_takes_buckles_keys() {
+        let yaml = "description: d\nlabels: { tier: infra }\nwhen: 'true'\nneeds: [host/a]\nvars: { v: 1 }\napproval: required\nbake: 1m\ndrift: { every: 6h, approval: auto }\nhealth: [{ http: { url: 'http://x' } }]\nremoval: keep\n";
+        let host = ModuleConfig::parse("u", yaml).unwrap();
+        let nomad = WorkloadConfig::parse(ClusterKind::Nomad, "u", yaml).unwrap();
+        let terraform = StackConfig::parse("u", yaml).unwrap();
+        assert_eq!(host.path().to_string(), "host/u");
+        assert_eq!(nomad.path().to_string(), "nomad/u");
+        assert_eq!(terraform.path().to_string(), "terraform/u");
+        for (labels, needs, drift) in [
+            (host.labels, host.needs, host.drift),
+            (nomad.labels, nomad.needs, nomad.drift),
+            (terraform.labels, terraform.needs, terraform.drift),
+        ] {
+            assert_eq!(labels["tier"], "infra");
+            assert_eq!(needs, [Need::unit(Driver::Host, "a")]);
+            assert_eq!(drift.unwrap().approval, ApprovalPolicy::Auto);
+        }
+        assert_eq!(host.removal.policy, Some(RemovalPolicy::Leave));
+        assert_eq!(nomad.removal, WorkloadRemoval::Keep);
+        assert_eq!(terraform.removal, StackRemoval::Keep);
+    }
+
+    #[test]
+    fn a_handler_of_another_unit_is_named_by_path() {
+        let unit = |notify: &str| {
+            let yaml = format!(
+                "spec:\n  tasks:\n    - command.run: {{ run: [x] }}\n      notify: ['{notify}']\n"
+            );
+            ModuleConfig::parse("u", &yaml).map(|m| m.tasks[0].notify.clone())
+        };
+        assert_eq!(unit("restart").unwrap(), ["restart"]);
+        assert_eq!(unit("host/docker:restart").unwrap(), ["docker:restart"]);
+        let err = unit("docker:restart").unwrap_err();
+        assert!(err.message().contains("host/docker:restart"), "{err}");
+    }
+}

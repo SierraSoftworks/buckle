@@ -283,13 +283,13 @@ mod tests {
         let files = [
             (
                 "buckle.yaml",
-                "version: 2\nfleet:\n  runners:\n    home: { hosts: 'host.id == \"pi\"', env: { REGION: eu, TOKEN: none } }\nvars:\n  - values: { domain: 'example.{{ vars.tld }}', tld: com, host_only: '{{ host.facts.os.id }}' }\n".to_owned(),
+                "version: 3\nfleet:\n  targets:\n    home: { driver: terraform, served_by: 'plugin.host == \"pi\"', spec: { env: { REGION: eu, TOKEN: none } } }\nvars:\n  - values: { domain: 'example.{{ vars.tld }}', tld: com, host_only: '{{ target.facts.os.id }}' }\n".to_owned(),
             ),
             (
-                "stacks/site/stack.yaml",
-                format!("name: site\nrunner: home\nidentity: {{ audience: a }}\nenv: {{ TOKEN: '{{{{ secrets.CF }}}}', JWT: '{{{{ identity.token }}}}' }}\nvars:\n  x: {value}\n"),
+                "terraform/site/unit.yaml",
+                format!("vars:\n  x: {value}\nspec:\n  identity: {{ audience: a }}\n  env: {{ TOKEN: '{{{{ secrets.CF }}}}', JWT: '{{{{ identity.token }}}}' }}\n"),
             ),
-            ("stacks/site/main.tf", format!("variable \"x\" {{\n{declaration}\n}}\n")),
+            ("terraform/site/main.tf", format!("variable \"x\" {{\n{declaration}\n}}\n")),
         ];
         for (path, content) in files {
             let path = repo.path().join(path);
@@ -344,19 +344,19 @@ mod tests {
     #[case::any("type = any", "plain", r#""plain""#, false)]
     #[case::map_of_an_output(
         "type = map(string)",
-        "'{{ stacks.dns.outputs.zones }}'",
+        "\"{{ units['terraform/dns'].outputs.zones }}\"",
         r#"{"a.com" = "z1"}"#,
         false
     )]
     #[case::number_of_an_output(
         "type = object({ n = number })",
-        "{ n: '{{ stacks.dns.outputs.count }}' }",
+        "{ n: \"{{ units['terraform/dns'].outputs.count }}\" }",
         r#"{"n" = 3}"#,
         false
     )]
     #[case::sensitive_list(
         "type = list(string)",
-        "'{{ stacks.dns.outputs.keys }}'",
+        "\"{{ units['terraform/dns'].outputs.keys }}\"",
         r#"["a", "b"]"#,
         true
     )]
@@ -384,7 +384,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unpublished("'{{ stacks.dns.outputs.gone }}'")]
+    #[case::unpublished("\"{{ units['terraform/dns'].outputs.gone }}\"")]
     #[case::undefined("'{{ vars.gone }}'")]
     fn an_input_without_a_value_is_an_error(#[case] value: &str) {
         for declaration in ["", "type = any"] {

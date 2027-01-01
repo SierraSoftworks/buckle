@@ -216,7 +216,12 @@ job "nomad-auto-update" {
 "#;
 
     fn config(yaml: &str) -> WorkloadConfig {
-        WorkloadConfig::parse(&format!("name: w\nresources: [w.nomad.hcl]\n{yaml}")).unwrap()
+        WorkloadConfig::parse(
+            crate::model::ClusterKind::Nomad,
+            "w",
+            &format!("spec:\n  resources: [w.nomad.hcl]\n{yaml}"),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -287,7 +292,7 @@ job "j" {
   }
 }
 "#;
-        let cfg = config("actions:\n  backfill: { dispatch: { job: j } }\n");
+        let cfg = config("  actions:\n    backfill: { dispatch: { job: j } }\n");
         let named = name(&cfg, discover(spec));
         assert_eq!(
             named.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),

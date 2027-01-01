@@ -753,12 +753,13 @@ crate::register_facts!(ImdsFacts);
 // Builders
 // ---------------------------------------------------------------------------
 
-fn module(yaml: &str) -> LoadedModule {
-    module_with_files(yaml, &[])
+fn module(id: &str, yaml: &str) -> LoadedModule {
+    module_with_files(id, yaml, &[])
 }
 
-fn module_with_files(yaml: &str, files: &[(&str, &str)]) -> LoadedModule {
-    let config = ModuleConfig::parse(yaml).unwrap_or_else(|e| panic!("{yaml}\n{}", e.message()));
+fn module_with_files(id: &str, yaml: &str, files: &[(&str, &str)]) -> LoadedModule {
+    let config =
+        ModuleConfig::parse(id, yaml).unwrap_or_else(|e| panic!("{yaml}\n{}", e.message()));
     let mut source = MemorySource::new();
     let mut templates = Vec::new();
     for (path, content) in files {
@@ -794,11 +795,8 @@ fn revision_with_vars(
         fleet,
         modules,
         var_files: files,
-        unloaded: Vec::new(),
         workloads: Vec::new(),
         stacks: Vec::new(),
-        unloaded_stacks: Vec::new(),
-        unloaded_workloads: Vec::new(),
         schedules: Default::default(),
     })
 }
@@ -809,11 +807,11 @@ fn revision_with_vars(
 #[rstest]
 #[case::created(
     None,
-    "codename=bookworm\nfamily=\u{ab}fact:host.facts.os.family\u{bb}\n"
+    "codename=bookworm\nfamily=\u{ab}fact:target.facts.os.family\u{bb}\n"
 )]
 #[case::updated(
     Some("codename=bookworm\nfamily=old\n"),
-    "--- current\n+++ planned\n@@ -1,2 +1,2 @@\n codename=bookworm\n-family=old\n+family=\u{ab}fact:host.facts.os.family\u{bb}\n"
+    "--- current\n+++ planned\n@@ -1,2 +1,2 @@\n codename=bookworm\n-family=old\n+family=\u{ab}fact:target.facts.os.family\u{bb}\n"
 )]
 #[tokio::test]
 async fn steps_list_and_display_the_host_values_their_templates_emitted(
@@ -824,10 +822,11 @@ async fn steps_list_and_display_the_host_values_their_templates_emitted(
         "r1",
         FLEET,
         vec![module_with_files(
-            "name: m\ntasks:\n  - test.render: { src: conf.j2, dest: '/out/{{ host.facts.arch }}' }\n",
+            "m",
+            "spec:\n  tasks:\n    - test.render: { src: conf.j2, dest: '/out/{{ target.facts.arch }}' }\n",
             &[(
                 "conf.j2",
-                "codename=bookworm\nfamily={{ host.facts.os.family }}\n",
+                "codename=bookworm\nfamily={{ target.facts.os.family }}\n",
             )],
         )],
     );
@@ -856,8 +855,8 @@ async fn steps_list_and_display_the_host_values_their_templates_emitted(
         step.facts.as_deref(),
         Some(
             &[
-                "host.facts.arch".to_owned(),
-                "host.facts.os.family".to_owned()
+                "target.facts.arch".to_owned(),
+                "target.facts.os.family".to_owned()
             ][..]
         )
     );
@@ -996,28 +995,27 @@ fn record_for(
     }
 }
 
-const FLEET: &str = "version: 2\n";
+const FLEET: &str = "version: 3\n";
 
 // ---------------------------------------------------------------------------
 // Vars, groups, selection
 // ---------------------------------------------------------------------------
 
 const VARS_FLEET: &str = r#"
-version: 2
+version: 3
 fleet:
   groups:
-    home: 'host.labels.site == "home"'
+    home: 'target.labels.site == "home"'
 vars:
   - file: vars/defaults.yaml
-  - when: 'host.groups contains "home"'
+  - when: 'target.groups contains "home"'
     values: { greeting: "home overlay" }
 "#;
 
-const VARS_MODULE: &str = r#"
-name: m
-vars: { greeting: "module default", other: "x" }
-tasks:
-  - test.file: { path: /vars/out, content: '{{ vars.greeting }}' }
+const VARS_MODULE: &str = r#"vars: { greeting: "module default", other: "x" }
+spec:
+  tasks:
+    - test.file: { path: /vars/out, content: '{{ vars.greeting }}' }
 "#;
 
 #[rstest]
@@ -1041,7 +1039,7 @@ async fn vars_follow_the_documented_precedence(
     let rev = revision_with_vars(
         "r1",
         VARS_FLEET,
-        vec![module(VARS_MODULE)],
+        vec![module("m", VARS_MODULE)],
         &[("vars/defaults.yaml", defaults)],
     );
     let sys = FakeSystem::new();
@@ -1061,14 +1059,14 @@ async fn vars_reference_facts_labels_and_other_vars_lazily() {
         "r1",
         FLEET,
         vec![module(
-            r#"
-name: m
-vars:
+            "m",
+            r#"vars:
   version: "1.2"
-  url: 'https://example/{{ vars.name }}-{{ vars.version }}-{{ host.facts.arch }}'
-  name: 'tool-{{ host.labels.role }}'
-tasks:
-  - test.file: { path: /vars/out, content: '{{ vars.url }}' }
+  url: 'https://example/{{ vars.name }}-{{ vars.version }}-{{ target.facts.arch }}'
+  name: 'tool-{{ target.labels.role }}'
+spec:
+  tasks:
+    - test.file: { path: /vars/out, content: '{{ vars.url }}' }
 "#,
         )],
     );
@@ -1088,7 +1086,8 @@ async fn var_reference_cycles_are_user_errors_naming_the_cycle() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\nvars: { a: '{{ vars.b }}', b: '{{ vars.c }}', c: '{{ vars.a }}' }\ntasks: [ { test.file: { path: /x, content: '{{ vars.a }}' } } ]\n",
+            "m",
+            "vars: { a: '{{ vars.b }}', b: '{{ vars.c }}', c: '{{ vars.a }}' }\nspec:\n  tasks: [ { test.file: { path: /x, content: '{{ vars.a }}' } } ]\n",
         )],
     );
     let plan = plan(&inputs(rev, &FakeSystem::new())).await;
@@ -1112,7 +1111,8 @@ async fn undefined_var_and_secret_references_in_vars_are_user_errors() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\nvars: { a: '{{ vars.nope }}' }\ntasks: [ { test.file: { path: /x } } ]\n",
+            "m",
+            "vars: { a: '{{ vars.nope }}' }\nspec:\n  tasks: [ { test.file: { path: /x } } ]\n",
         )],
     );
     let plan = self::plan(&inputs(rev, &FakeSystem::new())).await;
@@ -1122,9 +1122,10 @@ async fn undefined_var_and_secret_references_in_vars_are_user_errors() {
 
     let rev = revision(
         "r1",
-        "version: 2\nsecrets: { token: { env: T } }\n",
+        "version: 3\nsecrets: { token: { env: T } }\n",
         vec![module(
-            "name: m\nvars: { a: '{{ secrets.token }}' }\ntasks: [ { test.file: { path: /x } } ]\n",
+            "m",
+            "vars: { a: '{{ secrets.token }}' }\nspec:\n  tasks: [ { test.file: { path: /x } } ]\n",
         )],
     );
     let mut inputs = inputs(rev, &FakeSystem::new());
@@ -1160,9 +1161,12 @@ async fn a_steps_progress_is_sent_redacted_and_clipped() {
     let rev = revision(
         "r1",
         FLEET,
-        vec![module(&format!(
-            "name: m\ntasks:\n  - command.run: {{ run: [dpkg, --configure, -a], prints: ['Setting up libc6', 'token hunter2-progress', '{long}'] }}\n"
-        ))],
+        vec![module(
+            "m",
+            &format!(
+                "spec:\n  tasks:\n    - command.run: {{ run: [dpkg, --configure, -a], prints: ['Setting up libc6', 'token hunter2-progress', '{long}'] }}\n"
+            ),
+        )],
     );
     let mut inputs = inputs(rev, &FakeSystem::new());
     let mut store = SecretStore::new();
@@ -1216,9 +1220,13 @@ async fn vars_errors_in_unselected_modules_do_not_fail_the_plan() {
         FLEET,
         vec![
             module(
-                "name: broken\nwhen: 'host.labels.role == \"never\"'\nvars: { a: '{{ vars.nope }}' }\n",
+                "broken",
+                "when: 'target.labels.role == \"never\"'\nvars: { a: '{{ vars.nope }}' }\n",
             ),
-            module("name: fine\ntasks: [ { test.file: { path: /fine } } ]\n"),
+            module(
+                "fine",
+                "spec:\n  tasks: [ { test.file: { path: /fine } } ]\n",
+            ),
         ],
     );
     let plan = plan(&inputs(rev, &FakeSystem::new())).await;
@@ -1231,18 +1239,18 @@ async fn groups_derive_from_labels_and_facts_and_select_modules() {
     let rev = revision(
         "r1",
         r#"
-version: 2
+version: 3
 fleet:
   groups:
-    home: 'host.labels.site == "home"'
-    arm: 'host.facts.arch == "aarch64"'
-    cloud: 'host.facts.cloud.provider in ["oci", "azure"]'
+    home: 'target.labels.site == "home"'
+    arm: 'target.facts.arch == "aarch64"'
+    cloud: 'target.facts.cloud.provider in ["oci", "azure"]'
 "#,
         vec![
-            module("name: on_arm\nwhen: 'host.groups contains \"arm\"'\n"),
-            module("name: on_home\nwhen: 'host.groups contains \"home\"'\n"),
-            module("name: on_cloud\nwhen: 'host.groups contains \"cloud\"'\n"),
-            module("name: always\n"),
+            module("on_arm", "when: 'target.groups contains \"arm\"'\n"),
+            module("on_home", "when: 'target.groups contains \"home\"'\n"),
+            module("on_cloud", "when: 'target.groups contains \"cloud\"'\n"),
+            module("always", ""),
         ],
     );
     let sys = FakeSystem::new();
@@ -1259,7 +1267,8 @@ async fn server_labels_override_agent_labels_in_selection() {
         "r1",
         FLEET,
         vec![module(
-            "name: workers\nwhen: 'host.labels.role == \"worker\"'\n",
+            "workers",
+            "when: 'target.labels.role == \"worker\"'\n",
         )],
     );
     let sys = FakeSystem::new();
@@ -1300,23 +1309,29 @@ async fn a_failing_fact_provider_makes_dependent_selection_indeterminate_not_uns
     let rev = revision(
         "r1",
         r#"
-version: 2
+version: 3
 fleet:
   groups:
-    cloud: 'host.facts.test.imds.provider == "oci"'
-    home: 'host.labels.site == "home"'
+    cloud: 'target.facts.test.imds.provider == "oci"'
+    home: 'target.labels.site == "home"'
 "#,
         vec![
             module(
-                "name: oci\nwhen: 'host.facts.test.imds.provider == \"oci\"'\ntasks: [ { test.file: { path: /unc/oci } } ]\n",
+                "oci",
+                "when: 'target.facts.test.imds.provider == \"oci\"'\nspec:\n  tasks: [ { test.file: { path: /unc/oci } } ]\n",
             ),
             module(
-                "name: cloud\nwhen: 'host.groups contains \"cloud\"'\ntasks: [ { test.file: { path: /unc/cloud } } ]\n",
+                "cloud",
+                "when: 'target.groups contains \"cloud\"'\nspec:\n  tasks: [ { test.file: { path: /unc/cloud } } ]\n",
             ),
             module(
-                "name: home\nwhen: 'host.groups contains \"home\"'\ntasks: [ { test.file: { path: /unc/home } } ]\n",
+                "home",
+                "when: 'target.groups contains \"home\"'\nspec:\n  tasks: [ { test.file: { path: /unc/home } } ]\n",
             ),
-            module("name: after\nneeds: [oci]\ntasks: [ { test.file: { path: /unc/after } } ]\n"),
+            module(
+                "after",
+                "needs: [host/oci]\nspec:\n  tasks: [ { test.file: { path: /unc/after } } ]\n",
+            ),
         ],
     );
     let sys = FakeSystem::new().with_file("/facts/imds", "fail", FilePerms::mode(0o644));
@@ -1333,7 +1348,7 @@ fleet:
     assert!(
         indeterminate(&plan, "oci")
             .reason
-            .contains("host.facts.test.imds"),
+            .contains("target.facts.test.imds"),
         "{plan:#?}"
     );
     assert!(
@@ -1387,7 +1402,8 @@ async fn a_provider_failure_after_a_good_collection_keeps_selecting_on_the_last_
         "r1",
         FLEET,
         vec![module(
-            "name: oci\nwhen: 'host.facts.test.imds.provider == \"oci\"'\ntasks: [ { test.file: { path: /unc/oci } } ]\n",
+            "oci",
+            "when: 'target.facts.test.imds.provider == \"oci\"'\nspec:\n  tasks: [ { test.file: { path: /unc/oci } } ]\n",
         )],
     );
     let sys = FakeSystem::new().with_file("/facts/imds", "fail", FilePerms::mode(0o644));
@@ -1413,7 +1429,8 @@ async fn a_task_when_reading_unavailable_facts_keeps_the_resource_unplanned() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: /unc/m }\n    when: 'host.facts.test.imds.provider == \"oci\"'\n  - test.file: { path: /unc/plain }\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: /unc/m }\n      when: 'target.facts.test.imds.provider == \"oci\"'\n    - test.file: { path: /unc/plain }\n",
         )],
     );
     let sys = FakeSystem::new().with_file("/facts/imds", "fail", FilePerms::mode(0o644));
@@ -1444,10 +1461,16 @@ async fn a_module_whose_vars_fail_to_render_keeps_its_resources(
         "r1",
         FLEET,
         vec![
-            module(&format!(
-                "name: m\n{when}vars: {{ enabled: true, a: '{{{{ vars.nope }}}}' }}\ntasks: [ {{ test.file: {{ path: /unc/m }} }} ]\n"
-            )),
-            module("name: n\nneeds: [m]\ntasks: [ { test.file: { path: /unc/n } } ]\n"),
+            module(
+                "m",
+                &format!(
+                    "{when}vars: {{ enabled: true, a: '{{{{ vars.nope }}}}' }}\nspec:\n  tasks: [ {{ test.file: {{ path: /unc/m }} }} ]\n"
+                ),
+            ),
+            module(
+                "n",
+                "needs: [host/m]\nspec:\n  tasks: [ { test.file: { path: /unc/n } } ]\n",
+            ),
         ],
     );
     let sys = FakeSystem::new();
@@ -1468,24 +1491,8 @@ async fn a_module_whose_vars_fail_to_render_keeps_its_resources(
 }
 
 #[tokio::test]
-async fn a_module_directory_without_module_yaml_keeps_its_resources() {
-    let mut rev = Arc::try_unwrap(revision("r1", FLEET, vec![module("name: other\n")])).unwrap();
-    rev.unloaded = vec!["half".into()];
-    let rev = Arc::new(rev);
-    let sys = FakeSystem::new();
-    let mut inputs = uncertain_inputs(rev, &sys, &["half"]);
-    inputs.facts_frozen = true;
-    let plan = plan(&inputs).await;
-    assert!(plan.removals.is_empty(), "{:#?}", plan.removals);
-    assert!(indeterminate(&plan, "half").reason.contains("module.yaml"));
-    let (outcome, _) = apply_plan(&inputs, &plan).await;
-    assert!(outcome.succeeded);
-    assert!(sys.exists("/unc/half"));
-}
-
-#[tokio::test]
 async fn removals_can_be_listed_but_not_applied() {
-    let rev = revision("r1", FLEET, vec![module("name: other\n")]);
+    let rev = revision("r1", FLEET, vec![module("other", "")]);
     let sys = FakeSystem::new();
     let mut inputs = uncertain_inputs(rev, &sys, &["gone"]);
     inputs.facts_frozen = true;
@@ -1519,11 +1526,11 @@ async fn modules_are_ordered_along_needs_deterministically() {
         "r1",
         FLEET,
         vec![
-            module("name: c\nneeds: [b]\n"),
-            module("name: zeta\n"),
-            module("name: b\nneeds: [a]\n"),
-            module("name: a\n"),
-            module("name: alpha\n"),
+            module("c", "needs: [host/b]\n"),
+            module("zeta", ""),
+            module("b", "needs: [host/a]\n"),
+            module("a", ""),
+            module("alpha", ""),
         ],
     );
     let plan = plan(&inputs(rev, &FakeSystem::new())).await;
@@ -1537,8 +1544,8 @@ async fn needs_cycles_are_reported() {
         "r1",
         FLEET,
         vec![
-            module("name: a\nneeds: [b]\n"),
-            module("name: b\nneeds: [a]\n"),
+            module("a", "needs: [host/b]\n"),
+            module("b", "needs: [host/a]\n"),
         ],
     );
     let report = validate(&rev).unwrap();
@@ -1558,8 +1565,8 @@ async fn a_selected_module_needing_an_unselected_one_plans_without_it() {
         "r1",
         FLEET,
         vec![
-            module("name: docker\nwhen: 'host.labels.docker == true'\n"),
-            module("name: nomad\nneeds: [docker]\n"),
+            module("docker", "when: 'target.labels.docker == true'\n"),
+            module("nomad", "needs: [host/docker]\n"),
         ],
     );
     let plan = plan(&inputs(rev, &FakeSystem::new())).await;
@@ -1568,7 +1575,7 @@ async fn a_selected_module_needing_an_unselected_one_plans_without_it() {
 
 #[tokio::test]
 async fn a_selected_module_needing_a_missing_one_is_a_user_error() {
-    let rev = revision("r1", FLEET, vec![module("name: nomad\nneeds: [docker]\n")]);
+    let rev = revision("r1", FLEET, vec![module("nomad", "needs: [host/docker]\n")]);
     let err = plan_err(&inputs(rev, &FakeSystem::new())).await;
     assert!(err.is(crate::error::Kind::User));
     assert!(err.message().contains("'nomad'"), "{}", err.message());
@@ -1590,10 +1597,12 @@ async fn independent_modules_apply_concurrently() {
         FLEET,
         vec![
             module(
-                "name: a\ntasks: [ { test.file: { path: /par/a, run: par1, signal: par1-a, wait_for: par1-b } } ]\n",
+                "a",
+                "spec:\n  tasks: [ { test.file: { path: /par/a, run: par1, signal: par1-a, wait_for: par1-b } } ]\n",
             ),
             module(
-                "name: b\ntasks: [ { test.file: { path: /par/b, run: par1, signal: par1-b, wait_for: par1-a } } ]\n",
+                "b",
+                "spec:\n  tasks: [ { test.file: { path: /par/b, run: par1, signal: par1-b, wait_for: par1-a } } ]\n",
             ),
         ],
     );
@@ -1614,9 +1623,13 @@ async fn applies_sharing_a_state_directory_run_one_at_a_time() {
         FLEET,
         vec![
             module(
-                "name: a\ntasks: [ { test.file: { path: /lock/a, run: lock1, signal: lock1-a, wait_for: lock1-go } } ]\n",
+                "a",
+                "spec:\n  tasks: [ { test.file: { path: /lock/a, run: lock1, signal: lock1-a, wait_for: lock1-go } } ]\n",
             ),
-            module("name: b\ntasks: [ { test.file: { path: /lock/b, run: lock1 } } ]\n"),
+            module(
+                "b",
+                "spec:\n  tasks: [ { test.file: { path: /lock/b, run: lock1 } } ]\n",
+            ),
         ],
     );
     let sys = FakeSystem::new();
@@ -1635,7 +1648,7 @@ async fn applies_sharing_a_state_directory_run_one_at_a_time() {
         )
         .with_frozen_facts(default_facts())
         .with_select(Some(
-            Filter::new(format!("module.name == \"{module}\"")).unwrap(),
+            Filter::new(format!("unit.id == \"{module}\"")).unwrap(),
         ))
     };
     let (first, second) = (only("a"), only("b"));
@@ -1674,10 +1687,12 @@ async fn parallelism_one_runs_modules_sequentially() {
         FLEET,
         vec![
             module(
-                "name: a\ntasks: [ { test.file: { path: /seq/a, run: seq1, sleep_ms: 20 } } ]\n",
+                "a",
+                "spec:\n  tasks: [ { test.file: { path: /seq/a, run: seq1, sleep_ms: 20 } } ]\n",
             ),
             module(
-                "name: b\ntasks: [ { test.file: { path: /seq/b, run: seq1, sleep_ms: 20 } } ]\n",
+                "b",
+                "spec:\n  tasks: [ { test.file: { path: /seq/b, run: seq1, sleep_ms: 20 } } ]\n",
             ),
         ],
     );
@@ -1707,10 +1722,12 @@ async fn locked_steps_serialise_across_modules_while_unlocked_ones_overlap() {
         FLEET,
         vec![
             module(
-                "name: a\ntasks:\n  - test.file: { path: /lock/a-free, run: lock1, signal: lock1-a, wait_for: lock1-b }\n  - test.locked: { path: /lock/a-locked, run: lock1, sleep_ms: 15 }\n",
+                "a",
+                "spec:\n  tasks:\n    - test.file: { path: /lock/a-free, run: lock1, signal: lock1-a, wait_for: lock1-b }\n    - test.locked: { path: /lock/a-locked, run: lock1, sleep_ms: 15 }\n",
             ),
             module(
-                "name: b\ntasks:\n  - test.file: { path: /lock/b-free, run: lock1, signal: lock1-b, wait_for: lock1-a }\n  - test.locked: { path: /lock/b-locked, run: lock1, sleep_ms: 15 }\n",
+                "b",
+                "spec:\n  tasks:\n    - test.file: { path: /lock/b-free, run: lock1, signal: lock1-b, wait_for: lock1-a }\n    - test.locked: { path: /lock/b-locked, run: lock1, sleep_ms: 15 }\n",
             ),
         ],
     );
@@ -1743,7 +1760,8 @@ async fn tasks_within_a_module_run_in_declaration_order() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: /ord/1, run: ord1 }\n  - test.file: { path: /ord/2, run: ord1 }\n  - test.file: { path: /ord/3, run: ord1 }\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: /ord/1, run: ord1 }\n    - test.file: { path: /ord/2, run: ord1 }\n    - test.file: { path: /ord/3, run: ord1 }\n",
         )],
     );
     let (outcome, events) = apply(&inputs(rev, &FakeSystem::new())).await;
@@ -1789,29 +1807,33 @@ async fn tasks_within_a_module_run_in_declaration_order() {
 // Handlers
 // ---------------------------------------------------------------------------
 
-const HANDLER_MODULES: &[&str] = &[
-    r#"
-name: nomad
-needs: [docker]
-tasks:
-  - test.file: { path: /h/a, content: a, run: hand1 }
-    notify: [reload-nomad, restart-nomad, docker:restart-docker]
-  - test.file: { path: /h/b, content: b, run: hand1 }
-    notify: [daemon-reload, restart-nomad, misc]
-  - test.file: { path: /h/noop, content: present, run: hand1 }
-    notify: [reload-other]
-handlers:
-  daemon-reload: { systemd.daemon_reload: { run: hand1 } }
-  restart-nomad: { systemd.restart: { name: nomad, run: hand1 } }
-  reload-nomad: { systemd.reload: { name: nomad, run: hand1 } }
-  reload-other: { systemd.reload: { name: other, run: hand1 } }
-  misc: { test.file: { path: /h/misc-handler, content: ran, run: hand1 } }
+const HANDLER_MODULES: &[(&str, &str)] = &[
+    (
+        "nomad",
+        r#"needs: [host/docker]
+spec:
+  tasks:
+    - test.file: { path: /h/a, content: a, run: hand1 }
+      notify: [reload-nomad, restart-nomad, host/docker:restart-docker]
+    - test.file: { path: /h/b, content: b, run: hand1 }
+      notify: [daemon-reload, restart-nomad, misc]
+    - test.file: { path: /h/noop, content: present, run: hand1 }
+      notify: [reload-other]
+  handlers:
+    daemon-reload: { systemd.daemon_reload: { run: hand1 } }
+    restart-nomad: { systemd.restart: { name: nomad, run: hand1 } }
+    reload-nomad: { systemd.reload: { name: nomad, run: hand1 } }
+    reload-other: { systemd.reload: { name: other, run: hand1 } }
+    misc: { test.file: { path: /h/misc-handler, content: ran, run: hand1 } }
 "#,
-    r#"
-name: docker
-handlers:
-  restart-docker: { systemd.restart: { name: docker, run: hand1 } }
+    ),
+    (
+        "docker",
+        r#"spec:
+  handlers:
+    restart-docker: { systemd.restart: { name: docker, run: hand1 } }
 "#,
+    ),
 ];
 
 #[tokio::test]
@@ -1819,7 +1841,10 @@ async fn handlers_dedupe_order_and_subsume_and_may_belong_to_other_modules() {
     let rev = revision(
         "r1",
         FLEET,
-        HANDLER_MODULES.iter().map(|m| module(m)).collect(),
+        HANDLER_MODULES
+            .iter()
+            .map(|(id, m)| module(id, m))
+            .collect(),
     );
     let sys = FakeSystem::new().with_file("/h/noop", "present", FilePerms::mode(0o644));
     let inputs = inputs(rev, &sys);
@@ -1898,7 +1923,8 @@ async fn handlers_run_only_when_a_notifying_step_really_changed() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: /hc/a, run: hand3, unchanged: true }\n    notify: [restart]\nhandlers:\n  restart: { systemd.restart: { name: m, run: hand3 } }\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: /hc/a, run: hand3, unchanged: true }\n      notify: [restart]\n  handlers:\n    restart: { systemd.restart: { name: m, run: hand3 } }\n",
         )],
     );
     let (outcome, events) = apply(&inputs(rev, &FakeSystem::new())).await;
@@ -1918,10 +1944,12 @@ async fn handlers_dedupe_by_kind_and_target_across_declarations() {
         FLEET,
         vec![
             module(
-                "name: nomad\ntasks:\n  - test.file: { path: /hd/a, run: hand4 }\n    notify: [restart, docker:restart-nomad]\nhandlers:\n  restart: { systemd.restart: { name: nomad, run: hand4 } }\n",
+                "nomad",
+                "spec:\n  tasks:\n    - test.file: { path: /hd/a, run: hand4 }\n      notify: [restart, host/docker:restart-nomad]\n  handlers:\n    restart: { systemd.restart: { name: nomad, run: hand4 } }\n",
             ),
             module(
-                "name: docker\nhandlers:\n  restart-nomad: { systemd.restart: { name: nomad, run: hand4 } }\n",
+                "docker",
+                "spec:\n  handlers:\n    restart-nomad: { systemd.restart: { name: nomad, run: hand4 } }\n",
             ),
         ],
     );
@@ -1941,10 +1969,12 @@ async fn a_handler_of_a_later_module_runs_once_at_the_end_of_that_module() {
         FLEET,
         vec![
             module(
-                "name: common\ntasks:\n  - test.file: { path: /hl/common, run: hand5 }\n    notify: [nomad:restart]\n",
+                "common",
+                "spec:\n  tasks:\n    - test.file: { path: /hl/common, run: hand5 }\n      notify: [host/nomad:restart]\n",
             ),
             module(
-                "name: nomad\nneeds: [common]\ntasks:\n  - test.file: { path: /hl/nomad, run: hand5 }\n    notify: [restart]\nhandlers:\n  restart: { systemd.restart: { name: nomad, run: hand5 } }\n",
+                "nomad",
+                "needs: [host/common]\nspec:\n  tasks:\n    - test.file: { path: /hl/nomad, run: hand5 }\n      notify: [restart]\n  handlers:\n    restart: { systemd.restart: { name: nomad, run: hand5 } }\n",
             ),
         ],
     );
@@ -1970,13 +2000,16 @@ async fn a_handler_of_a_later_module_runs_once_at_the_end_of_that_module() {
 async fn removing_a_task_runs_the_handlers_it_notified() {
     let sys = FakeSystem::new();
     let store = Arc::new(MemoryStateStore::default());
-    let handlers = "handlers:\n  restart: { systemd.restart: { name: svc, run: hand6 } }\n";
+    let handlers = "  handlers:\n    restart: { systemd.restart: { name: svc, run: hand6 } }\n";
     let r1 = revision(
         "r1",
         FLEET,
-        vec![module(&format!(
-            "name: m\ntasks:\n  - test.file: {{ path: /hr/conf, run: hand6 }}\n    notify: [restart]\n{handlers}"
-        ))],
+        vec![module(
+            "m",
+            &format!(
+                "spec:\n  tasks:\n    - test.file: {{ path: /hr/conf, run: hand6 }}\n      notify: [restart]\n{handlers}"
+            ),
+        )],
     );
     let (outcome, _) = apply(&inputs_with_store(r1, &sys, store.clone())).await;
     assert!(outcome.succeeded);
@@ -1992,7 +2025,11 @@ async fn removing_a_task_runs_the_handlers_it_notified() {
         .filter(|c| c.starts_with("handler"))
         .count();
 
-    let r2 = revision("r2", FLEET, vec![module(&format!("name: m\n{handlers}"))]);
+    let r2 = revision(
+        "r2",
+        FLEET,
+        vec![module("m", &format!("spec:\n{handlers}"))],
+    );
     let (outcome, events) = apply(&inputs_with_store(r2, &sys, store.clone())).await;
     assert!(outcome.succeeded, "{outcome:#?}");
     assert_eq!(outcome.removals, 1);
@@ -2019,7 +2056,8 @@ async fn a_failing_handler_fails_its_module() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: /hf/a, run: hand2 }\n    notify: [boom]\nhandlers:\n  boom: { systemd.restart: { name: x, run: hand2, fail: true } }\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: /hf/a, run: hand2 }\n      notify: [boom]\n  handlers:\n    boom: { systemd.restart: { name: x, run: hand2, fail: true } }\n",
         )],
     );
     let (outcome, events) = apply(&inputs(rev, &FakeSystem::new())).await;
@@ -2040,10 +2078,19 @@ async fn a_failing_handler_fails_its_module() {
 // Deferral and facts refresh
 // ---------------------------------------------------------------------------
 
-const PROVIDER_MODULES: &[&str] = &[
-    "name: p\nfacts: { provides: [test.counter] }\ntasks: [ { test.file: { path: /facts/counter, content: \"42\", run: defer1 } } ]\n",
-    "name: q\nneeds: [p]\ntasks: [ { test.file: { path: /defer/out, content: 'v={{ host.facts.test.counter.value }}', run: defer1 } } ]\n",
-    "name: r\nneeds: [q]\ntasks: [ { test.file: { path: /defer/r, content: r, run: defer1 } } ]\n",
+const PROVIDER_MODULES: &[(&str, &str)] = &[
+    (
+        "p",
+        "spec:\n  facts: { provides: [test.counter] }\n  tasks: [ { test.file: { path: /facts/counter, content: \"42\", run: defer1 } } ]\n",
+    ),
+    (
+        "q",
+        "needs: [host/p]\nspec:\n  tasks: [ { test.file: { path: /defer/out, content: 'v={{ target.facts.test.counter.value }}', run: defer1 } } ]\n",
+    ),
+    (
+        "r",
+        "needs: [host/q]\nspec:\n  tasks: [ { test.file: { path: /defer/r, content: r, run: defer1 } } ]\n",
+    ),
 ];
 
 #[tokio::test]
@@ -2051,7 +2098,10 @@ async fn modules_needing_fresh_facts_are_deferred_in_plan_and_resolved_in_apply(
     let rev = revision(
         "r1",
         FLEET,
-        PROVIDER_MODULES.iter().map(|m| module(m)).collect(),
+        PROVIDER_MODULES
+            .iter()
+            .map(|(id, m)| module(id, m))
+            .collect(),
     );
     let sys = FakeSystem::new();
     let mut inputs = inputs(rev.clone(), &sys);
@@ -2109,11 +2159,13 @@ async fn a_deferred_module_that_diverges_from_its_preview_is_not_applied() {
         FLEET,
         vec![
             module(
-                "name: p\nfacts: { provides: [test.counter] }\ntasks: [ { test.file: { path: /facts/counter, content: \"7\", run: diverge1 } } ]\n",
+                "p",
+                "spec:\n  facts: { provides: [test.counter] }\n  tasks: [ { test.file: { path: /facts/counter, content: \"7\", run: diverge1 } } ]\n",
             ),
             // The resource itself is named by the provided fact.
             module(
-                "name: q\nneeds: [p]\ntasks: [ { test.file: { path: '/diverge/{{ host.facts.test.counter.value }}', run: diverge1 } } ]\n",
+                "q",
+                "needs: [host/p]\nspec:\n  tasks: [ { test.file: { path: '/diverge/{{ target.facts.test.counter.value }}', run: diverge1 } } ]\n",
             ),
         ],
     );
@@ -2138,10 +2190,12 @@ async fn a_first_install_defers_modules_whose_vars_read_facts_a_provider_will_pr
         FLEET,
         vec![
             module(
-                "name: p\nfacts: { provides: [test.counter] }\ntasks: [ { test.file: { path: /facts/counter, content: \"10.0.0.7\", run: lazy1 } } ]\n",
+                "p",
+                "spec:\n  facts: { provides: [test.counter] }\n  tasks: [ { test.file: { path: /facts/counter, content: \"10.0.0.7\", run: lazy1 } } ]\n",
             ),
             module(
-                "name: q\nneeds: [p]\nvars: { addr: '{{ host.facts.test.counter.value }}' }\ntasks: [ { test.file: { path: /lazy/q, content: 'bind={{ vars.addr }}', run: lazy1 } } ]\n",
+                "q",
+                "needs: [host/p]\nvars: { addr: '{{ target.facts.test.counter.value }}' }\nspec:\n  tasks: [ { test.file: { path: /lazy/q, content: 'bind={{ vars.addr }}', run: lazy1 } } ]\n",
             ),
         ],
     );
@@ -2181,7 +2235,8 @@ async fn a_task_excluded_by_when_never_renders_its_fields() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: '/when/{{ vars.only_on_db }}' }\n    when: 'host.labels.role == \"db\"'\n  - test.file: { path: /when/plain }\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: '/when/{{ vars.only_on_db }}' }\n      when: 'target.labels.role == \"db\"'\n    - test.file: { path: /when/plain }\n",
         )],
     );
     let plan = plan(&inputs(rev, &FakeSystem::new())).await;
@@ -2203,12 +2258,18 @@ async fn a_when_reading_provider_facts_is_decided_after_the_provider_applies(
         "r1",
         FLEET,
         vec![
-            module(&format!(
-                "name: p\nfacts: {{ provides: [test.counter] }}\ntasks: [ {{ test.file: {{ path: /facts/counter, content: \"{value}\", run: {run} }} }} ]\n"
-            )),
-            module(&format!(
-                "name: r\nwhen: 'host.facts.test.counter.value == \"42\"'\ntasks: [ {{ test.file: {{ path: /cond/{value}, content: r, run: {run} }} }} ]\n"
-            )),
+            module(
+                "p",
+                &format!(
+                    "spec:\n  facts: {{ provides: [test.counter] }}\n  tasks: [ {{ test.file: {{ path: /facts/counter, content: \"{value}\", run: {run} }} }} ]\n"
+                ),
+            ),
+            module(
+                "r",
+                &format!(
+                    "when: 'target.facts.test.counter.value == \"42\"'\nspec:\n  tasks: [ {{ test.file: {{ path: /cond/{value}, content: r, run: {run} }} }} ]\n"
+                ),
+            ),
         ],
     );
     let sys = FakeSystem::new().with_file(format!("/cond/{value}"), "old", FilePerms::mode(0o644));
@@ -2259,7 +2320,8 @@ async fn rendered_fields_take_the_type_the_kind_declares() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\nvars: { n: 2 }\ntasks: [ { test.file: { path: /typed, sleep_ms: '{{ vars.n }}', fail_times: '{{ vars.n - 2 }}' } } ]\n",
+            "m",
+            "vars: { n: 2 }\nspec:\n  tasks: [ { test.file: { path: /typed, sleep_ms: '{{ vars.n }}', fail_times: '{{ vars.n - 2 }}' } } ]\n",
         )],
     );
     let plan = plan(&inputs(rev, &FakeSystem::new())).await;
@@ -2277,7 +2339,8 @@ async fn duplicate_resource_keys_are_user_errors_naming_both_tasks() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: /dup }\n  - test.file: { path: /other }\n  - test.file: { path: /dup }\n    name: second\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: /dup }\n    - test.file: { path: /other }\n    - test.file: { path: /dup }\n      name: second\n",
         )],
     );
     let plan = plan(&inputs(rev, &FakeSystem::new())).await;
@@ -2296,7 +2359,8 @@ async fn explicit_ids_distinguish_otherwise_identical_tasks() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: /dup }\n    id: first\n  - test.file: { path: /dup }\n    id: second\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: /dup }\n      id: first\n    - test.file: { path: /dup }\n      id: second\n",
         )],
     );
     let plan = plan(&inputs(rev, &FakeSystem::new())).await;
@@ -2310,14 +2374,14 @@ async fn task_level_when_omits_tasks_and_select_narrows_without_orphaning() {
         "r1",
         FLEET,
         vec![module(
-            r#"
-name: m
-tasks:
-  - test.file: { path: /sel/net, run: sel1 }
-    tags: [network]
-  - test.file: { path: /sel/plain, run: sel1 }
-  - test.file: { path: /sel/never, run: sel1 }
-    when: 'host.labels.role == "nope"'
+            "m",
+            r#"spec:
+  tasks:
+    - test.file: { path: /sel/net, run: sel1 }
+      tags: [network]
+    - test.file: { path: /sel/plain, run: sel1 }
+    - test.file: { path: /sel/never, run: sel1 }
+      when: 'target.labels.role == "nope"'
 "#,
         )],
     );
@@ -2363,10 +2427,12 @@ async fn a_task_kind_the_platform_does_not_support_is_a_plan_error_for_its_modul
         FLEET,
         vec![
             module(
-                "name: m\ntasks:\n  - test.linux: { path: /plat/linux-only, run: plat1 }\n  - test.file: { path: /plat/any, run: plat1 }\n",
+                "m",
+                "spec:\n  tasks:\n    - test.linux: { path: /plat/linux-only, run: plat1 }\n    - test.file: { path: /plat/any, run: plat1 }\n",
             ),
             module(
-                "name: guarded\ntasks:\n  - test.linux: { path: /plat/guarded, run: plat1 }\n    when: 'host.labels.os == \"linux\"'\n  - test.file: { path: /plat/other, run: plat1 }\n",
+                "guarded",
+                "spec:\n  tasks:\n    - test.linux: { path: /plat/guarded, run: plat1 }\n      when: 'target.labels.os == \"linux\"'\n    - test.file: { path: /plat/other, run: plat1 }\n",
             ),
         ],
     );
@@ -2395,14 +2461,14 @@ async fn task_blocked_steps_are_planned_again_once_earlier_steps_changed_somethi
         "r1",
         FLEET,
         vec![module(
-            r#"
-name: m
-tasks:
-  - test.file: { path: /tool/bin, content: bin, run: blk1 }
-  - test.file: { path: /tool/conf, content: conf, run: blk1, requires: /tool/bin }
-    notify: [restart]
-handlers:
-  restart: { systemd.restart: { name: tool, run: blk1 } }
+            "m",
+            r#"spec:
+  tasks:
+    - test.file: { path: /tool/bin, content: bin, run: blk1 }
+    - test.file: { path: /tool/conf, content: conf, run: blk1, requires: /tool/bin }
+      notify: [restart]
+  handlers:
+    restart: { systemd.restart: { name: tool, run: blk1 } }
 "#,
         )],
     );
@@ -2454,9 +2520,10 @@ async fn blocked_steps_stay_blocked_when_nothing_changed_before_them() {
         "r1",
         FLEET,
         vec![module(
-            "name: m
-tasks:
-  - test.file: { path: /tool2/conf, run: blk2, requires: /tool2/bin }
+            "m",
+            "spec:
+  tasks:
+    - test.file: { path: /tool2/conf, run: blk2, requires: /tool2/bin }
 ",
         )],
     );
@@ -2501,7 +2568,8 @@ async fn a_blocked_step_that_plans_a_deletion_once_unblocked_stays_blocked() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: /tool3/bin, content: bin, run: blk3 }\n  - test.file: { path: /tool3/victim, run: blk3, requires: /tool3/bin, delete: true }\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: /tool3/bin, content: bin, run: blk3 }\n    - test.file: { path: /tool3/victim, run: blk3, requires: /tool3/bin, delete: true }\n",
         )],
     );
     let sys = FakeSystem::new().with_file("/tool3/victim", "precious", FilePerms::mode(0o644));
@@ -2528,7 +2596,8 @@ async fn after_is_rejected_rather_than_silently_ignored() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: /af/a }\n    id: a\n  - test.file: { path: /af/b }\n    after: [a]\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: /af/a }\n      id: a\n    - test.file: { path: /af/b }\n      after: [a]\n",
         )],
     );
     let report = validate(&rev).unwrap();
@@ -2546,7 +2615,8 @@ async fn always_running_steps_are_flagged() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks: [ { test.always: { path: /always/x, run: alw1 } } ]\n",
+            "m",
+            "spec:\n  tasks: [ { test.always: { path: /always/x, run: alw1 } } ]\n",
         )],
     );
     let plan = plan(&inputs(rev, &FakeSystem::new())).await;
@@ -2568,8 +2638,11 @@ async fn orphans_become_removals_with_policy_caution_and_origin() {
         "r1",
         FLEET,
         vec![
-            module("name: m\n"),
-            module("name: keep\ntasks: [ { test.file: { path: /rm/keep } } ]\n"),
+            module("m", ""),
+            module(
+                "keep",
+                "spec:\n  tasks: [ { test.file: { path: /rm/keep } } ]\n",
+            ),
         ],
     );
     let sys = FakeSystem::new()
@@ -2687,10 +2760,10 @@ async fn orphans_become_removals_with_policy_caution_and_origin() {
 
 #[rstest]
 #[case::kind_default(None, None, "test.file", RemovalPolicy::Cleanup)]
-#[case::module_policy_beats_kind(Some("leave"), None, "test.file", RemovalPolicy::Leave)]
-#[case::task_beats_module(Some("leave"), Some("cleanup"), "test.file", RemovalPolicy::Cleanup)]
+#[case::module_policy_beats_kind(Some("keep"), None, "test.file", RemovalPolicy::Leave)]
+#[case::task_beats_module(Some("keep"), Some("remove"), "test.file", RemovalPolicy::Cleanup)]
 #[case::kind_default_leave(None, None, "test.kept", RemovalPolicy::Leave)]
-#[case::module_cleanup_beats_kind_leave(Some("cleanup"), None, "test.kept", RemovalPolicy::Cleanup)]
+#[case::module_cleanup_beats_kind_leave(Some("remove"), None, "test.kept", RemovalPolicy::Cleanup)]
 #[tokio::test]
 async fn removal_policy_is_task_then_module_then_kind(
     #[case] module_policy: Option<&str>,
@@ -2699,17 +2772,18 @@ async fn removal_policy_is_task_then_module_then_kind(
     #[case] expected: RemovalPolicy,
 ) {
     let module_removal = module_policy
-        .map(|p| format!("removal: {{ policy: {p} }}\n"))
+        .map(|p| format!("removal: {p}\n"))
         .unwrap_or_default();
     let task_removal = task_policy
-        .map(|p| format!("    removal: {p}\n"))
+        .map(|p| format!("      removal: {p}\n"))
         .unwrap_or_default();
-    let yaml =
-        format!("name: m\n{module_removal}tasks:\n  - {kind}: {{ path: /pol/x }}\n{task_removal}");
+    let yaml = format!(
+        "{module_removal}spec:\n  tasks:\n    - {kind}: {{ path: /pol/x }}\n{task_removal}"
+    );
     let sys = FakeSystem::new();
     let store = Arc::new(MemoryStateStore::default());
     let inputs = inputs_with_store(
-        revision("r1", FLEET, vec![module(&yaml)]),
+        revision("r1", FLEET, vec![module("m", &yaml)]),
         &sys,
         store.clone(),
     );
@@ -2719,11 +2793,7 @@ async fn removal_policy_is_task_then_module_then_kind(
     assert!(outcome.succeeded);
 
     // Dropping the task removes or releases the file according to the policy.
-    let inputs = inputs_with_store(
-        revision("r2", FLEET, vec![module("name: m\n")]),
-        &sys,
-        store,
-    );
+    let inputs = inputs_with_store(revision("r2", FLEET, vec![module("m", "")]), &sys, store);
     let plan = self::plan(&inputs).await;
     assert_eq!(plan.removals[0].policy, expected);
     let (outcome, _) = apply_plan(&inputs, &plan).await;
@@ -2743,8 +2813,11 @@ async fn a_task_moved_between_modules_keeps_its_resource_and_record() {
         "r1",
         FLEET,
         vec![
-            module("name: a\ntasks: [ { test.file: { path: /mv/x, content: same, run: mv1 } } ]\n"),
-            module("name: b\n"),
+            module(
+                "a",
+                "spec:\n  tasks: [ { test.file: { path: /mv/x, content: same, run: mv1 } } ]\n",
+            ),
+            module("b", ""),
         ],
     );
     let (outcome, _) = apply(&inputs_with_store(r1, &sys, store.clone())).await;
@@ -2754,8 +2827,11 @@ async fn a_task_moved_between_modules_keeps_its_resource_and_record() {
         "r2",
         FLEET,
         vec![
-            module("name: a\n"),
-            module("name: b\ntasks: [ { test.file: { path: /mv/x, content: same, run: mv1 } } ]\n"),
+            module("a", ""),
+            module(
+                "b",
+                "spec:\n  tasks: [ { test.file: { path: /mv/x, content: same, run: mv1 } } ]\n",
+            ),
         ],
     );
     let inputs = inputs_with_store(r2, &sys, store.clone());
@@ -2787,7 +2863,8 @@ async fn a_task_changing_kind_for_the_same_path_is_not_deleted() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks: [ { test.file: { path: /mv/y, content: one, run: mv2 } } ]\n",
+            "m",
+            "spec:\n  tasks: [ { test.file: { path: /mv/y, content: one, run: mv2 } } ]\n",
         )],
     );
     let (outcome, _) = apply(&inputs_with_store(r1, &sys, store.clone())).await;
@@ -2798,7 +2875,8 @@ async fn a_task_changing_kind_for_the_same_path_is_not_deleted() {
         "r2",
         FLEET,
         vec![module(
-            "name: m\ntasks: [ { test.locked: { path: /mv/y, content: two, run: mv2 } } ]\n",
+            "m",
+            "spec:\n  tasks: [ { test.locked: { path: /mv/y, content: two, run: mv2 } } ]\n",
         )],
     );
     let inputs = inputs_with_store(r2, &sys, store.clone());
@@ -2827,16 +2905,16 @@ async fn bumping_a_var_inside_a_command_only_undoes_it_when_the_task_has_no_id(
     #[case] id: Option<&str>,
     #[case] orphaned: bool,
 ) {
-    let id_line = id.map(|i| format!("    id: {i}\n")).unwrap_or_default();
+    let id_line = id.map(|i| format!("      id: {i}\n")).unwrap_or_default();
     let yaml = |version: &str| {
         format!(
-            "name: m\nvars: {{ v: '{version}' }}\ntasks:\n  - command.run: {{ run: [install, 'tool-{{{{ vars.v }}}}'], remove: [uninstall, tool], log: cmd-{} }}\n{id_line}",
+            "vars: {{ v: '{version}' }}\nspec:\n  tasks:\n    - command.run: {{ run: [install, 'tool-{{{{ vars.v }}}}'], remove: [uninstall, tool], log: cmd-{} }}\n{id_line}",
             id.unwrap_or("none")
         )
     };
     let sys = FakeSystem::new();
     let store = Arc::new(MemoryStateStore::default());
-    let r1 = revision("r1", FLEET, vec![module(&yaml("1.0"))]);
+    let r1 = revision("r1", FLEET, vec![module("m", &yaml("1.0"))]);
     let report = validate(&r1).unwrap();
     assert_eq!(
         report.errors.iter().any(|e| e.message.contains("`id`")),
@@ -2846,7 +2924,7 @@ async fn bumping_a_var_inside_a_command_only_undoes_it_when_the_task_has_no_id(
     let (outcome, _) = apply(&inputs_with_store(r1, &sys, store.clone())).await;
     assert!(outcome.succeeded);
 
-    let r2 = revision("r2", FLEET, vec![module(&yaml("1.1"))]);
+    let r2 = revision("r2", FLEET, vec![module("m", &yaml("1.1"))]);
     let plan = plan(&inputs_with_store(r2, &sys, store)).await;
     assert_eq!(!plan.removals.is_empty(), orphaned, "{:#?}", plan.removals);
     assert_eq!(
@@ -2868,11 +2946,11 @@ fn templated_commands_without_an_id_are_flagged(
     #[case] id: Option<&str>,
     #[case] flagged: bool,
 ) {
-    let id_line = id.map(|i| format!("    id: {i}\n")).unwrap_or_default();
+    let id_line = id.map(|i| format!("      id: {i}\n")).unwrap_or_default();
     let yaml = format!(
-        "name: m\nvars: {{ v: '1.0' }}\ntasks:\n  - command.run: {{ run: {run}, unless: [false] }}\n{id_line}"
+        "vars: {{ v: '1.0' }}\nspec:\n  tasks:\n    - command.run: {{ run: {run}, unless: [false] }}\n{id_line}"
     );
-    let report = validate(&revision("r1", FLEET, vec![module(&yaml)])).unwrap();
+    let report = validate(&revision("r1", FLEET, vec![module("m", &yaml)])).unwrap();
     assert!(report.errors.is_empty(), "{report}");
     assert_eq!(
         report.warnings.iter().any(|w| w.message.contains("`id`")),
@@ -2889,8 +2967,14 @@ async fn state_persists_across_runs_so_removed_modules_become_orphans() {
         "r1",
         FLEET,
         vec![
-            module("name: a\ntasks: [ { test.file: { path: /runs/a, run: runs1 } } ]\n"),
-            module("name: b\ntasks: [ { test.file: { path: /runs/b, run: runs1 } } ]\n"),
+            module(
+                "a",
+                "spec:\n  tasks: [ { test.file: { path: /runs/a, run: runs1 } } ]\n",
+            ),
+            module(
+                "b",
+                "spec:\n  tasks: [ { test.file: { path: /runs/b, run: runs1 } } ]\n",
+            ),
         ],
     );
     let (outcome, _) = apply(&inputs_with_store(r1, &sys, store.clone())).await;
@@ -2905,7 +2989,8 @@ async fn state_persists_across_runs_so_removed_modules_become_orphans() {
         "r2",
         FLEET,
         vec![module(
-            "name: a\ntasks: [ { test.file: { path: /runs/a, run: runs1 } } ]\n",
+            "a",
+            "spec:\n  tasks: [ { test.file: { path: /runs/a, run: runs1 } } ]\n",
         )],
     );
     let inputs = inputs_with_store(r2, &sys, store.clone());
@@ -2960,11 +3045,12 @@ fn three_step_inputs(sys: &FakeSystem, store: Arc<RecordingStore>) -> Inputs {
         "r1",
         FLEET,
         vec![module(
-            "name: m
-tasks:
-  - test.file: { path: /sv/1 }
-  - test.file: { path: /sv/2 }
-  - test.file: { path: /sv/3 }
+            "m",
+            "spec:
+  tasks:
+    - test.file: { path: /sv/1 }
+    - test.file: { path: /sv/2 }
+    - test.file: { path: /sv/3 }
 ",
         )],
     );
@@ -3023,9 +3109,9 @@ async fn a_failed_state_save_is_reported_without_failing_the_apply() {
 async fn noop_steps_refresh_their_records_and_keep_their_origin() {
     let sys = FakeSystem::new();
     let store = Arc::new(MemoryStateStore::default());
-    let yaml = "name: m\ntasks: [ { test.file: { path: /noop/a, content: same, run: noop1 } } ]\n";
+    let yaml = "spec:\n  tasks: [ { test.file: { path: /noop/a, content: same, run: noop1 } } ]\n";
     let (outcome, _) = apply(&inputs_with_store(
-        revision("r1", FLEET, vec![module(yaml)]),
+        revision("r1", FLEET, vec![module("m", yaml)]),
         &sys,
         store.clone(),
     ))
@@ -3044,7 +3130,7 @@ async fn noop_steps_refresh_their_records_and_keep_their_origin() {
     );
 
     let inputs = inputs_with_store(
-        revision("r2", FLEET, vec![module(yaml)]),
+        revision("r2", FLEET, vec![module("m", yaml)]),
         &sys,
         store.clone(),
     );
@@ -3084,7 +3170,8 @@ async fn stale_plans_are_refused_with_both_digests() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks: [ { test.file: { path: /stale/a, content: new, run: stale1 } } ]\n",
+            "m",
+            "spec:\n  tasks: [ { test.file: { path: /stale/a, content: new, run: stale1 } } ]\n",
         )],
     );
     let sys = FakeSystem::new();
@@ -3115,7 +3202,8 @@ async fn retries_recover_from_transient_failures() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: /retry/a, run: retry1, fail_times: 2 }\n    retry: { limit: 3, delay: 1ms }\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: /retry/a, run: retry1, fail_times: 2 }\n      retry: { limit: 3, delay: 1ms }\n",
         )],
     );
     let sys = FakeSystem::new();
@@ -3143,7 +3231,8 @@ async fn failures_beyond_the_retry_limit_fail_the_module() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: /retry/b, run: retry2, fail_times: 5 }\n    retry: { limit: 1, delay: 1ms }\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: /retry/b, run: retry2, fail_times: 5 }\n      retry: { limit: 1, delay: 1ms }\n",
         )],
     );
     let (outcome, events) = apply(&inputs(rev, &FakeSystem::new())).await;
@@ -3161,18 +3250,30 @@ async fn failures_beyond_the_retry_limit_fail_the_module() {
 
 fn rollback_modules(run: &str, b_content: &str, b_fail: u32) -> Vec<LoadedModule> {
     vec![
-        module(&format!(
-            "name: a\ntasks: [ {{ test.file: {{ path: /rb/{run}/a, content: a, run: {run} }} }} ]\n"
-        )),
-        module(&format!(
-            "name: b\nneeds: [a]\ntasks: [ {{ test.file: {{ path: /rb/{run}/b, content: {b_content}, run: {run}, fail_times: {b_fail} }} }} ]\n"
-        )),
-        module(&format!(
-            "name: c\nneeds: [b]\ntasks: [ {{ test.file: {{ path: /rb/{run}/c, content: c, run: {run} }} }} ]\n"
-        )),
-        module(&format!(
-            "name: d\ntasks: [ {{ test.file: {{ path: /rb/{run}/d, content: d, run: {run}, wait_for: {run}-release }} }} ]\n"
-        )),
+        module(
+            "a",
+            &format!(
+                "spec:\n  tasks: [ {{ test.file: {{ path: /rb/{run}/a, content: a, run: {run} }} }} ]\n"
+            ),
+        ),
+        module(
+            "b",
+            &format!(
+                "needs: [host/a]\nspec:\n  tasks: [ {{ test.file: {{ path: /rb/{run}/b, content: {b_content}, run: {run}, fail_times: {b_fail} }} }} ]\n"
+            ),
+        ),
+        module(
+            "c",
+            &format!(
+                "needs: [host/b]\nspec:\n  tasks: [ {{ test.file: {{ path: /rb/{run}/c, content: c, run: {run} }} }} ]\n"
+            ),
+        ),
+        module(
+            "d",
+            &format!(
+                "spec:\n  tasks: [ {{ test.file: {{ path: /rb/{run}/d, content: d, run: {run}, wait_for: {run}-release }} }} ]\n"
+            ),
+        ),
     ]
 }
 
@@ -3260,14 +3361,16 @@ async fn rollback_reapplies_the_stable_module_and_removes_what_the_failed_revisi
         "r0",
         FLEET,
         vec![module(
-            "name: b\ntasks: [ { test.file: { path: /rb2/b, content: stable, run: rb5 } } ]\n",
+            "b",
+            "spec:\n  tasks: [ { test.file: { path: /rb2/b, content: stable, run: rb5 } } ]\n",
         )],
     );
     let r1 = revision(
         "r1",
         FLEET,
         vec![module(
-            "name: b\ntasks:\n  - test.file: { path: /rb2/extra, content: x, run: rb5 }\n  - test.file: { path: /rb2/b, content: new, run: rb5, fail_times: 99 }\n",
+            "b",
+            "spec:\n  tasks:\n    - test.file: { path: /rb2/extra, content: x, run: rb5 }\n    - test.file: { path: /rb2/b, content: new, run: rb5, fail_times: 99 }\n",
         )],
     );
     let store = Arc::new(MemoryStateStore::default());
@@ -3293,14 +3396,16 @@ async fn rollback_follows_the_stable_revisions_selection() {
         "r0",
         FLEET,
         vec![module(
-            "name: b\nwhen: 'host.labels.role == \"other\"'\ntasks: [ { test.file: { path: /rb3/stable-only, content: s, run: rb6 } } ]\n",
+            "b",
+            "when: 'target.labels.role == \"other\"'\nspec:\n  tasks: [ { test.file: { path: /rb3/stable-only, content: s, run: rb6 } } ]\n",
         )],
     );
     let r1 = revision(
         "r1",
         FLEET,
         vec![module(
-            "name: b\ntasks:\n  - test.file: { path: /rb3/new, content: n, run: rb6 }\n  - test.file: { path: /rb3/boom, run: rb6, fail_times: 99 }\n",
+            "b",
+            "spec:\n  tasks:\n    - test.file: { path: /rb3/new, content: n, run: rb6 }\n    - test.file: { path: /rb3/boom, run: rb6, fail_times: 99 }\n",
         )],
     );
     let store = Arc::new(MemoryStateStore::default());
@@ -3325,14 +3430,15 @@ async fn rollback_follows_the_stable_revisions_selection() {
 #[tokio::test]
 async fn a_deferred_module_whose_planning_fails_is_not_rolled_back() {
     let sys = FakeSystem::new();
-    let provider = "name: p\nfacts: { provides: [test.counter] }\ntasks: [ { test.file: { path: /facts/counter, content: \"7\", run: rb7 } } ]\n";
+    let provider = "spec:\n  facts: { provides: [test.counter] }\n  tasks: [ { test.file: { path: /facts/counter, content: \"7\", run: rb7 } } ]\n";
     let stable = revision(
         "r0",
         FLEET,
         vec![
-            module(provider),
+            module("p", provider),
             module(
-                "name: q\nneeds: [p]\ntasks: [ { test.file: { path: /rb4/q, content: stable, run: rb7 } } ]\n",
+                "q",
+                "needs: [host/p]\nspec:\n  tasks: [ { test.file: { path: /rb4/q, content: stable, run: rb7 } } ]\n",
             ),
         ],
     );
@@ -3340,11 +3446,15 @@ async fn a_deferred_module_whose_planning_fails_is_not_rolled_back() {
         "r1",
         FLEET,
         vec![
-            module(provider),
+            module("p", provider),
             module(
-                "name: q\nneeds: [p]\ntasks: [ { test.render: { src: missing.j2, dest: /rb4/q } } ]\n",
+                "q",
+                "needs: [host/p]\nspec:\n  tasks: [ { test.render: { src: missing.j2, dest: /rb4/q } } ]\n",
             ),
-            module("name: z\nneeds: [q]\ntasks: [ { test.file: { path: /rb4/z, run: rb7 } } ]\n"),
+            module(
+                "z",
+                "needs: [host/q]\nspec:\n  tasks: [ { test.file: { path: /rb4/z, run: rb7 } } ]\n",
+            ),
         ],
     );
     let mut inputs = inputs(r1, &sys).with_stable_revision(Some(stable));
@@ -3389,7 +3499,8 @@ async fn rekeying_a_line_edit_from_its_line_to_its_regex_does_not_revert_it() {
         "r1",
         FLEET,
         vec![module(
-            "name: ssh\ntasks: [ { test.line: { path: /lines/sshd, line: 'PasswordAuthentication no' } } ]\n",
+            "ssh",
+            "spec:\n  tasks: [ { test.line: { path: /lines/sshd, line: 'PasswordAuthentication no' } } ]\n",
         )],
     );
     let (outcome, _) = apply(&inputs_with_store(r1, &sys, store.clone())).await;
@@ -3398,7 +3509,8 @@ async fn rekeying_a_line_edit_from_its_line_to_its_regex_does_not_revert_it() {
         "r2",
         FLEET,
         vec![module(
-            "name: ssh\ntasks: [ { test.line: { path: /lines/sshd, line: 'PasswordAuthentication no', regex: '^#?PasswordAuthentication' } } ]\n",
+            "ssh",
+            "spec:\n  tasks: [ { test.line: { path: /lines/sshd, line: 'PasswordAuthentication no', regex: '^#?PasswordAuthentication' } } ]\n",
         )],
     );
     let inputs = inputs_with_store(r2, &sys, store.clone());
@@ -3423,7 +3535,8 @@ async fn an_apply_that_changes_nothing_keeps_the_artefacts_already_recorded() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks: [ { test.file: { path: /own/a, content: one } } ]\n",
+            "m",
+            "spec:\n  tasks: [ { test.file: { path: /own/a, content: one } } ]\n",
         )],
     );
     apply(&inputs_with_store(r1, &sys, store.clone())).await;
@@ -3431,7 +3544,8 @@ async fn an_apply_that_changes_nothing_keeps_the_artefacts_already_recorded() {
         "r2",
         FLEET,
         vec![module(
-            "name: m\ntasks: [ { test.file: { path: /own/a, content: two, unchanged: true } } ]\n",
+            "m",
+            "spec:\n  tasks: [ { test.file: { path: /own/a, content: two, unchanged: true } } ]\n",
         )],
     );
     let (outcome, _) = apply(&inputs_with_store(r2, &sys, store.clone())).await;
@@ -3458,9 +3572,10 @@ async fn an_apply_that_changes_nothing_keeps_the_artefacts_already_recorded() {
 async fn health_check_fields_marked_secret_keep_their_template_for_the_check() {
     let rev = revision(
         "r1",
-        "version: 2\nsecrets: { api_token: { env: API_TOKEN } }\n",
+        "version: 3\nsecrets: { api_token: { env: API_TOKEN } }\n",
         vec![module(
-            "name: m\nhealth:\n  - name: api\n    test.secret_header: { token: 'Bearer {{ secrets.api_token }}' }\n",
+            "m",
+            "health:\n  - name: api\n    test.secret_header: { token: 'Bearer {{ secrets.api_token }}' }\n",
         )],
     );
     let mut inputs = inputs(rev, &FakeSystem::new());
@@ -3483,11 +3598,18 @@ async fn a_task_that_writes_while_planning_fails_loudly_and_changes_nothing() {
         "r1",
         FLEET,
         vec![
-            module("name: bad\ntasks: [ { test.impure: { path: /etc/impure } } ]\n"),
             module(
-                "name: scratch\ntasks: [ { test.impure: { path: /tmp/buckle-validate/conf } } ]\n",
+                "bad",
+                "spec:\n  tasks: [ { test.impure: { path: /etc/impure } } ]\n",
             ),
-            module("name: state\ntasks: [ { test.impure: { path: /var/lib/buckle/tmp/x } } ]\n"),
+            module(
+                "scratch",
+                "spec:\n  tasks: [ { test.impure: { path: /tmp/buckle-validate/conf } } ]\n",
+            ),
+            module(
+                "state",
+                "spec:\n  tasks: [ { test.impure: { path: /var/lib/buckle/tmp/x } } ]\n",
+            ),
         ],
     );
     let sys = FakeSystem::new();
@@ -3519,19 +3641,28 @@ fn drift_modules(rev: &str, run: &str) -> Vec<LoadedModule> {
     let content = if rev == "r1" { "one" } else { "two" };
     let fail = if rev == "r1" { 0 } else { 99 };
     let mut modules = vec![
-        module(&format!(
-            "name: a\ntasks: [ {{ test.file: {{ path: /dr/a, content: {content}, run: {run} }} }} ]\n"
-        )),
-        module(&format!(
-            "name: b\ntasks: [ {{ test.file: {{ path: /dr/b, content: {content}, run: {run}, fail_times: {fail} }} }} ]\n"
-        )),
-        module(&format!(
-            "name: c\nneeds: [b]\ntasks: [ {{ test.file: {{ path: /dr/c, content: c, run: {run} }} }} ]\n"
-        )),
+        module(
+            "a",
+            &format!(
+                "spec:\n  tasks: [ {{ test.file: {{ path: /dr/a, content: {content}, run: {run} }} }} ]\n"
+            ),
+        ),
+        module(
+            "b",
+            &format!(
+                "spec:\n  tasks: [ {{ test.file: {{ path: /dr/b, content: {content}, run: {run}, fail_times: {fail} }} }} ]\n"
+            ),
+        ),
+        module(
+            "c",
+            &format!(
+                "needs: [host/b]\nspec:\n  tasks: [ {{ test.file: {{ path: /dr/c, content: c, run: {run} }} }} ]\n"
+            ),
+        ),
     ];
     if rev == "r2" {
-        modules.push(module(&format!(
-            "name: aa\ntasks: [ {{ test.file: {{ path: /dr/aa, content: new, run: {run} }} }} ]\n"
+        modules.push(module("aa", &format!(
+            "spec:\n  tasks: [ {{ test.file: {{ path: /dr/aa, content: new, run: {run} }} }} ]\n"
         )));
     }
     modules
@@ -3618,16 +3749,19 @@ async fn drift_corrects_modules_applied_at_its_revision() {
 // ---------------------------------------------------------------------------
 
 fn health_module(run: &str, pass_after: u32) -> LoadedModule {
-    module(&format!(
-        "name: m\ntasks: [ {{ test.file: {{ path: /health/{run}, run: {run} }} }} ]\nhealth:\n  - name: flaky\n    test.flaky: {{ run: {run}, pass_after: {pass_after} }}\n    interval: 1s\n"
-    ))
+    module(
+        "m",
+        &format!(
+            "health:\n  - name: flaky\n    test.flaky: {{ run: {run}, pass_after: {pass_after} }}\n    interval: 1s\nspec:\n  tasks: [ {{ test.file: {{ path: /health/{run}, run: {run} }} }} ]\n"
+        ),
+    )
 }
 
 #[tokio::test(start_paused = true)]
 async fn health_checks_settle_before_declaring_a_module_healthy() {
     let rev = revision(
         "r1",
-        "version: 2\nrollout: { settle: 10s }\n",
+        "version: 3\nrollout: { settle: 10s }\n",
         vec![health_module("hs1", 3)],
     );
     let (outcome, events) = apply(&inputs(rev, &FakeSystem::new())).await;
@@ -3658,7 +3792,7 @@ async fn health_checks_settle_before_declaring_a_module_healthy() {
 async fn health_checks_failing_past_settle_make_the_module_unhealthy() {
     let rev = revision(
         "r1",
-        "version: 2\nrollout: { settle: 2s }\n",
+        "version: 3\nrollout: { settle: 2s }\n",
         vec![health_module("hs2", 100)],
     );
     let (outcome, _) = apply(&inputs(rev, &FakeSystem::new())).await;
@@ -3684,16 +3818,16 @@ async fn health_checks_failing_past_settle_make_the_module_unhealthy() {
 async fn health_checks_see_the_facts_their_module_just_refreshed() {
     let rev = revision(
         "r1",
-        "version: 2\nrollout: { settle: 5s }\n",
+        "version: 3\nrollout: { settle: 5s }\n",
         vec![module(
-            r#"
-name: nomad
-facts: { provides: [test.counter] }
-tasks: [ { test.file: { path: /facts/counter, content: eligible, run: hf1 } } ]
-health:
+            "nomad",
+            r#"health:
   - name: eligible
-    test.filter: { expr: 'host.facts.test.counter.value == "eligible"' }
+    test.filter: { expr: 'target.facts.test.counter.value == "eligible"' }
     interval: 1s
+spec:
+  facts: { provides: [test.counter] }
+  tasks: [ { test.file: { path: /facts/counter, content: eligible, run: hf1 } } ]
 "#,
         )],
     );
@@ -3731,13 +3865,14 @@ health:
 async fn failing_checks_of_an_unchanged_module_are_reported_but_do_not_gate() {
     let rev = revision(
         "r1",
-        "version: 2\nrollout: { settle: 10s }\n",
+        "version: 3\nrollout: { settle: 10s }\n",
         vec![module(
-            "name: m\ntasks: [ { test.file: { path: /hng/x, content: same, run: hng1 } } ]\nhealth:\n  - name: flaky\n    test.flaky: { run: hng1, pass_after: 100 }\n    interval: 1s\n",
+            "m",
+            "health:\n  - name: flaky\n    test.flaky: { run: hng1, pass_after: 100 }\n    interval: 1s\nspec:\n  tasks: [ { test.file: { path: /hng/x, content: same, run: hng1 } } ]\n",
         )],
     );
     let sys = FakeSystem::new().with_file("/hng/x", "same", FilePerms::mode(0o644));
-    let stable = revision("r0", FLEET, vec![module("name: m\n")]);
+    let stable = revision("r0", FLEET, vec![module("m", "")]);
     let inputs = inputs(rev, &sys).with_stable_revision(Some(stable));
     let (outcome, _) = apply(&inputs).await;
     assert!(outcome.succeeded, "{outcome:#?}");
@@ -3760,7 +3895,7 @@ async fn failing_checks_of_an_unchanged_module_are_reported_but_do_not_gate() {
 async fn waived_checks_do_not_fail_the_module() {
     let rev = revision(
         "r1",
-        "version: 2\nrollout: { settle: 2s }\n",
+        "version: 3\nrollout: { settle: 2s }\n",
         vec![health_module("hs3", 100)],
     );
     let inputs = inputs(rev, &FakeSystem::new()).with_waived_checks(vec!["m/flaky".into()]);
@@ -3783,10 +3918,12 @@ async fn engine_health_runs_the_checks_of_selected_modules_once() {
         FLEET,
         vec![
             module(
-                "name: m\ntasks: [ { test.file: { path: /eh/m } } ]\nhealth:\n  - name: present\n    test.file_exists: { path: /eh/m }\n  - test.file_exists: { path: /eh/other }\n    required: false\n",
+                "m",
+                "health:\n  - name: present\n    test.file_exists: { path: /eh/m }\n  - test.file_exists: { path: /eh/other }\n    required: false\nspec:\n  tasks: [ { test.file: { path: /eh/m } } ]\n",
             ),
             module(
-                "name: skipped\nwhen: 'false'\nhealth: [ { test.file_exists: { path: /nope } } ]\n",
+                "skipped",
+                "when: 'false'\nhealth: [ { test.file_exists: { path: /nope } } ]\n",
             ),
         ],
     );
@@ -3834,7 +3971,8 @@ async fn hosts_with_the_same_content_share_a_plan_digest() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks: [ { test.file: { path: /dig/a, content: '{{ host.labels.site }}' } } ]\n",
+            "m",
+            "spec:\n  tasks: [ { test.file: { path: /dig/a, content: '{{ target.labels.site }}' } } ]\n",
         )],
     );
     let sys = FakeSystem::new();
@@ -3858,9 +3996,10 @@ async fn secrets_never_appear_in_plans_events_or_state() {
     const VALUE: &str = "hunter2-leak-test";
     let rev = revision(
         "r1",
-        "version: 2\nsecrets: { api_token: { env: API_TOKEN } }\n",
+        "version: 3\nsecrets: { api_token: { env: API_TOKEN } }\n",
         vec![module_with_files(
-            "name: s\ntasks:\n  - test.render: { src: conf.j2, dest: /leak/conf }\n  - test.file: { path: /leak/plain, content: 'present={{ secrets.api_token.present }}' }\n",
+            "s",
+            "spec:\n  tasks:\n    - test.render: { src: conf.j2, dest: /leak/conf }\n    - test.file: { path: /leak/plain, content: 'present={{ secrets.api_token.present }}' }\n",
             &[(
                 "conf.j2",
                 "token={{ secrets.api_token }}\nplain={{ vars.x | default('v') }}\n",
@@ -3925,9 +4064,10 @@ async fn secret_values_in_plain_task_fields_are_refused_without_leaking() {
     const VALUE: &str = "hunter2-field-test";
     let rev = revision(
         "r1",
-        "version: 2\nsecrets: { api_token: { env: API_TOKEN } }\n",
+        "version: 3\nsecrets: { api_token: { env: API_TOKEN } }\n",
         vec![module(
-            "name: s\ntasks: [ { test.file: { path: '/leak/{{ secrets.api_token }}' } } ]\n",
+            "s",
+            "spec:\n  tasks: [ { test.file: { path: '/leak/{{ secrets.api_token }}' } } ]\n",
         )],
     );
     let mut inputs = inputs(rev, &FakeSystem::new());
@@ -3954,13 +4094,14 @@ async fn secret_values_in_plain_task_fields_are_refused_without_leaking() {
 async fn validation_reports_every_static_problem() {
     let rev = revision(
         "r1",
-        "version: 2\nsecrets: { declared: { env: D } }\nfleet:\n  groups: { g: 'secrets.undeclared_group.present' }\n",
+        "version: 3\nsecrets: { declared: { env: D } }\nfleet:\n  groups: { g: 'secrets.undeclared_group.present' }\n",
         vec![
             module_with_files(
-                "name: a\nneeds: [missing, b]\ntasks:\n  - no.such_kind: { x: 1 }\n  - test.file: { path: '{{ vars.p', content: '{{ secrets.undeclared_task }}' }\n    notify: [nope, b:nope, c:x]\nhandlers:\n  ok: { systemd.restart: { name: x } }\nhealth:\n  - bogus.check: {}\n",
+                "a",
+                "needs: [host/missing, host/b]\nhealth:\n  - bogus.check: {}\nspec:\n  tasks:\n    - no.such_kind: { x: 1 }\n    - test.file: { path: '{{ vars.p', content: '{{ secrets.undeclared_task }}' }\n      notify: [nope, host/b:nope, host/c:x]\n  handlers:\n    ok: { systemd.restart: { name: x } }\n",
                 &[("broken.j2", "{% if %}")],
             ),
-            module("name: b\nneeds: [a]\n"),
+            module("b", "needs: [host/a]\n"),
         ],
     );
     let report = validate(&rev).unwrap();
@@ -3972,14 +4113,14 @@ async fn validation_reports_every_static_problem() {
             "missing '{needle}' in {messages:#?}"
         )
     };
-    expect("needs the module 'missing'");
+    expect("needs `host/missing`, which does not exist");
     expect("cycle");
     expect("'no.such_kind' is not a task kind");
     expect("template does not compile");
     expect("secret 'undeclared_task'");
     expect("secret 'undeclared_group'");
-    expect("declares no handler 'nope'");
-    expect("no module 'c'");
+    expect("declares no such handler");
+    expect("there is no unit `host/c`");
     expect("'bogus.check' is not a health check kind");
     assert!(
         report
@@ -4002,9 +4143,10 @@ async fn validation_reports_every_static_problem() {
 async fn a_valid_revision_validates_cleanly_and_with_facts() {
     let rev = revision(
         "r1",
-        "version: 2\nsecrets: { token: { env: T } }\n",
+        "version: 3\nsecrets: { token: { env: T } }\n",
         vec![module_with_files(
-            "name: ok\ntasks:\n  - test.file: { path: /ok, content: '{{ secrets.token.present }}' }\n    notify: [restart]\nhandlers:\n  restart: { systemd.restart: { name: nomad } }\nhealth:\n  - test.file_exists: { path: /ok }\n",
+            "ok",
+            "health:\n  - test.file_exists: { path: /ok }\nspec:\n  tasks:\n    - test.file: { path: /ok, content: '{{ secrets.token.present }}' }\n      notify: [restart]\n  handlers:\n    restart: { systemd.restart: { name: nomad } }\n",
             &[("t.j2", "{{ secrets.token }} {{ vars.x | default(1) }}")],
         )],
     );
@@ -4034,7 +4176,8 @@ async fn a_dry_run_checks_kinds_against_the_platform_the_facts_describe(
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.linux: { path: /plat/linux-only, run: dryplat }\n",
+            "m",
+            "spec:\n  tasks:\n    - test.linux: { path: /plat/linux-only, run: dryplat }\n",
         )],
     );
     let host = HostIdentity {
@@ -4056,7 +4199,8 @@ async fn validation_with_facts_catches_duplicate_keys_and_bad_var_references() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: /dup }\n  - test.file: { path: /dup }\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: /dup }\n    - test.file: { path: /dup }\n",
         )],
     );
     let host = HostIdentity {
@@ -4076,7 +4220,8 @@ async fn validation_with_facts_catches_duplicate_keys_and_bad_var_references() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks: [ { test.file: { path: '{{ vars.missing }}' } } ]\n",
+            "m",
+            "spec:\n  tasks: [ { test.file: { path: '{{ vars.missing }}' } } ]\n",
         )],
     );
     let report = validate_with_facts(&rev, &host, &default_facts())
@@ -4095,9 +4240,12 @@ async fn validation_with_facts_warns_about_modules_a_host_would_defer() {
         "r1",
         FLEET,
         vec![
-            module("name: p\nfacts: { provides: [test.counter] }\n"),
-            module("name: q\nneeds: [p]\nvars: { v: '{{ host.facts.test.counter.value }}' }\n"),
-            module("name: r\nvars: { v: '{{ vars.nope }}' }\n"),
+            module("p", "spec:\n  facts: { provides: [test.counter] }\n"),
+            module(
+                "q",
+                "needs: [host/p]\nvars: { v: '{{ target.facts.test.counter.value }}' }\n",
+            ),
+            module("r", "vars: { v: '{{ vars.nope }}' }\n"),
         ],
     );
     let host = HostIdentity {
@@ -4108,16 +4256,17 @@ async fn validation_with_facts_warns_about_modules_a_host_would_defer() {
         .await
         .unwrap();
     assert!(
-        report.warnings.iter().any(|w| w
-            .message
-            .contains("module 'q': would be deferred until 'p'")),
+        report
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("host/q: would be deferred until 'p'")),
         "{report}"
     );
     assert!(
         report
             .errors
             .iter()
-            .any(|e| e.message.contains("module 'r'") && e.message.contains("vars.nope")),
+            .any(|e| e.message.contains("host/r") && e.message.contains("vars.nope")),
         "{report}"
     );
     assert_eq!(report.errors.len(), 1, "{report}");
@@ -4178,10 +4327,12 @@ async fn a_failing_step_is_failed_with_a_structured_error_and_later_steps_are_no
         FLEET,
         vec![
             module(
-                "name: m\ntasks:\n  - test.file: { path: /so/a, content: a, run: so1 }\n  - test.file: { path: /so/b, run: so1, fail_times: 9 }\n    name: write b\n  - test.file: { path: /so/c, content: c, run: so1 }\n",
+                "m",
+                "spec:\n  tasks:\n    - test.file: { path: /so/a, content: a, run: so1 }\n    - test.file: { path: /so/b, run: so1, fail_times: 9 }\n      name: write b\n    - test.file: { path: /so/c, content: c, run: so1 }\n",
             ),
             module(
-                "name: later\nneeds: [m]\ntasks: [ { test.file: { path: /so/later, run: so1 } } ]\n",
+                "later",
+                "needs: [host/m]\nspec:\n  tasks: [ { test.file: { path: /so/later, run: so1 } } ]\n",
             ),
         ],
     );
@@ -4252,7 +4403,8 @@ async fn blocked_steps_and_unnotified_handlers_are_reported_as_such() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: /bk/tool, requires: /bk/missing, run: bk1 }\n  - test.file: { path: /bk/conf, content: c, run: bk1, unchanged: true }\n    notify: [restart]\nhandlers:\n  restart: { systemd.restart: { name: x, run: bk1 } }\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: /bk/tool, requires: /bk/missing, run: bk1 }\n    - test.file: { path: /bk/conf, content: c, run: bk1, unchanged: true }\n      notify: [restart]\n  handlers:\n    restart: { systemd.restart: { name: x, run: bk1 } }\n",
         )],
     );
     let (outcome, events) = apply(&inputs(rev, &FakeSystem::new())).await;
@@ -4288,7 +4440,8 @@ async fn handlers_that_ran_are_listed_under_the_module_with_their_result() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks:\n  - test.file: { path: /hr/a, content: a, run: hr1 }\n    notify: [restart]\nhandlers:\n  restart: { systemd.restart: { name: x, run: hr1 } }\n",
+            "m",
+            "spec:\n  tasks:\n    - test.file: { path: /hr/a, content: a, run: hr1 }\n      notify: [restart]\n  handlers:\n    restart: { systemd.restart: { name: x, run: hr1 } }\n",
         )],
     );
     let (outcome, events) = apply(&inputs(rev, &FakeSystem::new())).await;
@@ -4342,7 +4495,8 @@ async fn removals_are_reported_run_or_not_run() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks: [ { test.file: { path: /rm/a, run: rm1 } } ]\n",
+            "m",
+            "spec:\n  tasks: [ { test.file: { path: /rm/a, run: rm1 } } ]\n",
         )],
     );
     let store = Arc::new(MemoryStateStore::with(state.clone()));
@@ -4356,7 +4510,8 @@ async fn removals_are_reported_run_or_not_run() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks: [ { test.file: { path: /rm/b, run: rm2, fail_times: 9 } } ]\n",
+            "m",
+            "spec:\n  tasks: [ { test.file: { path: /rm/b, run: rm2, fail_times: 9 } } ]\n",
         )],
     );
     let store = Arc::new(MemoryStateStore::with(state));
@@ -4378,7 +4533,8 @@ async fn errors_are_redacted_in_every_field() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks: [ { test.file: { path: /red/a, run: red1, fail_times: 9 } } ]\n",
+            "m",
+            "spec:\n  tasks: [ { test.file: { path: /red/a, run: red1, fail_times: 9 } } ]\n",
         )],
     );
     let mut inputs = inputs(rev, &FakeSystem::new());
@@ -4413,7 +4569,8 @@ async fn an_outcome_survives_json_and_old_outcomes_still_parse() {
         "r1",
         FLEET,
         vec![module(
-            "name: m\ntasks: [ { test.file: { path: /js/a, run: js1 } } ]\n",
+            "m",
+            "spec:\n  tasks: [ { test.file: { path: /js/a, run: js1 } } ]\n",
         )],
     );
     let (outcome, _) = apply(&inputs(rev, &FakeSystem::new())).await;
@@ -4447,8 +4604,14 @@ async fn plan_errors_carry_structured_detail_outside_the_digest() {
         "r1",
         FLEET,
         vec![
-            module("name: bad\ntasks: [ { test.file: { path: '{{ vars.missing }}' } } ]\n"),
-            module("name: ok\ntasks: [ { test.file: { path: /pe/ok } } ]\n"),
+            module(
+                "bad",
+                "spec:\n  tasks: [ { test.file: { path: '{{ vars.missing }}' } } ]\n",
+            ),
+            module(
+                "ok",
+                "spec:\n  tasks: [ { test.file: { path: /pe/ok } } ]\n",
+            ),
         ],
     );
     let plan = plan(&inputs(rev, &FakeSystem::new())).await;
@@ -4474,13 +4637,16 @@ async fn a_handler_whose_owner_never_started_is_reported_as_run_under_its_owner(
         FLEET,
         vec![
             module(
-                "name: common\ntasks:\n  - test.file: { path: /lo/common, run: lo1 }\n    notify: [nomad:restart]\n",
+                "common",
+                "spec:\n  tasks:\n    - test.file: { path: /lo/common, run: lo1 }\n      notify: [host/nomad:restart]\n",
             ),
             module(
-                "name: breaker\nneeds: [common]\ntasks: [ { test.file: { path: /lo/b, run: lo1, fail_times: 9 } } ]\n",
+                "breaker",
+                "needs: [host/common]\nspec:\n  tasks: [ { test.file: { path: /lo/b, run: lo1, fail_times: 9 } } ]\n",
             ),
             module(
-                "name: nomad\nneeds: [common, breaker]\ntasks:\n  - test.file: { path: /lo/nomad, run: lo1 }\n    notify: [restart]\nhandlers:\n  restart: { systemd.restart: { name: nomad, run: lo1 } }\n",
+                "nomad",
+                "needs: [host/common, host/breaker]\nspec:\n  tasks:\n    - test.file: { path: /lo/nomad, run: lo1 }\n      notify: [restart]\n  handlers:\n    restart: { systemd.restart: { name: nomad, run: lo1 } }\n",
             ),
         ],
     );
@@ -4551,17 +4717,17 @@ crate::register_task!(TestReboot);
 
 #[rstest]
 #[case::handler_notified(
-    "name: pi\ntasks:\n  - test.file: { path: /rb/a, run: rb1 }\n    notify: [reboot]\nhandlers:\n  reboot: { test.reboot: { run: rb1, delay_s: 7 } }\nhealth:\n  - name: flaky\n    test.flaky: { run: rb1, pass_after: 100 }\n    interval: 1s\n",
+    "health:\n  - name: flaky\n    test.flaky: { run: rb1, pass_after: 100 }\n    interval: 1s\nspec:\n  tasks:\n    - test.file: { path: /rb/a, run: rb1 }\n      notify: [reboot]\n  handlers:\n    reboot: { test.reboot: { run: rb1, delay_s: 7 } }\n",
     "rb1",
     Some(("pi:reboot", 7))
 )]
 #[case::task(
-    "name: pi\ntasks:\n  - test.reboot: { run: rb2 }\nhealth:\n  - name: flaky\n    test.flaky: { run: rb2, pass_after: 100 }\n    interval: 1s\n",
+    "health:\n  - name: flaky\n    test.flaky: { run: rb2, pass_after: 100 }\n    interval: 1s\nspec:\n  tasks:\n    - test.reboot: { run: rb2 }\n",
     "rb2",
     Some(("pi/test.reboot[reboot]", 0))
 )]
 #[case::handler_not_notified(
-    "name: pi\ntasks:\n  - test.file: { path: /rb/c, run: rb3, unchanged: true }\n    notify: [reboot]\nhandlers:\n  reboot: { test.reboot: { run: rb3 } }\n",
+    "spec:\n  tasks:\n    - test.file: { path: /rb/c, run: rb3, unchanged: true }\n      notify: [reboot]\n  handlers:\n    reboot: { test.reboot: { run: rb3 } }\n",
     "rb3",
     None
 )]
@@ -4573,8 +4739,8 @@ async fn a_reboot_is_collected_for_after_the_run_and_defers_health(
 ) {
     let rev = revision(
         "r1",
-        "version: 2\nrollout: { settle: 2s }\n",
-        vec![module(yaml)],
+        "version: 3\nrollout: { settle: 2s }\n",
+        vec![module("pi", yaml)],
     );
     let (outcome, _) = apply(&inputs(rev, &FakeSystem::new())).await;
     assert!(outcome.succeeded, "{outcome:#?}");
@@ -4594,21 +4760,20 @@ async fn a_reboot_is_collected_for_after_the_run_and_defers_health(
 // Actions
 // ---------------------------------------------------------------------------
 
-const ACTION_MODULE: &str = r#"
-name: web
-tasks:
-  - test.file: { path: /web/conf, content: v1 }
-handlers:
-  reload: { systemd.reload: { name: web, run: act1 } }
-actions:
-  rotate:
-    test.file: { path: /web/rotated, content: '{{ vars.stamp }}', run: act1 }
-    notify: [reload]
-  noop: { test.file: { path: /web/conf, content: v1 } }
-  never: { test.file: { path: /web/never }, when: 'host.labels.role == "db"' }
-vars: { stamp: s1 }
+const ACTION_MODULE: &str = r#"vars: { stamp: s1 }
 health:
   - test.file_exists: { path: /web/rotated }
+spec:
+  tasks:
+    - test.file: { path: /web/conf, content: v1 }
+  handlers:
+    reload: { systemd.reload: { name: web, run: act1 } }
+  actions:
+    rotate:
+      test.file: { path: /web/rotated, content: '{{ vars.stamp }}', run: act1 }
+      notify: [reload]
+    noop: { test.file: { path: /web/conf, content: v1 } }
+    never: { test.file: { path: /web/never }, when: 'target.labels.role == "db"' }
 "#;
 
 async fn run_action(inputs: &Inputs, module: &str, action: &str) -> ApplyOutcome {
@@ -4626,7 +4791,7 @@ async fn run_action(inputs: &Inputs, module: &str, action: &str) -> ApplyOutcome
 
 #[tokio::test]
 async fn an_action_plans_its_step_and_handlers_alone() {
-    let rev = revision("r1", FLEET, vec![module(ACTION_MODULE)]);
+    let rev = revision("r1", FLEET, vec![module("web", ACTION_MODULE)]);
     let sys = FakeSystem::new();
     let (plan, _) = Engine::plan_action(&inputs(rev, &sys), "web", "rotate")
         .await
@@ -4644,7 +4809,7 @@ async fn an_action_plans_its_step_and_handlers_alone() {
 
 #[tokio::test]
 async fn an_action_runs_handlers_and_health_and_records_nothing() {
-    let rev = revision("r1", FLEET, vec![module(ACTION_MODULE)]);
+    let rev = revision("r1", FLEET, vec![module("web", ACTION_MODULE)]);
     let sys = FakeSystem::new();
     let store = Arc::new(MemoryStateStore::default());
     let inputs = inputs_with_store(rev, &sys, store.clone());
@@ -4669,7 +4834,7 @@ async fn an_action_runs_handlers_and_health_and_records_nothing() {
 
 #[tokio::test]
 async fn an_action_with_nothing_to_do_changes_nothing() {
-    let rev = revision("r1", FLEET, vec![module(ACTION_MODULE)]);
+    let rev = revision("r1", FLEET, vec![module("web", ACTION_MODULE)]);
     let sys = FakeSystem::new().with_file("/web/conf", b"v1", FilePerms::mode(0o644));
     let outcome = run_action(&inputs(rev, &sys), "web", "noop").await;
     assert!(outcome.succeeded);
@@ -4686,7 +4851,7 @@ async fn an_action_that_cannot_run_here_is_a_user_error(
     #[case] action: &str,
     #[case] needle: &str,
 ) {
-    let rev = revision("r1", FLEET, vec![module(ACTION_MODULE)]);
+    let rev = revision("r1", FLEET, vec![module("web", ACTION_MODULE)]);
     let err = Engine::plan_action(&inputs(rev, &FakeSystem::new()), module_name, action)
         .await
         .expect_err("the action cannot be planned");
@@ -4696,8 +4861,8 @@ async fn an_action_that_cannot_run_here_is_a_user_error(
 
 #[tokio::test]
 async fn an_action_of_an_unselected_module_is_refused() {
-    let yaml = format!("{ACTION_MODULE}when: 'host.labels.role == \"db\"'\n");
-    let rev = revision("r1", FLEET, vec![module(&yaml)]);
+    let yaml = format!("when: 'target.labels.role == \"db\"'\n{ACTION_MODULE}");
+    let rev = revision("r1", FLEET, vec![module("web", &yaml)]);
     let err = Engine::plan_action(&inputs(rev, &FakeSystem::new()), "web", "rotate")
         .await
         .expect_err("not selected");
@@ -4706,7 +4871,7 @@ async fn an_action_of_an_unselected_module_is_refused() {
 
 #[tokio::test]
 async fn a_stale_action_plan_is_refused() {
-    let rev = revision("r1", FLEET, vec![module(ACTION_MODULE)]);
+    let rev = revision("r1", FLEET, vec![module("web", ACTION_MODULE)]);
     let sys = FakeSystem::new().with_file("/web/conf", b"v1", FilePerms::mode(0o644));
     let inputs = inputs(rev, &sys);
     let (plan, _) = Engine::plan_action(&inputs, "web", "noop").await.unwrap();
@@ -4724,29 +4889,30 @@ async fn a_stale_action_plan_is_refused() {
 /// expression in a real time zone, and carry a note where the action asks
 /// for confirmation.
 #[rstest]
-#[case::valid("cron: '0 4 * * SUN'\nmodule: m\naction: upgrade", None)]
+#[case::valid("cron: '0 4 * * SUN'\nunit: host/m\naction: upgrade", None)]
 #[case::bad_cron(
-    "cron: 'every sunday'\nmodule: m\naction: upgrade",
+    "cron: 'every sunday'\nunit: host/m\naction: upgrade",
     Some("cron expression")
 )]
 #[case::bad_zone(
-    "cron: '@daily'\ntimezone: Nowhere/Land\nmodule: m\naction: upgrade",
+    "cron: '@daily'\ntimezone: Nowhere/Land\nunit: host/m\naction: upgrade",
     Some("time zone")
 )]
 #[case::no_module(
-    "cron: '@daily'\nmodule: gone\naction: upgrade",
+    "cron: '@daily'\nunit: host/gone\naction: upgrade",
     Some("does not exist")
 )]
-#[case::no_action("cron: '@daily'\nmodule: m\naction: nope", Some("does not declare"))]
-#[case::confirm_without_note("cron: '@daily'\nmodule: m\naction: reboot", Some("`note`"))]
-#[case::confirm_with_note("cron: '@daily'\nmodule: m\naction: reboot\nnote: weekly", None)]
+#[case::no_action("cron: '@daily'\nunit: host/m\naction: nope", Some("does not declare"))]
+#[case::confirm_without_note("cron: '@daily'\nunit: host/m\naction: reboot", Some("`note`"))]
+#[case::confirm_with_note("cron: '@daily'\nunit: host/m\naction: reboot\nnote: weekly", None)]
 #[case::a_suspend_hook(
-    "cron: '@daily'\nmodule: m\naction: '@suspend'",
+    "cron: '@daily'\nunit: host/m\naction: '@suspend'",
     Some("only Suspend and Resume run")
 )]
 fn schedules_are_validated(#[case] schedule: &str, #[case] error: Option<&str>) {
     let m = module(
-        "name: m\nactions:\n  upgrade: { test.file: { path: /u, run: r } }\n  reboot: { test.file: { path: /r, run: r }, confirm: true }\n",
+        "m",
+        "spec:\n  actions:\n    upgrade: { test.file: { path: /u, run: r } }\n    reboot: { test.file: { path: /r, run: r }, confirm: true }\n",
     );
     let mut rev = Arc::into_inner(revision("r1", FLEET, vec![m])).unwrap();
     rev.schedules.insert(
@@ -4778,7 +4944,7 @@ async fn a_paused_module_is_left_alone_until_it_is_resumed() {
     // The next revision changes `a` and drops `c`, both paused.
     let mut modules = drift_modules("r2", "paused-held");
     modules.retain(|m| m.config.name != "c" && m.config.name != "b");
-    modules.push(module("name: b\n"));
+    modules.push(module("b", ""));
     let r2 = revision("r2", FLEET, modules);
     let paused = inputs_with_store(r2.clone(), &sys, store.clone())
         .with_paused(["a".to_owned(), "c".to_owned()]);
@@ -4857,7 +5023,7 @@ async fn drift_brings_a_resumed_module_to_the_applied_revision(
 
 #[tokio::test]
 async fn a_paused_modules_checks_report_paused_and_its_actions_still_run() {
-    let rev = revision("r1", FLEET, vec![module(ACTION_MODULE)]);
+    let rev = revision("r1", FLEET, vec![module("web", ACTION_MODULE)]);
     let sys = FakeSystem::new();
     let inputs = inputs(rev, &sys).with_paused(["web".to_owned()]);
 
@@ -4897,7 +5063,7 @@ fn only_buckles_own_actions_start_with_an_at_sign(
     let rev = revision(
         "r1",
         FLEET,
-        vec![module(&format!("name: m\nactions:\n  {action}\n"))],
+        vec![module("m", &format!("spec:\n  actions:\n    {action}\n"))],
     );
     let report = validate(&rev).unwrap();
     let messages: Vec<&str> = report.errors.iter().map(|e| e.message.as_str()).collect();

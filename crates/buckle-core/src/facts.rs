@@ -90,7 +90,7 @@ pub fn check_mounts<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), 
         for b in &names[i + 1..] {
             if b.starts_with(&format!("{a}.")) {
                 return Err(format!(
-                    "the fact providers '{a}' and '{b}' mount at overlapping paths (host.facts.{a} contains host.facts.{b}); rename one"
+                    "the fact providers '{a}' and '{b}' mount at overlapping paths (target.facts.{a} contains target.facts.{b}); rename one"
                 ));
             }
         }

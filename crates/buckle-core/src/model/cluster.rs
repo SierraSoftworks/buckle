@@ -1,15 +1,15 @@
-//! `fleet.clusters` in `buckle.yaml`: the clusters a revision declares as
-//! targets. A cluster is a virtual target (design: cluster workloads, D1 and
+//! The cluster targets of a fleet. A cluster is a virtual target (design: cluster workloads, D1 and
 //! D6): nothing enrols for it; the server hands its workloads to an
 //! executor, a host agent matching `executors`, with a credential Buckle
 //! issues for the occasion.
 
+use super::Need;
 use crate::Filter;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 /// The scheduler a cluster target speaks to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ClusterKind {
     Nomad,
@@ -195,99 +195,45 @@ impl Bounds {
     }
 }
 
-/// Fills what each scoped target leaves out from the cluster it is a part
-/// of: how to reach it (`api`, `ui`, `identity`), who its members and
-/// executors are (`nodes`, `executors`) and how often it is read (`watch`).
-/// `raw` is the `fleet.clusters` mapping as written, which says what was
-/// left out.
-pub(super) fn inherit(clusters: &mut IndexMap<String, ClusterDecl>, raw: &serde_yaml::Value) {
-    let parents: Vec<(String, ClusterDecl)> = clusters
-        .iter()
-        .filter(|(_, c)| c.cluster.is_none())
-        .map(|(n, c)| (n.clone(), c.clone()))
-        .collect();
-    for (name, decl) in clusters.iter_mut() {
-        let Some((_, parent)) = decl
-            .cluster
-            .as_ref()
-            .and_then(|p| parents.iter().find(|(n, _)| n == p))
-        else {
-            continue;
-        };
-        let written = |key: &str| raw[name.as_str()].get(key).is_some();
-        if !written("api") {
-            decl.api = parent.api.clone();
-        }
-        if !written("ui") {
-            decl.ui = parent.ui.clone();
-        }
-        if !written("identity") {
-            decl.identity = parent.identity.clone();
-        }
-        if !written("nodes") {
-            decl.nodes = parent.nodes.clone();
-        }
-        if !written("executors") {
-            decl.executors = parent.executors.clone();
-        }
-        if !written("watch") {
-            decl.watch = parent.watch;
-        }
-    }
-}
-
-/// One entry of `fleet.clusters`: a cluster target as the repository declares
-/// it. The same shape is created through `POST /api/v1/targets` for clusters
-/// Buckle did not build; where both exist the repository wins on the fields
-/// it sets.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A cluster target: an entry of `fleet.targets` whose driver is `nomad` or
+/// `kubernetes`. Clusters Buckle did not build may also be added through
+/// `POST /api/v1/targets`; where both exist the repository wins on the
+/// fields it sets.
+#[derive(Debug, Clone)]
 pub struct ClusterDecl {
     pub kind: ClusterKind,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
-    /// The cluster's API as an executor reaches it (`http://127.0.0.1:4646`,
-    /// `https://10.0.0.1:6443`). Absent: the executor's local default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api: Option<String>,
-    /// Where people open the cluster's web UI (`https://nomad.example:4646`),
-    /// for the UI's links to each workload. Absent: `api`, when it is HTTP.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ui: Option<String>,
-    /// Which hosts are members of the cluster: what a workload's `module:`
-    /// edge and a module's `workload:` edge refer to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nodes: Option<Filter>,
-    /// Which hosts may speak for the cluster. Defaults to `nodes`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub executors: Option<Filter>,
-    #[serde(default)]
-    pub identity: ClusterIdentity,
-    /// Labels, as a host's agent labels: operators may add to them through
-    /// the API and the UI, and `cluster.labels.*` selects on the result.
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    /// Operators may add to them through the API and the UI;
+    /// `target.labels.*` selects on the result.
     pub labels: IndexMap<String, serde_yaml::Value>,
-    /// For a scoped target: the cluster (another `fleet.clusters` entry, or
-    /// an API-created target) this one is a part of.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Which plugin may speak for the cluster: a trust selector. `None`: no
+    /// one may.
+    pub served_by: Option<Filter>,
+    /// What each placement on the cluster waits for; a host unit is waited
+    /// for on the cluster's machines.
+    pub needs: Vec<Need>,
+    /// Hosts that are machines of the cluster beside those its driver
+    /// lists, and the only ones that may drain or join their own node.
+    pub hosts: Option<Filter>,
+    /// The cluster's API as its plugin reaches it (`http://127.0.0.1:4646`,
+    /// `https://10.0.0.1:6443`). Absent: the plugin's local default.
+    pub api: Option<String>,
+    /// Where people open the cluster's web UI, for the UI's links to each
+    /// unit. Absent: `api`, when it is HTTP.
+    pub ui: Option<String>,
+    pub identity: ClusterIdentity,
+    /// For a scoped target: the cluster (another target) it is a part of.
     pub cluster: Option<String>,
-    #[serde(default, skip_serializing_if = "ClusterScope::is_empty")]
     pub scope: ClusterScope,
-    /// Which workload identities may speak for the cluster from inside it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trust: Option<ClusterTrust>,
-    /// How often the cluster's steward reads it when nothing wakes it.
-    #[serde(default, skip_serializing_if = "ClusterWatch::is_default")]
+    /// How often its plugin reads it when nothing wakes it.
     pub watch: ClusterWatch,
     /// The node pools a host may join, read top to bottom: a `cluster.node`
     /// `join` is for the first entry the host matches. None declared: the
     /// scheduler's default pool.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pools: Vec<ClusterPool>,
     /// What a rollout does with a host's node of this cluster around a run
     /// that disrupts the node's work: take it out of scheduling first, and
     /// hand it back once the host is healthy. Absent: nothing (`never`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maintenance: Option<NodeMaintenance>,
 }
 
@@ -444,98 +390,25 @@ impl Default for ClusterWatch {
     }
 }
 
-/// How an in-cluster executor proves it speaks for the cluster: a workload
-/// identity token (Nomad `identity` block, projected ServiceAccount token)
-/// signed by one of the cluster's keys.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClusterTrust {
-    /// Where the server reads the cluster's signing keys.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jwks_url: Option<String>,
-    /// The cluster's key set (a JWKS document, as a mapping or JSON text),
-    /// for a cluster the server cannot reach.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keys: Option<serde_json::Value>,
-    /// The `iss` tokens must carry; absent: any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issuer: Option<String>,
-    /// `namespace/job` (Nomad) or `sub` (Kubernetes) of the executors.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub subjects: Vec<String>,
-}
-
-/// Why a cluster's trust cannot be used, if it cannot: it must say where the
-/// keys are or carry them, as an `http(s)` URL and a JWKS document.
-pub fn trust_problem(jwks_url: Option<&str>, keys: Option<&str>) -> Option<String> {
-    if jwks_url.is_none() && keys.is_none() {
-        return Some(
-            "`trust` needs `jwks_url` or `keys`, so the server knows the cluster's signing keys"
-                .to_owned(),
-        );
-    }
-    if let Some(url) = jwks_url
-        && !(url.starts_with("https://") || url.starts_with("http://"))
-    {
-        return Some(format!("`trust.jwks_url` '{url}' must be an http(s) URL"));
-    }
-    if let Some(keys) = keys {
-        let parsed: Result<serde_json::Value, _> = serde_json::from_str(keys);
-        let has_keys = parsed
-            .as_ref()
-            .ok()
-            .and_then(|v| v.get("keys"))
-            .and_then(|k| k.as_array())
-            .is_some_and(|k| !k.is_empty());
-        if !has_keys {
-            return Some(
-                "`trust.keys` must be a JWKS document: `{ keys: [ ... ] }` with at least one key"
-                    .to_owned(),
-            );
-        }
-    }
-    None
-}
-
-impl ClusterTrust {
-    /// Why this trust cannot be used, if it cannot.
-    pub fn problem(&self) -> Option<String> {
-        trust_problem(self.jwks_url.as_deref(), self.keys_json().as_deref())
-    }
-
-    /// The pinned key set as JSON text.
-    pub fn keys_json(&self) -> Option<String> {
-        self.keys.as_ref().map(|k| match k {
-            serde_json::Value::String(s) => s.clone(),
-            other => other.to_string(),
-        })
-    }
-}
-
 impl ClusterDecl {
-    /// The selector choosing executors: `executors`, else `nodes`.
-    pub fn executors(&self) -> Option<&Filter> {
-        self.executors.as_ref().or(self.nodes.as_ref())
-    }
-
-    /// The pool `trusted` (a host's trust context) joins the cluster in: the
+    /// The pool the host behind `plugin` joins the cluster in: the
     /// first entry of `pools` it matches.
-    pub fn pool(&self, trusted: &crate::selectors::HostContext) -> PoolChoice<'_> {
+    pub fn pool(&self, plugin: &crate::selectors::PluginIdentity) -> PoolChoice<'_> {
         if self.pools.is_empty() {
             return PoolChoice::Default;
         }
         self.pools
             .iter()
-            .find(|p| p.when.as_ref().is_none_or(|f| trusted.matches(f)))
+            .find(|p| p.when.as_ref().is_none_or(|f| plugin.matches(f)))
             .map_or(PoolChoice::Refused, |p| PoolChoice::Named(&p.name))
     }
 
     /// How a rollout drains this cluster's nodes, when it drains them at
-    /// all: a cluster with `nodes` of its own (not a scoped target) whose
+    /// all: a cluster with `hosts` of its own (not a scoped target) whose
     /// `maintenance.drain` is not `never`.
     pub fn drains(&self) -> Option<&NodeMaintenance> {
         self.maintenance.as_ref().filter(|m| {
-            m.drain != DrainPolicy::Never && self.cluster.is_none() && self.nodes.is_some()
+            m.drain != DrainPolicy::Never && self.cluster.is_none() && self.hosts.is_some()
         })
     }
 
@@ -622,23 +495,23 @@ mod tests {
         assert!(ClusterIdentity::parse(raw).is_err());
     }
 
+    /// The one target `yaml` declares, and what else it needs to be there.
+    fn target(yaml: &str) -> crate::Result<ClusterDecl> {
+        let fleet = crate::model::FleetConfig::parse(&format!(
+            "version: 3\nfleet:\n  targets:\n    lab: {{ driver: kubernetes, served_by: 'plugin.host == \"pi\"', hosts: 'true', needs: [host/k3s], spec: {{ api: 'https://lab', identity: local }} }}\n    t: {yaml}\n"
+        ))?;
+        Ok(fleet.fleet.clusters["t"].clone())
+    }
+
     #[test]
-    fn a_declaration_parses_and_defaults_executors_to_nodes() {
-        let decl: ClusterDecl = serde_yaml::from_str(
-            r#"
-kind: nomad
-api: http://127.0.0.1:4646
-nodes: 'host.groups contains "nomad-clients"'
-labels: { cluster: home, canary: true, rank: 3 }
-"#,
+    fn a_declaration_parses() {
+        let decl = target(
+            "{ driver: nomad, labels: { cluster: home, canary: true, rank: 3 }, hosts: 'target.groups contains \"nomad-clients\"', spec: { api: 'http://127.0.0.1:4646' } }",
         )
         .unwrap();
         assert_eq!(decl.kind, ClusterKind::Nomad);
         assert_eq!(decl.identity, ClusterIdentity::BuckleJwt);
-        assert_eq!(
-            decl.executors().map(|f| f.raw().to_owned()),
-            Some("host.groups contains \"nomad-clients\"".to_owned())
-        );
+        assert!(decl.served_by.is_none() && decl.hosts.is_some());
         let labels = decl.text_labels();
         assert_eq!(labels["cluster"], "home");
         assert_eq!(labels["canary"], "true");
@@ -646,65 +519,57 @@ labels: { cluster: home, canary: true, rank: 3 }
     }
 
     #[test]
-    fn a_scoped_target_names_its_cluster() {
-        let decl: ClusterDecl = serde_yaml::from_str(
-            "kind: kubernetes\ncluster: lab-k3s\nscope: { namespaces: [team-a] }\nexecutors: 'host.labels.role == \"k3s-server\"'\nidentity: local\n",
-        )
-        .unwrap();
-        assert_eq!(decl.cluster.as_deref(), Some("lab-k3s"));
+    fn a_scoped_target_takes_what_it_leaves_out_from_its_cluster() {
+        let decl =
+            target("{ driver: kubernetes, spec: { cluster: lab, namespaces: [team-a] } }").unwrap();
+        assert_eq!(decl.cluster.as_deref(), Some("lab"));
         assert_eq!(decl.scope.namespaces, vec!["team-a"]);
+        assert_eq!(decl.api.as_deref(), Some("https://lab"));
         assert_eq!(decl.identity, ClusterIdentity::Local);
-        assert!(decl.nodes.is_none() && decl.executors().is_some());
+        assert!(decl.served_by.is_some() && decl.hosts.is_some());
+        assert_eq!(decl.needs.len(), 1);
     }
 
-    #[test]
-    fn unknown_fields_are_rejected() {
-        assert!(serde_yaml::from_str::<ClusterDecl>("kind: nomad\ntoken: abc\n").is_err());
-        assert!(serde_yaml::from_str::<ClusterDecl>("kind: swarm\n").is_err());
+    #[rstest]
+    #[case::unknown_key("{ driver: nomad, token: abc }", "unknown field")]
+    #[case::unknown_spec_key("{ driver: nomad, spec: { nodes: 'true' } }", "unknown field")]
+    #[case::unknown_driver("{ driver: swarm }", "'swarm' is not a driver")]
+    #[case::a_host("{ driver: host }", "hosts join by enrolling")]
+    #[case::hosts_of_terraform("{ driver: terraform, hosts: 'true' }", "no machines of its own")]
+    #[case::unknown_policy(
+        "{ driver: nomad, spec: { maintenance: { drain: sometimes } } }",
+        "unknown variant"
+    )]
+    #[case::unknown_maintenance_key(
+        "{ driver: nomad, spec: { maintenance: { drain: always, grace: 1m } } }",
+        "unknown field"
+    )]
+    fn bad_targets_are_refused(#[case] yaml: &str, #[case] why: &str) {
+        let err = target(yaml).expect_err(yaml).to_string();
+        assert!(err.contains(why), "{err}");
     }
 
-    #[rstest::rstest]
-    #[case::disruptive("drain: disruptive\n    deadline: 10m", Some((DrainPolicy::Disruptive, Some(600))))]
-    #[case::always("drain: always", Some((DrainPolicy::Always, None)))]
+    #[rstest]
+    #[case::disruptive("'true'", "{ drain: disruptive, deadline: 10m }", Some((DrainPolicy::Disruptive, Some(600))))]
+    #[case::always("'true'", "{ drain: always }", Some((DrainPolicy::Always, None)))]
     // Written but `never`: today's behaviour, nothing is drained.
-    #[case::never("drain: never", None)]
-    #[case::only_a_deadline("deadline: 5m", None)]
+    #[case::never("'true'", "{ drain: never }", None)]
+    #[case::only_a_deadline("'true'", "{ deadline: 5m }", None)]
+    #[case::no_hosts("~", "{ drain: always }", None)]
+    #[case::no_maintenance("'true'", "~", None)]
     fn maintenance_says_which_runs_drain_the_node(
+        #[case] hosts: &str,
         #[case] maintenance: &str,
         #[case] drains: Option<(DrainPolicy, Option<u64>)>,
     ) {
-        let decl: ClusterDecl = serde_yaml::from_str(&format!(
-            "kind: kubernetes\nnodes: 'host.groups contains \"k3s\"'\nmaintenance:\n    {maintenance}\n"
+        let decl = target(&format!(
+            "{{ driver: nomad, hosts: {hosts}, spec: {{ maintenance: {maintenance} }} }}"
         ))
         .unwrap();
         assert_eq!(
             decl.drains()
                 .map(|m| (m.drain, m.deadline.map(|d| d.as_secs()))),
             drains
-        );
-    }
-
-    #[test]
-    fn a_cluster_drains_nothing_without_nodes_or_maintenance() {
-        let without_maintenance: ClusterDecl =
-            serde_yaml::from_str("kind: nomad\nnodes: 'true'\n").unwrap();
-        assert!(without_maintenance.drains().is_none());
-        let without_nodes: ClusterDecl = serde_yaml::from_str(
-            "kind: nomad\nexecutors: 'true'\nmaintenance: { drain: always }\n",
-        )
-        .unwrap();
-        assert!(without_nodes.drains().is_none());
-        assert!(
-            serde_yaml::from_str::<ClusterDecl>(
-                "kind: nomad\nnodes: 'true'\nmaintenance: { drain: sometimes }\n"
-            )
-            .is_err()
-        );
-        assert!(
-            serde_yaml::from_str::<ClusterDecl>(
-                "kind: nomad\nnodes: 'true'\nmaintenance: { drain: always, grace: 1m }\n"
-            )
-            .is_err()
         );
     }
 }

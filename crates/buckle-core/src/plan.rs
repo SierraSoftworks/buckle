@@ -781,7 +781,7 @@ mod tests {
     fn traced_facts_do_not_split_the_digests() {
         let untraced = one_step(update("u", "-a\n+seer"));
         let mut traced = untraced.clone();
-        traced.modules[0].steps[0].facts = Some(vec!["host.id".into()]);
+        traced.modules[0].steps[0].facts = Some(vec!["target.id".into()]);
         traced.deferred.push(Deferred {
             module: "d".into(),
             waiting_on: vec![],
@@ -793,8 +793,8 @@ mod tests {
             preview: Some(untraced.modules[0].clone()),
             ..traced.deferred[0].clone()
         });
-        traced.modules[0].steps[0].facts = Some(vec!["host.facts.fqdn".into()]);
-        traced.modules[0].steps[0].display = Some("-a\n+\u{ab}fact:host.id\u{bb}".into());
+        traced.modules[0].steps[0].facts = Some(vec!["target.facts.fqdn".into()]);
+        traced.modules[0].steps[0].display = Some("-a\n+\u{ab}fact:target.id\u{bb}".into());
         assert_eq!(traced.compute_digest(), deferred.compute_digest());
         assert_eq!(traced.intent_digest(), deferred.intent_digest());
     }

@@ -64,15 +64,15 @@ pub fn evaluate_groups_checked(
 }
 
 static FACT_REF: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?i)\bhost\.facts\.([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)")
+    regex::Regex::new(r"(?i)\btarget\.facts\.([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)")
         .expect("static regex compiles")
 });
 static GROUPS_REF: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)\bhost\.groups\b").expect("static regex compiles"));
+    LazyLock::new(|| regex::Regex::new(r"(?i)\btarget\.groups\b").expect("static regex compiles"));
 static VARS_REF: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)\bvars\.").expect("static regex compiles"));
 
-/// The fact paths (below `host.facts.`) a selector or template mentions.
+/// The fact paths (below `target.facts.`) a selector or template mentions.
 pub fn fact_references(text: &str) -> Vec<String> {
     FACT_REF
         .captures_iter(text)
@@ -80,7 +80,7 @@ pub fn fact_references(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether the fact path `path` (below `host.facts.`) lies under one of the
+/// Whether the fact path `path` (below `target.facts.`) lies under one of the
 /// provider mount points `providers`, compared case-insensitively.
 pub fn provided_by(path: &str, providers: &[String]) -> bool {
     let path = path.to_ascii_lowercase();
@@ -128,7 +128,7 @@ pub fn reads_vars(text: &str) -> bool {
 
 /// Why a selector's result cannot be trusted on this host, if it cannot: it
 /// reads facts of a provider that failed without an earlier value, or reads
-/// `host.groups` while some group's membership is uncertain.
+/// `target.groups` while some group's membership is uncertain.
 pub fn selector_uncertainty(
     raw: &str,
     facts: &Facts,
@@ -137,13 +137,13 @@ pub fn selector_uncertainty(
     for path in fact_references(raw) {
         if facts.is_unavailable_path(&path) {
             return Some(format!(
-                "it reads host.facts.{path}, but that fact provider failed and has no earlier value"
+                "it reads target.facts.{path}, but that fact provider failed and has no earlier value"
             ));
         }
     }
     if GROUPS_REF.is_match(raw) && !uncertain_groups.is_empty() {
         return Some(format!(
-            "it reads host.groups, and the membership of {} is uncertain because a fact provider failed",
+            "it reads target.groups, and the membership of {} is uncertain because a fact provider failed",
             uncertain_groups.join(", ")
         ));
     }
