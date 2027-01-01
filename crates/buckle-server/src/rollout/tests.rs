@@ -454,6 +454,7 @@ impl Harness {
         let scheduler = self.scheduler.clone();
         let drain_reads = self.drain_reads.clone();
         let (store, outputs) = (self.store.clone(), self.secrets.outputs.clone());
+        let states = self.states.clone();
         tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
                 let Some(m) = m.msg else { continue };
@@ -596,6 +597,16 @@ impl Harness {
                             || s.silent_workload.as_deref() == Some(a.workload.as_str())
                         {
                             continue;
+                        }
+                        if let Some(stack) = buckle_core::stacks::of_target(&a.target) {
+                            // The RPC layer gives the lock back with the
+                            // run's report.
+                            let run = crate::stacks::Holder {
+                                host: name.clone(),
+                                run: a.run_id.clone(),
+                            };
+                            let over = states.finish(stack, &run, clock.now()).await;
+                            over.unwrap();
                         }
                         // A force apply, or an Apply binding the plan's
                         // unchanged intent, runs the fresh plan: the agent
@@ -843,6 +854,7 @@ impl Harness {
             known_revision: applied.map(str::to_owned),
             last_plan_digest: None,
             unreported_apply_revisions: unreported,
+            unreported_runs: None,
             new_session: true,
             boot_id: self.scripts[host].lock().unwrap().boot_id.clone(),
             dns_name: None,

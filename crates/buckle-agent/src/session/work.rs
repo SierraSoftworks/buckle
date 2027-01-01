@@ -69,6 +69,7 @@ impl Shared {
         about: &About,
         revision: RevisionId,
         error: &buckle_core::Error,
+        run: Option<&str>,
     ) {
         // The report has one line for it, and that a tool failed says little
         // without what it said.
@@ -79,7 +80,7 @@ impl Shared {
             error,
             target: Some(about.target.clone()),
         };
-        self.sink.send(about.report(failed)).await;
+        self.sink.send(about.report(failed.of_run(run))).await;
     }
 
     /// Plans `job` and reports the plan.
@@ -100,7 +101,7 @@ impl Shared {
                 tracing::info!(target = %about.target, unit = about.unit(), digest = %plan.digest.short(), changes = plan.changes(), "planned the target");
                 self.sink.send(about.report(Report::Plan(plan))).await;
             }
-            Err(e) => self.plan_failed(about, revision, &e).await,
+            Err(e) => self.plan_failed(about, revision, &e, None).await,
         }
     }
 
@@ -114,6 +115,9 @@ impl Shared {
         approval: Approval,
         cx: Cx,
     ) -> Option<RevisionId> {
+        let run = cx.run.clone();
+        let run = run.as_deref();
+        let _running = run.map(|run| self.runs.begin(run));
         let planned = async {
             let (driver, job) = ready?;
             let planned = driver.plan(&job, &cx).await?;
@@ -122,19 +126,18 @@ impl Shared {
         let (driver, job, planned) = match planned.await {
             Ok(planned) => planned,
             Err(e) => {
-                self.plan_failed(about, revision, &e).await;
+                self.plan_failed(about, revision, &e, run).await;
                 return None;
             }
         };
         let plan = planned.plan().clone();
         if let Err(approved) = approval.check(&plan, driver.approval_covers()) {
             tracing::warn!(target = %about.target, unit = about.unit(), %approved, fresh = %plan.digest, "refusing a stale plan");
-            driver.discard(planned).await;
             let stale = Report::StalePlan {
                 plan,
                 approved_digest: approved.to_owned(),
             };
-            self.sink.send(about.report(stale)).await;
+            self.sink.send(about.report(stale.of_run(run))).await;
             return None;
         }
         // Record what really runs when it is not the plan the server holds.
@@ -155,10 +158,7 @@ impl Shared {
             .await;
         let outcome = match applied {
             Ok(outcome) => outcome,
-            Err(e) => {
-                driver.discard(planned).await;
-                crate::driver::failed_outcome(&plan, &e, started)
-            }
+            Err(e) => crate::driver::failed_outcome(&plan, &e, started),
         };
         tracing::info!(driver = driver.name(), target = %about.target, unit = about.unit(), succeeded = outcome.succeeded, changes = outcome.changes, "the target's apply finished");
         let applied = outcome.succeeded.then(|| revision.clone());
@@ -169,7 +169,7 @@ impl Shared {
             outcome,
             applied_revision: applied.clone(),
         };
-        self.send_durable(about.report(result)).await;
+        self.send_durable(about.report(result.of_run(run))).await;
         applied
     }
 
@@ -343,13 +343,9 @@ mod tests {
     use crate::testing::{FakeHost, FakeUpdater, plan_with_changes};
     use crate::{Agent, AgentConfig, AgentOptions};
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// Locks to plan, and then cannot reach its system.
-    #[derive(Default)]
-    struct Away {
-        locked: AtomicBool,
-    }
+    /// Plans, and then cannot reach its system.
+    struct Away;
 
     #[async_trait]
     impl Driver for Away {
@@ -361,16 +357,11 @@ mod tests {
         }
 
         async fn plan(&self, (): &(), _: &Cx) -> buckle_core::Result<Plan> {
-            self.locked.store(true, Ordering::SeqCst);
             Ok(plan_with_changes(&RevisionId::new("r1"), 1))
         }
 
         async fn apply(&self, (): &(), _: &Plan, _: &Cx) -> buckle_core::Result<ApplyOutcome> {
             Err(buckle_core::error::system("The system is away.", &[]))
-        }
-
-        async fn discard(&self, _: Plan) {
-            self.locked.store(false, Ordering::SeqCst);
         }
 
         async fn check(&self, (): &(), _: &Checks<'_>) -> buckle_core::Result<HealthReport> {
@@ -379,7 +370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_apply_that_was_not_attempted_fails_and_gives_its_plan_up() {
+    async fn an_apply_that_was_not_attempted_fails_and_names_its_run() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config: AgentConfig = serde_yaml::from_str(&format!(
             "server: http://localhost\nhost_id: h\nstate_dir: {:?}\ntls: {{ insecure_plaintext: true }}\n",
@@ -397,25 +388,24 @@ mod tests {
         let (tx, mut reports) = mpsc::channel(8);
         agent.shared.sink.attach(tx);
 
-        let away = Arc::new(Away::default());
         let revision = RevisionId::new("r1");
         let applied = agent
             .shared
             .apply_with(
                 &About::target("box"),
                 revision,
-                Ok((away.clone(), ())),
+                Ok((Arc::new(Away), ())),
                 Approval::default(),
-                Cx::apply(None, Default::default()),
+                Cx::apply(Some("run-1".into()), None, Default::default()),
             )
             .await;
 
         assert_eq!(applied, None);
-        assert!(!away.locked.load(Ordering::SeqCst), "the lock is kept");
         let mut said = String::new();
         while let Ok(report) = reports.try_recv() {
             said += &format!("{report:?}");
         }
         assert!(said.contains("The system is away."), "{said}");
+        assert!(said.contains("run-1"), "{said}");
     }
 }

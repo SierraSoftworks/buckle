@@ -13,9 +13,10 @@ pub mod grpc;
 pub mod local;
 pub mod tls;
 
-use crate::stacks::{Left, StackOperation, StackRun};
+use crate::stacks::StackRun;
 use async_trait::async_trait;
 use buckle_core::plan::RevisionId;
+use buckle_core::secrets::SecretStore;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -45,9 +46,9 @@ pub struct Hello {
     /// Revisions whose apply is running, or whose result is not yet
     /// acknowledged (it follows the Welcome).
     pub unreported_apply_revisions: Vec<RevisionId>,
-    /// Local applies that are running, or whose result is not yet
-    /// acknowledged.
-    pub unreported_local_runs: Vec<String>,
+    /// The runs that are going on here, or whose result is not yet
+    /// acknowledged: those of an Apply, and those started on this host.
+    pub unreported_runs: Vec<String>,
     /// The identity of the current boot, when the host exposes one.
     pub boot_id: Option<String>,
     /// An in-cluster executor's workload identity token.
@@ -72,7 +73,7 @@ impl std::fmt::Debug for Hello {
                 "unreported_apply_revisions",
                 &self.unreported_apply_revisions,
             )
-            .field("unreported_local_runs", &self.unreported_local_runs)
+            .field("unreported_runs", &self.unreported_runs)
             .field("boot_id", &self.boot_id)
             .field(
                 "workload_token",
@@ -317,6 +318,9 @@ pub enum Instruction {
         rollout_id: Option<String>,
         /// The rollout phase, for tracing.
         phase: Option<String>,
+        /// What the server calls the run. It has the same when the Apply is
+        /// sent again.
+        run: Option<String>,
         /// The cluster target to apply to; `None` for the host itself.
         target: Option<String>,
         /// With `target`: the one workload placement to apply (the plan
@@ -595,39 +599,51 @@ pub trait Transport: Send + Sync + 'static {
         ))
     }
 
-    /// Begins a run of a stack: its secrets and, for anything but a plan,
-    /// its lock. As with every call about a stack, a user error is the
-    /// server's refusal, and after a system error trying again may work.
-    async fn open_stack(
-        &self,
-        _run: &StackRun,
-        _operation: StackOperation,
-        _user: &str,
-    ) -> buckle_core::Result<Vec<WireSecret>> {
+    /// All the secrets that a stack uses. As with every call about a stack, a
+    /// user error is the server's refusal, and after a system error trying
+    /// again may work.
+    async fn stack_secrets(&self, _run: &StackRun) -> buckle_core::Result<Vec<WireSecret>> {
         Err(no_stacks())
     }
 
-    /// The stack's newest state, encrypted; `None` when it has none.
-    async fn read_stack_state(&self, _run: &StackRun) -> buckle_core::Result<Option<Vec<u8>>> {
+    /// The token of the identity that a stack declares. The one to `apply`
+    /// with is for the run that holds the stack's lock.
+    async fn stack_identity(&self, _run: &StackRun, _apply: bool) -> buckle_core::Result<String> {
         Err(no_stacks())
     }
 
-    /// Hands over a new state. With `replace` it may be unrelated to the
-    /// current one. Returns whether the state's store has it already.
-    async fn write_stack_state(
-        &self,
-        _run: &StackRun,
-        _replace: bool,
-        _state: Vec<u8>,
-    ) -> buckle_core::Result<bool> {
+    /// The stack's newest state and its version; `None` when it has none.
+    async fn read_state(&self, _run: &StackRun) -> buckle_core::Result<Option<(u64, Vec<u8>)>> {
         Err(no_stacks())
     }
 
-    /// Releases the run's lock, and says how it leaves the stack. Returns
-    /// whether the state's store has all the run saved.
-    async fn close_stack(&self, _run: &StackRun, _left: &Left) -> buckle_core::Result<bool> {
+    /// Hands over what a run that holds the stack's lock leaves. Returns the
+    /// version that a state became.
+    async fn keep(&self, _run: &StackRun, _what: Keep) -> buckle_core::Result<u64> {
         Err(no_stacks())
     }
+
+    /// Takes the stack's lock for a run that no Apply asked for, but `user` on
+    /// this host. Returns the newest version of its state, 0 for none.
+    async fn lock_stack(&self, _run: &StackRun, _user: &str) -> buckle_core::Result<u64> {
+        Err(no_stacks())
+    }
+
+    /// Gives back what [`Transport::lock_stack`] took.
+    async fn unlock_stack(&self, _run: &StackRun) -> buckle_core::Result<()> {
+        Err(no_stacks())
+    }
+}
+
+/// What a run of a stack leaves with the server.
+#[derive(Debug, Clone)]
+pub enum Keep {
+    /// A new state, encrypted, in place of version `replaces` (0: of none).
+    State { replaces: u64, state: Vec<u8> },
+    /// What the stack publishes, in place of what it published before.
+    Outputs(SecretStore),
+    /// The addresses of what it manages.
+    Resources(Vec<String>),
 }
 
 fn no_stacks() -> buckle_core::Error {
@@ -753,6 +769,9 @@ pub enum Report {
         /// The report.
         report: Box<Report>,
     },
+    /// An answer to an Apply, which names the run. It is the innermost of
+    /// these wrappers.
+    OfRun { run: String, report: Box<Report> },
     /// A report of a run started on the host itself: the inner report
     /// travels with who ran it, and the server never takes it for rollout
     /// progress.
@@ -782,8 +801,22 @@ impl Report {
             Report::ApplyResult { report_id, .. } => Some(*report_id),
             Report::LocalRollback(record) => Some(record.report_id),
             Report::ActionResult(run) => Some(run.report_id),
-            Report::For { report, .. } | Report::Local { report, .. } => report.report_id(),
+            Report::For { report, .. }
+            | Report::OfRun { report, .. }
+            | Report::Local { report, .. } => report.report_id(),
             _ => None,
+        }
+    }
+
+    /// `self` as an answer to the Apply that began `run`, or as it is for
+    /// `None`.
+    pub fn of_run(self, run: Option<&str>) -> Report {
+        match run {
+            Some(run) => Report::OfRun {
+                run: run.to_owned(),
+                report: Box::new(self),
+            },
+            None => self,
         }
     }
 
@@ -882,6 +915,9 @@ pub enum DurableReport {
         /// Who ran it, when it was started on the host itself.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         local: Option<LocalOrigin>,
+        /// The Apply's name for the run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<String>,
     },
     /// A local or module rollback.
     LocalRollback(LocalRollbackRecord),
@@ -924,13 +960,13 @@ impl DurableReport {
         }
     }
 
-    /// The local run an ApplyResult reports on, when it is one's.
-    pub fn local_run(&self) -> Option<&str> {
+    /// The run an ApplyResult reports on, where it has a name.
+    pub fn run(&self) -> Option<&str> {
         match self {
-            DurableReport::ApplyResult {
-                local: Some(origin),
-                ..
-            } => Some(&origin.run_id),
+            DurableReport::ApplyResult { local, run, .. } => local
+                .as_ref()
+                .map(|origin| origin.run_id.as_str())
+                .or(run.as_deref()),
             _ => None,
         }
     }
@@ -951,6 +987,7 @@ impl DurableReport {
                 target: None,
                 workload: None,
                 local: None,
+                run: None,
             }),
             Report::LocalRollback(record) => Some(DurableReport::LocalRollback(record.clone())),
             Report::ActionResult(run) => Some(DurableReport::ActionResult {
@@ -970,6 +1007,7 @@ impl DurableReport {
                     outcome,
                     applied_revision,
                     local,
+                    run,
                     ..
                 } => Some(DurableReport::ApplyResult {
                     report_id,
@@ -979,6 +1017,7 @@ impl DurableReport {
                     target: Some(target.clone()),
                     workload: workload.clone(),
                     local,
+                    run,
                 }),
                 DurableReport::ActionResult { run, report_id, .. } => {
                     Some(DurableReport::ActionResult {
@@ -990,6 +1029,13 @@ impl DurableReport {
                 }
                 other => Some(other),
             },
+            Report::OfRun { run: name, report } => {
+                let mut durable = Self::from_report(report)?;
+                if let DurableReport::ApplyResult { run, .. } = &mut durable {
+                    *run = Some(name.clone());
+                }
+                Some(durable)
+            }
             Report::Local { origin, report } => match Self::from_report(report)? {
                 DurableReport::ApplyResult {
                     report_id,
@@ -998,6 +1044,7 @@ impl DurableReport {
                     applied_revision,
                     target,
                     workload,
+                    run,
                     ..
                 } => Some(DurableReport::ApplyResult {
                     report_id,
@@ -1007,6 +1054,7 @@ impl DurableReport {
                     target,
                     workload,
                     local: Some(origin.clone()),
+                    run,
                 }),
                 other => Some(other),
             },
@@ -1025,6 +1073,7 @@ impl DurableReport {
                 target,
                 workload,
                 local,
+                run,
             } => match serde_json::from_value(outcome.clone()) {
                 Ok(outcome) => Some(
                     Report::ApplyResult {
@@ -1033,6 +1082,7 @@ impl DurableReport {
                         outcome,
                         applied_revision: applied_revision.clone(),
                     }
+                    .of_run(run.as_deref())
                     .about_placement(target.as_deref(), workload.as_deref())
                     .from_local(local.as_ref()),
                 ),

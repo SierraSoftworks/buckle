@@ -121,7 +121,7 @@ pub fn hello_to_proto(hello: &Hello) -> pb::Hello {
             .iter()
             .map(|r| r.0.clone())
             .collect(),
-        unreported_local_runs: hello.unreported_local_runs.clone(),
+        unreported_local_runs: hello.unreported_runs.clone(),
         capabilities: Vec::new(),
         boot_id: hello.boot_id.clone().unwrap_or_default(),
         workload_token: hello.workload_token.clone().unwrap_or_default(),
@@ -291,6 +291,7 @@ pub fn instruction_from_proto(message: pb::ServerMessage) -> Option<Instruction>
             carried: a.carried_units,
             rollout_id: non_empty(a.rollout_id),
             phase: non_empty(a.phase),
+            run: non_empty(a.run_id),
             target: non_empty(a.target),
             workload: non_empty(a.workload),
         },
@@ -515,6 +516,7 @@ pub fn apply_event_to_proto(
 
 fn plan_result(plan: &buckle_core::plan::Plan, error: String) -> pb::PlanResult {
     pb::PlanResult {
+        run_id: String::new(),
         target: String::new(),
         workload: String::new(),
         module_errors: plan
@@ -636,6 +638,7 @@ pub fn report_to_proto(report: &Report) -> pb::AgentMessage {
             outcome,
             applied_revision,
         } => Msg::Result(pb::ApplyResult {
+            run_id: String::new(),
             local: None,
             target: String::new(),
             workload: String::new(),
@@ -739,6 +742,15 @@ pub fn report_to_proto(report: &Report) -> pb::AgentMessage {
             let mut inner = report_to_proto(report);
             if let Some(msg) = inner.msg.as_mut() {
                 set_target(msg, target, workload.as_deref().unwrap_or_default());
+            }
+            return inner;
+        }
+        Report::OfRun { run, report } => {
+            let mut inner = report_to_proto(report);
+            match inner.msg.as_mut() {
+                Some(Msg::Plan(m)) => m.run_id = run.clone(),
+                Some(Msg::Result(m)) => m.run_id = run.clone(),
+                _ => {}
             }
             return inner;
         }

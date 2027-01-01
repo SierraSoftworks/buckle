@@ -1,16 +1,21 @@
-//! Every stack's state, each saved one kept as an object of its own.
+//! The state of every unit whose driver keeps one, each version an object of
+//! its own.
 //!
-//! An object is named `STACK/GENERATION-SERIAL-DIGEST.tfstate`, so names sort
-//! by age and the newest state is the last one. A generation is one line of
-//! states whose serials grow; a stack that is archived, or whose state is
-//! replaced by hand, begins the next one.
+//! What a state says is its driver's business. The server numbers the versions,
+//! and a write names the one it replaces, so a copy that is out of date is
+//! refused.
 //!
-//! A saved state is written to the server's disk before it is acknowledged
-//! and leaves the disk once the store has it. The server also remembers the
-//! newest state it has seen, so an object that went missing blocks the stack
-//! rather than have it plan from an older state, or from none. The store has
-//! the last word the other way around: a server put back to an older
-//! database takes the newer state it finds there.
+//! A unit's records go by its [`key`]. An object is named
+//! `KEY/GENERATION-NUMBER-DIGEST.tfstate`, so names sort by age and the newest
+//! version is the last one. Archiving a unit's state ends a generation, and the
+//! next state begins another.
+//!
+//! A version is written to the server's disk before it is acknowledged and
+//! leaves the disk once the store has it. The server also remembers the newest
+//! version it has seen, so an object that went missing blocks the unit rather
+//! than have it plan from an older state, or from none. The store has the last
+//! word the other way around: a server put back to an older database takes the
+//! newer version it finds there.
 
 use super::objects::{Disk, Objects};
 use crate::config::{StacksConfig, StateStoreConfig};
@@ -22,10 +27,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// How often states the store has not confirmed are sent again.
+/// How often versions the store has not confirmed are sent again.
 const RETRY: Duration = Duration::from_secs(30);
 
-/// Prefix of the newest state seen of each stack, in the `kv` table.
+/// Prefix of the newest version seen of each unit's state, in the `kv` table.
 pub(super) const KNOWN: &str = "stack.state/";
 
 const SUFFIX: &str = ".tfstate";
@@ -33,6 +38,24 @@ const ARCHIVED: &str = "archived";
 
 /// How much of a state's digest its object's name carries.
 const SHORT_DIGEST: usize = 12;
+
+/// What the server's records of `unit` on `target` go by. A Terraform stack has
+/// its name alone: each is its own target, and its state follows it to another.
+pub fn key(unit: &str, target: &str) -> String {
+    match unit.strip_prefix("terraform/") {
+        Some(stack) => stack.to_owned(),
+        // No stack's name begins like this.
+        None => format!("_units/{unit}/{target}"),
+    }
+}
+
+/// What people call the unit whose records go by `key`.
+pub(super) fn shown(key: &str) -> String {
+    match key.strip_prefix("_units/").and_then(|k| k.rsplit_once('/')) {
+        Some((unit, target)) => format!("{unit} on {target}"),
+        None => key.to_owned(),
+    }
+}
 
 /// Why a state could not be read or kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,22 +107,24 @@ impl std::fmt::Display for StateError {
 
 type Result<T> = std::result::Result<T, StateError>;
 
-/// One saved state.
+/// One version of a unit's state.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Version {
     pub generation: u32,
-    /// OpenTofu counts each change of the state.
+    /// Counted by the server, across generations.
     pub serial: u64,
-    /// OpenTofu's name for the line of states this one belongs to.
-    pub lineage: String,
-    /// SHA-256 of the object, in hex.
+    /// SHA-256 of the object, in hex; of one the server has only seen listed,
+    /// what its name has of it.
     pub digest: String,
+    /// SHA-256 of what the driver wrote, where the server has encrypted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
 }
 
 impl Version {
-    fn key(&self, stack: &str) -> String {
+    pub(super) fn object(&self, key: &str) -> String {
         format!(
-            "{stack}/{:04}-{:010}-{}{SUFFIX}",
+            "{key}/{:04}-{:010}-{}{SUFFIX}",
             self.generation,
             self.serial,
             &self.digest[..SHORT_DIGEST]
@@ -107,13 +132,32 @@ impl Version {
     }
 }
 
-/// What the server knows of a stack's state without asking the store.
+/// What the server knows of a unit's state without asking the store.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Known {
-    /// The generation the stack is in; 0 before its first state.
+    /// The generation the unit is in; 0 before its first state.
     pub(super) generation: u32,
-    /// Its newest state; `None` when it has none yet or was archived.
+    /// Its newest version; `None` when it has none yet or was archived.
     pub(super) latest: Option<Version>,
+    /// The number of the last version there was.
+    #[serde(default)]
+    pub(super) last: u64,
+}
+
+impl Known {
+    /// The number of the newest version, 0 for none.
+    fn newest(&self) -> u64 {
+        self.latest.as_ref().map_or(0, |v| v.serial)
+    }
+
+    /// Its newest version is now `version`.
+    fn at(version: Version) -> Self {
+        Self {
+            generation: version.generation,
+            last: version.serial,
+            latest: Some(version),
+        }
+    }
 }
 
 /// What an object's name says, ordered by age.
@@ -165,51 +209,36 @@ impl Name {
     }
 }
 
-/// The readable part of an encrypted state.
-struct Header {
-    serial: u64,
-    lineage: String,
-    digest: String,
+/// What a driver wrote, ready for the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sealed {
+    pub object: Vec<u8>,
+    /// SHA-256 of what the driver wrote, unless that is the object.
+    pub content: Option<String>,
 }
 
-impl Header {
-    fn read(bytes: &[u8]) -> Result<Self> {
-        #[derive(serde::Deserialize)]
-        struct Raw {
-            serial: u64,
-            lineage: String,
-            encrypted_data: Option<serde::de::IgnoredAny>,
+impl Sealed {
+    /// For what its driver has encrypted.
+    pub fn by_driver(object: Vec<u8>) -> Self {
+        Self {
+            object,
+            content: None,
         }
-        let raw: Raw = serde_json::from_slice(bytes).map_err(|_| {
-            StateError::blocked(
-                "That is not a Terraform state.",
-                &["Nothing was kept. Check the file that was given."],
-            )
-        })?;
-        if raw.encrypted_data.is_none() {
-            return Err(StateError::blocked(
-                "The state is not encrypted, and Buckle keeps encrypted state only.",
-                &[
-                    "Import it with `buckle stack state push` on the stack's runner, which encrypts it.",
-                ],
-            ));
-        }
-        Ok(Self {
-            serial: raw.serial,
-            lineage: raw.lineage,
-            digest: hex::encode(Sha256::digest(bytes)),
-        })
     }
 }
 
-/// The states of every stack.
+pub(super) fn sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// The states of every unit that has one.
 #[derive(Clone)]
 pub struct States {
     pub(super) store: Store,
     objects: Arc<dyn Objects>,
-    /// States the store has not confirmed yet.
+    /// Versions the store has not confirmed yet.
     spool: Disk,
-    /// One writer per stack at a time.
+    /// One writer per unit at a time.
     guards: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
@@ -255,209 +284,233 @@ impl States {
         self.objects.describe()
     }
 
-    async fn guard(&self, stack: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    async fn guard(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let guard = self
             .guards
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(stack.to_owned())
+            .entry(key.to_owned())
             .or_default()
             .clone();
         guard.lock_owned().await
     }
 
-    /// The stack's newest state, `None` when it has none.
-    pub async fn read(&self, stack: &str) -> Result<Option<(Version, Vec<u8>)>> {
-        let _guard = self.guard(stack).await;
-        self.latest(stack).await
+    /// The unit's newest version as the store has it, `None` when it has none.
+    pub async fn read(&self, key: &str) -> Result<Option<(Version, Vec<u8>)>> {
+        let _guard = self.guard(key).await;
+        self.latest(key).await
     }
 
-    async fn latest(&self, stack: &str) -> Result<Option<(Version, Vec<u8>)>> {
-        self.send(stack).await?;
-        let known = self.known(stack).await?.unwrap_or_default();
-        let stored = self
+    /// The number of the newest version, 0 for none, even where the store has
+    /// lost it.
+    pub async fn newest(&self, key: &str) -> Result<u64> {
+        let _guard = self.guard(key).await;
+        Ok(self.known_or_listed(key).await?.newest())
+    }
+
+    /// The newest object in the store, by its name.
+    async fn listed(&self, key: &str) -> Result<Option<(Name, String)>> {
+        let objects = self
             .objects
-            .list(&format!("{stack}/"))
+            .list(&format!("{key}/"))
             .await
-            .map_err(StateError::unavailable)?
+            .map_err(StateError::unavailable)?;
+        Ok(objects
             .into_iter()
-            .filter_map(|o| Some((Name::parse(&o.key, stack)?, o.key)))
-            .max();
+            .filter_map(|o| Some((Name::parse(&o.key, key)?, o.key)))
+            .max())
+    }
+
+    /// What the server knows of the unit; what the store's names say when that
+    /// is nothing.
+    async fn known_or_listed(&self, key: &str) -> Result<Known> {
+        if let Some(known) = self.known(key).await? {
+            return Ok(known);
+        }
+        self.send(key).await?;
+        let listed = self.listed(key).await?;
+        Ok(match listed {
+            None => Known::default(),
+            Some((name, _)) if name.archived => Known {
+                generation: name.generation,
+                ..Default::default()
+            },
+            Some((name, _)) => Known::at(Version {
+                generation: name.generation,
+                serial: name.serial,
+                digest: name.digest,
+                content: None,
+            }),
+        })
+    }
+
+    async fn latest(&self, key: &str) -> Result<Option<(Version, Vec<u8>)>> {
+        self.send(key).await?;
+        let known = self.known(key).await?.unwrap_or_default();
+        let stored = self.listed(key).await?;
         let remembered = Name::of(&known);
         if stored.as_ref().map(|(name, _)| name) < remembered.as_ref() {
-            return Err(self.missing(stack, &known));
+            return Err(self.missing(key, &known));
         }
-        let Some((name, key)) = stored else {
+        let Some((name, object)) = stored else {
             return Ok(None);
         };
         if name.archived {
-            let archived = Known {
-                generation: name.generation,
-                latest: None,
-            };
-            if archived != known {
-                self.remember(stack, archived).await?;
+            if known.generation != name.generation || known.latest.is_some() {
+                let archived = Known {
+                    generation: name.generation,
+                    latest: None,
+                    last: known.last.max(known.newest()),
+                };
+                self.remember(key, archived).await?;
             }
             return Ok(None);
         }
         let bytes = self
             .objects
-            .get(&key)
+            .get(&object)
             .await
             .map_err(StateError::unavailable)?
-            .ok_or_else(|| self.missing(stack, &known))?;
-        let header = Header::read(&bytes)
-            .ok()
-            .filter(|h| h.digest.starts_with(&name.digest) && h.serial == name.serial);
-        let Some(header) = header else {
+            .ok_or_else(|| self.missing(key, &known))?;
+        let digest = sha256(&bytes);
+        if !digest.starts_with(&name.digest) {
             return Err(StateError::blocked(
                 format!(
-                    "The state of {stack} is damaged: {key} in {} is not what was written there.",
+                    "The state of {} is damaged: {object} in {} is not what was written there.",
+                    shown(key),
                     self.objects.describe()
                 ),
                 &[
-                    "Restore the object, or replace the state with `buckle stack state push --replace`.",
+                    "Restore the object, or replace the state (a stack's with `buckle stack state push --replace`).",
                 ],
             ));
-        };
+        }
+        if let Some(latest) = &known.latest
+            && latest.digest == digest
+            && latest.serial == name.serial
+        {
+            return Ok(Some((latest.clone(), bytes)));
+        }
         let version = Version {
             generation: name.generation,
             serial: name.serial,
-            lineage: header.lineage,
-            digest: header.digest,
+            digest,
+            content: None,
         };
-        if known.latest.as_ref() != Some(&version) {
-            tracing::info!(buckle.stack = %stack, generation = version.generation, serial = version.serial, "took the newer stack state found in the store");
-            let known = Known {
-                generation: version.generation,
-                latest: Some(version.clone()),
-            };
-            self.remember(stack, known).await?;
-        }
+        tracing::info!(buckle.unit = %shown(key), version = version.serial, "took the newer state found in the store");
+        self.remember(key, Known::at(version.clone())).await?;
         Ok(Some((version, bytes)))
     }
 
-    fn missing(&self, stack: &str, known: &Known) -> StateError {
+    fn missing(&self, key: &str, known: &Known) -> StateError {
+        let unit = shown(key);
         let what = known.latest.as_ref().map_or_else(
-            || format!("the record that {stack} was archived"),
-            |v| format!("the newest state of {stack} (serial {})", v.serial),
+            || format!("the record that the state of {unit} was archived"),
+            |v| format!("the newest state of {unit} (version {})", v.serial),
         );
         StateError::blocked(
             format!("{} no longer has {what}.", self.objects.describe()),
             &[
-                "Restore the object, or replace the state with `buckle stack state push --replace`. Until then the stack is not planned, because OpenTofu would create everything again.",
+                "Restore the object, or replace the state (a stack's with `buckle stack state push --replace`). Until then the unit is not planned, because everything would be created again.",
             ],
         )
     }
 
-    /// Keeps `bytes` as the stack's newest state. It survives a crash once
-    /// this returns, and is on its way to the store. With `replace`, it may
-    /// be of another line than the states before it.
-    pub async fn write(&self, stack: &str, bytes: Vec<u8>, replace: bool) -> Result<Version> {
-        let _guard = self.guard(stack).await;
-        let header = Header::read(&bytes)?;
-        let known = match self.known(stack).await? {
-            Some(known) => known,
-            None if replace => Known {
-                generation: self.newest_generation(stack).await?,
-                latest: None,
-            },
-            None => {
-                self.latest(stack).await?;
-                self.known(stack).await?.unwrap_or_default()
+    /// Keeps `state` as the unit's newest version, in place of version
+    /// `replaces` (0: of none). It survives a crash once this returns, and is on
+    /// its way to the store.
+    pub async fn write(&self, key: &str, replaces: u64, state: Sealed) -> Result<Version> {
+        let _guard = self.guard(key).await;
+        let known = self.known_or_listed(key).await?;
+        let digest = sha256(&state.object);
+        if let Some(latest) = &known.latest
+            && match (&state.content, &latest.content) {
+                (Some(new), Some(kept)) => new == kept,
+                (None, None) => digest == latest.digest,
+                _ => false,
             }
-        };
-        let generation = match &known.latest {
-            Some(latest) if !replace => {
-                if latest.digest == header.digest {
-                    return Ok(latest.clone());
-                }
-                if latest.lineage != header.lineage {
-                    return Err(StateError::blocked(
-                        format!(
-                            "The state offered for {stack} belongs to other infrastructure than its current one."
-                        ),
-                        &[
-                            "Nothing was kept. To replace the state on purpose, use `buckle stack state push --replace`.",
-                        ],
-                    ));
-                }
-                if header.serial <= latest.serial {
-                    return Err(StateError::blocked(
-                        format!(
-                            "The state offered for {stack} is older than its current one (serial {}, not after {}).",
-                            header.serial, latest.serial
-                        ),
-                        &[
-                            "Nothing was kept. To go back on purpose, use `buckle stack state push --replace`.",
-                        ],
-                    ));
-                }
-                latest.generation
-            }
-            _ => known.generation + 1,
+        {
+            // It was sent again, by a run that did not hear of it.
+            return Ok(latest.clone());
+        }
+        if replaces != known.newest() {
+            let newest = match known.newest() {
+                0 => "it has none".to_owned(),
+                n => format!("its newest is version {n}"),
+            };
+            return Err(StateError::blocked(
+                format!(
+                    "The state offered for {} would replace version {replaces}, and {newest}.",
+                    shown(key)
+                ),
+                &["Nothing was kept. Plan the unit again."],
+            ));
+        }
+        let last = match known.last.max(known.newest()) {
+            // An archive from before versions were counted across them.
+            0 if known.generation > 0 => self.highest(key).await?,
+            last => last,
         };
         let version = Version {
-            generation,
-            serial: header.serial,
-            lineage: header.lineage,
-            digest: header.digest,
+            generation: match &known.latest {
+                Some(latest) => latest.generation,
+                None => known.generation + 1,
+            },
+            serial: last + 1,
+            digest,
+            content: state.content,
         };
-        self.spool.put(&version.key(stack), bytes).await?;
-        let known = Known {
-            generation,
-            latest: Some(version.clone()),
-        };
-        self.remember(stack, known).await?;
-        if let Err(e) = self.send(stack).await {
-            tracing::warn!(buckle.stack = %stack, error = %e, "a stack's state is on the server's disk only; trying again");
+        self.spool.put(&version.object(key), state.object).await?;
+        self.remember(key, Known::at(version.clone())).await?;
+        if let Err(e) = self.send(key).await {
+            tracing::warn!(buckle.unit = %shown(key), error = %e, "a unit's state is on the server's disk only; trying again");
         }
         Ok(version)
     }
 
-    /// The generation the store's newest object is of, 0 for none.
-    async fn newest_generation(&self, stack: &str) -> Result<u32> {
-        let stored = self
+    /// The highest number that any version in the store has.
+    async fn highest(&self, key: &str) -> Result<u64> {
+        let objects = self
             .objects
-            .list(&format!("{stack}/"))
+            .list(&format!("{key}/"))
             .await
             .map_err(StateError::unavailable)?;
-        Ok(stored
+        let numbers = objects
             .iter()
-            .filter_map(|o| Some(Name::parse(&o.key, stack)?.generation))
-            .max()
-            .unwrap_or_default())
+            .filter_map(|o| Some(Name::parse(&o.key, key)?.serial));
+        Ok(numbers.max().unwrap_or_default())
     }
 
-    /// Ends the stack's line of states: it has none from here on, and what
-    /// it had stays in the store.
-    pub async fn archive(&self, stack: &str) -> Result<()> {
-        let _guard = self.guard(stack).await;
-        let Some((version, _)) = self.latest(stack).await? else {
+    /// Archives the unit's state: it has none from here on, and what it had
+    /// stays in the store.
+    pub async fn archive(&self, key: &str) -> Result<()> {
+        let _guard = self.guard(key).await;
+        let Some((version, _)) = self.latest(key).await? else {
             return Ok(());
         };
         let generation = version.generation;
         self.objects
-            .put(&format!("{stack}/{generation:04}-{ARCHIVED}"), Vec::new())
+            .put(&format!("{key}/{generation:04}-{ARCHIVED}"), Vec::new())
             .await
             .map_err(StateError::unavailable)?;
         let archived = Known {
             generation,
             latest: None,
+            last: version.serial,
         };
-        self.remember(stack, archived).await?;
-        self.forget(stack).await
+        self.remember(key, archived).await?;
+        self.forget(key).await
     }
 
     /// Sends what the store has not confirmed yet; an error means some of it
     /// is still on the server's disk only.
-    pub async fn flush(&self, stack: &str) -> Result<()> {
-        let _guard = self.guard(stack).await;
-        self.send(stack).await
+    pub async fn flush(&self, key: &str) -> Result<()> {
+        let _guard = self.guard(key).await;
+        self.send(key).await
     }
 
-    async fn send(&self, stack: &str) -> Result<()> {
-        for object in self.spool.list(&format!("{stack}/")).await? {
+    async fn send(&self, key: &str) -> Result<()> {
+        for object in self.spool.list(&format!("{key}/")).await? {
             let Some(bytes) = self.spool.get(&object.key).await? else {
                 continue;
             };
@@ -470,19 +523,22 @@ impl States {
         Ok(())
     }
 
-    pub(super) async fn known(&self, stack: &str) -> Result<Option<Known>> {
-        let key = format!("{KNOWN}{stack}");
-        let json = self.store.call(move |db| db.kv().get(&key)).await?;
+    pub(super) async fn known(&self, key: &str) -> Result<Option<Known>> {
+        let record = format!("{KNOWN}{key}");
+        let json = self.store.call(move |db| db.kv().get(&record)).await?;
         json.map(|json| super::locks::decode(&json)).transpose()
     }
 
-    async fn remember(&self, stack: &str, known: Known) -> Result<()> {
-        let key = format!("{KNOWN}{stack}");
+    async fn remember(&self, key: &str, known: Known) -> Result<()> {
+        let record = format!("{KNOWN}{key}");
         let json = serde_json::to_string(&known).expect("a state's record serialises");
-        Ok(self.store.call(move |db| db.kv().set(&key, &json)).await?)
+        Ok(self
+            .store
+            .call(move |db| db.kv().set(&record, &json))
+            .await?)
     }
 
-    /// Sends what is unconfirmed until `cancel`, and frees the stacks whose
+    /// Sends what is unconfirmed until `cancel`, and frees the units whose
     /// run only waited for that.
     pub async fn run(self, cancel: CancellationToken) {
         loop {
@@ -499,33 +555,33 @@ impl States {
         let unsaved = match self.spool.list("").await {
             Ok(objects) => objects,
             Err(e) => {
-                tracing::error!(error = %e, "unsaved stack states could not be listed");
+                tracing::error!(error = %e, "unsaved states could not be listed");
                 return;
             }
         };
-        let mut stacks: Vec<&str> = unsaved
+        let mut units: Vec<&str> = unsaved
             .iter()
-            .filter_map(|o| Some(o.key.split_once('/')?.0))
+            .filter_map(|o| Some(o.key.rsplit_once('/')?.0))
             .collect();
-        stacks.dedup();
-        for stack in stacks {
-            match self.flush(stack).await {
+        units.dedup();
+        for key in units {
+            match self.flush(key).await {
                 Ok(()) => {
-                    tracing::info!(buckle.stack = %stack, "a stack's state reached the store")
+                    tracing::info!(buckle.unit = %shown(key), "a unit's state reached the store")
                 }
                 Err(e) => {
-                    tracing::warn!(buckle.stack = %stack, error = %e, "a stack's state is still on the server's disk only")
+                    tracing::warn!(buckle.unit = %shown(key), error = %e, "a unit's state is still on the server's disk only")
                 }
             }
         }
         if let Err(e) = self.release_finished().await {
-            tracing::error!(error = %e, "the locks of finished stack runs could not be released");
+            tracing::error!(error = %e, "the locks of finished runs could not be released");
         }
     }
 
-    /// Whether the store has everything that was saved for the stack.
-    pub(super) async fn is_saved(&self, stack: &str) -> Result<bool> {
-        Ok(self.spool.list(&format!("{stack}/")).await?.is_empty())
+    /// Whether the store has everything that was saved for the unit.
+    pub(super) async fn is_saved(&self, key: &str) -> Result<bool> {
+        Ok(self.spool.list(&format!("{key}/")).await?.is_empty())
     }
 }
 
@@ -615,89 +671,85 @@ pub(super) mod tests {
         }
     }
 
-    pub fn state(serial: u64, lineage: &str, data: &str) -> Vec<u8> {
-        serde_json::json!({
-            "serial": serial, "lineage": lineage, "meta": {}, "encrypted_data": data,
-        })
-        .to_string()
-        .into_bytes()
+    /// What a driver writes.
+    pub fn state(data: &str) -> Sealed {
+        Sealed::by_driver(data.into())
     }
 
     #[tokio::test]
     async fn the_newest_state_is_read_back_and_older_ones_stay() {
         let f = Fixture::new().await;
         assert_eq!(f.serial().await, None);
-        for serial in [9, 10] {
-            let bytes = state(serial, "a", "x");
-            f.states.write("dns", bytes, false).await.unwrap();
+        for (replaces, data) in ["a", "b"].into_iter().enumerate() {
+            let replaces = replaces as u64;
+            let version = f.states.write("dns", replaces, state(data)).await.unwrap();
+            assert_eq!(version.serial, replaces + 1);
         }
-        let (version, bytes) = f.states.read("dns").await.unwrap().unwrap();
-        assert_eq!((version.serial, bytes), (10, state(10, "a", "x")));
+        let (version, object) = f.states.read("dns").await.unwrap().unwrap();
+        assert_eq!((version.serial, object), (2, b"b".to_vec()));
         assert_eq!(f.bucket.inner.list("dns/").await.unwrap().len(), 2);
         assert_eq!(f.states.read("dn").await.unwrap(), None);
     }
 
     #[rstest]
-    #[case::older(state(4, "a", "x"), "older")]
-    #[case::same_serial(state(5, "a", "y"), "older")]
-    #[case::other_infrastructure(state(6, "b", "x"), "other infrastructure")]
-    #[case::plaintext(br#"{"serial": 6, "lineage": "a", "resources": []}"#.to_vec(), "not encrypted")]
-    #[case::not_state(b"hello".to_vec(), "not a Terraform state")]
+    #[case::an_outdated_copy(1, "c", None)]
+    #[case::one_of_the_future(3, "c", None)]
+    #[case::the_newest(2, "c", Some(3))]
+    #[case::the_same_again(1, "b", Some(2))]
     #[tokio::test]
-    async fn a_state_that_does_not_follow_is_refused(#[case] bytes: Vec<u8>, #[case] said: &str) {
+    async fn a_write_names_the_version_it_replaces(
+        #[case] replaces: u64,
+        #[case] data: &str,
+        #[case] becomes: Option<u64>,
+    ) {
         let f = Fixture::new().await;
-        let current = state(5, "a", "x");
-        f.states.write("dns", current.clone(), false).await.unwrap();
-        let e = f.states.write("dns", bytes, false).await.unwrap_err();
-        assert_eq!(e.fault, Fault::Blocked);
-        assert!(e.to_string().contains(said), "{e}");
-        // Sending the same state twice is not a second state.
-        f.states.write("dns", current, false).await.unwrap();
-        assert_eq!(f.serial().await, Some(5));
+        for (replaces, data) in [(0, "a"), (1, "b")] {
+            f.states.write("dns", replaces, state(data)).await.unwrap();
+        }
+        let written = f.states.write("dns", replaces, state(data)).await;
+        match becomes {
+            Some(serial) => assert_eq!(written.unwrap().serial, serial),
+            None => assert_eq!(written.unwrap_err().fault, Fault::Blocked),
+        }
+        assert_eq!(f.serial().await, Some(becomes.unwrap_or(2)));
+    }
+
+    /// What the server encrypts is another object each time.
+    #[tokio::test]
+    async fn a_state_the_server_encrypts_is_known_by_what_is_in_it() {
+        let f = Fixture::new().await;
+        let sealed = |object: &str| Sealed {
+            object: object.into(),
+            content: Some(sha256(b"the same")),
+        };
+        f.states.write("dns", 0, sealed("x")).await.unwrap();
+        let again = f.states.write("dns", 0, sealed("y")).await.unwrap();
+        assert_eq!(again.serial, 1);
     }
 
     #[tokio::test]
-    async fn a_replaced_or_archived_state_begins_a_new_line() {
+    async fn versions_are_counted_on_after_an_archive() {
         let f = Fixture::new().await;
-        f.states
-            .write("dns", state(40, "a", "x"), false)
-            .await
-            .unwrap();
-        f.states
-            .write("dns", state(1, "b", "x"), true)
-            .await
-            .unwrap();
-        assert_eq!(f.serial().await, Some(1));
+        f.states.write("dns", 0, state("a")).await.unwrap();
         f.states.archive("dns").await.unwrap();
         assert_eq!(f.serial().await, None);
-        f.states
-            .write("dns", state(1, "c", "x"), false)
-            .await
-            .unwrap();
-        assert_eq!(f.serial().await, Some(1));
+        assert_eq!(f.states.newest("dns").await.unwrap(), 0);
+        f.states.write("dns", 0, state("b")).await.unwrap();
         // Nothing was lost on the way, whoever looks.
-        assert_eq!(f.bucket.inner.list("dns/").await.unwrap().len(), 4);
-        let other = Fixture::server(&f.dir, &f.bucket).await;
-        let (version, _) = other.read("dns").await.unwrap().unwrap();
-        assert_eq!(version.lineage, "c");
+        assert_eq!(f.bucket.inner.list("dns/").await.unwrap().len(), 3);
+        for states in [&f.states, &Fixture::server(&f.dir, &f.bucket).await] {
+            let (version, object) = states.read("dns").await.unwrap().unwrap();
+            assert_eq!((version.serial, object), (2, b"b".to_vec()));
+        }
     }
 
     #[tokio::test]
     async fn a_state_outlives_an_unreachable_store_and_a_restart() {
         let f = Fixture::new().await;
-        f.states
-            .write("dns", state(1, "a", "x"), false)
-            .await
-            .unwrap();
+        f.states.write("dns", 0, state("a")).await.unwrap();
         f.reach(false);
-        f.states
-            .write("dns", state(2, "a", "x"), false)
-            .await
-            .unwrap();
-        f.states
-            .write("dns", state(3, "a", "x"), false)
-            .await
-            .unwrap();
+        f.states.write("dns", 1, state("b")).await.unwrap();
+        f.states.write("dns", 2, state("c")).await.unwrap();
         let e = f.states.read("dns").await.unwrap_err();
         assert_eq!(e.fault, Fault::Unavailable);
 
@@ -714,41 +766,74 @@ pub(super) mod tests {
     /// Planning from an older state, or from none, would create again what
     /// exists already.
     #[rstest]
-    #[case::the_newest(&[2])]
-    #[case::all_of_it(&[1, 2])]
+    #[case::the_newest(&["b"])]
+    #[case::all_of_it(&["a", "b"])]
     #[tokio::test]
-    async fn a_missing_state_blocks_the_stack(#[case] lost: &[u64]) {
+    async fn a_missing_state_blocks_the_unit(#[case] lost: &[&str]) {
         let f = Fixture::new().await;
-        for serial in [1, 2] {
-            let v = f.states.write("dns", state(serial, "a", "x"), false).await;
-            if lost.contains(&serial) {
-                f.bucket.inner.remove(&v.unwrap().key("dns")).await.unwrap();
+        for (replaces, data) in [(0, "a"), (1, "b")] {
+            let version = f.states.write("dns", replaces, state(data)).await.unwrap();
+            if lost.contains(&data) {
+                f.bucket.inner.remove(&version.object("dns")).await.unwrap();
             }
         }
         let e = f.states.read("dns").await.unwrap_err();
         assert_eq!(e.fault, Fault::Blocked);
         assert!(e.to_string().contains("no longer has"), "{e}");
-        f.states
-            .write("dns", state(7, "b", "x"), true)
-            .await
-            .unwrap();
-        assert_eq!(f.serial().await, Some(7));
+        // It can still be replaced, as the number of the lost one is known.
+        let newest = f.states.newest("dns").await.unwrap();
+        f.states.write("dns", newest, state("c")).await.unwrap();
+        assert_eq!(f.serial().await, Some(3));
     }
 
     #[tokio::test]
-    async fn a_damaged_state_blocks_the_stack() {
+    async fn a_damaged_state_blocks_the_unit() {
         let f = Fixture::new().await;
-        let v = f
-            .states
-            .write("dns", state(1, "a", "x"), false)
-            .await
-            .unwrap();
+        let version = f.states.write("dns", 0, state("a")).await.unwrap();
+        let object = version.object("dns");
         f.bucket
             .inner
-            .put(&v.key("dns"), state(1, "a", "changed"))
+            .put(&object, b"changed".to_vec())
             .await
             .unwrap();
         let e = f.states.read("dns").await.unwrap_err();
         assert!(e.to_string().contains("damaged"), "{e}");
+    }
+
+    /// 2.x named a version by the number that OpenTofu gave it.
+    #[tokio::test]
+    async fn a_state_from_before_3_0_is_replaced_by_the_next_number() {
+        let f = Fixture::new().await;
+        let before = Version {
+            generation: 2,
+            serial: 40,
+            digest: sha256(b"a"),
+            content: None,
+        };
+        let object = before.object("dns");
+        f.bucket.inner.put(&object, b"a".to_vec()).await.unwrap();
+        assert_eq!(f.serial().await, Some(40));
+        let next = f.states.write("dns", 40, state("b")).await.unwrap();
+        assert_eq!((next.generation, next.serial), (2, 41));
+        assert_eq!(f.serial().await, Some(41));
+    }
+
+    /// Of a unit whose driver is not Terraform, the target counts as well.
+    #[tokio::test]
+    async fn units_do_not_share_their_states() {
+        let f = Fixture::new().await;
+        let keys = [
+            key("terraform/dns", "home"),
+            key("unifi/dns", "home"),
+            key("unifi/dns", "office"),
+        ];
+        for (i, key) in keys.iter().enumerate() {
+            let data = i.to_string();
+            f.states.write(key, 0, state(&data)).await.unwrap();
+        }
+        for (i, key) in keys.iter().enumerate() {
+            let (_, object) = f.states.read(key).await.unwrap().unwrap();
+            assert_eq!(object, i.to_string().into_bytes());
+        }
     }
 }

@@ -47,11 +47,6 @@ impl Stack {
             let all = std::fs::Permissions::from_mode(0o755);
             std::fs::set_permissions(harness.dir.path(), all).expect("chmod");
         }
-        harness.fleet.set_secrets(vec![pb::SecretValue {
-            name: "state_key".into(),
-            value: b"a passphrase that is long enough".to_vec(),
-            fingerprint: "0a1b2c3d".into(),
-        }]);
         let session = harness.sessions.accept().await;
         session.send(welcome(None, None)).await;
         let stack = Stack { harness, session };
@@ -73,6 +68,13 @@ impl Stack {
         };
         assign.target = "stack:dns".into();
         assign.destroy = destroy;
+        assign.secrets = Some(pb::SecretBundle {
+            secrets: vec![pb::SecretValue {
+                name: "state_key".into(),
+                value: b"a passphrase that is long enough".to_vec(),
+                fingerprint: "0a1b2c3d".into(),
+            }],
+        });
         self.session.send(SMsg::Assign(assign)).await;
     }
 
@@ -86,9 +88,12 @@ impl Stack {
         self.session.expect(super::plan_result).await
     }
 
+    /// Asks for an apply, with the lock taken for it.
     async fn ask_apply(&mut self, revision: &str, digest: &str) {
+        self.harness.fleet.hold_stack("run-1");
         let apply = pb::Apply {
             target: "stack:dns".into(),
+            run_id: "run-1".into(),
             ..super::apply(revision, digest)
         };
         self.session.send(SMsg::Apply(apply)).await;
@@ -116,13 +121,15 @@ async fn a_stack_is_planned_applied_and_watched() {
         ("", "stack:dns")
     );
     assert!(plan.changes > 0);
-    assert!(!stack.harness.fleet.stack().locked, "a plan takes no lock");
 
     // Something else was approved: the runner says what it would do instead.
     stack.ask_apply("r1", "sha256:00").await;
     let stale = stack.session.expect(super::plan_result).await;
-    assert_eq!(stale.digest, plan.digest);
-    assert!(stack.harness.fleet.stack().state.is_empty());
+    assert_eq!(
+        (stale.digest, stale.run_id.as_str()),
+        (plan.digest.clone(), "run-1")
+    );
+    assert!(stack.harness.fleet.stack().states.is_empty());
 
     let result = stack.apply("r1", &plan.digest).await;
     assert!(result.succeeded, "{}", result.error);
@@ -130,9 +137,10 @@ async fn a_stack_is_planned_applied_and_watched() {
         (result.applied_revision.as_str(), result.target.as_str()),
         ("r1", "stack:dns")
     );
-    // Whoever waits for the result finds the outputs there and the lock free.
-    let kept = stack.harness.fleet.stack();
-    assert!(!kept.locked && !kept.state.is_empty());
+    // The server gives the lock back with the result, which therefore comes
+    // after all that the run saved.
+    assert_eq!(result.run_id, "run-1");
+    assert!(!stack.harness.fleet.stack().states.is_empty());
     assert!(
         stack
             .outputs()
@@ -140,7 +148,8 @@ async fn a_stack_is_planned_applied_and_watched() {
             .any(|n| n == "stacks.dns.outputs.token")
     );
 
-    // Leased, it is looked at without being asked.
+    // Leased, which comes with its work, it is looked at without being asked.
+    stack.assign("r1", RECORD, false).await;
     let lease = pb::Lease {
         target: "stack:dns".into(),
         applied_revision: "r1".into(),
@@ -181,15 +190,9 @@ async fn a_stack_that_cannot_be_planned_says_why() {
     assert!(plan.error.contains("main.tf"), "{}", plan.error);
     assert_eq!(plan.target, "stack:dns");
     stack.ask_apply("r1", "sha256:00").await;
-    assert!(
-        !stack
-            .session
-            .expect(super::plan_result)
-            .await
-            .error
-            .is_empty()
-    );
-    assert!(!stack.harness.fleet.stack().locked, "the lock went back");
+    let refused = stack.session.expect(super::plan_result).await;
+    assert!(!refused.error.is_empty());
+    assert_eq!(refused.run_id, "run-1", "the server gives its lock back");
 }
 
 /// Told to stop, by the server or because the agent does, a run ends without
@@ -235,6 +238,40 @@ resource "terraform_data" "never" { depends_on = [terraform_data.slow] }
         assert!(!result.succeeded && !result.error.is_empty());
     }
     let kept = stack.harness.fleet.stack();
-    assert!(!kept.locked && !kept.state.is_empty());
+    assert!(!kept.states.is_empty());
     assert!(kept.outputs.is_empty(), "it did not get to its outputs");
+}
+
+/// An agent that is killed in the middle of an apply leaves a state the server
+/// does not have, and nobody who says how it went.
+#[tokio::test(start_paused = true)]
+async fn the_next_agent_ends_an_apply_that_was_cut_short() {
+    const STATE: &[u8] = br#"{"serial": 1, "lineage": "a", "encrypted_data": "x"}"#;
+    let prepare = |dir: &std::path::Path| {
+        let run = dir.join("stacks/run-9");
+        std::fs::create_dir_all(&run).expect("mkdir");
+        let record = r#"{"run":{"stack":"dns","target":"home","revision":"r1","run_id":"run-9"},"version":0}"#;
+        std::fs::write(run.join("run.json"), record).expect("write");
+        std::fs::write(run.join("00000001.tfstate"), STATE).expect("write");
+    };
+    let mut harness = Harness::start(Setup {
+        prepare: Some(Box::new(prepare)),
+        ..Default::default()
+    })
+    .await;
+    harness.fleet.hold_stack("run-9");
+    let mut session = harness.sessions.accept().await;
+    assert_eq!(session.hello.unreported_local_runs, ["run-9"]);
+    session.send(welcome(None, None)).await;
+    let result = session.expect(super::apply_result).await;
+    assert_eq!(
+        (
+            result.run_id.as_str(),
+            result.target.as_str(),
+            result.succeeded
+        ),
+        ("run-9", "stack:dns", false)
+    );
+    assert!(result.error.contains("dns"), "{}", result.error);
+    assert_eq!(harness.fleet.stack().states, [STATE]);
 }

@@ -75,6 +75,7 @@ pub fn log_report(report: &Report) {
                     .entered();
             log_report(report)
         }
+        Report::OfRun { report, .. } => log_report(report),
         Report::Local { origin, report } => {
             let _span =
                 tracing::info_span!("local", run = %origin.run_id, user = %origin.user).entered();
@@ -240,6 +241,7 @@ fn assignment(revision: RevisionId, secrets: Vec<WireSecret>) -> [Instruction; 3
             carried: Vec::new(),
             rollout_id: None,
             phase: None,
+            run: None,
             target: None,
             workload: None,
         },

@@ -138,6 +138,7 @@ enum Op {
         carried: Vec<String>,
         rollout_id: Option<String>,
         phase: Option<String>,
+        run: Option<String>,
     },
     Rollback {
         revision: RevisionId,
@@ -305,9 +306,8 @@ struct Data {
     tree_digests: HashMap<RevisionId, String>,
     /// The latest targeted Assigns, per cluster target and revision.
     assignments: crate::cluster::Assignments,
-    /// The same for the stacks this host runs, by target; with each revision,
-    /// whether it is there to remove the stack.
-    stacks: HashMap<String, Vec<(RevisionId, bool)>>,
+    /// The same for the stacks this host runs, by target.
+    stacks: HashMap<String, Vec<stacks::Given>>,
 }
 
 struct Shared {
@@ -336,10 +336,11 @@ struct Shared {
     watchdog: Mutex<Option<Watchdog>>,
     watchdog_wake: Notify,
     watchdog_queued: AtomicBool,
-    /// The revision an Apply is running for, for Hello.
-    applying: Mutex<Option<RevisionId>>,
-    /// The local apply that is running, if one is.
-    applying_local: Mutex<Option<String>>,
+    /// The revision an Apply is running for on the host itself, for Hello,
+    /// and what the server calls that run.
+    applying: Mutex<Option<(RevisionId, Option<String>)>>,
+    /// Every run in progress, for Hello too.
+    runs: crate::runs::Runs,
     /// The span of the current (or last) session, which agent-initiated
     /// passes follow from.
     session_span: Mutex<Option<tracing::Span>>,
@@ -579,7 +580,13 @@ impl Agent {
         });
         let network = Arc::new(crate::cluster::Network);
         let clusters = crate::cluster::Clusters::new(transport.clone(), network);
-        let stacks = crate::stacks::Stacks::new(&config.state_dir, transport.clone());
+        let (runs, stop) = (crate::runs::Runs::default(), CancellationToken::new());
+        let stacks = crate::stacks::Stacks::new(
+            &config.state_dir,
+            transport.clone(),
+            runs.clone(),
+            stop.clone(),
+        );
         stacks.sweep();
         let terraform = Terraform::new(stacks.clone(), host.clone(), install_key.clone());
         Ok(Self {
@@ -607,13 +614,13 @@ impl Agent {
                 generation: AtomicU64::new(0),
                 session_cancel: Mutex::new(CancellationToken::new()),
                 bakes: bakes::Bakes::default(),
-                stop: CancellationToken::new(),
+                stop,
                 data: tokio::sync::Mutex::new(Data::default()),
                 watchdog: Mutex::new(None),
                 watchdog_wake: Notify::new(),
                 watchdog_queued: AtomicBool::new(false),
                 applying: Mutex::new(None),
-                applying_local: Mutex::new(None),
+                runs,
                 use_bootstrap: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
                 session_span: Mutex::new(None),
@@ -990,22 +997,18 @@ impl Shared {
             .filter_map(DurableReport::apply_revision)
             .cloned()
             .collect();
-        if let Some(running) = self.applying.lock().ok().and_then(|g| g.clone()) {
+        if let Some((running, _)) = self.applying.lock().ok().and_then(|g| g.clone()) {
             unreported.push(running);
         }
         unreported.sort();
         unreported.dedup();
-        let mut local_runs: Vec<String> = data
-            .agent
-            .unacked_reports
-            .iter()
-            .filter_map(DurableReport::local_run)
-            .map(str::to_owned)
-            .collect();
-        local_runs.extend(self.applying_local.lock().ok().and_then(|g| g.clone()));
+        let mut runs = self.runs.all();
+        let reports = data.agent.unacked_reports.iter();
+        runs.extend(reports.filter_map(DurableReport::run).map(str::to_owned));
+        runs.extend(self.stacks.unfinished());
         Hello {
             unreported_apply_revisions: unreported,
-            unreported_local_runs: local_runs,
+            unreported_runs: runs,
             host_id: self.host_id.clone(),
             agent_version: self.options.agent_version.clone(),
             labels: self.config.labels.clone(),
@@ -1224,7 +1227,7 @@ impl Shared {
         end
     }
 
-    async fn on_welcome(&self, welcome: Welcome, queue: &Queue) {
+    async fn on_welcome(self: &Arc<Self>, welcome: Welcome, queue: &Queue) {
         tracing::info!(
             server = %welcome.server_version,
             session = %welcome.session_id,
@@ -1242,6 +1245,7 @@ impl Shared {
                 }
             }
         }
+        let unfinished = self.stacks.unfinished();
         let pending = {
             let mut data = self.data.lock().await;
             self.adopt_host(
@@ -1265,6 +1269,11 @@ impl Shared {
             data.agent
                 .unacked_reports
                 .iter()
+                // Those of a stack whose states are still here follow them.
+                .filter(|r| {
+                    !r.run()
+                        .is_some_and(|run| unfinished.iter().any(|id| id == run))
+                })
                 .filter_map(DurableReport::to_report)
                 .collect::<Vec<_>>()
         };
@@ -1279,9 +1288,10 @@ impl Shared {
         for report in pending {
             self.sink.send(report).await;
         }
-        // Runs of stacks that ended with an earlier session or agent.
-        let stacks = self.stacks.clone();
-        tokio::spawn(async move { stacks.recover().await });
+        if !unfinished.is_empty() {
+            let shared = self.clone();
+            tokio::spawn(async move { shared.finish_stack_runs().await }.in_current_span());
+        }
         queue.push(Op::Facts { force_report: true }, None);
     }
 
@@ -1382,16 +1392,16 @@ impl Shared {
         }
     }
 
-    fn set_applying(&self, revision: Option<RevisionId>) {
+    fn set_applying(&self, apply: Option<(RevisionId, Option<String>)>) {
         if let Ok(mut guard) = self.applying.lock() {
-            *guard = revision;
+            *guard = apply;
         }
     }
 
-    fn set_applying_local(&self, run: Option<String>) {
-        if let Ok(mut guard) = self.applying_local.lock() {
-            *guard = run;
-        }
+    /// `report` as an answer to the Apply that runs on the host, if one does.
+    fn of_apply(&self, report: Report) -> Report {
+        let apply = self.applying.lock().ok().and_then(|g| g.clone());
+        report.of_run(apply.and_then(|(_, run)| run).as_deref())
     }
 
     async fn on_ack(&self, ids: &[u64]) {
@@ -1407,9 +1417,17 @@ impl Shared {
     /// Records `report` as durable (kept until acknowledged) and sends it.
     async fn send_durable(&self, report: Report) {
         if let Some(durable) = DurableReport::from_report(&report) {
+            // The server gives back a run's lock once it hears this, and would
+            // then refuse its states: they go first.
+            let waits = durable
+                .run()
+                .is_some_and(|run| self.stacks.unfinished().iter().any(|id| id == run));
             let mut data = self.data.lock().await;
             data.agent.keep_report(durable);
             self.save_agent(&data);
+            if waits {
+                return;
+            }
         }
         self.sink.send(report).await;
     }
@@ -1538,6 +1556,7 @@ impl Shared {
                 carried,
                 rollout_id,
                 phase,
+                run,
             } => {
                 let span = tracing::info_span!(
                     "agent.apply",
@@ -1549,7 +1568,8 @@ impl Shared {
                     force
                 );
                 set_parent_from_traceparent(&span, traceparent.as_deref());
-                self.set_applying(Some(revision.clone()));
+                let running = run.as_deref().map(|run| self.runs.begin(run));
+                self.set_applying(Some((revision.clone(), run)));
                 self.apply(
                     revision,
                     plan_digest,
@@ -1562,6 +1582,7 @@ impl Shared {
                 .instrument(span)
                 .await;
                 self.set_applying(None);
+                drop(running);
                 self.reboot_if_pending().await;
             }
             Op::Rollback {
@@ -2010,9 +2031,7 @@ impl Shared {
         let (Job { revision: rev, ctx }, plan) = (job, &planned.plan);
         let started = Instant::now();
         let origin = local.map(local::LocalRun::origin);
-        if let Some(origin) = &origin {
-            self.set_applying_local(Some(origin.run_id.clone()));
-        }
+        let _running = origin.as_ref().map(|o| self.runs.begin(&o.run_id));
         let (tx, rx) = mpsc::channel(256);
         let rx = match local {
             Some(run) => run.watch(rx),
@@ -2066,7 +2085,6 @@ impl Shared {
                                 .from_local(Some(origin)),
                             )
                             .await;
-                            self.set_applying_local(None);
                         }
                     }
                     return failed;
@@ -2108,20 +2126,14 @@ impl Shared {
             if let Some(reboot) = &reported.reboot {
                 self.schedule_reboot(report_id, reboot.clone()).await;
             }
-            self.send_durable(
-                Report::ApplyResult {
-                    report_id,
-                    revision: rev.id.clone(),
-                    outcome: reported,
-                    applied_revision: applied,
-                }
-                .from_local(origin.as_ref()),
-            )
-            .await;
-        }
-        // The result is now among the unacknowledged reports.
-        if origin.is_some() {
-            self.set_applying_local(None);
+            let result = self.of_apply(Report::ApplyResult {
+                report_id,
+                revision: rev.id.clone(),
+                outcome: reported,
+                applied_revision: applied,
+            });
+            // Until then the run counts as in progress.
+            self.send_durable(result.from_local(origin.as_ref())).await;
         }
         outcome
     }
@@ -2237,13 +2249,12 @@ impl Shared {
             Ok(p) => p,
             Err(err) => {
                 tracing::error!(error = %err.description(), "could not plan the revision to apply");
-                self.sink
-                    .send(Report::PlanFailed {
-                        revision,
-                        error: err.description(),
-                        target: None,
-                    })
-                    .await;
+                let failed = self.of_apply(Report::PlanFailed {
+                    revision,
+                    error: err.description(),
+                    target: None,
+                });
+                self.sink.send(failed).await;
                 return;
             }
         };
@@ -2261,12 +2272,11 @@ impl Shared {
             self.remember_plan(plan).await;
             // Named by the plan digest the operator saw, when there is one.
             let approved_digest = approval.plan.as_deref().unwrap_or(approved).to_owned();
-            self.sink
-                .send(Report::StalePlan {
-                    plan: planned.plan,
-                    approved_digest,
-                })
-                .await;
+            let stale = self.of_apply(Report::StalePlan {
+                plan: planned.plan,
+                approved_digest,
+            });
+            self.sink.send(stale).await;
             return;
         }
         // The plan about to run differs from the one the server holds (a
@@ -2308,21 +2318,19 @@ impl Shared {
             Ok(HostPlan { plan: fresh, facts }) => {
                 self.remember_facts(facts).await;
                 self.remember_plan(&fresh).await;
-                self.sink
-                    .send(Report::StalePlan {
-                        plan: fresh,
-                        approved_digest: approved.digest.to_string(),
-                    })
-                    .await;
+                let stale = self.of_apply(Report::StalePlan {
+                    plan: fresh,
+                    approved_digest: approved.digest.to_string(),
+                });
+                self.sink.send(stale).await;
             }
             Err(err) => {
-                self.sink
-                    .send(Report::PlanFailed {
-                        revision: job.revision.id.clone(),
-                        error: err.description(),
-                        target: None,
-                    })
-                    .await;
+                let failed = self.of_apply(Report::PlanFailed {
+                    revision: job.revision.id.clone(),
+                    error: err.description(),
+                    target: None,
+                });
+                self.sink.send(failed).await;
             }
         }
     }
@@ -2670,7 +2678,7 @@ impl Shared {
         }
         // Revisions of the cluster targets this host executes for.
         keep.extend(data.assignments.revisions().cloned());
-        keep.extend(data.stacks.values().flatten().map(|(id, _)| id.clone()));
+        keep.extend(data.stacks.values().flatten().map(|g| g.revision.clone()));
         keep
     }
 
@@ -3261,6 +3269,7 @@ fn op_for(instruction: Instruction) -> Option<Op> {
             carried,
             rollout_id,
             phase,
+            run,
             target: _,
             workload: _,
         } => Op::Apply {
@@ -3274,6 +3283,7 @@ fn op_for(instruction: Instruction) -> Option<Op> {
             carried,
             rollout_id,
             phase,
+            run,
         },
         Instruction::Rollback {
             revision,

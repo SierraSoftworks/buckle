@@ -12,17 +12,23 @@ use super::{Report, Shared};
 use crate::cluster::Assignments;
 use crate::driver::terraform::{self, Terraform};
 use crate::driver::{Approval, Checks, Cx, Driver, Planned, host};
+use crate::stacks::Cut;
 use crate::transport::grpc::set_parent_from_traceparent;
-use crate::transport::{Instruction, WatchConfig};
+use crate::transport::{DurableReport, Instruction, WatchConfig};
 use buckle_core::health::HealthScope;
 use buckle_core::plan::RevisionId;
+use buckle_core::secrets::SecretStore;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
+
+/// How often states that the server could not take are offered again.
+const AGAIN: Duration = Duration::from_secs(30);
 
 /// One piece of a stack's work.
 enum Work {
@@ -33,6 +39,15 @@ enum Work {
     },
     Health,
     Drift,
+}
+
+/// What the server gave this host of a stack, with the work it is for.
+#[derive(Clone)]
+pub(super) struct Given {
+    pub revision: RevisionId,
+    /// It is there to remove the stack.
+    destroy: bool,
+    secrets: Arc<SecretStore>,
 }
 
 struct Watch {
@@ -195,6 +210,68 @@ impl Lane {
 }
 
 impl Shared {
+    /// Hands over the states of runs that an earlier agent left behind, and
+    /// then says that those are over, for as long as the session lasts.
+    pub(super) async fn finish_stack_runs(&self) {
+        let session = self.session_cancel.lock().map(|t| t.clone());
+        let session = session.unwrap_or_default();
+        loop {
+            let recovered = self.stacks.recover().await;
+            for cut in recovered.cut {
+                self.stack_run_was_cut(cut).await;
+            }
+            if !recovered.again {
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(AGAIN) => {}
+                _ = session.cancelled() => return,
+            }
+        }
+    }
+
+    /// Reports an apply that an earlier agent did not see through: as that
+    /// agent found it, or else as failed.
+    async fn stack_run_was_cut(&self, Cut { run, refused }: Cut) {
+        let kept = {
+            let data = self.data.lock().await;
+            let mut reports = data.agent.unacked_reports.iter();
+            reports
+                .find(|r| r.run() == Some(&run.run_id))
+                .and_then(DurableReport::to_report)
+        };
+        if let Some(kept) = kept {
+            self.sink.send(kept).await;
+            return;
+        }
+        let what = format!("The agent ended while it applied the stack {}.", run.stack);
+        let error = match refused {
+            Some(refused) => buckle_core::error::wrap_system(
+                refused,
+                what,
+                &[
+                    "The state it saved is kept on the runner, under `stacks/refused` in the agent's state directory. Compare it with the stack's own before applying again.",
+                ],
+            ),
+            None => buckle_core::error::system(
+                what,
+                &[
+                    "What it did is in the stack's state, as far as OpenTofu had saved it. Plan the stack again to see what is left.",
+                ],
+            ),
+        };
+        let report_id = self.next_report_id().await;
+        let result = Report::ApplyResult {
+            report_id,
+            revision: run.revision,
+            outcome: crate::driver::action_failed(&error, Instant::now()),
+            applied_revision: None,
+        };
+        let about = About::target(buckle_core::stacks::target(&run.stack));
+        let result = about.report(result.of_run(Some(&run.run_id)));
+        self.send_durable(result).await;
+    }
+
     /// Runs one piece of a stack's work; `applied` is the revision the watch
     /// looks at. Returns the revision an apply left applied.
     async fn stack_work(
@@ -225,10 +302,15 @@ impl Shared {
                 revision,
                 tree_digest,
                 destroy,
+                secrets,
                 ..
             } => {
-                self.assign_stack(target, revision, tree_digest, destroy)
-                    .await;
+                let given = Given {
+                    revision,
+                    destroy,
+                    secrets: Arc::new(super::import_secrets(&secrets, &self.install_key)),
+                };
+                self.assign_stack(target, given, tree_digest).await;
                 None
             }
             Instruction::RequestPlan { revision, .. } => {
@@ -254,6 +336,7 @@ impl Shared {
                 rollout_id,
                 phase,
                 traceparent,
+                run,
                 ..
             } => {
                 let span = tracing::info_span!(
@@ -272,7 +355,7 @@ impl Shared {
                 async {
                     let _turn = self.gate.read().await;
                     let ready = self.stack_job(&stack, &revision).await;
-                    let cx = Cx::apply(rollout_id, interrupt);
+                    let cx = Cx::apply(run, rollout_id, interrupt);
                     self.apply_with(&about, revision, ready, approval, cx).await
                 }
                 .instrument(span)
@@ -314,18 +397,13 @@ impl Shared {
         }
     }
 
-    async fn assign_stack(
-        &self,
-        target: String,
-        revision: RevisionId,
-        tree_digest: Option<String>,
-        destroy: bool,
-    ) {
+    async fn assign_stack(&self, target: String, given: Given, tree_digest: Option<String>) {
+        let revision = given.revision.clone();
         {
             let mut data = self.data.lock().await;
             let held = data.stacks.entry(target.clone()).or_default();
-            held.retain(|(id, _)| *id != revision);
-            held.push((revision.clone(), destroy));
+            held.retain(|g| g.revision != revision);
+            held.push(given);
             if held.len() > Assignments::KEEP {
                 held.remove(0);
             }
@@ -339,7 +417,7 @@ impl Shared {
             }
             Err(e) => {
                 let about = About::target(target);
-                self.plan_failed(&about, revision, &e).await;
+                self.plan_failed(&about, revision, &e, None).await;
             }
         }
     }
@@ -347,16 +425,25 @@ impl Shared {
     /// What the driver's calls about `stack` at `revision` take.
     async fn stack_job(&self, stack: &str, revision: &RevisionId) -> Ready<Terraform> {
         let rev = self.ensure_revision(revision, None).await?;
-        let destroy = {
+        let given = {
             let data = self.data.lock().await;
             let held = data.stacks.get(&buckle_core::stacks::target(stack));
-            held.is_some_and(|held| held.contains(&(revision.clone(), true)))
+            held.and_then(|held| held.iter().find(|g| g.revision == *revision).cloned())
         };
+        let given = given.ok_or_else(|| {
+            buckle_core::error::system(
+                format!(
+                    "This agent holds no assignment of {} for the stack {stack}.",
+                    revision.short()
+                ),
+                &["The server sends one before each request; it re-sends both after a reconnect."],
+            )
+        })?;
         let host = host::Job {
             revision: rev,
             ctx: self.context(revision, None, Vec::new(), false).await,
         };
-        let job = terraform::Job::new(stack, destroy, host);
+        let job = terraform::Job::new(stack, given.destroy, host, given.secrets);
         Ok((self.terraform.clone(), job))
     }
 

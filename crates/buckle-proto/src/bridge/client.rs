@@ -1,7 +1,7 @@
 //! A plugin's end: what the agent does over the plugin protocol.
 
 use super::server::ServerStream;
-use super::{Names, convert};
+use super::{LOCK, Names, UNLOCK, convert};
 use crate::v3::plugins_client::PluginsClient;
 use crate::{v1, v3};
 use futures::{Stream, StreamExt};
@@ -17,7 +17,7 @@ use tonic::{Code, Request, Response, Status};
 /// What a plugin says in a session, in the words of v1.
 pub type Said = Pin<Box<dyn Stream<Item = v1::AgentMessage> + Send>>;
 type Chunks = Pin<Box<dyn Stream<Item = Result<v1::Chunk, Status>> + Send>>;
-type Answered = oneshot::Sender<Result<v3::Node, Status>>;
+type Answered = oneshot::Sender<Result<v3::Answer, Status>>;
 
 /// A type of its own, since the compiler cannot prove a future Send that
 /// hands a boxed stream to tonic.
@@ -64,9 +64,9 @@ impl Asks {
         let Some(waiting) = waiting else {
             return;
         };
-        let _ = waiting.send(match answer.node {
-            Some(node) => Ok(node),
-            None => Err(Status::new(Code::from(answer.code), answer.error)),
+        let _ = waiting.send(match Code::from(answer.code) {
+            Code::Ok => Ok(answer),
+            code => Err(Status::new(code, answer.error)),
         });
     }
 }
@@ -185,6 +185,7 @@ impl Client {
         let request = with(request, |r| v3::Ref {
             revision: r.revision,
             what: Some(v3::r#ref::What::Files(v3::Files {})),
+            ..Default::default()
         });
         let chunks = self.inner.clone().read(request).await?.into_inner();
         Ok(Response::new(Box::pin(chunks.map(|chunk| {
@@ -203,6 +204,8 @@ impl Client {
         let request = with(request, |r| v3::Ref {
             revision: r.revision,
             what: Some(v3::r#ref::What::Secrets(v3::SecretNames { names: r.names })),
+            target: r.target,
+            unit: r.unit,
         });
         let mut chunks = self.inner.clone().read(request).await?.into_inner();
         let mut data = Vec::new();
@@ -227,12 +230,16 @@ impl Client {
                 IdentityPurpose::Drain => "drain",
                 IdentityPurpose::Acl => "acl",
                 IdentityPurpose::Node => "node",
+                IdentityPurpose::Plan => "plan",
+                IdentityPurpose::Apply => "apply",
             }
             .to_owned(),
             target: r.target,
             revision: r.revision,
             rollout: r.rollout_id,
             audience: r.audience,
+            unit: r.unit,
+            run: r.run_id,
         });
         let token = self.inner.clone().credential(request).await?.into_inner();
         Ok(Response::new(v1::IssuedIdentity {
@@ -244,12 +251,59 @@ impl Client {
         }))
     }
 
+    /// The newest state of a unit.
+    pub async fn state(
+        &self,
+        request: Request<v3::Ref>,
+    ) -> Result<Response<tonic::Streaming<v3::Chunk>>, Status> {
+        self.inner.clone().read(request).await
+    }
+
+    /// Hands over what a run keeps with the server.
+    pub async fn write(
+        &self,
+        request: Request<Vec<v3::Part>>,
+    ) -> Result<Response<v3::Kept>, Status> {
+        let request = with(request, futures::stream::iter);
+        self.inner.clone().write(request).await
+    }
+
+    /// Takes a unit's lock for a run that no Apply asked for.
+    pub async fn lock(&self, ask: v3::Ask) -> Result<v3::Held, Status> {
+        let action = LOCK.to_owned();
+        let answer = self.ask(v3::Ask { action, ..ask }).await?;
+        Ok(answer.held.unwrap_or_default())
+    }
+
+    /// Ends the hold of such a run.
+    pub async fn unlock(&self, ask: v3::Ask) -> Result<v3::Held, Status> {
+        let action = UNLOCK.to_owned();
+        let answer = self.ask(v3::Ask { action, ..ask }).await?;
+        Ok(answer.held.unwrap_or_default())
+    }
+
     /// Asks the plugin that serves a cluster for an operation on one of its
-    /// nodes, in the current session.
+    /// nodes.
     pub async fn node_operation(
         &self,
         request: v1::NodeOperationRequest,
     ) -> Result<v1::NodeOperationResult, Status> {
+        let ask = v3::Ask {
+            action: convert::node_action(request.op()),
+            scope: Some(v3::Scope {
+                target: request.cluster,
+                ..Default::default()
+            }),
+            revision: request.revision,
+            deadline: request.deadline,
+            ..Default::default()
+        };
+        let answer = self.ask(ask).await?;
+        Ok(convert::node_v1(answer.node.unwrap_or_default()))
+    }
+
+    /// Asks in the current session, and waits for the answer.
+    async fn ask(&self, ask: v3::Ask) -> Result<v3::Answer, Status> {
         let away = || Status::unavailable("The server is away.");
         let asks = super::locked(&self.asks).clone().ok_or_else(away)?;
         let id = asks.next.fetch_add(1, Ordering::Relaxed).to_string();
@@ -259,19 +313,9 @@ impl Client {
             .ok_or_else(away)?
             .insert(id.clone(), tx);
         let ask = v3::FromPlugin {
-            message: Some(v3::from_plugin::Message::Ask(v3::Ask {
-                id,
-                action: convert::node_action(request.op()),
-                scope: Some(v3::Scope {
-                    target: request.cluster,
-                    ..Default::default()
-                }),
-                revision: request.revision,
-                deadline: request.deadline,
-            })),
+            message: Some(v3::from_plugin::Message::Ask(v3::Ask { id, ..ask })),
         };
         asks.session.send(ask).map_err(|_| away())?;
-        let node = rx.await.map_err(|_| away())??;
-        Ok(convert::node_v1(node))
+        rx.await.map_err(|_| away())?
     }
 }

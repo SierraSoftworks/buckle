@@ -1,6 +1,6 @@
-//! What the server remembers of each stack's runs, so that it can say how a
-//! stack stands without asking the store or being able to read a state: which
-//! states its runs left, and the addresses of what is in the newest.
+//! What the server remembers of the runs of each unit with a state, so that it
+//! can say how the unit stands without asking the store or looking into a state:
+//! which versions its runs left, and what the unit manages now.
 
 use super::states::{States, Version};
 use super::{Lock, StateError};
@@ -9,9 +9,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Prefix of each stack's history in the `kv` table.
+/// Prefix of each unit's history in the `kv` table.
 const PREFIX: &str = "stack.history/";
-/// How many runs are remembered. The store keeps every state.
+/// How many runs are remembered. The store keeps every version.
 const KEPT: usize = 50;
 
 /// The state a run left behind.
@@ -30,11 +30,11 @@ pub struct Saved {
 pub struct History {
     /// Newest first.
     pub runs: Vec<Saved>,
-    /// What the stack manages; `None` until a run has said so.
+    /// What the unit manages; `None` until a run has said so.
     pub resources: Option<Vec<String>>,
 }
 
-/// A stack as the server's own records have it.
+/// A unit as the server's own records have it.
 #[derive(Debug, Clone, Default)]
 pub struct Recorded {
     pub lock: Option<Lock>,
@@ -42,7 +42,7 @@ pub struct Recorded {
     pub history: History,
 }
 
-/// Every stack the server has a record of, by name. A record that cannot be
+/// Every unit the server has a record of, by its [`key`](super::key). A record that cannot be
 /// read counts as none.
 pub fn recorded(db: &Db<'_>) -> buckle_core::Result<BTreeMap<String, Recorded>> {
     let mut out: BTreeMap<String, Recorded> = BTreeMap::new();
@@ -70,7 +70,7 @@ fn read<T: serde::de::DeserializeOwned>(
             match serde_json::from_str(&json) {
                 Ok(value) => Some((stack, value)),
                 Err(error) => {
-                    tracing::warn!(key, %error, "a record of a stack cannot be read");
+                    tracing::warn!(key, %error, "a record of a unit cannot be read");
                     None
                 }
             }
@@ -78,18 +78,48 @@ fn read<T: serde::de::DeserializeOwned>(
         .collect())
 }
 
+fn kept(db: &Db<'_>, key: &str) -> buckle_core::Result<History> {
+    let json = db.kv().get(key)?;
+    Ok(json
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default())
+}
+
+fn keep(db: &Db<'_>, key: &str, history: &History) -> buckle_core::Result<()> {
+    let json = serde_json::to_string(history).expect("a history serialises");
+    db.kv().set(key, &json)
+}
+
 impl States {
-    /// Notes how the run that holds `lock` leaves the stack, before it lets
-    /// go: `resources` is what the stack manages now, if the run could tell.
-    pub async fn note(
+    /// What the unit manages now, as the run that holds `lock` says.
+    pub async fn manages(
         &self,
-        stack: &str,
+        unit: &str,
+        mut lock: Lock,
+        resources: Vec<String>,
+    ) -> Result<(), StateError> {
+        lock.resources = Some(resources.len() as u32);
+        let (history, held) = (format!("{PREFIX}{unit}"), super::locks::record(unit));
+        let lock = serde_json::to_string(&lock).expect("a lock serialises");
+        self.store
+            .call(move |db| {
+                let mut kept = kept(db, &history)?;
+                kept.resources = Some(resources);
+                keep(db, &history, &kept)?;
+                db.kv().set(&held, &lock)
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Notes how the run that holds `lock` leaves the unit, before it lets go.
+    pub(super) async fn note(
+        &self,
+        unit: &str,
         lock: &Lock,
-        revision: &str,
-        resources: Option<Vec<String>>,
         at: DateTime<Utc>,
     ) -> Result<(), StateError> {
-        let Some(latest) = self.known(stack).await?.and_then(|k| k.latest) else {
+        let Some(latest) = self.known(unit).await?.and_then(|k| k.latest) else {
             return Ok(());
         };
         let saved = Saved {
@@ -98,37 +128,28 @@ impl States {
             at,
             operation: lock.operation.clone(),
             host: lock.holder.host.clone(),
-            revision: revision.to_owned(),
-            resources: resources.as_ref().map(|r| r.len() as u32),
+            revision: lock.revision.clone(),
+            resources: lock.resources,
         };
-        let key = format!("{PREFIX}{stack}");
+        let key = format!("{PREFIX}{unit}");
         self.store
             .call(move |db| {
-                let mut history: History = db
-                    .kv()
-                    .get(&key)?
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default();
-                let known = history.runs.first();
-                if known
-                    .is_none_or(|r| (r.generation, r.serial) != (saved.generation, saved.serial))
-                {
-                    history.runs.insert(0, saved);
-                    history.runs.truncate(KEPT);
+                let mut history = kept(db, &key)?;
+                let same = |r: &Saved| (r.generation, r.serial) == (saved.generation, saved.serial);
+                if history.runs.first().is_some_and(same) {
+                    return Ok(());
                 }
-                if resources.is_some() {
-                    history.resources = resources;
-                }
-                let json = serde_json::to_string(&history).expect("a history serialises");
-                db.kv().set(&key, &json)
+                history.runs.insert(0, saved);
+                history.runs.truncate(KEPT);
+                keep(db, &key, &history)
             })
             .await?;
         Ok(())
     }
 
-    /// Forgets a stack whose state is archived.
-    pub(super) async fn forget(&self, stack: &str) -> Result<(), StateError> {
-        let key = format!("{PREFIX}{stack}");
+    /// Forgets a unit whose state is archived.
+    pub(super) async fn forget(&self, unit: &str) -> Result<(), StateError> {
+        let key = format!("{PREFIX}{unit}");
         Ok(self.store.call(move |db| db.kv().delete(&key)).await?)
     }
 }
@@ -144,41 +165,41 @@ mod tests {
     async fn the_runs_that_changed_a_state_are_remembered_until_it_is_archived() {
         let f = Fixture::new().await;
         let states = &f.states;
-        let holder = Holder {
-            host: "pi".into(),
-            run: "r".into(),
-        };
         let at = Utc::now();
-        states.lock("dns", &holder, "apply", at).await.unwrap();
-        let lock = states.locked("dns").await.unwrap().unwrap();
         let recorded = async || {
             let all = states.store.call(recorded).await.unwrap();
             all.get("dns").cloned().unwrap_or_default()
         };
+        let begin = async |revision: &str| {
+            let holder = Holder {
+                host: "pi".into(),
+                run: revision.into(),
+            };
+            let locked = states.lock("dns", &holder, "apply", revision, at).await;
+            locked.unwrap();
+            holder
+        };
 
         // Nothing was saved, so there is nothing to remember.
-        states.note("dns", &lock, "r1", None, at).await.unwrap();
+        let run = begin("r0").await;
+        states.finish("dns", &run, at).await.unwrap();
         assert_eq!(recorded().await.history, History::default());
 
-        states
-            .write("dns", state(1, "a", "x"), false)
-            .await
-            .unwrap();
-        let made = Some(vec!["a.b".to_owned()]);
-        states
-            .note("dns", &lock, "r1", made.clone(), at)
-            .await
-            .unwrap();
+        let run = begin("r1").await;
+        states.write("dns", 0, state("x")).await.unwrap();
+        let lock = states.locked("dns").await.unwrap().unwrap();
+        let made = vec!["a.b".to_owned()];
+        states.manages("dns", lock, made.clone()).await.unwrap();
+        states.finish("dns", &run, at).await.unwrap();
         // A run that changed nothing, and one that could not list them.
-        states.note("dns", &lock, "r2", None, at).await.unwrap();
-        states
-            .write("dns", state(2, "a", "y"), false)
-            .await
-            .unwrap();
-        states.note("dns", &lock, "r3", None, at).await.unwrap();
+        let run = begin("r2").await;
+        states.finish("dns", &run, at).await.unwrap();
+        let run = begin("r3").await;
+        states.write("dns", 1, state("y")).await.unwrap();
+        states.finish("dns", &run, at).await.unwrap();
 
         let known = recorded().await;
-        assert_eq!(known.lock, Some(lock));
+        assert_eq!(known.lock, None);
         assert_eq!(known.latest.unwrap().serial, 2);
         let runs: Vec<_> = known
             .history
@@ -187,7 +208,7 @@ mod tests {
             .map(|r| (r.serial, r.revision.as_str(), r.resources))
             .collect();
         assert_eq!(runs, [(2, "r3", None), (1, "r1", Some(1))]);
-        assert_eq!(known.history.resources, made);
+        assert_eq!(known.history.resources, Some(made));
 
         states.archive("dns").await.unwrap();
         let known = recorded().await;

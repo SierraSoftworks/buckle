@@ -23,6 +23,9 @@ const HOST: &str = "host";
 const TERRAFORM: &str = "terraform";
 /// What a stack's target is called in v1, before its name.
 const STACK: &str = "stack:";
+/// What a plugin asks for to hold a unit by itself, and to let it go.
+const LOCK: &str = "lock";
+const UNLOCK: &str = "unlock";
 
 /// What both ends of a session call things.
 pub(crate) struct Names {

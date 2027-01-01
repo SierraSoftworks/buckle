@@ -21,6 +21,7 @@ pub mod driver;
 pub mod identity;
 pub mod install;
 pub mod local;
+pub mod runs;
 pub mod session;
 pub mod sink;
 pub mod stacks;

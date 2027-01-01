@@ -16,8 +16,10 @@ use buckle_core::secrets::InstallKey;
 use buckle_proto::bridge::{Client, Said, ServerStream};
 use buckle_proto::v1::fleet_client::FleetClient;
 use buckle_proto::v1::{
-    AgentMessage, Facts, FetchRevisionRequest, Hello, ServerMessage, agent_message, server_message,
+    AgentMessage, Facts, FetchRevisionRequest, FetchSecretsRequest, Hello, IdentityPurpose,
+    IssueIdentityRequest, ServerMessage, agent_message, server_message,
 };
+use buckle_proto::v3;
 use futures::StreamExt;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -79,7 +81,21 @@ struct Server {
     upgrades: Arc<crate::upgrades::AgentUpgrades>,
     joins: Arc<crate::join::Joins>,
     node_ops: Arc<crate::node_ops::NodeOps>,
+    stacks: crate::stacks::States,
     cancel: CancellationToken,
+}
+
+impl Server {
+    /// Locks the stack `dns` for a run of `pi-1`, as before an Apply.
+    async fn holds(&self, run: &str) {
+        let holder = crate::stacks::Holder {
+            host: "pi-1".into(),
+            run: run.into(),
+        };
+        let at = chrono::Utc::now();
+        let locked = self.stacks.lock("dns", &holder, "apply", "abc", at).await;
+        locked.unwrap();
+    }
 }
 
 impl Drop for Server {
@@ -230,6 +246,7 @@ async fn server_signing(
         upgrades,
         joins,
         node_ops,
+        stacks,
         cancel,
     }
 }
@@ -2808,17 +2825,11 @@ async fn stack_host_of(
         std::fs::create_dir_all(dir).unwrap();
     }
     for name in ["state", "token", "other"] {
-        std::fs::write(secrets.join(name), format!("{name}-value")).unwrap();
+        std::fs::write(secrets.join(name), format!("{name}-value-for-the-tests")).unwrap();
     }
     std::fs::write(stack.join("unit.yaml"), config).unwrap();
     std::fs::write(stack.join("main.tf"), "locals {}\n").unwrap();
     enrolled_host(s, "pi-1", "boot", STACKS, reported, labels).await
-}
-
-async fn stacks_client(s: &Server) -> FleetClient<tonic::transport::Channel> {
-    FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap()
 }
 
 fn with_token<T>(message: T, token: &str) -> tonic::Request<T> {
@@ -2829,91 +2840,98 @@ fn with_token<T>(message: T, token: &str) -> tonic::Request<T> {
     request
 }
 
-fn stack_run(stack: &str, run: &str) -> buckle_proto::v1::StackRun {
-    buckle_proto::v1::StackRun {
-        stack: stack.into(),
-        run_id: run.into(),
-        ..Default::default()
+/// What a run of `dns` keeps.
+fn part(run: &str, what: v3::part::What) -> v3::Part {
+    v3::Part {
+        run: run.into(),
+        target: "home".into(),
+        unit: "terraform/dns".into(),
+        what: Some(what),
     }
 }
 
-fn opening(
-    stack: &str,
-    run: &str,
-    operation: buckle_proto::v1::StackOperation,
-) -> buckle_proto::v1::OpenStackRequest {
-    buckle_proto::v1::OpenStackRequest {
-        run: Some(stack_run(stack, run)),
-        operation: operation as i32,
+/// A state that replaces version `replaces`, in two parts.
+fn state_parts(run: &str, replaces: u64, state: &[u8], encrypted: bool) -> Vec<v3::Part> {
+    use v3::part::What;
+    let (head, tail) = state.split_at(1);
+    let head = v3::Version {
+        replaces,
+        data: head.to_vec(),
+        encrypted,
         ..Default::default()
+    };
+    let tail = v3::Version {
+        data: tail.to_vec(),
+        digest: buckle_core::Digest::of(state).to_string(),
+        ..Default::default()
+    };
+    vec![
+        part(run, What::State(head)),
+        v3::Part {
+            what: Some(What::State(tail)),
+            ..Default::default()
+        },
+    ]
+}
+
+/// The newest state of `unit` and its version.
+async fn newest_state(
+    client: &Client,
+    unit: &str,
+    token: &str,
+) -> Result<(u64, Vec<u8>), tonic::Status> {
+    let asked = v3::Ref {
+        what: Some(v3::r#ref::What::State(v3::Newest {})),
+        target: "home".into(),
+        unit: unit.into(),
+        ..Default::default()
+    };
+    let chunks = client.state(with_token(asked, token)).await?;
+    let mut chunks = chunks.into_inner();
+    let (mut version, mut state) = (0, Vec::new());
+    while let Some(chunk) = chunks.message().await? {
+        version = version.max(chunk.version);
+        state.extend(chunk.data);
     }
+    Ok((version, state))
 }
 
-/// A state in two parts.
-fn state_parts(
-    run: &str,
-    serial: u64,
-    replace: bool,
-) -> impl futures::Stream<Item = buckle_proto::v1::StackStatePart> + use<> {
-    let state = serde_json::json!({
-        "serial": serial, "lineage": format!("l{serial}"), "encrypted_data": "x",
-    });
-    let state = state.to_string().into_bytes();
-    let (head, tail) = state.split_at(5);
-    futures::stream::iter([
-        buckle_proto::v1::StackStatePart {
-            run: Some(stack_run("dns", run)),
-            replace,
-            data: head.to_vec(),
-            ..Default::default()
-        },
-        buckle_proto::v1::StackStatePart {
-            data: tail.to_vec(),
-            digest: buckle_core::Digest::of(&state).to_string(),
-            ..Default::default()
-        },
-    ])
-}
-
-/// Only a host the runner selects gets a stack's secrets, by what the server
-/// knows of it, and only those the stack references.
+/// Only a host that serves the stack's target gets its secrets and its state,
+/// by what the server knows of it, and only the secrets that it uses.
 #[rstest::rstest]
 #[case::runner(&[], &[("role", "runner")], "dns", tonic::Code::Ok)]
 #[case::outsider(&[], &[("role", "server")], "dns", tonic::Code::PermissionDenied)]
 #[case::says_so_itself(&[("role", "runner")], &[], "dns", tonic::Code::PermissionDenied)]
 #[case::unknown_stack(&[], &[("role", "runner")], "web", tonic::Code::PermissionDenied)]
 #[tokio::test]
-async fn a_stack_is_opened_by_its_runner_only(
+async fn a_stack_is_given_to_its_runner_only(
     #[case] reported: &[(&str, &str)],
     #[case] labels: &[(&str, &str)],
     #[case] stack: &str,
     #[case] expected: tonic::Code,
 ) {
-    use buckle_proto::v1::StackOperation;
     let (s, token) = stack_host(reported, labels).await;
-    let mut client = stacks_client(&s).await;
-    let request = with_token(opening(stack, "r1", StackOperation::Plan), &token);
-    match client.open_stack(request).await {
-        Ok(opened) => {
+    let client = client(s.addr).await;
+    let unit = format!("terraform/{stack}");
+    let secrets = FetchSecretsRequest {
+        target: "home".into(),
+        unit: unit.clone(),
+        ..Default::default()
+    };
+    let given = client.fetch_secrets(with_token(secrets, &token)).await;
+    let state = newest_state(&client, &unit, &token).await;
+    match given {
+        Ok(given) => {
             assert_eq!(expected, tonic::Code::Ok);
-            let mut names: Vec<String> = opened
-                .into_inner()
-                .secrets
-                .unwrap()
-                .secrets
-                .into_iter()
-                .map(|s| s.name)
-                .collect();
+            let given = given.into_inner().secrets;
+            let mut names: Vec<_> = given.iter().map(|s| s.name.as_str()).collect();
             names.sort();
             assert_eq!(names, ["STATE", "TOKEN"]);
+            assert_eq!(state.unwrap(), (0, Vec::new()));
         }
         Err(status) => {
             assert_eq!(status.code(), expected);
-            let read = with_token(stack_run(stack, "r1"), &token);
-            assert_eq!(
-                client.read_stack_state(read).await.unwrap_err().code(),
-                expected
-            );
+            assert_eq!(state.unwrap_err().code(), expected);
             let denied = s
                 .store
                 .call(move |db| {
@@ -2930,11 +2948,10 @@ async fn a_stack_is_opened_by_its_runner_only(
     }
 }
 
-/// The run's token says which stack runs and what it does. A server that
-/// signs none refuses the run before it locks the stack.
+/// The token says which stack runs and what it does. The one that may change
+/// things is for the run that holds the lock alone.
 #[tokio::test]
 async fn a_run_of_a_stack_with_an_identity_is_given_its_token() {
-    use buckle_proto::v1::StackOperation;
     let config = format!("{STACK}  identity: {{ audience: cloud }}\n");
     let labels = [("role", "runner")];
     let issuer = crate::stacks::StackIssuer::testing();
@@ -2943,108 +2960,88 @@ async fn a_run_of_a_stack_with_an_identity_is_given_its_token() {
         let (auth, guard) = (vec![AgentAuth::Token], SessionGuard::default());
         server_signing(Registration::Auto, None, auth, guard, agents, issuer)
     };
+    let claim = |purpose: IdentityPurpose, run: &str| IssueIdentityRequest {
+        purpose: purpose as i32,
+        target: "home".into(),
+        unit: "terraform/dns".into(),
+        run_id: run.into(),
+        ..Default::default()
+    };
     let s = with_issuer(Some(issuer.clone())).await;
     let (s, token) = stack_host_of(s, &config, &[], &labels).await;
-    let mut client = stacks_client(&s).await;
-    for (operation, subject) in [
-        (StackOperation::Plan, "stack:dns:plan"),
-        (StackOperation::Apply, "stack:dns:apply"),
+    let client = client(s.addr).await;
+    s.holds("apply-1").await;
+    for (purpose, run, subject) in [
+        (IdentityPurpose::Plan, "", Some("stack:dns:plan")),
+        (IdentityPurpose::Apply, "apply-1", Some("stack:dns:apply")),
+        (IdentityPurpose::Apply, "apply-2", None),
     ] {
-        let request = with_token(opening("dns", "r1", operation), &token);
-        let opened = client.open_stack(request).await.unwrap().into_inner();
-        let given = opened.secrets.unwrap().secrets;
-        let given = given
-            .into_iter()
-            .find(|s| s.name == buckle_core::stacks::IDENTITY_TOKEN)
-            .expect("a token");
-        let claims = issuer.verified(std::str::from_utf8(&given.value).unwrap(), "cloud");
-        assert_eq!(claims["sub"], subject);
+        let issued = client.issue_identity(with_token(claim(purpose, run), &token));
+        let issued = issued.await.ok().map(|i| i.into_inner().token);
+        let given = issued.map(|t| issuer.verified(&t, "cloud")["sub"].clone());
+        assert_eq!(given, subject.map(Into::into), "{purpose:?} {run}");
     }
 
     let (s, token) = stack_host_of(with_issuer(None).await, &config, &[], &labels).await;
-    let mut client = stacks_client(&s).await;
-    let apply = with_token(opening("dns", "r1", StackOperation::Apply), &token);
-    let refused = client.open_stack(apply).await.unwrap_err();
+    let client = Client::new(channel(s.addr).await);
+    let plan = claim(IdentityPurpose::Plan, "");
+    let refused = client.issue_identity(with_token(plan, &token)).await;
+    let refused = refused.unwrap_err();
     assert!(refused.message().contains("stacks.identity"), "{refused}");
-    // Nothing was locked, so an import, which needs no token, goes ahead.
-    let import = with_token(opening("dns", "r2", StackOperation::Import), &token);
-    let opened = client.open_stack(import).await.unwrap().into_inner();
-    let names: Vec<String> = opened
-        .secrets
-        .unwrap()
-        .secrets
-        .into_iter()
-        .map(|s| s.name)
-        .collect();
-    assert!(!names.contains(&buckle_core::stacks::IDENTITY_TOKEN.to_owned()));
 }
 
+/// A state is kept for the run that has the lock, in place of the version it
+/// names. What a driver did not encrypt, the server does.
+#[rstest::rstest]
+#[case::encrypted_by_its_driver(true)]
+#[case::encrypted_by_the_server(false)]
 #[tokio::test]
-async fn a_run_saves_a_stacks_state_while_it_holds_the_lock() {
-    use buckle_proto::v1::{CloseStackRequest, StackOperation as Operation};
+async fn a_run_keeps_a_state_while_it_holds_the_lock(#[case] encrypted: bool) {
     let (s, token) = stack_host(&[], &[("role", "runner")]).await;
-    let mut client = stacks_client(&s).await;
-    let opener = client.clone();
-    let open = async |run: &str, operation| {
-        opener
-            .clone()
-            .open_stack(with_token(opening("dns", run, operation), &token))
-            .await
+    let client = client(s.addr).await;
+    let write = async |run: &str, replaces: u64, state: &[u8]| {
+        let parts = state_parts(run, replaces, state, encrypted);
+        let kept = client.write(with_token(parts, &token)).await;
+        kept.map(|k| k.into_inner().version).map_err(|e| e.code())
     };
-    // A plan holds nothing, so it saves nothing.
-    open("plan", Operation::Plan).await.unwrap();
-    let unlocked = client
-        .write_stack_state(with_token(state_parts("plan", 1, false), &token))
-        .await;
-    assert_eq!(
-        unlocked.unwrap_err().code(),
-        tonic::Code::FailedPrecondition
-    );
+    let refused = Err(tonic::Code::FailedPrecondition);
+    assert_eq!(write("apply-1", 0, b"one").await, refused, "no lock");
 
-    open("a1", Operation::Apply).await.unwrap();
-    let busy = open("a2", Operation::Apply).await.unwrap_err();
+    s.holds("apply-1").await;
+    assert_eq!(write("apply-2", 0, b"one").await, refused, "another's lock");
+    assert_eq!(write("apply-1", 0, b"one").await, Ok(1));
+    assert_eq!(write("apply-1", 0, b"two").await, refused, "outdated");
+    assert_eq!(write("apply-1", 0, b"one").await, Ok(1), "sent again");
+    assert_eq!(write("apply-1", 1, b"two").await, Ok(2));
+    let state = newest_state(&client, "terraform/dns", &token).await;
+    assert_eq!(state.unwrap(), (2, b"two".to_vec()));
+    let (_, kept) = s.stacks.read("dns").await.unwrap().unwrap();
+    assert_eq!(kept == b"two", encrypted, "what is in the store");
+}
+
+/// An import has no Apply, so it asks for the lock itself.
+#[tokio::test]
+async fn an_import_takes_the_lock_and_gives_it_back() {
+    let (s, token) = stack_host(&[], &[("role", "runner")]).await;
+    let client = client(s.addr).await;
+    let (_tx, _inbound, _) = open_with(&client, hello("pi-1", &token, "3.0.0")).await;
+    let ask = |run: &str| v3::Ask {
+        scope: Some(v3::Scope {
+            target: "home".into(),
+            units: vec!["terraform/dns".into()],
+            ..Default::default()
+        }),
+        run: run.into(),
+        user: "ben".into(),
+        ..Default::default()
+    };
+    assert_eq!(client.lock(ask("import-1")).await.unwrap().version, 0);
+    let busy = client.lock(ask("import-2")).await.unwrap_err();
     assert!(busy.message().contains("locked"), "{busy}");
-    assert!(
-        busy.message().contains("unlock the stack"),
-        "the runner gets the advice, too"
-    );
+    assert!(busy.message().contains("unlock the unit"), "with advice");
 
-    let kept = client
-        .write_stack_state(with_token(state_parts("a1", 1, false), &token))
-        .await
-        .unwrap();
-    assert!(kept.into_inner().stored);
-    // An apply never replaces a state by an unrelated one, whatever it asks.
-    let unrelated = client
-        .write_stack_state(with_token(state_parts("a1", 2, true), &token))
-        .await;
-    assert!(unrelated.is_err());
-    let closed = client
-        .close_stack(with_token(
-            CloseStackRequest {
-                run: Some(stack_run("dns", "a1")),
-                ..Default::default()
-            },
-            &token,
-        ))
-        .await
-        .unwrap();
-    assert!(closed.into_inner().stored);
-
-    open("i1", Operation::Import).await.unwrap();
-    client
-        .write_stack_state(with_token(state_parts("i1", 2, true), &token))
-        .await
-        .unwrap();
-    let mut chunks = client
-        .read_stack_state(with_token(stack_run("dns", "plan"), &token))
-        .await
-        .unwrap()
-        .into_inner();
-    let mut state = Vec::new();
-    while let Some(chunk) = chunks.message().await.unwrap() {
-        state.extend(chunk.data);
-    }
-    let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
-    assert_eq!(state["serial"], 2);
+    let parts = state_parts("import-1", 0, b"one", true);
+    client.write(with_token(parts, &token)).await.unwrap();
+    assert_eq!(client.unlock(ask("import-1")).await.unwrap().version, 1);
+    assert_eq!(client.lock(ask("import-2")).await.unwrap().version, 1);
 }

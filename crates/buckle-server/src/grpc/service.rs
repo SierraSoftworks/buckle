@@ -16,10 +16,9 @@ use buckle_api::{Connection as LinkState, HealthSummary, HostStatus, LiveEvent, 
 use buckle_proto::bridge::{AgentStream, Backend, Bridge, ServerStream};
 use buckle_proto::v1::fleet_server::{Fleet, FleetServer};
 use buckle_proto::v1::{
-    Ack, AgentMessage, Chunk, CloseStackRequest, ClosedStack, FetchRevisionRequest,
-    FetchSecretsRequest, Hello, IssueIdentityRequest, IssuedIdentity, OpenStackRequest,
-    OpenedStack, Rejected, SecretBundle, ServerMessage, StackRun, StackStateKept, StackStatePart,
-    Welcome, agent_message, server_message,
+    Ack, AgentMessage, Chunk, FetchRevisionRequest, FetchSecretsRequest, Hello,
+    IssueIdentityRequest, IssuedIdentity, Rejected, SecretBundle, ServerMessage, Welcome,
+    agent_message, server_message,
 };
 use buckle_proto::v3::plugins_server::PluginsServer;
 use futures::{Stream, StreamExt};
@@ -1405,6 +1404,13 @@ impl FleetService {
             }
             other => other,
         };
+        match &msg {
+            agent_message::Msg::Plan(buckle_proto::v1::PlanResult { target, run_id, .. })
+            | agent_message::Msg::Result(buckle_proto::v1::ApplyResult {
+                target, run_id, ..
+            }) if !run_id.is_empty() => self.run_over(host, target, run_id).await,
+            _ => {}
+        }
         let now = self.now();
         // A report naming a cluster target is about that target, not the
         // executor that sent it: its facts, plan, run, health and drift are
@@ -2184,35 +2190,6 @@ struct Agents2(FleetService);
 #[tonic::async_trait]
 impl Fleet for Agents2 {
     type SessionStream = ServerStream;
-    type ReadStackStateStream = ChunkStream;
-
-    async fn open_stack(
-        &self,
-        request: Request<OpenStackRequest>,
-    ) -> Result<Response<OpenedStack>, Status> {
-        self.0.open_stack_run(request).await
-    }
-
-    async fn read_stack_state(
-        &self,
-        request: Request<StackRun>,
-    ) -> Result<Response<Self::ReadStackStateStream>, Status> {
-        self.0.read_state(request).await
-    }
-
-    async fn write_stack_state(
-        &self,
-        request: Request<Streaming<StackStatePart>>,
-    ) -> Result<Response<StackStateKept>, Status> {
-        self.0.write_state(request).await
-    }
-
-    async fn close_stack(
-        &self,
-        request: Request<CloseStackRequest>,
-    ) -> Result<Response<ClosedStack>, Status> {
-        self.0.close_stack_run(request).await
-    }
 
     async fn session(
         &self,
@@ -2354,6 +2331,7 @@ impl FleetService {
                 last_plan_digest: (!hello.last_plan_digest.is_empty())
                     .then(|| hello.last_plan_digest.clone()),
                 unreported_apply_revisions: hello.unreported_apply_revisions.clone(),
+                unreported_runs: Some(hello.unreported_local_runs.iter().cloned().collect()),
                 new_session: true,
                 boot_id: (!hello.boot_id.is_empty()).then(|| hello.boot_id.clone()),
                 dns_name: self.tailnet_name_at(&conn, &host).await,
@@ -2456,6 +2434,9 @@ impl Backend for FleetService {
     ) -> Result<Response<SecretBundle>, Status> {
         let host = self.caller(&request).await?;
         let req = request.into_inner();
+        if !req.unit.is_empty() {
+            return self.unit_secrets(host, req).await;
+        }
         self.entitled_to(&host, &req.revision).await?;
         let (h, r) = (host.clone(), req.revision.clone());
         let (record, facts, revision_record) = self
@@ -2487,6 +2468,28 @@ impl Backend for FleetService {
             .await;
         tracing::info!(buckle.host = %host, requested = req.names.len(), granted = bundle.secrets.len(), "secrets fetched");
         Ok(Response::new(bundle))
+    }
+
+    async fn state(
+        &self,
+        request: Request<buckle_proto::v3::Ref>,
+    ) -> Result<Response<super::stacks::StateStream>, Status> {
+        self.read_state(request).await
+    }
+
+    async fn write(
+        &self,
+        request: Request<Streaming<buckle_proto::v3::Part>>,
+    ) -> Result<Response<buckle_proto::v3::Kept>, Status> {
+        self.keep(request).await
+    }
+
+    async fn hold(
+        &self,
+        request: Request<buckle_proto::v3::Ask>,
+        release: bool,
+    ) -> Result<Response<buckle_proto::v3::Held>, Status> {
+        self.hold_unit(request, release).await
     }
 
     async fn node(
@@ -2672,6 +2675,9 @@ impl Backend for FleetService {
             IdentityPurpose::Drain => Purpose::Drain,
             IdentityPurpose::Acl => Purpose::Acl,
             IdentityPurpose::Node => Purpose::Node,
+            IdentityPurpose::Plan | IdentityPurpose::Apply => {
+                return self.stack_token(host, req).await;
+            }
             IdentityPurpose::Unspecified => {
                 return Err(Status::invalid_argument("name the identity's purpose"));
             }

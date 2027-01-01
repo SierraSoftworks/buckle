@@ -18,6 +18,10 @@
 // * Finished is repeated, also after a reconnect or a restart, until an Ack
 //   names its report.
 // * One thing at a time changes a target.
+//
+// A driver that keeps state has one more: every version is written before
+// Finished is sent. The server takes the unit's lock before it sends Apply, and
+// gives it back with Finished, or with the Planned that refuses the Apply.
 
 syntax = "proto3";
 
@@ -32,8 +36,13 @@ service Plugins {
   // trying again changes nothing.
   rpc Connect(stream FromPlugin) returns (stream ToPlugin);
 
-  // What a plugin may read: the files of a revision, and secrets.
+  // What a plugin may read: the files of a revision, secrets, and the state of
+  // a unit.
   rpc Read(Ref) returns (stream Chunk);
+
+  // What a run keeps with the server: the state of its unit, and what the unit
+  // gives others to read. Only the run that holds the unit's lock may.
+  rpc Write(stream Part) returns (Kept);
 
   // A short-lived token for one target.
   rpc Credential(Claim) returns (Token);
@@ -129,7 +138,8 @@ message Register {
   // The machine it manages, which is a target of its own.
   Machine machine = 7;
   // Runs whose Finished was not acknowledged: the revisions of its machine's,
-  // and the ids of those started there.
+  // and the ids of all others. The server sends an Apply that is missing here
+  // again, or gives the lock back that it took for it.
   repeated string unreported_revisions = 8;
   repeated string unreported_runs = 9;
 }
@@ -172,6 +182,8 @@ message Planned {
   bool drift = 12;
   // Units that matched again without a rollout's doing.
   repeated string repaired = 13;
+  // The Apply that this refuses.
+  string run = 14;
 }
 
 message UnitError {
@@ -234,7 +246,7 @@ message Finished {
   // repeated.
   uint64 report = 1;
   Scope scope = 2;
-  // The Act it answers.
+  // The Apply or Act it answers.
   string run = 3;
   string revision = 4;
   string plan_digest = 5;
@@ -346,8 +358,11 @@ message Reading {
   uint32 duration_ms = 10;
 }
 
-// Asks for an action on a target that another plugin serves. The server
-// decides whether this one may, and passes it on.
+// Asks the server for what no message of its own offers:
+// * an action on a target that another plugin serves, such as `node.drain`.
+//   The server decides whether this one may, and passes it on;
+// * `lock`, for a run that no Apply asked for, such as the import of a state,
+//   and `unlock` once all it wrote is kept.
 message Ask {
   // Names it in the Answer.
   string id = 1;
@@ -355,6 +370,10 @@ message Ask {
   string action = 3;
   string revision = 4;
   google.protobuf.Duration deadline = 5;
+  // The run that the lock is for.
+  string run = 6;
+  // Who started it at the machine's own command line.
+  string user = 7;
 }
 
 // ---------------------------------------------------------------------------
@@ -422,6 +441,9 @@ message Apply {
   // Set to go back to `work.revision` whatever the plan is now.
   Back back = 11;
   string traceparent = 12;
+  // Names the run. It is the same when the server sends the Apply again, and it
+  // holds the unit's lock where the driver has one.
+  string run = 13;
 }
 
 message Back {
@@ -466,6 +488,14 @@ message Answer {
   // A gRPC status code and message, when it did not work.
   int32 code = 3;
   string error = 4;
+  Held held = 5;
+}
+
+// The lock that was asked for, or that was given back.
+message Held {
+  // The newest version of the unit's state, 0 for none. It is known even where
+  // the state itself has gone missing.
+  uint64 version = 1;
 }
 
 // A machine of a cluster, after an action on it.
@@ -484,20 +514,29 @@ message Node {
 // Beside the session
 
 message Ref {
+  // None means the one the fleet has settled on.
   string revision = 1;
   oneof what {
     Files files = 2;
     SecretNames secrets = 3;
+    Newest state = 4;
   }
+  // For a unit's state or secrets.
+  string target = 5;
+  string unit = 6;
 }
 
 // The revision's files, as a tar.gz.
 message Files {}
 
-// These secrets, as an encoded Secrets message.
+// These secrets, or all that `unit` uses, as an encoded Secrets message.
 message SecretNames {
   repeated string names = 1;
 }
+
+// The newest version of the unit's state, as the driver wrote it. No data means
+// that there is none.
+message Newest {}
 
 message Chunk {
   bytes data = 1;
@@ -505,16 +544,63 @@ message Chunk {
   uint64 total = 2;
   // On the last one, of all the data.
   string digest = 3;
+  // Of a state, on the first one.
+  uint64 version = 4;
+}
+
+message Part {
+  // On the first part. The run holds the unit's lock.
+  string run = 1;
+  string target = 2;
+  string unit = 3;
+  oneof what {
+    Version state = 4;
+    Outputs outputs = 5;
+    Resources resources = 6;
+  }
+}
+
+// A version of a unit's state: what its driver has to know and the system cannot
+// tell. Buckle never looks inside. Sent in several parts when it is large.
+message Version {
+  // The version this replaces, 0 for none: on the first part. The server refuses
+  // any other than its newest, unless it has this very state already.
+  uint64 replaces = 1;
+  bytes data = 2;
+  // On the last one, of all the data.
+  string digest = 3;
+  // The driver has encrypted it with the state key, so the server does not: on
+  // the first part.
+  bool encrypted = 4;
+}
+
+// What the unit gives others to read, in place of what it gave before.
+message Outputs {
+  repeated Secret outputs = 1;
+}
+
+// What the unit manages now, for people to see.
+message Resources {
+  repeated string addresses = 1;
+}
+
+message Kept {
+  // Of the state.
+  uint64 version = 1;
 }
 
 message Claim {
   string target = 1;
-  // What it is for: `read`, `deploy`, `acl`, `node` or `drain`.
+  // What it is for: `read`, `deploy`, `acl`, `node` or `drain` on a cluster;
+  // `plan` or `apply` for the identity that a stack declares.
   string purpose = 2;
   string revision = 3;
   string rollout = 4;
   // Instead of a target: an identity from `fleet.identities`.
   string audience = 5;
+  // The stack, and for `apply` the run that holds its lock.
+  string unit = 6;
+  string run = 7;
 }
 
 message Token {

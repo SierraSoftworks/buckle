@@ -37,7 +37,10 @@ async fn walk<D: Driver + ?Sized>(
         }
     };
     let hides = |said: &dyn Debug| !format!("{said:?}").contains(secret);
-    let applying = || Cx::apply(Some("rollout-1".into()), Default::default());
+    let applying = || {
+        let named = |name: &str| Some(name.to_owned());
+        Cx::apply(named("run-1"), named("rollout-1"), Default::default())
+    };
 
     let before = holds();
     let plan = driver.plan(job, &Cx::default()).await?.into_plan();
@@ -51,7 +54,7 @@ async fn walk<D: Driver + ?Sized>(
         unused.plan().digest == plan.digest,
         "a plan to apply is another plan",
     );
-    driver.discard(unused).await;
+    drop(unused);
     expect(holds() == before, "planning changed something");
 
     let (tx, mut rx) = mpsc::channel(1);
@@ -91,14 +94,6 @@ async fn walk<D: Driver + ?Sized>(
         "an applied job still has something to change",
     );
 
-    match driver.plan(job, &applying()).await {
-        Ok(unused) => driver.discard(unused).await,
-        Err(e) => expect(
-            false,
-            &format!("an apply keeps its lock: {}", e.description()),
-        ),
-    }
-
     let health = driver.check(job, &Checks::all(HealthScope::Bake)).await?;
     expect(!health.results.is_empty(), "a check checks nothing");
     expect(health.healthy(&[]), "an applied job is not healthy");
@@ -131,19 +126,16 @@ mod tests {
         None,
         PlansWrite,
         PlansWander,
-        KeepsTheLock,
-        KeepsTheLockOnceApplied,
         KeepsListenersWaiting,
         ChecksNothing,
         NeverDone,
         TellsSecrets,
     }
 
-    /// Sets one value, under a lock.
+    /// Sets one value.
     struct Memory {
         fault: Fault,
         value: Mutex<String>,
-        locked: Mutex<bool>,
         plans: Mutex<usize>,
         events: Mutex<Option<mpsc::Sender<ApplyEvent>>>,
     }
@@ -157,10 +149,7 @@ mod tests {
             "memory"
         }
 
-        async fn plan(&self, job: &String, cx: &Cx) -> buckle_core::Result<Plan> {
-            if cx.applying && std::mem::replace(&mut *self.locked.lock().unwrap(), true) {
-                return Err(buckle_core::error::user("It is locked.", &[]));
-            }
+        async fn plan(&self, job: &String, _: &Cx) -> buckle_core::Result<Plan> {
             let mut plans = self.plans.lock().unwrap();
             *plans += 1;
             let mut value = self.value.lock().unwrap();
@@ -194,15 +183,10 @@ mod tests {
                 Fault::NeverDone => "halfway".into(),
                 _ => job.clone(),
             };
-            *self.locked.lock().unwrap() = self.fault == Fault::KeepsTheLockOnceApplied;
             if self.fault == Fault::KeepsListenersWaiting {
                 *self.events.lock().unwrap() = Some(cx.events.clone());
             }
             Ok(succeeded(planned))
-        }
-
-        async fn discard(&self, _: Plan) {
-            *self.locked.lock().unwrap() = self.fault == Fault::KeepsTheLock;
         }
 
         async fn check(&self, _: &String, c: &Checks<'_>) -> buckle_core::Result<HealthReport> {
@@ -219,11 +203,6 @@ mod tests {
     #[rstest]
     #[case::keeps_them(Fault::None, &[])]
     #[case::plans_write(Fault::PlansWrite, &["planning changed something"])]
-    #[case::keeps_the_lock(Fault::KeepsTheLock, &["a call failed: It is locked."])]
-    #[case::keeps_the_lock_once_applied(
-        Fault::KeepsTheLockOnceApplied,
-        &["an apply keeps its lock: It is locked."]
-    )]
     #[case::keeps_listeners_waiting(
         Fault::KeepsListenersWaiting,
         &["an apply keeps its listener waiting"]
@@ -242,7 +221,6 @@ mod tests {
         let memory = Memory {
             fault,
             value: Default::default(),
-            locked: Default::default(),
             plans: Default::default(),
             events: Default::default(),
         };

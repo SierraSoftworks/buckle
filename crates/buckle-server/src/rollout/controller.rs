@@ -162,6 +162,9 @@ pub struct Connected {
     /// Revisions whose Apply is running on the agent, or ran with a result
     /// the server has not acknowledged yet (it follows the Welcome).
     pub unreported_apply_revisions: Vec<String>,
+    /// The ids of all such runs ([`Apply::run_id`]); `None` when nobody asked
+    /// the agent, or it cannot say.
+    pub unreported_runs: Option<BTreeSet<String>>,
     /// A new session (Hello). `false` when the controller re-evaluates an
     /// already connected host (e.g. it was resumed): its Hello facts are
     /// stale, so nothing is re-sent on their account.
@@ -2097,6 +2100,7 @@ impl Controller {
                 self.on_row_reachable(ri, hi, &c).await;
             }
         }
+        self.end_lost_runs(&c).await;
         // A running rollout gets first call on a host that appears: only
         // then does the stable revision's stragglers stage consider it.
         for ri in 0..self.live.len() {
@@ -2142,8 +2146,8 @@ impl Controller {
                 HostPhase::Applying if self.live[ri].record.runtime.action.is_some() => {
                     tracing::debug!(host = %c.host, target = %self.live[ri].hosts[hi].host, "reconnected while running an action; waiting for its result");
                 }
-                HostPhase::Applying if !own => {
-                    tracing::debug!(host = %c.host, target = %self.live[ri].hosts[hi].host, "the executor is back; waiting for the cluster's result");
+                HostPhase::Applying if !own && !self.apply_was_lost(ri, hi, c) => {
+                    tracing::debug!(host = %c.host, target = %self.live[ri].hosts[hi].host, "the executor is back; waiting for the target's result");
                 }
                 HostPhase::Applying => {
                     // The agent skips an Apply whose session ended before it
@@ -2152,11 +2156,11 @@ impl Controller {
                     // apply as running or its result as still to come (the
                     // result says how it went, and whether it rebooted), or
                     // already shows the target revision (it finished: bake).
-                    if !c.new_session || c.unreported_apply_revisions.contains(&target) {
+                    if own && (!c.new_session || c.unreported_apply_revisions.contains(&target)) {
                         tracing::debug!(host = %c.host, "the apply is running or its result is on its way");
-                    } else if c.applied_revision.as_deref() == Some(target.as_str()) {
+                    } else if own && c.applied_revision.as_deref() == Some(target.as_str()) {
                         self.start_bake(ri, hi);
-                    } else if let Some(run) = self.finished_run(ri, hi).await {
+                    } else if own && let Some(run) = self.finished_run(ri, hi).await {
                         // The result was stored but never reached the
                         // controller (e.g. a server restart in between).
                         let why = run
@@ -6101,6 +6105,7 @@ impl Controller {
             force_plan: h.runtime.force_plan,
             approval_digest: h.runtime.approval_digest.clone().unwrap_or_default(),
             carried_units: self.carried_units(ri, hi),
+            run_id: h.runtime.apply_run.clone().unwrap_or_default(),
         }
     }
 
@@ -6126,6 +6131,17 @@ impl Controller {
                 && r.revision == revision
                 && r.finished_at >= since
         })
+    }
+
+    /// Whether the plugin that serves row `hi`'s target is back and knows
+    /// nothing of the row's Apply: it never got it, or stopped before the run
+    /// left anything.
+    fn apply_was_lost(&self, ri: usize, hi: usize, c: &Connected) -> bool {
+        let run = self.live[ri].hosts[hi].runtime.apply_run.as_ref();
+        c.new_session
+            && c.unreported_runs
+                .as_ref()
+                .is_some_and(|runs| run.is_some_and(|run| !runs.contains(run)))
     }
 
     /// Re-sends the Apply of a host that reconnected without having run it.
@@ -6158,6 +6174,7 @@ impl Controller {
             return;
         }
         let now = self.now();
+        self.live[ri].hosts[hi].runtime.apply_run = Some(crate::store::RunRecord::new_id());
         let apply = self.build_apply(ri, hi);
         let h = &mut self.live[ri].hosts[hi];
         h.runtime.applied = true;
@@ -9443,6 +9460,7 @@ impl Controller {
         }
         let outbox = std::mem::take(&mut self.outbox);
         let mut undeliverable: BTreeSet<String> = BTreeSet::new();
+        let mut unlocked = Vec::new();
         for out in outbox {
             match out {
                 Out::Msg(host, m) => {
@@ -9471,6 +9489,12 @@ impl Controller {
                     workload,
                     msg,
                 } => {
+                    if let Some(server_message::Msg::Apply(apply)) = &msg.msg
+                        && let Err(error) = self.lock_for(&session, &target, apply).await
+                    {
+                        unlocked.push((target, apply.run_id.clone(), error));
+                        continue;
+                    }
                     if !self.send_targeted(&session, &target, &workload, *msg).await {
                         undeliverable.insert(session);
                     }
@@ -9488,6 +9512,9 @@ impl Controller {
         for host in undeliverable {
             tracing::debug!(host = %host, "a message could not be delivered; treating the host as disconnected");
             self.on_disconnected(&host);
+        }
+        for (target, run, error) in unlocked {
+            self.lock_refused(&target, &run, &error);
         }
         // The reactions to these durable reports are saved: they may be acked.
         for done in std::mem::take(&mut self.ack_waiters) {
@@ -9614,7 +9641,12 @@ impl Controller {
             return None;
         };
         if record.kind == TargetKind::Stack {
-            // It comes without secrets: each run is given its own.
+            let stack = rev.stack(buckle_core::stacks::of_target(target).unwrap_or(target));
+            let plugin = crate::fleet::trust_context(&receiver, &rev.fleet);
+            let secrets = match stack {
+                Some(stack) => Some(self.secrets.for_stack(&rev, stack, &plugin).await),
+                None => None,
+            };
             return Some(msg(server_message::Msg::Assign(Assign {
                 target: target.to_owned(),
                 revision: revision.to_owned(),
@@ -9622,7 +9654,8 @@ impl Controller {
                 tree_digest: tree_digest.unwrap_or_default(),
                 destroy: self.destroying(target, Some(revision)),
                 cluster: Some(runner_target(&record)),
-                ..Default::default()
+                workload: String::new(),
+                secrets,
             })));
         }
         let ctx = crate::fleet::record_context(&record, &facts, &rev.fleet);

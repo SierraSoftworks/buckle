@@ -1,7 +1,7 @@
 //! The server's end: the plugin protocol in front of a [`Backend`].
 
-use super::Names;
 use super::convert::{self, Assigned};
+use super::{LOCK, Names, UNLOCK};
 use crate::{TOKEN_METADATA_KEY, v1, v3};
 use futures::{Stream, StreamExt};
 use prost::Message;
@@ -49,6 +49,22 @@ pub trait Backend: Clone + Send + Sync + 'static {
         &self,
         request: Request<v1::NodeOperationRequest>,
     ) -> Result<Response<v1::NodeOperationResult>, Status>;
+
+    /// The newest state of the unit that the request names.
+    async fn state(&self, request: Request<v3::Ref>) -> Result<Response<Boxed<v3::Chunk>>, Status>;
+
+    /// Keeps what a run wrote.
+    async fn write(
+        &self,
+        request: Request<Streaming<v3::Part>>,
+    ) -> Result<Response<v3::Kept>, Status>;
+
+    /// Takes a unit's lock, or gives it back.
+    async fn hold(
+        &self,
+        request: Request<v3::Ask>,
+        release: bool,
+    ) -> Result<Response<v3::Held>, Status>;
 }
 
 /// Serves plugins.
@@ -185,11 +201,19 @@ impl<B: Backend> v3::plugins_server::Plugins for Bridge<B> {
         ))))
     }
 
+    async fn write(
+        &self,
+        request: Request<Streaming<v3::Part>>,
+    ) -> Result<Response<v3::Kept>, Status> {
+        self.0.write(request).await
+    }
+
     async fn read(&self, request: Request<v3::Ref>) -> Result<Response<Self::ReadStream>, Status> {
         let reference = request.get_ref().clone();
         let revision = reference.revision;
         match reference.what {
             None => Err(Status::invalid_argument("Say what to read.")),
+            Some(v3::r#ref::What::State(_)) => self.0.state(request).await,
             Some(v3::r#ref::What::Files(_)) => {
                 let ask = self::request(&request, v1::FetchRevisionRequest { revision });
                 let chunks = self.0.revision(ask).await?.into_inner();
@@ -198,18 +222,27 @@ impl<B: Backend> v3::plugins_server::Plugins for Bridge<B> {
                         data: c.data,
                         total: c.total,
                         digest: c.digest,
+                        version: 0,
                     })
                 });
                 Ok(Response::new(Box::pin(chunks)))
             }
             Some(v3::r#ref::What::Secrets(v3::SecretNames { names })) => {
-                let ask = self::request(&request, v1::FetchSecretsRequest { revision, names });
+                let ask = self::request(
+                    &request,
+                    v1::FetchSecretsRequest {
+                        revision,
+                        names,
+                        target: reference.target,
+                        unit: reference.unit,
+                    },
+                );
                 let bundle = self.0.secrets(ask).await?.into_inner();
                 let data = convert::secrets(bundle).encode_to_vec();
                 let chunk = v3::Chunk {
                     total: data.len() as u64,
                     data,
-                    digest: String::new(),
+                    ..Default::default()
                 };
                 Ok(Response::new(Box::pin(futures::stream::iter([Ok(chunk)]))))
             }
@@ -226,6 +259,8 @@ impl<B: Backend> v3::plugins_server::Plugins for Bridge<B> {
             "drain" => IdentityPurpose::Drain,
             "acl" => IdentityPurpose::Acl,
             "node" => IdentityPurpose::Node,
+            "plan" => IdentityPurpose::Plan,
+            "apply" => IdentityPurpose::Apply,
             other => {
                 return Err(Status::invalid_argument(format!(
                     "There is no purpose '{other}'."
@@ -240,6 +275,8 @@ impl<B: Backend> v3::plugins_server::Plugins for Bridge<B> {
                 revision: claim.revision,
                 rollout_id: claim.rollout,
                 audience: claim.audience,
+                unit: claim.unit,
+                run_id: claim.run,
             },
         );
         let issued = self.0.identity(ask).await?.into_inner();
@@ -265,29 +302,44 @@ impl<B: Backend> Asked<B> {
     /// Beside the session, which goes on meanwhile.
     fn answer(self, ask: v3::Ask) {
         tokio::spawn(async move {
-            let answer = match self.node(&ask).await {
-                Ok(node) => v3::Answer {
-                    id: ask.id,
-                    node: Some(node),
-                    ..Default::default()
-                },
-                Err(status) => v3::Answer {
-                    id: ask.id,
-                    node: None,
+            let mut answer = self
+                .answered(&ask)
+                .await
+                .unwrap_or_else(|status| v3::Answer {
                     code: status.code() as i32,
                     error: status.message().to_owned(),
-                },
-            };
+                    ..Default::default()
+                });
+            answer.id = ask.id;
             let _ = self.answers.send(v3::ToPlugin {
                 message: Some(v3::to_plugin::Message::Answer(answer)),
             });
         });
     }
 
+    async fn answered(&self, ask: &v3::Ask) -> Result<v3::Answer, Status> {
+        let release = match ask.action.as_str() {
+            LOCK => false,
+            UNLOCK => true,
+            _ => {
+                return Ok(v3::Answer {
+                    node: Some(self.node(ask).await?),
+                    ..Default::default()
+                });
+            }
+        };
+        let request = request(&super::locked(&self.like), ask.clone());
+        let held = self.backend.hold(request, release).await?.into_inner();
+        Ok(v3::Answer {
+            held: Some(held),
+            ..Default::default()
+        })
+    }
+
     async fn node(&self, ask: &v3::Ask) -> Result<v3::Node, Status> {
         let Some(op) = convert::node_op(&ask.action) else {
             return Err(Status::invalid_argument(format!(
-                "A plugin cannot ask for '{}' on another target.",
+                "A plugin cannot ask for '{}'.",
                 ask.action
             )));
         };

@@ -5,6 +5,7 @@
 use buckle_proto::bridge::{AgentStream, Backend, Bridge};
 use buckle_proto::v1 as pb;
 use buckle_proto::v1::fleet_server::{Fleet, FleetServer};
+use buckle_proto::v3;
 use buckle_proto::v3::plugins_server::PluginsServer;
 use futures::{Stream, StreamExt};
 use std::collections::HashMap;
@@ -96,9 +97,11 @@ struct Inner {
 /// What the server keeps of a stack.
 #[derive(Clone, Default)]
 pub struct FakeStack {
-    pub locked: bool,
-    pub state: Vec<u8>,
-    pub outputs: Vec<pb::SecretValue>,
+    /// The run it has locked the stack for.
+    pub held: Option<String>,
+    /// Oldest first.
+    pub states: Vec<Vec<u8>>,
+    pub outputs: Vec<v3::Secret>,
 }
 
 /// The fake server.
@@ -149,10 +152,14 @@ impl FakeFleet {
         *self.inner.secrets.lock().expect("lock") = secrets;
     }
 
-    /// The one stack it knows, whose secrets are those of
-    /// [`FakeFleet::set_secrets`].
+    /// The one stack it knows.
     pub fn stack(&self) -> FakeStack {
         self.inner.stack.lock().expect("lock").clone()
+    }
+
+    /// Locks the stack for `run`, as before an Apply.
+    pub fn hold_stack(&self, run: &str) {
+        self.inner.stack.lock().expect("lock").held = Some(run.to_owned());
     }
 
     /// How many revisions were fetched.
@@ -385,79 +392,82 @@ impl Backend for FakeFleet {
             ..Default::default()
         }))
     }
+
+    async fn state(
+        &self,
+        _: Request<v3::Ref>,
+    ) -> Result<Response<ServerStream<v3::Chunk>>, Status> {
+        let states = self.stack().states;
+        let newest = states.last().map(|state| {
+            Ok(v3::Chunk {
+                total: state.len() as u64,
+                data: state.clone(),
+                digest: buckle_core::Digest::of(state).to_string(),
+                version: states.len() as u64,
+            })
+        });
+        let newest: Vec<_> = newest.into_iter().collect();
+        Ok(Response::new(Box::pin(futures::stream::iter(newest))))
+    }
+
+    async fn write(
+        &self,
+        request: Request<Streaming<v3::Part>>,
+    ) -> Result<Response<v3::Kept>, Status> {
+        use v3::part::What;
+        let mut parts = request.into_inner();
+        let first = parts.message().await?.expect("something to keep");
+        assert_eq!(
+            Some(first.run),
+            self.stack().held,
+            "a run wrote without the lock"
+        );
+        let mut kept = None;
+        let mut next = first.what;
+        while let Some(what) = next {
+            match what {
+                What::State(part) => {
+                    let (_, state) = kept.get_or_insert_with(|| (part.replaces, Vec::<u8>::new()));
+                    state.extend(part.data);
+                }
+                What::Outputs(outputs) => {
+                    self.inner.stack.lock().expect("lock").outputs = outputs.outputs;
+                }
+                What::Resources(_) => {}
+            }
+            next = parts.message().await?.and_then(|p| p.what);
+        }
+        let mut stack = self.inner.stack.lock().expect("lock");
+        if let Some((replaces, state)) = kept {
+            assert_eq!(replaces, stack.states.len() as u64, "an outdated copy");
+            stack.states.push(state);
+        }
+        Ok(Response::new(v3::Kept {
+            version: stack.states.len() as u64,
+        }))
+    }
+
+    async fn hold(
+        &self,
+        request: Request<v3::Ask>,
+        release: bool,
+    ) -> Result<Response<v3::Held>, Status> {
+        let mut stack = self.inner.stack.lock().expect("lock");
+        stack.held = (!release).then(|| request.into_inner().run);
+        Ok(Response::new(v3::Held {
+            version: stack.states.len() as u64,
+        }))
+    }
 }
 
 #[tonic::async_trait]
 impl Fleet for FakeFleet {
     type SessionStream = ServerStream<pb::ServerMessage>;
-    type ReadStackStateStream = ServerStream<pb::Chunk>;
 
     async fn session(
         &self,
         _: Request<Streaming<pb::AgentMessage>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
         Err(Status::unimplemented("for Buckle 2"))
-    }
-
-    async fn open_stack(
-        &self,
-        request: Request<pb::OpenStackRequest>,
-    ) -> Result<Response<pb::OpenedStack>, Status> {
-        let request = request.into_inner();
-        let mut stack = self.inner.stack.lock().expect("lock");
-        if request.operation() != pb::StackOperation::Plan {
-            if stack.locked {
-                return Err(Status::failed_precondition("locked"));
-            }
-            stack.locked = true;
-        }
-        let secrets = self.inner.secrets.lock().expect("lock").clone();
-        Ok(Response::new(pb::OpenedStack {
-            secrets: Some(pb::SecretBundle { secrets }),
-        }))
-    }
-
-    async fn read_stack_state(
-        &self,
-        _: Request<pb::StackRun>,
-    ) -> Result<Response<Self::ReadStackStateStream>, Status> {
-        let state = self.inner.stack.lock().expect("lock").state.clone();
-        let digest = match state.is_empty() {
-            true => String::new(),
-            false => buckle_core::Digest::of(&state).to_string(),
-        };
-        let whole = pb::Chunk {
-            total: state.len() as u64,
-            data: state,
-            digest,
-        };
-        Ok(Response::new(Box::pin(futures::stream::iter([Ok(whole)]))))
-    }
-
-    async fn write_stack_state(
-        &self,
-        request: Request<tonic::Streaming<pb::StackStatePart>>,
-    ) -> Result<Response<pb::StackStateKept>, Status> {
-        let mut parts = request.into_inner();
-        let mut state = Vec::new();
-        while let Some(part) = parts.message().await? {
-            state.extend(part.data);
-        }
-        let mut stack = self.inner.stack.lock().expect("lock");
-        assert!(stack.locked, "a state was saved without the lock");
-        stack.state = state;
-        Ok(Response::new(pb::StackStateKept { stored: true }))
-    }
-
-    async fn close_stack(
-        &self,
-        request: Request<pb::CloseStackRequest>,
-    ) -> Result<Response<pb::ClosedStack>, Status> {
-        let mut stack = self.inner.stack.lock().expect("lock");
-        stack.locked = false;
-        if let Some(outputs) = request.into_inner().outputs {
-            stack.outputs = outputs.secrets;
-        }
-        Ok(Response::new(pb::ClosedStack { stored: true }))
     }
 }

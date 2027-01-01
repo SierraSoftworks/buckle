@@ -448,6 +448,10 @@ pub struct HostRuntime {
     pub disconnected_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub apply_started_at: Option<DateTime<Utc>>,
+    /// What the Apply calls its run, which holds the unit's lock where its
+    /// driver has one. An Apply that is sent again has the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_run: Option<String>,
     #[serde(default)]
     pub attempts: u32,
     /// The phase index the host belongs to (stragglers use `usize::MAX` → None).

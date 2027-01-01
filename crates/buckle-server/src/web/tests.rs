@@ -3882,6 +3882,7 @@ async fn admins_suspend_and_resume_units_by_target_or_selector() {
             known_revision: None,
             last_plan_digest: None,
             unreported_apply_revisions: Vec::new(),
+            unreported_runs: None,
             new_session: true,
             boot_id: None,
             dns_name: None,
@@ -4045,7 +4046,7 @@ async fn admins_suspend_and_resume_units_by_target_or_selector() {
 /// output of `dns`. Host `pi` runs them; it applied `dns` and went offline
 /// during the next apply.
 async fn env_with_stacks() -> Env {
-    use crate::stacks::{Disk, Holder, Published, States};
+    use crate::stacks::{Disk, Holder, Published, Sealed, States};
     use buckle_core::stacks::{StackOutput, StackOutputs};
     let store = Store::in_memory().await.unwrap();
     let bucket = tempfile::tempdir().unwrap();
@@ -4083,20 +4084,17 @@ async fn env_with_stacks() -> Env {
         host: "pi".into(),
         run: run.into(),
     };
-    states.lock("dns", &run("1"), "apply", at).await.unwrap();
-    let state = serde_json::json!({ "serial": 4, "lineage": "l", "encrypted_data": "x" });
-    states
-        .write("dns", state.to_string().into_bytes(), false)
-        .await
-        .unwrap();
-    let lock = states.locked("dns").await.unwrap().unwrap();
+    let lock = async |run: &Holder| states.lock("dns", run, "apply", "r1", at).await;
+    lock(&run("1")).await.unwrap();
+    for serial in 0..4 {
+        let state = Sealed::by_driver(format!("state {serial}").into_bytes());
+        states.write("dns", serial, state).await.unwrap();
+    }
+    let held = states.locked("dns").await.unwrap().unwrap();
     let made = vec!["module.zones.cloudflare_zone.main".to_owned()];
-    states
-        .note("dns", &lock, "r1", Some(made), at)
-        .await
-        .unwrap();
-    states.unlock("dns", &run("1")).await.unwrap();
-    states.lock("dns", &run("2"), "apply", at).await.unwrap();
+    states.manages("dns", held, made).await.unwrap();
+    states.finish("dns", &run("1"), at).await.unwrap();
+    lock(&run("2")).await.unwrap();
 
     let web_config = WebConfig {
         admin_acl: acl("true"),

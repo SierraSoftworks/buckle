@@ -352,6 +352,7 @@ impl Assigned {
                 phase: a.phase,
                 back: None,
                 traceparent: a.traceparent,
+                run: a.run_id,
             }),
             Msg::Rollback(r) => To::Apply(v3::Apply {
                 work: Some(self.work(&r.target, &r.revision)),
@@ -520,6 +521,7 @@ fn planned(names: &Names, p: v3::Planned) -> v1::agent_message::Msg {
         approval_digest: p.approval_digest,
         target: place.target,
         workload,
+        run_id: p.run,
     })
 }
 
@@ -598,6 +600,7 @@ fn finished(names: &Names, f: v3::Finished) -> Option<v1::agent_message::Msg> {
             workload: place.workload(),
             target: place.target,
             local: f.origin.map(origin_v1),
+            run_id: f.run,
         }),
         What::Reverted(r) => Msg::Rollback(v1::LocalRollback {
             modules: f.units.iter().map(|u| unit(driver, &u.unit)).collect(),
@@ -744,6 +747,7 @@ pub fn to_server(names: &Names, message: v1::AgentMessage) -> Option<v3::FromPlu
                 drift: false,
                 repaired: Vec::new(),
                 scope: Some(scope),
+                run: p.run_id,
             })
         }
         Msg::Drift(d) => {
@@ -941,7 +945,7 @@ fn applied(names: &Names, r: v1::ApplyResult) -> v3::Finished {
     v3::Finished {
         report: r.report_id,
         scope: Some(scope),
-        run: String::new(),
+        run: r.run_id,
         revision: r.revision,
         plan_digest: r.plan_digest,
         succeeded: r.succeeded,
@@ -1086,6 +1090,7 @@ pub fn from_server(names: &Names, message: v3::ToPlugin) -> Vec<v1::ServerMessag
                     target: place.target,
                     workload,
                     carried_units,
+                    run_id: a.run,
                 }),
             };
             assign.into_iter().chain([apply]).collect()

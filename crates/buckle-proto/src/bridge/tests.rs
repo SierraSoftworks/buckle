@@ -105,6 +105,7 @@ fn said((target, workload): (&str, &str)) -> Vec<Said> {
             approval_digest: s("a1"),
             target: target.clone(),
             workload: workload.clone(),
+            run_id: s("run-1"),
         }),
         Said::Drift(Drift {
             revision: s("r1"),
@@ -134,6 +135,7 @@ fn said((target, workload): (&str, &str)) -> Vec<Said> {
                 message: s("no"),
                 ..Default::default()
             }),
+            run_id: s("run-1"),
             target: target.clone(),
             workload: workload.clone(),
             ..Default::default()
@@ -313,6 +315,7 @@ fn told((target, workload): (&str, &str), of: Option<ClusterTarget>) -> Vec<(boo
                 target: target.clone(),
                 workload: workload.clone(),
                 carried_units: vec![s("old")],
+                run_id: s("run-1"),
                 ..Default::default()
             }),
         ),

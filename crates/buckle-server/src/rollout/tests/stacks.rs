@@ -368,6 +368,86 @@ async fn an_apply_never_moves_to_another_host() {
     );
 }
 
+/// The stack is locked before its runner hears of the apply. Where somebody
+/// else has the lock, the row says who, and the runner is not told.
+#[tokio::test(start_paused = true)]
+async fn a_stack_somebody_else_holds_is_not_applied() {
+    let h = fleet(Some("1.10.0")).await;
+    h.revision_with("r1", ONE_PHASE, RUNNERS, &[DNS, TF]).await;
+    let import = crate::stacks::Holder {
+        host: "pi-9".into(),
+        run: "import".into(),
+    };
+    let now = h.clock.now();
+    let held = h.states.lock("dns", &import, "import", "r1", now).await;
+    held.unwrap();
+    let id = h.start("r1").await;
+    planned_and_approved(&h, &id, "stack:dns").await;
+    let (_, rows) = h
+        .wait(&id, "the stack failing", |_, hs| {
+            host(hs, "stack:dns").state == HostPhase::Failed
+        })
+        .await;
+    let error = host(&rows, "stack:dns").runtime.error.clone().unwrap();
+    assert!(error.contains("import on pi-9"), "{error}");
+    assert!(applies_to(&h, "stack:dns").is_empty());
+
+    let over = h.states.finish("dns", &import, h.clock.now()).await;
+    assert!(over.unwrap());
+    h.command(Command::Retry {
+        rollout: id.clone(),
+        host: "stack:dns".into(),
+        workload: String::new(),
+        note: String::new(),
+    })
+    .await
+    .unwrap();
+    h.wait_state(&id, RolloutState::Completed).await;
+}
+
+/// A runner that comes back says which runs it knows. An apply that it never
+/// got is sent again, as the run that holds the lock; one that it knows is
+/// waited for.
+#[rstest]
+#[case::lost(false)]
+#[case::known(true)]
+#[tokio::test(start_paused = true)]
+async fn an_apply_that_its_runner_never_got_is_sent_again(#[case] known: bool) {
+    let mut h = fleet(Some("1.10.0")).await;
+    h.revision_with("r1", ONE_PHASE, RUNNERS, &[DNS, TF]).await;
+    h.script("pi-1", |s| s.silent_target_apply = true);
+    let id = h.start("r1").await;
+    planned_and_approved(&h, &id, "stack:dns").await;
+    h.wait(&id, "the stack applying", |_, hs| {
+        host(hs, "stack:dns").state == HostPhase::Applying
+    })
+    .await;
+    h.disconnect("pi-1");
+    h.script("pi-1", |s| s.silent_target_apply = false);
+    let first = applies_to(&h, "stack:dns")[0].1.run_id.clone();
+    h.attach("pi-1");
+    h.handle.connected(Connected {
+        host: "pi-1".into(),
+        applied_revision: None,
+        known_revision: None,
+        last_plan_digest: None,
+        unreported_apply_revisions: Vec::new(),
+        unreported_runs: Some(known.then(|| first.clone()).into_iter().collect()),
+        new_session: true,
+        boot_id: None,
+        dns_name: None,
+    });
+    if known {
+        h.idle(60).await;
+        assert_eq!(applies_to(&h, "stack:dns").len(), 1);
+        return;
+    }
+    h.wait_state(&id, RolloutState::Completed).await;
+    let applies = applies_to(&h, "stack:dns");
+    let runs: Vec<_> = applies.iter().map(|(_, a)| a.run_id.as_str()).collect();
+    assert_eq!(runs, [first.as_str(); 2]);
+}
+
 /// An apply plans again first; one that cannot has applied nothing.
 #[tokio::test(start_paused = true)]
 async fn an_apply_that_cannot_plan_fails_the_stack_and_a_retry_plans_it_again() {
@@ -414,8 +494,8 @@ async fn a_removed_stack_is_let_go_of(#[case] removal: &str, #[case] destroys: b
     let h = fleet(Some("1.10.0")).await;
     let dns = format!("{}{removal}", DNS.1);
     applied(&h, (DNS.0, &dns)).await;
-    let state = br#"{"serial":1,"lineage":"l","meta":{},"encrypted_data":"x"}"#.to_vec();
-    h.states.write("dns", state, false).await.unwrap();
+    let state = crate::stacks::Sealed::by_driver(b"x".to_vec());
+    h.states.write("dns", 0, state).await.unwrap();
 
     // Its row follows whichever revision was synced last; what it last
     // applied is what counts.
@@ -471,7 +551,7 @@ async fn a_removed_stack_stays_until_its_lock_is_free() {
         run: "import".into(),
     };
     h.states
-        .lock("dns", &run, "import", h.clock.now())
+        .lock("dns", &run, "import", "r1", h.clock.now())
         .await
         .unwrap();
     for (revision, stays) in [("r2", true), ("r3", false)] {
@@ -480,7 +560,8 @@ async fn a_removed_stack_stays_until_its_lock_is_free() {
         h.wait_state(&id, RolloutState::Completed).await;
         h.idle(60).await;
         assert_eq!(target(&h, "stack:dns").await.is_some(), stays);
-        h.states.unlock("dns", &run).await.unwrap();
+        let over = h.states.finish("dns", &run, h.clock.now()).await;
+        over.unwrap();
     }
 }
 

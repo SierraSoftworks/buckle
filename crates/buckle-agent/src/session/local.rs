@@ -8,7 +8,7 @@ use super::{Op, Shared, WeakQueue};
 use crate::driver::host::{HostPlan, Job};
 use crate::driver::{Checks, Cx};
 use crate::local::{Actor, Choice, Event, PlainState, Request, Status};
-use crate::stacks::{Left, RunState, StackOperation, StackRun};
+use crate::stacks::{Left, RunState, StackRun};
 use crate::transport::{ApplyPolicy, LocalOrigin, Report, WireSecret};
 use buckle_core::engine::{ApplyEvent, Revision};
 use buckle_core::error::ErrorReport;
@@ -470,95 +470,76 @@ impl Shared {
         import: Option<&PlainState>,
         replace: bool,
     ) -> buckle_core::Result<i32> {
-        if rev.stack(stack).is_none() {
-            return Err(buckle_core::error::user(
+        let loaded = rev.stack(stack).ok_or_else(|| {
+            buckle_core::error::user(
                 format!("Revision {} has no stack {stack}.", rev.id.short()),
                 &[
                     "Check the name, and that this is the host the stack runs on. A stack that is new has to be on the branch the server watches, and its rollout to have begun.",
                 ],
-            ));
-        }
+            )
+        })?;
         let stack_run = StackRun {
             stack: stack.to_owned(),
+            target: loaded.config.runner.clone(),
             revision: rev.id.clone(),
             run_id: run.id.clone(),
         };
-        // Before the lock is taken.
+        let _running = self.runs.begin(&run.id);
+        // What can fail without the lock does so first.
         let tofu = buckle_tofu::Tofu::find().await?;
-        let operation = match import {
-            Some(_) => StackOperation::Import,
-            None => StackOperation::Plan,
-        };
-        if import.is_some() && !replace {
-            let (_, current) = self
-                .stacks
-                .open(stack_run.clone(), StackOperation::Plan, false, "")
-                .await?;
-            if current.read().await?.is_some() {
+        let secrets = self.stacks.secrets(&stack_run).await?;
+        let Some(given) = import else {
+            let state = self.stacks.reading(stack_run);
+            if state.read().await?.is_none() {
                 return Err(buckle_core::error::user(
-                    format!("The stack {stack} already has a state."),
-                    &[
-                        "To put this one in its place, pass --replace. The state it has now is kept in the state's store.",
-                    ],
+                    "The stack has no state yet.",
+                    &["It gets one from its first apply, or from `buckle stack state push`."],
                 ));
             }
+            let session = self.state_session(rev, tofu, &secrets, state).await?;
+            let state = session.pull().await?;
+            let text = state.expose(TransportSink.witness());
+            run.tell(Event::StackState(PlainState(text.clone().into_bytes())));
+            return Ok(0);
+        };
+        let user = &run.actor.user;
+        let state = self.stacks.importing(stack_run, replace, user).await?;
+        let pushed = async {
+            let session = self.state_session(rev, tofu, &secrets, state.clone());
+            let session = session.await?;
+            session.push(&given.0).await?;
+            state.leave(Left {
+                outputs: None,
+                resources: session.resources().await,
+            });
+            Ok(0)
         }
-        let (secrets, state) = self
-            .stacks
-            .open(stack_run, operation, replace, &run.actor.user)
-            .await?;
-        let moved = self
-            .move_state(rev, tofu, &secrets, state.clone(), import)
-            .await;
+        .await;
         // Whatever happened, the lock goes back.
-        let closed = state.close().await;
-        if let Some(state) = moved? {
-            run.tell(Event::StackState(state));
-        }
-        closed?;
-        Ok(0)
+        let finished = state.finish().await;
+        let exit_code = pushed?;
+        finished?;
+        Ok(exit_code)
     }
 
-    async fn move_state(
+    /// OpenTofu, only to move a state of `rev`.
+    async fn state_session(
         &self,
         rev: &Revision,
         tofu: buckle_tofu::Tofu,
         secrets: &[WireSecret],
         state: Arc<RunState>,
-        import: Option<&PlainState>,
-    ) -> buckle_core::Result<Option<PlainState>> {
+    ) -> buckle_core::Result<buckle_tofu::Session> {
         let secrets = Arc::new(super::import_secrets(secrets, &self.install_key));
-        let state_key = crate::driver::terraform::state_key(rev, &secrets)?;
-        if import.is_none() && state.read().await?.is_none() {
-            return Err(buckle_core::error::user(
-                "The stack has no state yet.",
-                &["It gets one from its first apply, or from `buckle stack state push`."],
-            ));
-        }
-        let session = buckle_tofu::Session::state_only(buckle_tofu::Settings {
+        buckle_tofu::Session::state_only(buckle_tofu::Settings {
             tofu,
+            state_key: crate::driver::terraform::state_key(rev, &secrets)?,
             secrets,
-            state_key,
-            state: state.clone(),
+            state,
             base: self.stacks.workspace()?,
             cancel: Default::default(),
         })
-        .await?;
-        match import {
-            Some(given) => {
-                session.push(&given.0).await?;
-                state.leave(Left {
-                    outputs: None,
-                    resources: session.resources().await,
-                });
-                Ok(None)
-            }
-            None => {
-                let state = session.pull().await?;
-                let text = state.expose(TransportSink.witness());
-                Ok(Some(PlainState(text.clone().into_bytes())))
-            }
-        }
+        .await
     }
 
     /// Re-applies the applied revision for a local caller, as the drift

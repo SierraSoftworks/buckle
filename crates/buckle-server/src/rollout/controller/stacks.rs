@@ -22,6 +22,7 @@
 
 use super::super::model::{SettledStack, StackRow};
 use super::*;
+use crate::stacks::{Holder, StateError};
 use buckle_core::model::Driver;
 use buckle_core::stacks::{OutputRef, of_target};
 use std::sync::Arc;
@@ -708,6 +709,77 @@ impl Controller {
             None,
         );
         true
+    }
+
+    /// Takes the lock of `target` for the run that `apply` starts on `plugin`,
+    /// where the target's driver has one.
+    pub(super) async fn lock_for(
+        &self,
+        plugin: &str,
+        target: &str,
+        apply: &pb::Apply,
+    ) -> Result<(), StateError> {
+        let Some(name) = of_target(target) else {
+            return Ok(());
+        };
+        let states = self.states.as_ref().ok_or_else(|| {
+            StateError::blocked(
+                "The Buckle server has nowhere to keep the state of units.",
+                &["Set `stacks.state` in server.yaml: a bucket, or `store: disk`."],
+            )
+        })?;
+        let holder = Holder {
+            host: plugin.to_owned(),
+            run: apply.run_id.clone(),
+        };
+        let taken = states.lock(name, &holder, "apply", &apply.revision, self.now());
+        taken.await?;
+        self.events.stack_changed(name);
+        Ok(())
+    }
+
+    /// The Apply of `run` was not sent: something else holds `target`.
+    pub(super) fn lock_refused(&mut self, target: &str, run: &str, error: &StateError) {
+        let row = self.live.iter().enumerate().find_map(|(ri, live)| {
+            let same = |h: &RolloutHostRecord| {
+                h.host == target && h.runtime.apply_run.as_deref() == Some(run)
+            };
+            Some((ri, live.hosts.iter().position(same)?))
+        });
+        let Some((ri, hi)) = row else { return };
+        let report = buckle_core::error::ErrorReport::of(&error.error);
+        let why = report.explained();
+        let runtime = &mut self.live[ri].hosts[hi].runtime;
+        runtime.applied = false;
+        runtime.error = Some(why.clone());
+        runtime.error_detail = Some(crate::views::error_view(&report));
+        self.fail_host(ri, hi, &why);
+    }
+
+    /// The plugin of `c` is back: ends the runs it holds locks for and knows
+    /// nothing of, unless their Apply is sent to it again.
+    pub(super) async fn end_lost_runs(&mut self, c: &Connected) {
+        let (Some(states), Some(known), true) = (&self.states, &c.unreported_runs, c.new_session)
+        else {
+            return;
+        };
+        let mut runs = known.clone();
+        let rows = self.live.iter().flat_map(|l| &l.hosts);
+        runs.extend(
+            rows.filter(|h| h.state == HostPhase::Applying)
+                .filter_map(|h| h.runtime.apply_run.clone()),
+        );
+        match states.finish_lost(&c.host, &runs, self.now()).await {
+            Ok(ended) => {
+                for unit in ended {
+                    tracing::info!(buckle.host = %c.host, buckle.unit = %unit, "a run its host knows nothing of any more is over; its lock went back");
+                    self.events.stack_changed(&unit);
+                }
+            }
+            Err(error) => {
+                tracing::error!(buckle.host = %c.host, %error, "the locks of runs that were lost could not be released")
+            }
+        }
     }
 
     /// Hands stack `record`'s lease to `session`: the revision it is on, how

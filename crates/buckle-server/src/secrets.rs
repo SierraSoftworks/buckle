@@ -11,7 +11,7 @@ use crate::stacks::Published;
 use buckle_core::engine::Revision;
 use buckle_core::secrets::providers::{ExecProvider, FileProvider, ScopedEnvProvider};
 use buckle_core::secrets::sinks::TransportSink;
-use buckle_core::secrets::{InstallKey, Resolver, Secret, SecretStore};
+use buckle_core::secrets::{InstallKey, Resolver, SecretStore};
 use buckle_core::selectors::{HostContext, PluginIdentity};
 use buckle_core::stacks::OutputRef;
 use buckle_proto::v1::{SecretBundle, SecretValue};
@@ -246,17 +246,6 @@ impl ServerSecrets {
         }
     }
 
-    /// `value` as an entry of a bundle, for what the server makes itself.
-    pub fn entry(&self, name: &str, value: String) -> SecretValue {
-        SecretValue {
-            name: name.to_owned(),
-            fingerprint: Secret::new(name, value.clone(), &self.key)
-                .fingerprint()
-                .as_hex(),
-            value: value.into_bytes(),
-        }
-    }
-
     /// The bundle a host's Welcome/Assign carries for `revision`: what its
     /// selected modules reference (`ctx`), capped by each secret's `hosts`
     /// (`trusted`, the host's trust context).
@@ -270,6 +259,20 @@ impl ServerSecrets {
         Self::cap(revision, trusted, &mut names);
         let reads = buckle_core::engine::outputs_for_host(revision, ctx);
         self.bundle(revision, &names, &reads).await
+    }
+
+    /// What a plugin that serves `stack`'s target is given for it: the secrets
+    /// it uses, as far as each `allow` selects the plugin, and the outputs of
+    /// others that it reads.
+    pub async fn for_stack(
+        &self,
+        revision: &Revision,
+        stack: &buckle_core::engine::LoadedStack,
+        plugin: &PluginIdentity,
+    ) -> SecretBundle {
+        let mut names = stack.secret_names(revision);
+        Self::cap(revision, plugin, &mut names);
+        self.bundle(revision, &names, &stack.reads()).await
     }
 
     /// A FetchSecrets answer: only names the revision declares, the host's
