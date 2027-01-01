@@ -598,7 +598,14 @@ fn status(s: &Standing, planned: bool, undecided: bool) -> Status {
         .iter()
         .find(|p| rest.iter().any(|h| h.phase == **p))
     {
-        return Status::new(State::NeedsYou, format!("Needs approval in {phase}"));
+        // Until the stages before it are done, nobody can give it.
+        let now = rest
+            .iter()
+            .any(|h| h.phase == **phase && h.standing.state == State::NeedsYou);
+        return match now {
+            true => Status::new(State::NeedsYou, format!("Needs approval in {phase}")),
+            false => Status::new(State::Waiting, format!("Needs approval in {phase} later")),
+        };
     }
     if let Some(w) = rest
         .iter()
@@ -1026,7 +1033,12 @@ mod tests {
                 .iter()
                 .filter(|(_, p, _)| *p == name)
                 .map(|(t, p, state)| {
+                    let stands = match *state {
+                        "planned" => State::NeedsYou,
+                        _ => State::Waiting,
+                    };
                     json!({"host": t, "phase": p, "wave": 1, "state": state, "updated_at": now,
+                        "standing": buckle_api::Status::new(stands, ""),
                         "failed_module": (*state == "failed").then_some("web")})
                 })
                 .collect();
@@ -1133,6 +1145,12 @@ mod tests {
                 &[("a", "home", "healthy"), ("b", "cloud", "planned")],
                 &[],
                 (State::NeedsYou, "Needs approval in cloud", 1),
+            ),
+            (
+                "an approval nobody can give yet",
+                &[("a", "home", "healthy"), ("b", "cloud", "pending")],
+                &[],
+                (State::Waiting, "Needs approval in cloud later", 1),
             ),
             (
                 "held",

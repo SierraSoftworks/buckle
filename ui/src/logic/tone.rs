@@ -118,6 +118,20 @@ pub fn health_failing(entry: &RolloutHost, host: Option<&HostSummary>) -> bool {
         })
 }
 
+/// How a target of a rollout stands, with what its own health says now.
+pub fn standing_now(entry: &RolloutHost, host: Option<&HostSummary>) -> Status {
+    let standing = entry.standing.clone();
+    if !health_failing(entry, host) {
+        return standing;
+    }
+    let was = match entry.state {
+        HostRolloutState::Healthy => "Applied",
+        _ => &standing.message,
+    };
+    let message = format!("{was}, but fails its health checks now");
+    Status::new(State::Failed, message)
+}
+
 /// The shape of a block that is not a host's, and what it stands for: a
 /// workload (or an old-style cluster row) is a diamond and a stack is
 /// round, so neither reads as a host.
@@ -132,8 +146,9 @@ fn shape(entry: &RolloutHost) -> Option<(&'static str, &'static str)> {
 }
 
 pub fn block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook {
-    let mut classes = vec!["block", state_class(entry.standing.state)];
-    let mut label = in_words(&entry.standing);
+    let standing = standing_now(entry, host);
+    let mut classes = vec!["block", state_class(standing.state)];
+    let mut label = in_words(&standing);
     if let Some((class, kind)) = shape(entry) {
         classes.push(class);
         label = format!("{kind}, {label}");
@@ -150,11 +165,6 @@ pub fn block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook 
     }
 
     if let Some(host) = host {
-        if health_failing(entry, Some(host)) {
-            classes[1] = state_class(State::Failed);
-            classes.push("block--regressed");
-            label.push_str(", health failing now");
-        }
         // A rebooting host is offline by design: the state says so already.
         if host.connection == Connection::Offline
             && entry.state != HostRolloutState::Rebooting
@@ -465,7 +475,11 @@ mod tests {
         );
         assert!(regressed.classes.contains(&"state--failed"), "not as ok");
         assert!(regressed.classes.contains(&"block--offline"));
-        assert!(regressed.label.contains("health failing now, offline"));
+        assert!(
+            regressed
+                .label
+                .contains("fails its health checks now, offline")
+        );
 
         // A host that has not been touched yet is not "regressed" by a failing
         // reading: that is what the baseline hold is for.
@@ -473,7 +487,7 @@ mod tests {
             &entry(HostRolloutState::Pending),
             Some(&host(HealthSummary::Failing, Connection::Online)),
         );
-        assert!(!pending.classes.contains(&"block--regressed"));
+        assert!(pending.classes.contains(&"state--waiting"));
 
         // Offline is what a reboot looks like, not news.
         let rebooting = block_look(

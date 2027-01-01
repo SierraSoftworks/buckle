@@ -262,7 +262,9 @@ pub fn rollout_page(props: &Props) -> Html {
             if let Some(f) = &d.fleet { <Changes tally={fleet_tally(f)} /> }
             <span class="muted">{ format!("{} · started {}", s.triggered_by, relative(s.started_at, now)) }</span>
             if let Some(f) = s.finished_at { <span class="muted">{ format!("finished {}", relative(f, now)) }</span> }
-            if let Some(p) = next {
+            // Where it waits for just this approval, its status says so; whoever
+            // cannot give it still learns who can.
+            if let Some(p) = next.filter(|_| !admin || s.state != RolloutState::AwaitingApproval) {
                 <span class="approval-wanted tone-info" data-testid="approval-wanted"
                     title={(!admin).then_some("Approving needs an administrator (admin_acl).")}>{ approval_wanted(&d, p, &plan_groups) }</span>
             }
@@ -335,14 +337,16 @@ pub fn rollout_page(props: &Props) -> Html {
     html! {
         <div class="page page--wide">
             <PageHead title={format!("Rollout {}", rollout_label(&s.id))} {subtitle} actions={head_actions} />
-            if let Some(reason) = &s.pause_reason {
+            // Why it is paused is in its status line above.
+            if let Some(reason) = s.pause_reason.as_ref().filter(|_| admin || s.state != RolloutState::Paused) {
                 <yewi::Banner tone={if s.state == RolloutState::Paused { yewi::Tone::Warn } else { yewi::Tone::Info }}>
-                    <strong>{ if s.state == RolloutState::Paused { "Paused: " } else { "Stopped: " } }</strong>{ reason.clone() }
-                    if admin && s.state == RolloutState::Paused {
-                        <span class="muted">{ if failed(&d).is_empty() {
-                            " Resume, roll back or abort the rollout."
+                    if s.state != RolloutState::Paused {
+                        <strong>{ "Stopped: " }</strong>{ reason.clone() }
+                    } else {
+                        <span>{ if failed(&d).is_empty() {
+                            "Resume, roll back or abort the rollout."
                         } else {
-                            " Retry what failed once its cause is fixed, act on each from its card in the pipeline, or skip this phase, roll back or abort the rollout."
+                            "Retry what failed once its cause is fixed, act on each from its card in the pipeline, or skip this phase, roll back or abort the rollout."
                         } }</span>
                     }
                 </yewi::Banner>

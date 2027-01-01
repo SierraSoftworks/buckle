@@ -3621,7 +3621,12 @@ async fn abort_stops_the_rollout_where_it_is() {
     for left in hosts.iter().filter(|h| h.state == HostPhase::Planned) {
         let standing = super::view::host(&r, left, &[]).standing;
         assert_eq!(standing.state, buckle_api::State::Off, "{standing:?}");
+        assert!(standing.message.contains("Never started"), "{standing:?}");
     }
+    // What it had begun neither still runs nor was never started.
+    let w1 = super::view::host(&r, host(&hosts, "w1"), &[]).standing;
+    assert_eq!(w1.state, buckle_api::State::Off, "{w1:?}");
+    assert!(!w1.message.contains("Never started"), "{w1:?}");
     assert!(r.finished_at.is_some());
     assert!(!r.runtime.stragglers_open);
     assert!(r.runtime.end_reason.unwrap().contains("aborted by alice"));

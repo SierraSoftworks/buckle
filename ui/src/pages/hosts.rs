@@ -64,6 +64,7 @@ fn search_matches(h: &HostSummary, q: &str) -> bool {
             .iter()
             .any(|(k, v)| format!("{k}={v}").to_lowercase().contains(&q))
         || h.platform.as_deref().is_some_and(|p| p.contains(&q))
+        || h.standing.message.to_lowercase().contains(&q)
 }
 
 #[function_component(Hosts)]
@@ -191,10 +192,9 @@ pub fn hosts() -> Html {
             </Empty>
         },
         (Some(f), _) => {
-            let show = if query.show.is_empty() {
-                "all"
-            } else {
-                query.show.as_str()
+            let show = match query.show.as_str() {
+                s if FILTERS.iter().any(|f| slug(*f) == s) => s,
+                _ => "all",
             };
             let mut rows: Vec<&HostSummary> = f
                 .hosts

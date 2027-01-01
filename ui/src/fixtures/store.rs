@@ -1473,7 +1473,7 @@ pub fn rollout_action(id: &str, action: &str, note: &str) -> Result<RolloutDetai
         };
         detail.summary.state = next;
         if next == RolloutState::Paused {
-            detail.summary.pause_reason = Some(format!("Paused by {}. {note}", actor()));
+            detail.summary.pause_reason = Some(format!("paused by {}", actor()));
         } else if next == RolloutState::Rolling {
             detail.summary.pause_reason = None;
         }

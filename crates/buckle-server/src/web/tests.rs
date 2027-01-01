@@ -171,6 +171,41 @@ async fn me(
     test::read_body_json(resp).await
 }
 
+/// A check that an earlier revision ran keeps its last reading, which says
+/// nothing of the host once it runs another.
+#[actix_web::test]
+async fn a_host_fails_only_the_checks_it_still_runs() {
+    let e = env(WebConfig::default()).await;
+    add_host(&e.store, "seer", HostStatus::Active).await;
+    let failing = e
+        .store
+        .call(|db| {
+            let reading = |check: &str| crate::store::HealthEventRecord {
+                host: "seer".into(),
+                rollout: None,
+                scope: "drift".into(),
+                module: "web".into(),
+                check: check.into(),
+                kind: "http.get".into(),
+                required: true,
+                status: "fail".into(),
+                reason: None,
+                at: chrono::Utc::now(),
+            };
+            db.health().record("r1", &[reading("old")])?;
+            db.health().record("r2", &[reading("new")])?;
+            let mut host = db.hosts().get("seer")?.unwrap();
+            host.health = buckle_api::HealthSummary::Failing;
+            host.applied_revision = Some("r2".into());
+            let facts = Default::default();
+            let mut summary = crate::views::host_summary(&host, &facts, None);
+            crate::views::detail_summary(db, &host, &facts, None, &mut summary)?;
+            Ok(summary.failing)
+        })
+        .await;
+    assert_eq!(failing.unwrap(), ["web/new"]);
+}
+
 #[actix_web::test]
 async fn me_names_the_configured_environment() {
     let production = buckle_api::Environment {

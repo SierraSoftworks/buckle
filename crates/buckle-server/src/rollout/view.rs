@@ -2,6 +2,7 @@
 
 use super::model::{HostPhase, HostRuntime, PhaseRuntime, RolloutHostRecord, RolloutRecord};
 use crate::store::{ApprovalRecord, Db, PlanDoc, Progress};
+use buckle_api::RolloutNodeState as NodeState;
 use buckle_api::{
     AuditEntry, PlanGroup, RolloutDetail, RolloutEvent, RolloutHost, RolloutPhase, RolloutSummary,
     Stands, State, Status, TargetKind,
@@ -199,6 +200,8 @@ pub fn host(
 fn finer(record: &RolloutRecord, h: &RolloutHostRecord, row: &RolloutHost) -> Option<Status> {
     let action = record.runtime.action.as_ref().map(|a| &a.label);
     let over = record.is_terminal() && !record.runtime.stragglers_open;
+    let nodes = &h.runtime.nodes;
+    let returning = nodes.iter().any(|n| n.state == NodeState::Undraining);
     let first = match h.runtime.phase_index {
         Some(i) if row.needs_approval => unfinished_before(record, i),
         _ => Vec::new(),
@@ -211,7 +214,27 @@ fn finer(record: &RolloutRecord, h: &RolloutHostRecord, row: &RolloutHost) -> Op
             | HostPhase::Baseline
             | HostPhase::Missed,
             _,
-        ) if over => Status::new(State::Off, "Never started, the rollout ended first"),
+        ) if over => match h.runtime.earlier.last() {
+            None => Status::new(State::Off, "Never started, the rollout ended first"),
+            // It waited for its next attempt or step.
+            Some(last) => Status::new(
+                match last.state {
+                    HostPhase::Failed => State::Failed,
+                    _ => State::Off,
+                },
+                "Stopped part way, the rollout ended first",
+            ),
+        },
+        // What it was doing is not followed any further.
+        (HostPhase::Draining | HostPhase::Applying | HostPhase::Rebooting, _)
+            if over && !returning =>
+        {
+            Status::new(State::Off, "Was being changed when the rollout ended")
+        }
+        (HostPhase::Baking | HostPhase::Undraining, _) if over && !returning => Status::new(
+            State::Off,
+            "Applied, the rollout ended before its checks did",
+        ),
         // Nobody can approve it yet.
         (HostPhase::Planned, _) if !first.is_empty() && row.standing.state == State::NeedsYou => {
             let what = match action {

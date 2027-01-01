@@ -253,7 +253,11 @@ fn latest(
         </CommitCard>
         if let Some(reason) = &s.pause_reason {
             <yewi::Banner class="note" tone={if s.state == RolloutState::Paused { yewi::Tone::Warn } else { yewi::Tone::Neutral }}>
-                <strong>{ if s.state == RolloutState::Paused { "Paused: " } else { "Stopped: " } }</strong>{ reason.clone() }
+                if s.state == RolloutState::Paused {
+                    { s.standing.message.clone() }
+                } else {
+                    <strong>{ "Stopped: " }</strong>{ reason.clone() }
+                }
             </yewi::Banner>
         }
     </> }
@@ -293,8 +297,11 @@ fn fleet_bar(f: &Fleet) -> Html {
                             true => (Route::Hosts, vec![("show".to_owned(), slug(*state))]),
                             false => (Route::Workloads, Vec::new()),
                         };
+                        // A list holds one kind: what of each there is.
+                        let of = |m: &std::collections::BTreeMap<State, usize>| m.get(state).copied().unwrap_or_default();
+                        let title = format!("{}, {}", count(of(&s.hosts), "host", "hosts"), count(of(&s.workloads), "workload", "workloads"));
                         html! {
-                            <RouteLink {to} {query} classes="fleet-bar__part" data_state={slug(*state)}>
+                            <RouteLink {to} {query} {title} classes="fleet-bar__part" data_state={slug(*state)}>
                                 { state_icon(*state) }{ format!("{n} {}", state.label()) }
                             </RouteLink>
                         }

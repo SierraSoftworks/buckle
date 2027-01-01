@@ -117,7 +117,7 @@ pub fn commit_card(props: &CommitCardProps) -> Html {
     });
     // The rollout's name leads the subject, in the rollout's colour.
     let name = props.rollout.as_ref().map(|r| html! {
-        <span class={classes!("commit__rollout", tone_of(r.state).class())}
+        <span class={classes!("commit__rollout", tone_of(r.standing.state).class())}
             title={format!("Rollout {} {}", rollout_label(&r.id), rollout_state_label(r.state))}>
             { rollout_label(&r.id) }
         </span>

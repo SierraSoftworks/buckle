@@ -160,7 +160,7 @@ approval covered goes ahead, one that changed is marked *changed since preview* 
 `if_destructive` when destructive); auto phases apply it. A cluster with no free executor at the
 start, or whose preview fails (something it needs provides what the plan reads), stays unplanned
 until it starts. A split host's later runs are planned when they start. A cluster with no
-connected host matching its `executors` selector reads *awaiting executor*; it misses its phase
+connected host matching its `executors` selector reads *No agent can run it yet*; it misses its phase
 after the disconnect grace, like an offline host, and converges in the stragglers stage once one
 appears.
 

@@ -167,6 +167,19 @@ pub fn current_checks(
     Ok(checks)
 }
 
+/// The checks of the revision `host` runs: one since removed keeps its last
+/// reading, which says nothing about now.
+pub fn running_checks(
+    db: &crate::store::Db<'_>,
+    host: &HostRecord,
+) -> buckle_core::Result<Vec<buckle_api::HostCheck>> {
+    let mut checks = db.health().checks(&host.id)?;
+    if let Some(applied) = &host.applied_revision {
+        checks.retain(|c| c.history.first().is_none_or(|e| &e.revision == applied));
+    }
+    Ok(checks)
+}
+
 /// Adds to `summary` what takes more than `host`'s row: which of its checks
 /// fail, and how a cluster stands.
 pub fn detail_summary(
@@ -180,7 +193,7 @@ pub fn detail_summary(
     if host.kind == buckle_api::TargetKind::Host
         && host.health == buckle_api::HealthSummary::Failing
     {
-        summary.failing = current_checks(db, &host.id)?
+        summary.failing = running_checks(db, host)?
             .into_iter()
             .filter(|c| c.required && c.status == "fail")
             .map(|c| format!("{}/{}", c.module, c.check))

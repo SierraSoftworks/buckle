@@ -273,13 +273,13 @@ impl Stands for RolloutHost {
                     return say(w.reason.clone());
                 }
                 if self.kind != TargetKind::Host && self.executor.is_none() {
-                    return say("Waits for an agent that can run it".into());
+                    return say("No agent can run it yet".into());
                 }
                 say(match (self.state, self.changes()) {
                     (S::Planned, None) => "Planned".into(),
                     (S::Planned, Some(0)) => "Planned, nothing to change".into(),
                     (S::Planned, _) => format!("{changes} planned"),
-                    (S::PlanPending, _) => "Waits for its plan".into(),
+                    (S::PlanPending, _) => error.unwrap_or_else(|| "No plan yet".into()),
                     _ => error.unwrap_or_else(|| "Queued".into()),
                 })
             }
@@ -642,7 +642,7 @@ mod tests {
     )]
     #[case::no_steward(
         json!({"kind": "workload", "workload": "loki"}),
-        State::Waiting, "Waits for an agent that can run it"
+        State::Waiting, "No agent can run it yet"
     )]
     #[case::draining(
         json!({"state": "applying", "nodes": [

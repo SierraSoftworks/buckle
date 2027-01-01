@@ -134,7 +134,7 @@ pub struct RolloutHost {
     #[serde(default, alias = "stage")]
     pub step: u32,
     /// For a cluster: the host agent speaking for it in this rollout, once
-    /// one is picked (`None` reads "awaiting executor").
+    /// one is picked (`None`: no agent can run it yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
     /// The bake window the current step resolved to from what its run

@@ -45,8 +45,9 @@ pub async fn respond(state: &AppState, req: &HttpRequest) -> Result<HttpResponse
                 (r.body.clone(), r.etag.clone())
             }
             _ => {
+                let now = Utc::now();
                 let overview = build(state).await?;
-                let until = lapses(&overview);
+                let until = lapses(&overview, now);
                 let body = serde_json::to_vec(&overview).map_err(|e| {
                     buckle_core::error::wrap_system(
                         e,
@@ -89,8 +90,7 @@ pub async fn respond(state: &AppState, req: &HttpRequest) -> Result<HttpResponse
 }
 
 /// The first moment at which a host now offline asks for someone.
-fn lapses(overview: &Overview) -> Option<DateTime<Utc>> {
-    let now = Utc::now();
+fn lapses(overview: &Overview, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let hosts = overview.fleet.hosts.iter();
     hosts
         .filter(|h| h.connection == Connection::Offline)

@@ -19,7 +19,9 @@ use crate::logic::clusters::tally;
 use crate::logic::format::{relative, since};
 use crate::logic::pipeline::OUTSIDE_STAGE;
 use crate::logic::ticker::{Ticker, of_target};
-use crate::logic::tone::{Tone, awaited_reboot, host_state_label, tone_of};
+use crate::logic::tone::{
+    Tone, awaited_reboot, block_look, host_state_label, standing_now, tone_of,
+};
 use crate::logic::units;
 
 /// A placement's link opens its workload at the cluster it runs on.
@@ -63,17 +65,11 @@ pub fn unit_head(h: &RolloutHost, now: DateTime<Utc>) -> Html {
     }
 }
 
-/// What the fleet says of the target itself, where it differs from how the
-/// rollout has it.
-fn fleet_says(h: &RolloutHost, target: Option<&HostSummary>) -> Option<(Tone, String)> {
-    let look = crate::logic::tone::block_look(h, target);
-    if look.classes.contains(&"block--regressed") {
-        return Some((Tone::Danger, "Failing its health checks now.".into()));
-    }
-    if look.classes.contains(&"block--offline") {
-        return Some((Tone::Warn, "Offline.".into()));
-    }
-    None
+/// Whether the target cannot be reached now, where nothing else says so.
+pub fn offline(h: &RolloutHost, target: Option<&HostSummary>) -> Option<(Tone, String)> {
+    let look = block_look(h, target);
+    let said = h.standing.message.contains("offline");
+    (look.classes.contains(&"block--offline") && !said).then(|| (Tone::Warn, "Offline.".into()))
 }
 
 pub fn unit_card(
@@ -107,8 +103,8 @@ pub fn unit_card(
     html! {
         <div class="unit-card">
             { unit_head(h, now) }
-            <StatusLine of={h.standing.clone()} />
-            { for c.why.iter().cloned().chain(fleet_says(h, target)).map(|(tone, text)| html! {
+            <StatusLine of={standing_now(h, target)} />
+            { for c.why.iter().cloned().chain(offline(h, target)).map(|(tone, text)| html! {
                 <p class={classes!("unit-card__why", matches!(tone, Tone::Danger | Tone::Warn).then(|| tone.class()))}>{ secret_text(&text) }</p>
             }) }
             if let Some(r) = reboot { <p>{ format!("Rebooting for {}.", r.requested_by.join(", ")) }</p> }
