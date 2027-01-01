@@ -16,7 +16,9 @@
 use crate::backoff::Backoff;
 use crate::coalesce;
 use crate::config::AgentConfig;
-use crate::runner::{RunContext, Runner};
+use crate::driver::host::{Host, HostPlan, Job, RunContext};
+use crate::driver::terraform::Terraform;
+use crate::driver::{Act, Approval, Checks, Cx, action_failed, failed_outcome};
 use crate::sink::ReportSink;
 use crate::store::{AgentState, PendingReboot, Store};
 use crate::transport::grpc::set_parent_from_traceparent;
@@ -46,6 +48,7 @@ mod lanes;
 mod local;
 mod stacks;
 mod targets;
+mod work;
 
 pub use local::LocalControl;
 
@@ -315,7 +318,8 @@ struct Shared {
     /// each other and are often given the same one at once: the second would
     /// replace the files the first is reading.
     fetching: tokio::sync::Mutex<()>,
-    runner: Arc<dyn Runner>,
+    /// The driver of this machine.
+    host: Arc<dyn Host>,
     updater: Arc<dyn Updater>,
     install_key: InstallKey,
     sink: ReportSink,
@@ -351,9 +355,11 @@ struct Shared {
     startup_drift: AtomicBool,
     /// Signalled whenever the server acknowledges reports.
     acked: Notify,
-    /// Runs the cluster targets this host executes for.
-    executor: crate::cluster::Executor,
-    /// The runs of Terraform stacks on this host.
+    /// The drivers of the clusters this host is a steward of.
+    clusters: crate::cluster::Clusters,
+    /// The driver of the Terraform stacks run on this host.
+    terraform: Arc<Terraform>,
+    /// Those stacks' runs, for moving a state by hand.
     stacks: crate::stacks::Stacks,
     /// OpenTofu runs share it; work that changes this host takes it alone,
     /// so that neither pulls the ground from under the other.
@@ -374,7 +380,7 @@ enum SessionEnd {
 }
 
 /// The agent: a session loop over a [`Transport`], doing its work through a
-/// [`Runner`].
+/// [`Host`].
 pub struct Agent {
     shared: Arc<Shared>,
     /// Where local runs are served, and the group that may ask for them.
@@ -400,42 +406,45 @@ fn vars_json(vars: &indexmap::IndexMap<String, serde_yaml::Value>) -> buckle_cor
         .collect()
 }
 
-fn failed_outcome(plan: &Plan, error: &buckle_core::Error, started: Instant) -> ApplyOutcome {
-    ApplyOutcome {
-        plan_digest: plan.digest.clone(),
-        succeeded: false,
-        changes: 0,
-        removals: 0,
-        duration_ms: started.elapsed().as_millis() as u64,
-        module_results: Vec::new(),
-        failed_module: None,
-        rolled_back_modules: Vec::new(),
-        not_started: plan.modules.iter().map(|m| m.module.clone()).collect(),
-        health: None,
-        error: Some(error.description()),
-        error_detail: Some(buckle_core::error::ErrorReport::of(error)),
-        removals_run: Vec::new(),
-        started_at: None,
-        finished_at: None,
-        reboot: None,
+/// Seals secrets from the wire, keeping the server's fingerprints so plan
+/// digests agree across the fleet.
+pub(crate) fn import_secrets(wire: &[WireSecret], key: &InstallKey) -> SecretStore {
+    let mut store = SecretStore::new();
+    for secret in wire {
+        let imported = match Fingerprint::parse(&secret.fingerprint) {
+            Ok(fingerprint) => SecretStore::import_fingerprinted([(
+                secret.name.clone(),
+                fingerprint,
+                secret.value.clone(),
+            )]),
+            Err(_) => {
+                tracing::warn!(secret = %secret.name, "the server sent a secret without a valid fingerprint; fingerprinting it locally");
+                String::from_utf8(secret.value.clone())
+                    .map(|value| {
+                        let mut one = SecretStore::new();
+                        one.insert(Secret::new(secret.name.clone(), value, key));
+                        one
+                    })
+                    .map_err(|_| {
+                        buckle_core::error::user(
+                            format!("The secret '{}' is not UTF-8.", secret.name),
+                            &["Store secrets as text."],
+                        )
+                    })
+            }
+        };
+        match imported {
+            Ok(one) => store.extend(&one),
+            Err(err) => {
+                tracing::warn!(secret = %secret.name, error = %err.description(), "ignoring a secret that could not be imported")
+            }
+        }
     }
-}
-
-/// The outcome of an action that failed before it ran.
-pub(crate) fn action_failed(error: &buckle_core::Error, started: Instant) -> ApplyOutcome {
-    ApplyOutcome {
-        plan_digest: buckle_core::Digest::of(b""),
-        not_started: Vec::new(),
-        ..failed_outcome(
-            &Plan::new(RevisionId::new(""), "", vec![], vec![], vec![]),
-            error,
-            started,
-        )
-    }
+    store
 }
 
 /// `report` without the values of `secrets` that its reasons may echo.
-fn scrub_health(secrets: &SecretStore, mut report: HealthReport) -> HealthReport {
+pub(crate) fn scrub_health(secrets: &SecretStore, mut report: HealthReport) -> HealthReport {
     if secrets.is_empty() {
         return report;
     }
@@ -559,11 +568,12 @@ fn module_selector(modules: &[String]) -> String {
 }
 
 impl Agent {
-    /// An agent for `config` over `transport`, running through `runner`.
+    /// An agent for `config` over `transport`, changing this machine
+    /// through `host`.
     pub fn new(
         config: AgentConfig,
         transport: Arc<dyn Transport>,
-        runner: Arc<dyn Runner>,
+        host: Arc<dyn Host>,
         updater: Arc<dyn Updater>,
         options: AgentOptions,
     ) -> buckle_core::Result<Self> {
@@ -574,13 +584,15 @@ impl Agent {
             use buckle_core::system::System;
             buckle_core::system::RealSystem::new().hostname()
         });
-        let executor =
-            crate::cluster::Executor::new(transport.clone(), Arc::new(crate::cluster::Network));
+        let network = Arc::new(crate::cluster::Network);
+        let clusters = crate::cluster::Clusters::new(transport.clone(), network);
         let stacks = crate::stacks::Stacks::new(&config.state_dir, transport.clone());
         stacks.sweep();
+        let terraform = Terraform::new(stacks.clone(), host.clone(), install_key.clone());
         Ok(Self {
             shared: Arc::new(Shared {
-                executor,
+                clusters,
+                terraform: Arc::new(terraform),
                 stacks,
                 gate: Default::default(),
                 credentials: Arc::new(crate::identity::Credentials::new(
@@ -593,7 +605,7 @@ impl Agent {
                 store,
                 transport,
                 fetching: Default::default(),
-                runner,
+                host,
                 updater,
                 install_key,
                 sink: ReportSink::default(),
@@ -634,7 +646,7 @@ impl Agent {
     /// network (tests use an in-memory Nomad).
     pub fn with_cluster_connect(mut self, connect: Arc<dyn crate::cluster::Connect>) -> Self {
         if let Some(shared) = Arc::get_mut(&mut self.shared) {
-            shared.executor = crate::cluster::Executor::new(shared.transport.clone(), connect);
+            shared.clusters = crate::cluster::Clusters::new(shared.transport.clone(), connect);
         }
         self
     }
@@ -877,7 +889,7 @@ impl Shared {
             revision,
             secrets: secrets.as_deref(),
         };
-        self.executor.node(access, task).await
+        self.clusters.node(access, task).await
     }
 
     async fn load(&self) -> buckle_core::Result<()> {
@@ -895,7 +907,7 @@ impl Shared {
             agent.facts = state.facts;
         }
         agent.migrate_legacy();
-        let boot_id = self.runner.boot_id().await;
+        let boot_id = self.host.boot_id().await;
         if let Ok(mut guard) = self.boot_id.lock() {
             *guard = boot_id.clone();
         }
@@ -1645,43 +1657,6 @@ impl Shared {
 
     // ------------------------------------------------------------ revisions and secrets
 
-    /// Seals secrets from the wire, keeping the server's fingerprints so plan
-    /// digests agree across the fleet.
-    fn import_secrets(&self, wire: &[WireSecret]) -> SecretStore {
-        let mut store = SecretStore::new();
-        for secret in wire {
-            let imported = match Fingerprint::parse(&secret.fingerprint) {
-                Ok(fingerprint) => SecretStore::import_fingerprinted([(
-                    secret.name.clone(),
-                    fingerprint,
-                    secret.value.clone(),
-                )]),
-                Err(_) => {
-                    tracing::warn!(secret = %secret.name, "the server sent a secret without a valid fingerprint; fingerprinting it locally");
-                    String::from_utf8(secret.value.clone())
-                        .map(|value| {
-                            let mut one = SecretStore::new();
-                            one.insert(Secret::new(secret.name.clone(), value, &self.install_key));
-                            one
-                        })
-                        .map_err(|_| {
-                            buckle_core::error::user(
-                                format!("The secret '{}' is not UTF-8.", secret.name),
-                                &["Store secrets as text."],
-                            )
-                        })
-                }
-            };
-            match imported {
-                Ok(one) => store.extend(&one),
-                Err(err) => {
-                    tracing::warn!(secret = %secret.name, error = %err.description(), "ignoring a secret that could not be imported")
-                }
-            }
-        }
-        store
-    }
-
     fn cache_secrets(&self, data: &mut Data, revision: &RevisionId, wire: &[WireSecret]) {
         let mut merged = match data.secrets.get(revision) {
             Some(existing) => (**existing).clone(),
@@ -1694,7 +1669,7 @@ impl Shared {
                 })
                 .unwrap_or_default(),
         };
-        merged.extend(&self.import_secrets(wire));
+        merged.extend(&import_secrets(wire, &self.install_key));
         if let Err(err) = self
             .store
             .save_secrets(revision, &merged, &self.install_key)
@@ -1972,11 +1947,12 @@ impl Shared {
             let ctx = self
                 .context(&revision, select.clone(), Vec::new(), false)
                 .await;
-            self.runner.plan(rev, &ctx).await
+            let job = Job { revision: rev, ctx };
+            self.host.plan(&job, &Cx::default()).await
         }
         .await;
         match result {
-            Ok((plan, facts)) => {
+            Ok(HostPlan { plan, facts }) => {
                 if let Some(select) = &select {
                     let mut data = self.data.lock().await;
                     if data.selects.len() >= 64 {
@@ -2009,14 +1985,12 @@ impl Shared {
     /// revision and records nothing).
     async fn run_apply(
         &self,
-        rev: Arc<Revision>,
-        ctx: &RunContext,
-        plan: &Plan,
+        job: &Job,
+        planned: &HostPlan,
         report: bool,
         record: bool,
     ) -> ApplyOutcome {
-        self.run_apply_for(rev, ctx, plan, report, record, None)
-            .await
+        self.run_apply_for(job, planned, report, record, None).await
     }
 
     /// [`Self::run_apply`], for the local caller of `local` when there is
@@ -2024,13 +1998,13 @@ impl Shared {
     /// the host only reboots when the caller asked for that.
     async fn run_apply_for(
         &self,
-        rev: Arc<Revision>,
-        ctx: &RunContext,
-        plan: &Plan,
+        job: &Job,
+        planned: &HostPlan,
         report: bool,
         record: bool,
         local: Option<&local::LocalRun>,
     ) -> ApplyOutcome {
+        let (Job { revision: rev, ctx }, plan) = (job, &planned.plan);
         let started = Instant::now();
         let origin = local.map(local::LocalRun::origin);
         if let Some(origin) = &origin {
@@ -2057,7 +2031,9 @@ impl Shared {
                 ..Default::default()
             },
         ));
-        let result = self.runner.apply(rev.clone(), ctx, plan, tx).await;
+        let cx = Cx::default().reporting(tx);
+        let result = self.host.apply(job, planned, &cx).await;
+        drop(cx);
         let _ = forwarder.await;
         let mut outcome = match result {
             Ok(outcome) => outcome,
@@ -2070,7 +2046,7 @@ impl Shared {
                     // Nobody approved a local caller's plan: it runs again.
                     let failed = failed_outcome(plan, &err, started);
                     match &origin {
-                        None if report => self.report_stale(rev.clone(), ctx, plan).await,
+                        None if report => self.report_stale(job, plan).await,
                         None => {}
                         // The server may have seen the run start: it hears
                         // how it ended.
@@ -2163,41 +2139,46 @@ impl Shared {
             let mut ctx = self.context(&revision, None, Vec::new(), false).await;
             // An action never rolls a module back.
             ctx.stable_revision = None;
-            let (plan, facts) = self
-                .runner
-                .plan_action(rev.clone(), &ctx, &module, &action)
-                .await?;
-            Ok::<_, buckle_core::Error>((rev, ctx, plan, facts))
+            Ok::<_, buckle_core::Error>(Job { revision: rev, ctx })
         }
         .await;
-        let mut outcome = match prepared {
-            Err(err) => {
-                tracing::warn!(error = %err.description(), "the action could not be planned");
-                action_failed(&err, started)
-            }
-            Ok((rev, ctx, plan, facts)) => {
-                self.remember_facts(facts).await;
+        let acted = match prepared {
+            Ok(job) => {
                 let (tx, rx) = mpsc::channel(256);
                 let forwarder = tokio::spawn(coalesce::forward_for(
                     rx,
                     self.sink.clone(),
-                    rev.id.clone(),
-                    plan.digest.to_string(),
+                    revision.clone(),
+                    String::new(),
                     self.options.event_spacing,
                     coalesce::EventScope {
                         action_id: Some(action_id.clone()),
                         ..Default::default()
                     },
                 ));
-                let result = self
-                    .runner
-                    .run_action(rev, &ctx, &module, &action, &plan, tx)
-                    .await;
+                let act = Act {
+                    unit: &module,
+                    action: &action,
+                    instances: None,
+                };
+                let cx = Cx::default().reporting(tx);
+                let acted = self.host.act(&job, &act, &cx).await;
+                drop(cx);
                 let _ = forwarder.await;
-                result.unwrap_or_else(|err| {
-                    tracing::error!(error = %err.description(), "the action failed");
-                    failed_outcome(&plan, &err, started)
-                })
+                acted
+            }
+            Err(err) => Err(err),
+        };
+        let mut outcome = match acted {
+            Ok(acted) => {
+                if let Some(facts) = acted.facts {
+                    self.remember_facts(facts).await;
+                }
+                acted.outcome
+            }
+            Err(err) => {
+                tracing::warn!(error = %err.description(), "the action could not be planned");
+                action_failed(&err, started)
             }
         };
         tracing::info!(
@@ -2249,11 +2230,12 @@ impl Shared {
             let ctx = self
                 .context(&revision, select.clone(), waived_checks.clone(), force)
                 .await;
-            let (plan, facts) = self.runner.plan(rev.clone(), &ctx).await?;
-            Ok::<_, buckle_core::Error>((rev, ctx, plan, facts))
+            let job = Job { revision: rev, ctx };
+            let planned = self.host.plan(&job, &Cx::default()).await?;
+            Ok::<_, buckle_core::Error>((job, planned))
         }
         .await;
-        let (rev, ctx, plan, facts) = match prepared {
+        let (job, planned) = match prepared {
             Ok(p) => p,
             Err(err) => {
                 tracing::error!(error = %err.description(), "could not plan the revision to apply");
@@ -2267,26 +2249,23 @@ impl Shared {
                 return;
             }
         };
-        self.remember_facts(facts).await;
-        // The approval binds the apply: its intent digest when the server
-        // sent one, else the full plan digest. `force` only overrides the
-        // server's baseline hold, never this check; only a force apply (no
-        // digest at all) skips it.
-        let binding = match (&approval_digest, &plan_digest) {
-            (Some(intent), _) => Some((intent, plan.intent_digest())),
-            (None, Some(full)) => Some((full, plan.digest.clone())),
-            (None, None) => None,
+        self.remember_facts(planned.facts.clone()).await;
+        let plan = &planned.plan;
+        // The approval binds the apply. `force` only overrides the server's
+        // baseline hold, never this check; only a force apply (no digest at
+        // all) skips it.
+        let approval = Approval {
+            intent: approval_digest,
+            plan: plan_digest,
         };
-        if let Some((approved, fresh)) = &binding
-            && !crate::bundle::digests_match(approved, fresh.as_str())
-        {
-            tracing::warn!(approved = %approved, fresh = %fresh, "refusing a stale plan");
-            self.remember_plan(&plan).await;
+        if let Err(approved) = approval.check(plan, self.host.approval_covers()) {
+            tracing::warn!(%approved, fresh = %plan.digest, "refusing a stale plan");
+            self.remember_plan(plan).await;
             // Named by the plan digest the operator saw, when there is one.
-            let approved_digest = plan_digest.clone().unwrap_or_else(|| (*approved).clone());
+            let approved_digest = approval.plan.as_deref().unwrap_or(approved).to_owned();
             self.sink
                 .send(Report::StalePlan {
-                    plan,
+                    plan: planned.plan,
                     approved_digest,
                 })
                 .await;
@@ -2295,14 +2274,12 @@ impl Shared {
         // The plan about to run differs from the one the server holds (a
         // force apply, or content that changed under an approved intent):
         // report it first so the server records what was really applied.
-        if plan_digest
-            .as_deref()
-            .is_none_or(|d| !crate::bundle::digests_match(d, plan.digest.as_str()))
-        {
-            self.remember_plan(&plan).await;
+        if !approval.is_exactly(plan) {
+            self.remember_plan(plan).await;
             self.sink.send(Report::Plan(plan.clone())).await;
         }
-        let outcome = self.run_apply(rev.clone(), &ctx, &plan, true, true).await;
+        let outcome = self.run_apply(&job, &planned, true, true).await;
+        let rev = &job.revision;
         tracing::info!(
             succeeded = outcome.succeeded,
             changes = outcome.changes,
@@ -2313,7 +2290,7 @@ impl Shared {
         let waits = !rev.stacks.is_empty() && buckle_core::stacks::opentofu(&facts.tree).is_err();
         if outcome.changes > 0 && waits {
             facts.expire("opentofu");
-            match self.runner.facts(&facts).await {
+            match self.host.facts(&facts).await {
                 Ok(facts) => self.remember_facts(facts).await,
                 Err(e) => {
                     tracing::warn!(error = %e.description(), "could not look for OpenTofu again")
@@ -2322,15 +2299,15 @@ impl Shared {
         }
         // An apply the engine refused outright (a stale plan) changed nothing.
         if outcome.succeeded || !outcome.module_results.is_empty() {
-            self.maybe_arm_watchdog(&rev, connected_before, waived_checks)
+            self.maybe_arm_watchdog(rev, connected_before, waived_checks)
                 .await;
         }
     }
 
     /// Re-plans and reports the fresh plan as stale against `approved`.
-    async fn report_stale(&self, rev: Arc<Revision>, ctx: &RunContext, approved: &Plan) {
-        match self.runner.plan(rev.clone(), ctx).await {
-            Ok((fresh, facts)) => {
+    async fn report_stale(&self, job: &Job, approved: &Plan) {
+        match self.host.plan(job, &Cx::default()).await {
+            Ok(HostPlan { plan: fresh, facts }) => {
                 self.remember_facts(facts).await;
                 self.remember_plan(&fresh).await;
                 self.sink
@@ -2343,7 +2320,7 @@ impl Shared {
             Err(err) => {
                 self.sink
                     .send(Report::PlanFailed {
-                        revision: rev.id.clone(),
+                        revision: job.revision.id.clone(),
                         error: err.description(),
                         target: None,
                     })
@@ -2400,15 +2377,16 @@ impl Shared {
         let prepared = async {
             let rev = self.ensure_revision(&revision, None).await?;
             let ctx = self.context(&revision, None, Vec::new(), true).await;
-            let (plan, facts) = self.runner.plan(rev.clone(), &ctx).await?;
-            Ok::<_, buckle_core::Error>((rev, ctx, plan, facts))
+            let job = Job { revision: rev, ctx };
+            let planned = self.host.plan(&job, &Cx::default()).await?;
+            Ok::<_, buckle_core::Error>((job, planned))
         }
         .await;
         match prepared {
-            Ok((rev, ctx, plan, facts)) => {
-                self.remember_facts(facts).await;
-                self.remember_plan(&plan).await;
-                self.run_apply(rev, &ctx, &plan, true, true).await;
+            Ok((job, planned)) => {
+                self.remember_facts(planned.facts.clone()).await;
+                self.remember_plan(&planned.plan).await;
+                self.run_apply(&job, &planned, true, true).await;
                 // A server-driven rollback supersedes any local watchdog.
                 self.disarm_watchdog().await;
             }
@@ -2463,6 +2441,8 @@ impl Shared {
             }
         };
         let ctx = self.context(&revision, None, Vec::new(), false).await;
+        let job = Job { revision: rev, ctx };
+        let rev = &job.revision;
         let modules = (!modules.is_empty()).then_some(modules);
         let deadline = until.map(|until| {
             Instant::now()
@@ -2495,12 +2475,12 @@ impl Shared {
                 Some(schedule.due_modules(now))
             };
             first = false;
-            let report = match self
-                .runner
-                .health(rev.clone(), &ctx, scope, targets.as_deref())
-                .await
-            {
-                Ok(report) => schedule.take_due(&rev, report, now),
+            let checks = Checks {
+                scope,
+                units: targets.as_deref(),
+            };
+            let report = match self.host.check(&job, &checks).await {
+                Ok(report) => schedule.take_due(rev, report, now),
                 Err(err) => health_error_report(scope, &err),
             };
             let report = self.scrub_report(&revision, report).await;
@@ -2570,7 +2550,7 @@ impl Shared {
     }
 
     /// Rolls `modules` of the applied revision back to the cached stable
-    /// revision (planned with a module selector, applied through the runner)
+    /// revision (planned with a module selector)
     /// and reports it as a durable LocalRollback naming the modules.
     async fn module_rollback(
         &self,
@@ -2602,8 +2582,9 @@ impl Shared {
                 .await;
             ctx.secrets = self.rollback_secrets(&stable, applied).await;
             ctx.stable_revision = None;
-            let (plan, _) = self.runner.plan(rev.clone(), &ctx).await?;
-            Ok::<_, buckle_core::Error>(self.run_apply(rev, &ctx, &plan, false, false).await)
+            let job = Job { revision: rev, ctx };
+            let planned = self.host.plan(&job, &Cx::default()).await?;
+            Ok::<_, buckle_core::Error>(self.run_apply(&job, &planned, false, false).await)
         }
         .await;
         let (succeeded, rollback_error, rollback_outcome) = match result {
@@ -2719,9 +2700,11 @@ impl Shared {
         // suspended: this pass brings it to the applied revision.
         let catching_up = !resumed.is_empty();
         ctx.catch_up = resumed;
-        match self.runner.plan(rev.clone(), &ctx).await {
-            Ok((plan, facts)) => {
-                self.remember_facts(facts).await;
+        let job = Job { revision: rev, ctx };
+        match self.host.plan(&job, &Cx::default()).await {
+            Ok(planned) => {
+                let (plan, ctx) = (&planned.plan, &job.ctx);
+                self.remember_facts(planned.facts.clone()).await;
                 // A suspended module is held on purpose.
                 let uncertain: Vec<&str> = plan
                     .held
@@ -2751,7 +2734,7 @@ impl Shared {
                     && !paused
                     && rolled_back.is_empty()
                 {
-                    let outcome = self.run_apply(rev.clone(), &ctx, &plan, false, true).await;
+                    let outcome = self.run_apply(&job, &planned, false, true).await;
                     if let Some(reboot) = &outcome.reboot {
                         // An unattended pass never reboots the host.
                         tracing::warn!(by = ?reboot.requested_by, "the drift correction asked for a reboot; not rebooting on its own: reboot the host or apply from the server");
@@ -2761,7 +2744,7 @@ impl Shared {
                 self.sink
                     .send(Report::Drift {
                         revision: revision.clone(),
-                        plan: drifted.then_some(plan),
+                        plan: drifted.then_some(planned.plan),
                         corrected,
                     })
                     .await;
@@ -2770,11 +2753,8 @@ impl Shared {
                 tracing::warn!(error = %err.description(), "the drift pass could not plan");
             }
         }
-        let report = match self
-            .runner
-            .health(rev, &ctx, HealthScope::Drift, None)
-            .await
-        {
+        let checks = Checks::all(HealthScope::Drift);
+        let report = match self.host.check(&job, &checks).await {
             Ok(report) => report,
             Err(err) => health_error_report(HealthScope::Drift, &err),
         };
@@ -2790,7 +2770,7 @@ impl Shared {
 
     async fn facts(&self, force_report: bool) {
         let previous = self.data.lock().await.agent.facts.clone();
-        match self.runner.facts(&previous).await {
+        match self.host.facts(&previous).await {
             Ok(facts) => self.remember_facts_and_report(facts, force_report).await,
             Err(err) => tracing::warn!(error = %err.description(), "could not collect facts"),
         }
@@ -2990,7 +2970,9 @@ impl Shared {
                             false,
                         )
                         .await;
-                    match self.runner.health(rev, &ctx, HealthScope::Bake, None).await {
+                    let job = Job { revision: rev, ctx };
+                    let checks = Checks::all(HealthScope::Bake);
+                    match self.host.check(&job, &checks).await {
                         Ok(report) => {
                             // Evidence ends up in agent.json and the report.
                             let report = self.scrub_report(&watchdog.state.from, report).await;
@@ -3104,7 +3086,7 @@ impl Shared {
             self.save_agent(&data);
         }
         tracing::warn!(by = ?pending.request.requested_by, "rebooting the host");
-        if let Err(err) = self.runner.reboot().await {
+        if let Err(err) = self.host.reboot().await {
             self.reboot_failed(&err.description()).await;
             return;
         }
@@ -3145,9 +3127,10 @@ impl Shared {
             let rev = self.ensure_revision(&to, None).await?;
             let mut ctx = self.context(&to, None, Vec::new(), true).await;
             ctx.secrets = self.rollback_secrets(&to, &from).await;
-            let (plan, facts) = self.runner.plan(rev.clone(), &ctx).await?;
-            self.remember_facts(facts).await;
-            Ok::<_, buckle_core::Error>(self.run_apply(rev, &ctx, &plan, false, true).await)
+            let job = Job { revision: rev, ctx };
+            let planned = self.host.plan(&job, &Cx::default()).await?;
+            self.remember_facts(planned.facts.clone()).await;
+            Ok::<_, buckle_core::Error>(self.run_apply(&job, &planned, false, true).await)
         }
         .await;
         let reboot = result.as_ref().ok().and_then(|o| o.reboot.clone());

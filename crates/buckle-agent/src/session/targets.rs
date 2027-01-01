@@ -4,23 +4,17 @@
 //! when the instruction was scoped to one (plans, applies and checks then
 //! concern that workload alone).
 
-use super::{Report, Shared, health_error_report};
-use crate::cluster::{Assignment, ClusterPlan, TargetSpec};
-use crate::sink::ReportSink;
+use super::Shared;
+use super::work::{About, Ready, Sampling};
+use crate::cluster::{Assignment, ClusterDriver, Job, TargetSpec};
+use crate::driver::{Act, Approval, Cx};
 use crate::transport::grpc::set_parent_from_traceparent;
 use crate::transport::{Instruction, WireCluster, WireSecret};
-use buckle_core::health::{HealthReport, HealthScope};
 use buckle_core::plan::RevisionId;
 use buckle_core::secrets::InstallKey;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::mpsc;
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
-
-/// How often a bake re-checks a cluster's workloads.
-const BAKE_INTERVAL: Duration = Duration::from_secs(10);
 
 impl Shared {
     /// Runs a targeted instruction. Returns the revision an Apply or
@@ -31,6 +25,10 @@ impl Shared {
         instruction: Instruction,
     ) -> Option<RevisionId> {
         let workload = instruction.workload().map(str::to_owned);
+        let about = About {
+            target: target.clone(),
+            unit: workload.clone(),
+        };
         match instruction {
             Instruction::Assign {
                 revision,
@@ -51,9 +49,13 @@ impl Shared {
                     buckle.workload = workload.as_deref().unwrap_or(""),
                     buckle.revision = %revision.0,
                 );
-                self.target_plan(target, workload, revision)
-                    .instrument(span)
-                    .await;
+                async {
+                    let ready = self.cluster_job(&about, &revision).await;
+                    let cancel = CancellationToken::new();
+                    self.plan_with(&about, revision, ready, cancel).await;
+                }
+                .instrument(span)
+                .await;
                 None
             }
             Instruction::Apply {
@@ -75,12 +77,11 @@ impl Shared {
                     buckle.phase = phase.as_deref().unwrap_or(""),
                 );
                 set_parent_from_traceparent(&span, traceparent.as_deref());
-                let binding = match (approval_digest, plan_digest) {
-                    (Some(intent), _) => Binding::Intent(intent),
-                    (None, Some(full)) => Binding::Digest(full),
-                    (None, None) => Binding::None,
+                let approval = Approval {
+                    intent: approval_digest,
+                    plan: plan_digest,
                 };
-                self.target_apply(target, workload, revision, binding, rollout_id)
+                self.apply_cluster(&about, revision, approval, rollout_id)
                     .instrument(span)
                     .await
             }
@@ -101,7 +102,7 @@ impl Shared {
                 );
                 set_parent_from_traceparent(&span, traceparent.as_deref());
                 tracing::warn!(%target, workload = workload.as_deref().unwrap_or(""), revision = %revision.short(), %reason, "rolling a cluster back on the server's instruction");
-                self.target_apply(target, workload, revision, Binding::None, rollout_id)
+                self.apply_cluster(&about, revision, Approval::default(), rollout_id)
                     .instrument(span)
                     .await
             }
@@ -122,17 +123,17 @@ impl Shared {
                     request = %request_id
                 );
                 set_parent_from_traceparent(&span, traceparent.as_deref());
-                // A placement's checks are its workload's unless the server
-                // narrowed them further.
-                let modules = match (&workload, modules.is_empty()) {
-                    (Some(w), true) => vec![w.clone()],
-                    _ => modules,
+                let sampling = Sampling {
+                    request_id,
+                    scope,
+                    units: modules,
+                    until,
+                    revision,
                 };
-                self.target_health(
-                    target, workload, request_id, scope, modules, until, revision,
-                )
-                .instrument(span)
-                .await;
+                let ready = async |revision: &RevisionId| self.cluster_job(&about, revision).await;
+                self.check_with(&about, sampling, ready)
+                    .instrument(span)
+                    .await;
                 None
             }
             Instruction::RunAction {
@@ -154,9 +155,15 @@ impl Shared {
                     buckle.action_id = %action_id,
                 );
                 set_parent_from_traceparent(&span, traceparent.as_deref());
-                self.target_action(
-                    target, workload, action_id, module, action, instances, revision,
-                )
+                async {
+                    let ready = self.cluster_job(&about, &revision).await;
+                    let act = Act {
+                        unit: &module,
+                        action: &action,
+                        instances,
+                    };
+                    self.act_with(&about, revision, ready, action_id, act).await;
+                }
                 .instrument(span)
                 .await;
                 None
@@ -187,7 +194,7 @@ impl Shared {
             let rev = self
                 .ensure_revision(&revision, tree_digest.as_deref())
                 .await?;
-            let secrets = Arc::new(self.import_secrets(&secrets));
+            let secrets = Arc::new(super::import_secrets(&secrets, &self.install_key));
             let mut data = self.data.lock().await;
             data.assignments.insert(Assignment {
                 target: target.clone(),
@@ -204,12 +211,7 @@ impl Shared {
             }
             Err(err) => {
                 tracing::error!(%target, revision = %revision.short(), error = %err.description(), "could not take on the cluster's revision");
-                self.sink
-                    .send(Report::PlanFailed {
-                        revision,
-                        error: err.description(),
-                        target: Some(target),
-                    })
+                self.plan_failed(&About::target(target), revision, &err)
                     .await;
             }
         }
@@ -237,322 +239,28 @@ impl Shared {
             })
     }
 
-    async fn target_plan(&self, target: String, workload: Option<String>, revision: RevisionId) {
-        let planned = async {
-            let a = self.assignment(&target, &revision).await?;
-            self.executor.plan(&a, None, workload.as_deref()).await
-        }
-        .await;
-        match planned {
-            Ok(planned) => {
-                tracing::info!(%target, workload = workload.as_deref().unwrap_or(""), digest = %planned.plan.digest.short(), changes = planned.plan.changes(), "planned the cluster");
-                self.sink
-                    .send(
-                        Report::Plan(planned.plan)
-                            .about_placement(Some(&target), workload.as_deref()),
-                    )
-                    .await;
-            }
-            Err(err) => {
-                tracing::error!(%target, workload = workload.as_deref().unwrap_or(""), error = %err.description(), "planning the cluster failed");
-                self.sink
-                    .send(
-                        Report::PlanFailed {
-                            revision,
-                            error: err.description(),
-                            target: Some(target.clone()),
-                        }
-                        .about_placement(Some(&target), workload.as_deref()),
-                    )
-                    .await;
-            }
-        }
+    /// What the driver's calls about `about` at `revision` take.
+    async fn cluster_job(&self, about: &About, revision: &RevisionId) -> Ready<dyn ClusterDriver> {
+        let assignment = self.assignment(&about.target, revision).await?;
+        let driver = self.clusters.of(assignment.spec.kind).clone();
+        let job = Job {
+            assignment,
+            unit: about.unit.clone(),
+        };
+        Ok((driver, job))
     }
 
-    /// Plans `revision` afresh (the placement of `workload`, or the whole
-    /// cluster) and applies it when it still matches what was approved
-    /// (`binding`); a rollback binds nothing. Returns the revision when it
-    /// is now applied.
-    async fn target_apply(
+    async fn apply_cluster(
         &self,
-        target: String,
-        workload: Option<String>,
+        about: &About,
         revision: RevisionId,
-        binding: Binding,
+        approval: Approval,
         rollout: Option<String>,
     ) -> Option<RevisionId> {
-        let about = |report: Report| report.about_placement(Some(&target), workload.as_deref());
-        let planned = async {
-            let a = self.assignment(&target, &revision).await?;
-            self.executor
-                .plan(&a, rollout.as_deref(), workload.as_deref())
-                .await
-        }
-        .await;
-        let planned = match planned {
-            Ok(p) => p,
-            Err(err) => {
-                tracing::error!(%target, workload = workload.as_deref().unwrap_or(""), error = %err.description(), "could not plan the cluster to apply");
-                self.sink
-                    .send(about(Report::PlanFailed {
-                        revision,
-                        error: err.description(),
-                        target: Some(target.clone()),
-                    }))
-                    .await;
-                return None;
-            }
-        };
-        let fresh = &planned.plan;
-        let (approved, matches) = match &binding {
-            Binding::Intent(d) => (
-                Some(d),
-                crate::bundle::digests_match(d, fresh.intent_digest().as_str()),
-            ),
-            Binding::Digest(d) => (
-                Some(d),
-                crate::bundle::digests_match(d, fresh.digest.as_str()),
-            ),
-            Binding::None => (None, true),
-        };
-        if !matches {
-            tracing::warn!(%target, approved = ?approved, fresh = %fresh.digest, "refusing a stale cluster plan");
-            self.sink
-                .send(about(Report::StalePlan {
-                    plan: planned.plan,
-                    approved_digest: approved.cloned().unwrap_or_default(),
-                }))
-                .await;
-            return None;
-        }
-        // Record what really runs when it is not the plan the server holds.
-        if !matches!(&binding, Binding::Digest(d) if crate::bundle::digests_match(d, fresh.digest.as_str()))
-        {
-            self.sink.send(about(Report::Plan(fresh.clone()))).await;
-        }
-        let outcome = self
-            .run_target_apply(&target, workload.as_deref(), &planned)
-            .await;
-        tracing::info!(%target, workload = workload.as_deref().unwrap_or(""), succeeded = outcome.succeeded, changes = outcome.changes, "cluster apply finished");
-        let report_id = self.next_report_id().await;
-        let applied = outcome.succeeded.then(|| revision.clone());
-        self.send_durable(about(Report::ApplyResult {
-            report_id,
-            revision,
-            outcome,
-            applied_revision: applied.clone(),
-        }))
-        .await;
-        applied
+        let ready = self.cluster_job(about, &revision).await;
+        let cx = Cx::apply(rollout, CancellationToken::new());
+        self.apply_with(about, revision, ready, approval, cx).await
     }
-
-    /// Runs an action of a workload on the cluster and reports it (durably).
-    #[allow(clippy::too_many_arguments)]
-    async fn target_action(
-        &self,
-        target: String,
-        workload: Option<String>,
-        action_id: String,
-        module: String,
-        action: String,
-        instances: Option<buckle_core::engine::task_actions::Instances>,
-        revision: RevisionId,
-    ) {
-        let started = Instant::now();
-        let outcome = match self.assignment(&target, &revision).await {
-            Err(err) => super::action_failed(&err, started),
-            Ok(a) => {
-                let (tx, rx) = mpsc::channel(256);
-                let forwarder = tokio::spawn(crate::coalesce::forward_for(
-                    rx,
-                    self.sink.clone(),
-                    revision.clone(),
-                    String::new(),
-                    self.options.event_spacing,
-                    crate::coalesce::EventScope {
-                        target: Some(target.clone()),
-                        workload: workload.clone(),
-                        action_id: Some(action_id.clone()),
-                        local: None,
-                    },
-                ));
-                let outcome = self
-                    .executor
-                    .run_action(&a, &module, &action, instances, tx)
-                    .await;
-                let _ = forwarder.await;
-                outcome
-            }
-        };
-        tracing::info!(%target, succeeded = outcome.succeeded, changes = outcome.changes, "cluster action finished");
-        let report_id = self.next_report_id().await;
-        self.send_durable(
-            Report::ActionResult(crate::transport::ActionRun {
-                report_id,
-                action_id,
-                module,
-                action,
-                revision,
-                outcome,
-            })
-            .about_placement(Some(&target), workload.as_deref()),
-        )
-        .await;
-    }
-
-    async fn run_target_apply(
-        &self,
-        target: &str,
-        workload: Option<&str>,
-        planned: &ClusterPlan,
-    ) -> buckle_core::engine::ApplyOutcome {
-        let (tx, rx) = mpsc::channel(256);
-        let forwarder = tokio::spawn(crate::coalesce::forward_for(
-            rx,
-            self.sink.clone(),
-            planned.plan.revision.clone(),
-            planned.plan.digest.to_string(),
-            self.options.event_spacing,
-            crate::coalesce::EventScope {
-                target: Some(target.to_owned()),
-                workload: workload.map(str::to_owned),
-                action_id: None,
-                local: None,
-            },
-        ));
-        let outcome = self.executor.apply(planned, tx).await;
-        let _ = forwarder.await;
-        outcome
-    }
-
-    /// Checks the cluster's workloads (`modules`; the placement's, when the
-    /// request was scoped to a `workload`) at `revision`, once or (with
-    /// `until`) every [`BAKE_INTERVAL`] until then.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn target_health(
-        &self,
-        target: String,
-        workload: Option<String>,
-        request_id: String,
-        scope: HealthScope,
-        modules: Vec<String>,
-        until: Option<chrono::DateTime<chrono::Utc>>,
-        revision: Option<RevisionId>,
-    ) {
-        let send = |sink: ReportSink, revision: Option<RevisionId>, report: HealthReport| {
-            let request_id = request_id.clone();
-            let target = target.clone();
-            let workload = workload.clone();
-            async move {
-                sink.send(
-                    Report::Health {
-                        request_id: Some(request_id),
-                        revision,
-                        report,
-                    }
-                    .about_placement(Some(&target), workload.as_deref()),
-                )
-                .await
-            }
-        };
-        // Nothing applied yet: nothing to check.
-        let Some(revision) = revision else {
-            send(
-                self.sink.clone(),
-                None,
-                HealthReport {
-                    scope,
-                    results: Vec::new(),
-                },
-            )
-            .await;
-            return;
-        };
-        let checked = match buckle_core::stacks::of_target(&target) {
-            Some(stack) => self
-                .checked_stack(stack, &revision)
-                .await
-                .map(|checks| Checked::Stack(Box::new(checks))),
-            None => self
-                .assignment(&target, &revision)
-                .await
-                .map(Checked::Cluster),
-        };
-        let checked = match checked {
-            Ok(checked) => checked,
-            Err(err) => {
-                send(
-                    self.sink.clone(),
-                    Some(revision),
-                    health_error_report(scope, &err),
-                )
-                .await;
-                return;
-            }
-        };
-        let modules = (!modules.is_empty()).then_some(modules);
-        let deadline = until.map(|until| {
-            Instant::now()
-                + (until - chrono::Utc::now())
-                    .to_std()
-                    .unwrap_or(Duration::ZERO)
-        });
-        let cancel = self
-            .session_cancel
-            .lock()
-            .map(|t| t.clone())
-            .unwrap_or_default();
-        let superseded = match (scope, until) {
-            (HealthScope::Bake, Some(_)) => {
-                self.bakes
-                    .token(Some(&target), workload.as_deref(), &request_id)
-            }
-            _ => CancellationToken::new(),
-        };
-        loop {
-            let read = match &checked {
-                Checked::Cluster(a) => {
-                    let modules = modules.as_deref();
-                    self.executor.health(a, scope, modules, None).await
-                }
-                Checked::Stack(stack) => self.read_stack_health(stack, scope).await,
-            };
-            let report = match read {
-                Ok(report) => report,
-                Err(err) => health_error_report(scope, &err),
-            };
-            send(self.sink.clone(), Some(revision.clone()), report).await;
-            let Some(deadline) = deadline else { break };
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            tokio::select! {
-                _ = tokio::time::sleep_until((now + BAKE_INTERVAL).min(deadline)) => {}
-                _ = cancel.cancelled() => break,
-                _ = superseded.cancelled() => {
-                    tracing::info!(%target, request = %request_id, "the server moved past this bake; ending it");
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// What a health request reads.
-enum Checked {
-    Cluster(Assignment),
-    Stack(Box<super::stacks::Checks>),
-}
-
-/// What an apply must match.
-enum Binding {
-    /// The approved plan's intent digest.
-    Intent(String),
-    /// The approved plan's full digest.
-    Digest(String),
-    /// Nothing: a rollback or a force apply.
-    None,
 }
 
 /// The cluster as the server described it.

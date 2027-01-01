@@ -83,7 +83,7 @@ async fn enrolment_persists_the_issued_token_and_uses_it_next_time() {
 
 #[tokio::test(start_paused = true)]
 async fn assign_plan_apply_reports_the_plan_coalesced_events_and_the_result() {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 3);
     runner.with_plans(&rev("rev1"), vec![plan.clone()]);
     let mut events = vec![ApplyEvent::ModuleStarted { module: "m".into() }];
@@ -192,7 +192,7 @@ async fn assign_plan_apply_reports_the_plan_coalesced_events_and_the_result() {
 #[case::force_does_not_bypass_the_digest(true)]
 #[tokio::test(start_paused = true)]
 async fn a_stale_plan_is_refused(#[case] force: bool) {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let approved = plan_with_changes(&rev("rev1"), 1);
     let fresh = plan_with_changes(&rev("rev1"), 2);
     runner.with_plans(&rev("rev1"), vec![approved.clone(), fresh.clone()]);
@@ -244,7 +244,7 @@ async fn an_apply_runs_the_fresh_plan_when_forced_or_its_intent_is_approved(
     #[case] force_plan: bool,
     #[case] same_intent: bool,
 ) {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let approved = plan_with_changes(&rev("rev1"), 1);
     let fresh = if same_intent {
         content_changed(&approved)
@@ -292,7 +292,7 @@ async fn an_apply_runs_the_fresh_plan_when_forced_or_its_intent_is_approved(
 
 #[tokio::test(start_paused = true)]
 async fn waived_checks_and_force_reach_the_runner() {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     runner.with_plans(&rev("rev1"), vec![plan.clone()]);
     let mut h = Harness::start(Setup {
@@ -353,7 +353,7 @@ async fn a_bake_ends_when_the_server_moves_past_it(
     #[case] scope: pb::HealthScope,
     #[case] bakes: bool,
 ) {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     runner.with_plans(&rev("rev1"), vec![plan.clone()]);
     let mut h = Harness::start(Setup {
@@ -402,7 +402,7 @@ async fn a_bake_ends_when_the_server_moves_past_it(
 
 #[tokio::test(start_paused = true)]
 async fn bake_health_repeats_until_the_deadline_then_stops() {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     runner.with_plans(&rev("rev1"), vec![plan.clone()]);
     let mut h = Harness::start(Setup {
@@ -470,7 +470,7 @@ async fn bake_health_repeats_until_the_deadline_then_stops() {
 #[case::reports_only(false)]
 #[tokio::test(start_paused = true)]
 async fn drift_is_reported_and_corrected_when_configured(#[case] correct: bool) {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 2);
     let drift = plan_with_changes(&rev("rev1"), 1);
     // RequestPlan, the apply's re-plan, then every drift pass.
@@ -507,7 +507,7 @@ async fn drift_is_reported_and_corrected_when_configured(#[case] correct: bool) 
 
 #[tokio::test(start_paused = true)]
 async fn a_restarted_agent_corrects_drift_as_soon_as_it_connects() {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let drift = plan_with_changes(&rev("rev1"), 1);
     runner.with_plans(&rev("rev1"), vec![drift.clone()]);
     let mut h = Harness::start(Setup {
@@ -554,7 +554,7 @@ async fn a_restarted_agent_corrects_drift_as_soon_as_it_connects() {
 
 #[tokio::test(start_paused = true)]
 async fn a_drift_check_the_server_asks_for_runs_at_once() {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 2);
     let drift = plan_with_changes(&rev("rev1"), 1);
     runner.with_plans(
@@ -595,7 +595,7 @@ async fn a_drift_check_the_server_asks_for_runs_at_once() {
 
 #[tokio::test(start_paused = true)]
 async fn no_drift_sends_an_empty_drift_report_with_health() {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 2);
     let settled = plan_with_changes(&rev("rev1"), 0);
     runner.with_plans(&rev("rev1"), vec![plan.clone(), plan.clone(), settled]);
@@ -624,7 +624,7 @@ async fn no_drift_sends_an_empty_drift_report_with_health() {
     h.stop().await.expect("clean exit");
 }
 
-fn stable_applies(runner: &FakeRunner) -> usize {
+fn stable_applies(runner: &FakeHost) -> usize {
     runner
         .applies()
         .into_iter()
@@ -635,7 +635,7 @@ fn stable_applies(runner: &FakeRunner) -> usize {
 /// Welcome with a stable revision, then roll out rev1 (whose health is
 /// `rev1_healthy`), then the server goes away.
 async fn apply_then_lose_the_server(rev1_healthy: bool) -> (Harness, Plan) {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     runner.with_plans(&rev("rev1"), vec![plan.clone()]);
     runner.with_plans(&rev("stable1"), vec![plan_with_changes(&rev("stable1"), 1)]);
@@ -746,7 +746,7 @@ async fn local_rollback_does_not_trigger_when_health_is_fine() {
 
 #[tokio::test(start_paused = true)]
 async fn an_approved_apply_whose_session_ended_before_it_started_is_skipped() {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     runner.with_plans(&rev("rev1"), vec![plan.clone()]);
     runner.with_plans(&rev("stable1"), vec![plan_with_changes(&rev("stable1"), 1)]);
@@ -836,7 +836,7 @@ async fn an_approved_apply_whose_session_ended_before_it_started_is_skipped() {
 
 #[tokio::test(start_paused = true)]
 async fn a_restart_mid_window_resumes_the_watchdog() {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     runner.with_plans(&rev("stable1"), vec![plan_with_changes(&rev("stable1"), 1)]);
     runner.with_health(|revision, scope| health(scope, revision.0 != "rev1"));
     let h = Harness::start(Setup {
@@ -992,7 +992,7 @@ async fn a_corrupted_revision_stream_is_rejected_then_refetched() {
 
 #[tokio::test(start_paused = true)]
 async fn welcome_and_assign_secrets_are_cached_privately_with_server_fingerprints() {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let mut h = Harness::start(Setup {
         runner: runner.clone(),
         ..Default::default()
@@ -1113,7 +1113,7 @@ async fn local_mode_applies_on_directory_change() {
         state.path().display()
     ))
     .expect("config");
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let transport = Arc::new(
         crate::transport::local::LocalTransport::new(source.path())
             .with_debounce(Duration::from_millis(200)),
@@ -1168,7 +1168,7 @@ async fn local_mode_applies_on_directory_change() {
 
 #[tokio::test(start_paused = true)]
 async fn changed_facts_top_up_secrets_for_newly_selected_modules() {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     runner.with_plans(&rev("rev1"), vec![plan.clone()]);
     let mut h = Harness::start(Setup {
@@ -1246,7 +1246,7 @@ fn bundle_with_secret_module() -> Vec<u8> {
 
 #[tokio::test(start_paused = true)]
 async fn a_plan_fetches_the_secrets_its_selected_modules_need_first() {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     runner.with_plans(&rev("rev1"), vec![plan_with_changes(&rev("rev1"), 1)]);
     let mut h = Harness::start(Setup {
         runner: runner.clone(),
@@ -1309,7 +1309,7 @@ async fn run_action_reports_tagged_events_and_a_durable_result(
     #[case] action: &str,
     #[case] runs: bool,
 ) {
-    let runner = FakeRunner::new();
+    let runner = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     runner.with_plans(&rev("rev1"), vec![plan.clone()]);
     runner.with_events(vec![ApplyEvent::ModuleStarted { module: "m".into() }]);

@@ -26,7 +26,7 @@ fn local() -> Setup {
 }
 
 /// A host whose agent has `rev1` applied and `rev2` assigned by a rollout.
-fn in_a_rollout(runner: Arc<FakeRunner>) -> Setup {
+fn in_a_rollout(runner: Arc<FakeHost>) -> Setup {
     Setup {
         runner,
         prepare: Some(Box::new(|state_dir: &Path| {
@@ -119,7 +119,7 @@ async fn a_local_plan_is_of_the_revision_the_caller_chose(
     #[case] drift: bool,
     #[case] exit: i32,
 ) {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let newer = plan_with_changes(&rev("rev2"), 2);
     fake.with_plans(&rev("rev2"), vec![newer.clone()]);
     let mut h = Harness::start(in_a_rollout(fake.clone())).await;
@@ -195,7 +195,7 @@ async fn a_local_run_without_a_revision_says_what_to_do() {
 
 #[tokio::test]
 async fn local_runs_take_their_turn_behind_the_agent_s_work() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
     let (mut h, runner) = gated_with(fake.clone(), local()).await;
@@ -286,7 +286,7 @@ async fn local_runs_take_their_turn_behind_the_agent_s_work() {
 
 #[tokio::test]
 async fn a_stopping_agent_ends_the_runs_it_never_started() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
     let (mut h, runner) = gated_with(fake.clone(), local()).await;
@@ -350,7 +350,7 @@ async fn a_stopping_agent_ends_the_runs_it_never_started() {
 
 #[tokio::test]
 async fn secrets_never_cross_the_socket() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
     fake.with_health(|_, scope| HealthReport {
@@ -428,7 +428,7 @@ fn drift_report(msg: &pb::agent_message::Msg) -> Option<pb::Drift> {
 
 /// A host on `rev1` (with `rev2` assigned) whose drift pass reports and
 /// corrects nothing on its own.
-fn reporting_only(runner: Arc<FakeRunner>) -> Setup {
+fn reporting_only(runner: Arc<FakeHost>) -> Setup {
     Setup {
         yaml: "drift: { interval: 1h, correct: false }\n".into(),
         ..in_a_rollout(runner)
@@ -440,7 +440,7 @@ fn reporting_only(runner: Arc<FakeRunner>) -> Setup {
 #[case::as_configured(0)]
 #[tokio::test]
 async fn a_local_apply_puts_drift_right_and_the_server_hears_who_ran_it(#[case] changes: usize) {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let drifted = plan_with_changes(&rev("rev1"), changes);
     fake.with_plans(&rev("rev1"), vec![drifted.clone()]);
     fake.with_events(vec![ApplyEvent::ModuleStarted { module: "m".into() }]);
@@ -535,7 +535,7 @@ async fn a_local_apply_is_refused_where_the_host_may_not_change(
     #[case] rolled_back: &'static [&'static str],
     #[case] why: &str,
 ) {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     fake.with_plans(&rev("rev1"), vec![plan_with_changes(&rev("rev1"), 1)]);
     let mut setup = reporting_only(fake.clone());
     setup.prepare = Some(Box::new(move |state_dir: &Path| {
@@ -585,7 +585,7 @@ async fn a_local_apply_is_refused_where_the_host_may_not_change(
 
 #[tokio::test]
 async fn a_local_result_the_server_never_acknowledged_is_announced_and_sent_again() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     fake.with_plans(&rev("rev1"), vec![plan_with_changes(&rev("rev1"), 1)]);
     let mut h = Harness::start(reporting_only(fake.clone())).await;
     let mut first = h.sessions.accept().await;

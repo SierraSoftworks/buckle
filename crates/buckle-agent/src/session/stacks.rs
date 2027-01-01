@@ -5,22 +5,17 @@
 //! checks run. Only a bake goes on beside the rest. While the stack is leased
 //! to this agent, the lane also reads its checks and looks for drift by
 //! itself; it reports drift, and corrects none.
-//!
-//! An apply can take long and must not be cut off, since what it created is
-//! only in the state it has yet to save. So where a run has to end early (the
-//! server says so, or the agent stops), OpenTofu is interrupted: it finishes
-//! the resources in hand and saves its state.
 
 use super::lanes::{Decrement, LaneHandle, LaneOp, LeaseTerms, SETTLE, is_bake, may_start};
-use super::{Report, RunContext, Shared, failed_outcome};
+use super::work::{About, Ready, Sampling};
+use super::{Report, Shared};
 use crate::cluster::Assignments;
-use crate::stacks::{Left, RunState, StackOperation, StackRun};
+use crate::driver::terraform::{self, Terraform};
+use crate::driver::{Approval, Checks, Cx, Driver, Planned, host};
 use crate::transport::grpc::set_parent_from_traceparent;
 use crate::transport::{Instruction, WatchConfig};
-use buckle_core::engine::{ApplyOutcome, ModuleStatus, Revision};
-use buckle_core::health::{HealthReport, HealthScope};
-use buckle_core::plan::{Plan, RevisionId};
-use buckle_core::secrets::{Secret, SecretStore};
+use buckle_core::health::HealthScope;
+use buckle_core::plan::RevisionId;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -198,31 +193,6 @@ impl Lane {
     }
 }
 
-/// A run of OpenTofu that has begun.
-struct Opened {
-    session: buckle_tofu::Session,
-    state: Arc<RunState>,
-    destroy: bool,
-}
-
-/// What reading a stack's health takes.
-pub(super) struct Checks {
-    stack: String,
-    revision: Arc<Revision>,
-    ctx: RunContext,
-}
-
-/// The secret state is encrypted with, among those the server sent.
-pub(super) fn state_key(rev: &Revision, secrets: &SecretStore) -> buckle_core::Result<Secret> {
-    let key = rev.state_key().and_then(|name| secrets.get(name)).cloned();
-    key.ok_or_else(|| {
-        buckle_core::error::user(
-            "The server did not send the secret that the state of stacks is encrypted with.",
-            &["Check that the secret `fleet.stacks.state_key` names has a value on the server, and that its `hosts` select this host."],
-        )
-    })
-}
-
 impl Shared {
     /// Runs one piece of a stack's work; `applied` is the revision the watch
     /// looks at. Returns the revision an apply left applied.
@@ -236,14 +206,16 @@ impl Shared {
         let stack = buckle_core::stacks::of_target(&target)
             .unwrap_or(&target)
             .to_owned();
+        let about = About::target(target.clone());
         let instruction = match work {
             Work::Asked { instruction, .. } => *instruction,
             Work::Health => {
-                self.watch_stack_health(target, &stack, applied?).await;
+                self.watch_stack_health(&about, &stack, applied?).await;
                 return None;
             }
             Work::Drift => {
-                self.stack_drift(&target, &stack, applied?, interrupt).await;
+                let _turn = self.gate.read().await;
+                self.stack_drift(&about, &stack, applied?, interrupt).await;
                 return None;
             }
         };
@@ -265,14 +237,19 @@ impl Shared {
                     buckle.stack = %stack,
                     buckle.revision = %revision.0,
                 );
-                self.plan_stack(&target, &stack, revision, interrupt)
-                    .instrument(span)
-                    .await;
+                async {
+                    let _turn = self.gate.read().await;
+                    let ready = self.stack_job(&stack, &revision).await;
+                    self.plan_with(&about, revision, ready, interrupt).await;
+                }
+                .instrument(span)
+                .await;
                 None
             }
             Instruction::Apply {
                 revision,
                 plan_digest,
+                approval_digest,
                 rollout_id,
                 phase,
                 traceparent,
@@ -287,9 +264,18 @@ impl Shared {
                     buckle.phase = phase.as_deref().unwrap_or(""),
                 );
                 set_parent_from_traceparent(&span, traceparent.as_deref());
-                self.apply_stack(&target, &stack, revision, plan_digest, interrupt)
-                    .instrument(span)
-                    .await
+                let approval = Approval {
+                    intent: approval_digest,
+                    plan: plan_digest,
+                };
+                async {
+                    let _turn = self.gate.read().await;
+                    let ready = self.stack_job(&stack, &revision).await;
+                    let cx = Cx::apply(rollout_id, interrupt);
+                    self.apply_with(&about, revision, ready, approval, cx).await
+                }
+                .instrument(span)
+                .await
             }
             Instruction::RunHealth {
                 request_id,
@@ -307,7 +293,15 @@ impl Shared {
                     request = %request_id
                 );
                 set_parent_from_traceparent(&span, traceparent.as_deref());
-                self.target_health(target, None, request_id, scope, Vec::new(), until, revision)
+                let sampling = Sampling {
+                    request_id,
+                    scope,
+                    units: Vec::new(),
+                    until,
+                    revision,
+                };
+                let ready = async |revision: &RevisionId| self.stack_job(&stack, revision).await;
+                self.check_with(&about, sampling, ready)
                     .instrument(span)
                     .await;
                 None
@@ -342,310 +336,62 @@ impl Shared {
             Ok(_) => {
                 tracing::info!(%target, revision = %revision.short(), "stack revision assigned")
             }
-            Err(e) => self.stack_failed(&target, revision, &e).await,
+            Err(e) => {
+                let about = About::target(target);
+                self.plan_failed(&about, revision, &e).await;
+            }
         }
     }
 
-    async fn stack_failed(&self, target: &str, revision: RevisionId, e: &buckle_core::Error) {
-        let error = buckle_core::error::ErrorReport::of(e).explained();
-        tracing::error!(%target, %error, "the stack could not be planned");
-        let failed = Report::PlanFailed {
-            revision,
-            error,
-            target: Some(target.to_owned()),
-        };
-        self.sink.send(failed.about(Some(target))).await;
-    }
-
-    /// Begins a run: its secrets and, for an apply, the stack's lock come
-    /// from the server, and OpenTofu is made ready.
-    async fn open_stack(
-        &self,
-        stack: &str,
-        revision: &RevisionId,
-        operation: StackOperation,
-        cancel: CancellationToken,
-    ) -> buckle_core::Result<Opened> {
-        // What can fail here does so before the lock is taken.
-        let tofu = buckle_tofu::Tofu::find().await?;
+    /// What the driver's calls about `stack` at `revision` take.
+    async fn stack_job(&self, stack: &str, revision: &RevisionId) -> Ready<Terraform> {
         let rev = self.ensure_revision(revision, None).await?;
-        let loaded = rev.stack(stack).ok_or_else(|| {
-            buckle_core::error::system(
-                format!("Revision {} has no stack {stack}.", rev.id.short()),
-                &["Please report this."],
-            )
-        })?;
         let destroy = {
             let data = self.data.lock().await;
             let held = data.stacks.get(&buckle_core::stacks::target(stack));
             held.is_some_and(|held| held.contains(&(revision.clone(), true)))
         };
-        let run = StackRun {
-            stack: stack.to_owned(),
-            revision: revision.clone(),
-            run_id: format!("run-{:016x}", rand::random::<u64>()),
+        let host = host::Job {
+            revision: rev,
+            ctx: self.context(revision, None, Vec::new(), false).await,
         };
-        let (secrets, state) = self.stacks.open(run, operation, false, "").await?;
-        let opened = async {
-            let secrets = Arc::new(self.import_secrets(&secrets));
-            let settings = buckle_tofu::Settings {
-                tofu,
-                state_key: state_key(&rev, &secrets)?,
-                secrets: secrets.clone(),
-                state: state.clone(),
-                base: self.stacks.workspace()?,
-                cancel,
-            };
-            let inputs = loaded.inputs(&rev, secrets)?;
-            buckle_tofu::Session::open(settings, loaded, rev.id.clone(), &inputs).await
-        }
-        .await;
-        match opened {
-            Ok(session) => Ok(Opened {
-                session,
-                state,
-                destroy,
-            }),
-            Err(e) => {
-                if let Err(e) = state.close().await {
-                    tracing::warn!(buckle.stack = %stack, error = %e.description(), "a stack run that did not begin is still open");
-                }
-                Err(e)
-            }
-        }
-    }
-
-    async fn fresh_plan(
-        &self,
-        stack: &str,
-        revision: &RevisionId,
-        interrupt: CancellationToken,
-    ) -> buckle_core::Result<Plan> {
-        let _turn = self.gate.read().await;
-        let opened = self
-            .open_stack(stack, revision, StackOperation::Plan, interrupt)
-            .await?;
-        Ok(opened.session.plan(opened.destroy).await?.plan)
-    }
-
-    async fn plan_stack(
-        &self,
-        target: &str,
-        stack: &str,
-        revision: RevisionId,
-        interrupt: CancellationToken,
-    ) {
-        match self.fresh_plan(stack, &revision, interrupt).await {
-            Ok(plan) => {
-                tracing::info!(%target, digest = %plan.digest.short(), changes = plan.changes(), "planned the stack");
-                self.sink.send(Report::Plan(plan).about(Some(target))).await;
-            }
-            Err(e) => self.stack_failed(target, revision, &e).await,
-        }
+        let job = terraform::Job::new(stack, destroy, host);
+        Ok((self.terraform.clone(), job))
     }
 
     /// Plans the stack's applied revision and reports what differs.
     async fn stack_drift(
         &self,
-        target: &str,
+        about: &About,
         stack: &str,
         revision: RevisionId,
         interrupt: CancellationToken,
     ) {
         let span = tracing::info_span!(parent: None, "agent.drift", buckle.host = %self.host_id, buckle.stack = %stack, buckle.revision = %revision.0);
         self.follow_session(&span);
-        match self
-            .fresh_plan(stack, &revision, interrupt)
-            .instrument(span)
-            .await
-        {
-            Ok(plan) => {
-                let drifted = !plan.is_empty();
-                if drifted {
-                    tracing::warn!(%target, changes = plan.changes(), "stack drift detected");
-                }
-                let drift = Report::Drift {
-                    revision,
-                    plan: drifted.then_some(plan),
-                    corrected: false,
-                };
-                self.sink.send(drift.about(Some(target))).await;
-            }
+        let planned = async {
+            let (driver, job) = self.stack_job(stack, &revision).await?;
+            driver.plan(&job, &Cx::review(interrupt)).await
+        }
+        .instrument(span)
+        .await;
+        match planned {
+            Ok(planned) => self.report_drift(about, planned.into_plan()).await,
             Err(e) => {
-                tracing::warn!(%target, error = %e.description(), "the stack's drift check could not plan");
+                tracing::warn!(target = %about.target, error = %e.description(), "the stack's drift check could not plan");
             }
         }
     }
 
-    /// Plans the stack afresh, under its lock, and applies that if it is what
-    /// was approved: `approved` is the plan's full digest, which covers every
-    /// attribute; without one, an operator forced the apply.
-    async fn apply_stack(
-        &self,
-        target: &str,
-        stack: &str,
-        revision: RevisionId,
-        approved: Option<String>,
-        interrupt: CancellationToken,
-    ) -> Option<RevisionId> {
-        let _turn = self.gate.read().await;
-        let started = Instant::now();
-        let started_at = chrono::Utc::now();
-        let opened = self
-            .open_stack(stack, &revision, StackOperation::Apply, interrupt)
-            .await;
-        let Opened {
-            session,
-            state,
-            destroy,
-        } = match opened {
-            Ok(opened) => opened,
-            Err(e) => {
-                self.stack_failed(target, revision, &e).await;
-                return None;
-            }
-        };
-        let give_up = async || {
-            if let Err(e) = state.close().await {
-                tracing::warn!(%target, error = %e.description(), "the stack is still locked");
-            }
-        };
-        let planned = match session.plan(destroy).await {
-            Ok(planned) => planned,
-            Err(e) => {
-                give_up().await;
-                self.stack_failed(target, revision, &e).await;
-                return None;
-            }
-        };
-        let plan = &planned.plan;
-        match approved {
-            Some(approved) if !crate::bundle::digests_match(&approved, plan.digest.as_str()) => {
-                give_up().await;
-                tracing::warn!(%target, %approved, fresh = %plan.digest, "refusing a stale stack plan");
-                let stale = Report::StalePlan {
-                    plan: planned.plan,
-                    approved_digest: approved,
-                };
-                self.sink.send(stale.about(Some(target))).await;
-                return None;
-            }
-            Some(_) => {}
-            // Record what really runs.
-            None => {
-                let report = Report::Plan(plan.clone()).about(Some(target));
-                self.sink.send(report).await;
-            }
-        }
-
-        let (tx, rx) = mpsc::channel(256);
-        let forwarder = tokio::spawn(crate::coalesce::forward_for(
-            rx,
-            self.sink.clone(),
-            revision.clone(),
-            plan.digest.to_string(),
-            self.options.event_spacing,
-            crate::coalesce::EventScope {
-                target: Some(target.to_owned()),
-                ..Default::default()
-            },
-        ));
-        let applied = session.apply(&planned, &tx).await;
-        drop(tx);
-        let _ = forwarder.await;
-        state.leave(Left {
-            outputs: applied.outputs,
-            resources: applied.resources,
-        });
-        // Before the result: whatever waits for the stack reads its outputs.
-        let closed = state.close().await;
-        let error = applied.error.or(closed.err());
-        let mut outcome = ApplyOutcome {
-            succeeded: true,
-            changes: applied.outcome.changes,
-            not_started: Vec::new(),
-            error: None,
-            error_detail: None,
-            started_at: Some(started_at),
-            finished_at: Some(chrono::Utc::now()),
-            module_results: vec![applied.outcome],
-            ..failed_outcome(plan, &buckle_core::error::system("", &[]), started)
-        };
-        if let Some(e) = error {
-            outcome.succeeded = false;
-            outcome.failed_module = Some(stack.to_owned());
-            outcome.error = Some(e.description());
-            outcome.error_detail = Some(buckle_core::error::ErrorReport::of(&e));
-            for module in &mut outcome.module_results {
-                module.status = ModuleStatus::Failed;
-            }
-        }
-        tracing::info!(%target, succeeded = outcome.succeeded, changes = outcome.changes, "stack apply finished");
-        let applied = outcome.succeeded.then(|| revision.clone());
-        let report_id = self.next_report_id().await;
-        let result = Report::ApplyResult {
-            report_id,
-            revision,
-            outcome,
-            applied_revision: applied.clone(),
-        };
-        self.send_durable(result.about(Some(target))).await;
-        applied
-    }
-
-    /// Makes ready to read the checks of `stack` at `revision`: they may read
-    /// its secrets and the outputs it is given.
-    pub(super) async fn checked_stack(
-        &self,
-        stack: &str,
-        revision: &RevisionId,
-    ) -> buckle_core::Result<Checks> {
-        let rev = self.ensure_revision(revision, None).await?;
-        let checks = rev
-            .stack(stack)
-            .is_some_and(|s| !s.config.health.is_empty());
-        let mut ctx = self.context(revision, None, Vec::new(), false).await;
-        if checks {
-            let run = StackRun {
-                stack: stack.to_owned(),
-                revision: revision.clone(),
-                run_id: format!("run-{:016x}", rand::random::<u64>()),
-            };
-            let (secrets, _) = self
-                .stacks
-                .open(run, StackOperation::Plan, false, "")
-                .await?;
-            ctx.secrets = Arc::new(self.import_secrets(&secrets));
-        }
-        Ok(Checks {
-            stack: stack.to_owned(),
-            revision: rev,
-            ctx,
-        })
-    }
-
-    pub(super) async fn read_stack_health(
-        &self,
-        checks: &Checks,
-        scope: HealthScope,
-    ) -> buckle_core::Result<HealthReport> {
-        let (revision, ctx) = (checks.revision.clone(), &checks.ctx);
-        let report = self
-            .runner
-            .stack_health(revision, ctx, &checks.stack, scope)
-            .await?;
-        Ok(super::scrub_health(&ctx.secrets, report))
-    }
-
-    async fn watch_stack_health(&self, target: String, stack: &str, revision: RevisionId) {
+    async fn watch_stack_health(&self, about: &About, stack: &str, revision: RevisionId) {
         // Most stacks have no checks, and then there is nothing to say.
         let rev = self.ensure_revision(&revision, None).await;
         if rev.is_ok_and(|r| r.stack(stack).is_some_and(|s| s.config.health.is_empty())) {
             return;
         }
         let read = async {
-            let checks = self.checked_stack(stack, &revision).await?;
-            self.read_stack_health(&checks, HealthScope::Drift).await
+            let (driver, job) = self.stack_job(stack, &revision).await?;
+            driver.check(&job, &Checks::all(HealthScope::Drift)).await
         }
         .await;
         let report = read.unwrap_or_else(|e| super::health_error_report(HealthScope::Drift, &e));
@@ -654,6 +400,6 @@ impl Shared {
             revision: Some(revision),
             report,
         };
-        self.sink.send(health.about(Some(&target))).await;
+        self.sink.send(about.report(health)).await;
     }
 }

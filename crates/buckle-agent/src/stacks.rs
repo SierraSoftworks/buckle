@@ -379,21 +379,24 @@ impl buckle_tofu::StateStore for RunState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::transport::{Hello, RevisionSource, Session};
     use buckle_tofu::StateStore as _;
     use rstest::rstest;
 
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, Copy, Default, PartialEq)]
     enum Mood {
+        #[default]
         Well,
         Away,
         Refusing,
     }
 
     /// A server that takes states, or does not.
-    struct Server {
+    #[derive(Default)]
+    pub(crate) struct Server {
+        secrets: Vec<WireSecret>,
         mood: Mutex<Mood>,
         states: Mutex<Vec<Vec<u8>>>,
         held: Mutex<Option<StackRun>>,
@@ -402,11 +405,14 @@ mod tests {
 
     impl Server {
         fn new() -> Arc<Self> {
+            Self::giving(Vec::new())
+        }
+
+        /// One that opens a stack with `secrets`.
+        pub(crate) fn giving(secrets: Vec<WireSecret>) -> Arc<Self> {
             Arc::new(Self {
-                mood: Mutex::new(Mood::Well),
-                states: Default::default(),
-                held: Default::default(),
-                published: Default::default(),
+                secrets,
+                ..Self::default()
             })
         }
 
@@ -414,11 +420,11 @@ mod tests {
             *self.mood.lock().unwrap() = mood;
         }
 
-        fn states(&self) -> Vec<Vec<u8>> {
+        pub(crate) fn states(&self) -> Vec<Vec<u8>> {
             self.states.lock().unwrap().clone()
         }
 
-        fn locked(&self) -> bool {
+        pub(crate) fn locked(&self) -> bool {
             self.held.lock().unwrap().is_some()
         }
 
@@ -460,7 +466,7 @@ mod tests {
             if operation != StackOperation::Plan {
                 *self.held.lock().unwrap() = Some(run.clone());
             }
-            Ok(Vec::new())
+            Ok(self.secrets.clone())
         }
         async fn read_stack_state(&self, _: &StackRun) -> buckle_core::Result<Option<Vec<u8>>> {
             self.check()?;

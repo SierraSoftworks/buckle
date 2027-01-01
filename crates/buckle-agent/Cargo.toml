@@ -10,7 +10,7 @@ rust-version.workspace = true
 
 [features]
 default = []
-## The scripted `FakeRunner` and helpers for exercising the agent in tests.
+## The scripted `FakeHost` and helpers for exercising the agent in tests.
 testing = []
 
 [dependencies]
@@ -59,6 +59,7 @@ nix.workspace = true
 buckle-core = { workspace = true, features = ["testing"] }
 buckle-nomad = { workspace = true, features = ["testing"] }
 buckle-kube = { workspace = true, features = ["testing"] }
+buckle-std.workspace = true
 pretty_assertions.workspace = true
 rstest.workspace = true
 tempfile.workspace = true

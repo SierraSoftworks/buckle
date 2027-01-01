@@ -2,13 +2,13 @@
 //!
 //! Each agent is the production [`Agent`] session loop over the production
 //! [`GrpcTransport`] (TLS pinned to the server's certificate, through the
-//! test proxy) and the production [`EngineRunner`], whose host is a
+//! test proxy) and the production [`EngineHost`], whose host is a
 //! [`FakeSystem`] instead of the real machine. The transport is wrapped so
 //! that every report the agent sends is also recorded for assertions.
 
 use async_trait::async_trait;
 use buckle_agent::config::AgentConfig;
-use buckle_agent::runner::EngineRunner;
+use buckle_agent::driver::host::EngineHost;
 use buckle_agent::session::{Agent, AgentOptions};
 use buckle_agent::stacks::{Left, StackOperation, StackRun};
 use buckle_agent::store::{AgentState, Store};
@@ -306,7 +306,7 @@ impl RunningAgent {
         let store = Store::new(state_dir);
         let state = Arc::new(store.state_store());
         let runner = Arc::new(
-            EngineRunner::new(Arc::new(spec.system.clone()), state)
+            EngineHost::new(Arc::new(spec.system.clone()), state)
                 .with_scratch_dir(store.scratch_dir()),
         );
         let options = AgentOptions {

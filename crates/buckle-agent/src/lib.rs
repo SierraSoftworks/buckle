@@ -5,7 +5,8 @@
 //! * [`transport`] — the control plane: gRPC to a server, or a watched directory.
 //! * [`session`] — the session loop, operations, drift, heartbeats and the
 //!   local rollback watchdog.
-//! * [`runner`] — the seam to the engine ([`runner::EngineRunner`]).
+//! * [`driver`] — what changes a system: this machine through the engine,
+//!   clusters, Terraform stacks.
 //! * [`local`] — the socket `buckle plan|health|status` reach the running
 //!   agent through.
 //! * [`stacks`] — runs of Terraform stacks: their lock and state on the server.
@@ -16,10 +17,10 @@ pub mod bundle;
 pub mod cluster;
 pub mod coalesce;
 pub mod config;
+pub mod driver;
 pub mod identity;
 pub mod install;
 pub mod local;
-pub mod runner;
 pub mod session;
 pub mod sink;
 pub mod stacks;
@@ -35,8 +36,9 @@ pub mod testing;
 mod tests;
 
 pub use config::AgentConfig;
+pub use driver::Driver;
+pub use driver::host::{Host, RunContext};
 pub use install::{InstallOptions, InstallOutcome};
-pub use runner::{RunContext, Runner};
 pub use session::{Agent, AgentOptions};
 
 use std::path::Path;
@@ -97,15 +99,16 @@ pub async fn run_with_system(
     let store = store::Store::new(&config.state_dir);
     store.ensure()?;
     let state = Arc::new(store.state_store());
-    let runner =
-        Arc::new(runner::EngineRunner::new(system, state).with_scratch_dir(store.scratch_dir()));
+    let host = Arc::new(
+        driver::host::EngineHost::new(system, state).with_scratch_dir(store.scratch_dir()),
+    );
     let updater = Arc::new(update::GitHubUpdater::new(agent_version));
     let options = AgentOptions {
         agent_version: agent_version.to_owned(),
         ..Default::default()
     };
     let socket = (config.local.socket_path(), config.local.group.clone());
-    Agent::new(config, transport, runner, updater, options)?
+    Agent::new(config, transport, host, updater, options)?
         .with_local_socket(socket.0, socket.1)
         .run(shutdown)
         .await

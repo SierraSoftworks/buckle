@@ -17,7 +17,7 @@ mod stacks;
 use crate::config::AgentConfig;
 use crate::session::{Agent, AgentOptions};
 use crate::store::Store;
-use crate::testing::{FakeRunner, FakeUpdater};
+use crate::testing::{FakeHost, FakeUpdater};
 use crate::transport::Transport;
 use crate::transport::grpc::GrpcTransport;
 use buckle_proto::v1 as pb;
@@ -40,7 +40,7 @@ pub fn bundle(yaml: &str) -> Vec<u8> {
 pub struct Harness {
     pub fleet: FakeFleet,
     pub sessions: Sessions,
-    pub runner: Arc<FakeRunner>,
+    pub runner: Arc<FakeHost>,
     pub updater: Arc<FakeUpdater>,
     pub dir: tempfile::TempDir,
     pub shutdown: CancellationToken,
@@ -52,13 +52,13 @@ pub type Prepare = Box<dyn FnOnce(&Path)>;
 
 pub struct Setup {
     pub yaml: String,
-    pub runner: Arc<FakeRunner>,
+    pub runner: Arc<FakeHost>,
     pub tcp: bool,
     /// Prepares the state directory before the agent starts.
     pub prepare: Option<Prepare>,
-    /// Builds a runner to use instead of `runner`, given the state
+    /// Builds a host to use instead of `runner`, given the state
     /// directory (`runner` is then only reachable if the wrapper delegates).
-    pub custom_runner: Option<RunnerFactory>,
+    pub custom_runner: Option<HostFactory>,
     /// The Nomad cluster targets reach (else none is reachable).
     pub cluster: Option<buckle_nomad::testing::FakeNomad>,
     /// The Kubernetes cluster targets reach (else none is reachable).
@@ -107,14 +107,14 @@ pub fn bundle_files(files: &[(&str, &str)]) -> Vec<u8> {
     crate::bundle::pack_dir(dir.path()).expect("pack")
 }
 
-/// Builds a runner for a state directory.
-pub type RunnerFactory = Box<dyn FnOnce(&Path) -> Arc<dyn crate::runner::Runner>>;
+/// Builds a host for a state directory.
+pub type HostFactory = Box<dyn FnOnce(&Path) -> Arc<dyn crate::driver::host::Host>>;
 
 impl Default for Setup {
     fn default() -> Self {
         Self {
             yaml: String::new(),
-            runner: FakeRunner::new(),
+            runner: FakeHost::new(),
             tcp: false,
             prepare: None,
             custom_runner: None,
@@ -159,7 +159,7 @@ impl Harness {
             backoff_jitter: false,
             ..Default::default()
         };
-        let runner: Arc<dyn crate::runner::Runner> = match setup.custom_runner {
+        let runner: Arc<dyn crate::driver::host::Host> = match setup.custom_runner {
             Some(build) => build(&state_dir),
             None => setup.runner.clone(),
         };

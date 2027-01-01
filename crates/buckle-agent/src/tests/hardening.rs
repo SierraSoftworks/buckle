@@ -3,97 +3,78 @@
 //! rejection handling and the rest.
 
 use super::*;
-use crate::runner::{RunContext, Runner};
+use crate::driver::host::{Host, HostPlan, Job};
+use crate::driver::{Act, Acted, Checks, Cx, Driver};
 use crate::testing::{Call, plan_with_changes};
 use async_trait::async_trait;
-use buckle_core::engine::{ApplyEvent, ApplyOutcome, Revision};
+use buckle_core::engine::ApplyOutcome;
 use buckle_core::facts::Facts;
 use buckle_core::health::{HealthReport, HealthScope};
-use buckle_core::plan::{Plan, RevisionId};
+use buckle_core::plan::RevisionId;
 use buckle_core::state::{FileStateStore, State, StateStore};
 use pretty_assertions::assert_eq;
 use std::time::Duration;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 
 fn rev(id: &str) -> RevisionId {
     RevisionId::new(id)
 }
 
-/// A runner that writes `state.cbor` during apply the way the engine does
+/// A host that writes `state.cbor` during apply the way the engine does
 /// (load at the start, save at the end), pausing in between until released.
-pub(super) struct StateWritingRunner {
-    inner: Arc<FakeRunner>,
+pub(super) struct StateWritingHost {
+    inner: Arc<FakeHost>,
     state: FileStateStore,
     pub started: Notify,
     pub release: Notify,
 }
 
 #[async_trait]
-impl Runner for StateWritingRunner {
-    async fn facts(&self, previous: &Facts) -> buckle_core::Result<Facts> {
-        self.inner.facts(previous).await
+impl Driver for StateWritingHost {
+    type Job = Job;
+    type Planned = HostPlan;
+
+    fn name(&self) -> &'static str {
+        self.inner.name()
     }
 
-    async fn plan_action(
-        &self,
-        revision: Arc<Revision>,
-        ctx: &RunContext,
-        module: &str,
-        action: &str,
-    ) -> buckle_core::Result<(Plan, Facts)> {
-        self.inner.plan_action(revision, ctx, module, action).await
-    }
-
-    async fn run_action(
-        &self,
-        revision: Arc<Revision>,
-        ctx: &RunContext,
-        module: &str,
-        action: &str,
-        plan: &Plan,
-        events: mpsc::Sender<ApplyEvent>,
-    ) -> buckle_core::Result<ApplyOutcome> {
-        self.inner
-            .run_action(revision, ctx, module, action, plan, events)
-            .await
-    }
-
-    async fn plan(
-        &self,
-        revision: Arc<Revision>,
-        ctx: &RunContext,
-    ) -> buckle_core::Result<(Plan, Facts)> {
-        self.inner.plan(revision, ctx).await
+    async fn plan(&self, job: &Job, cx: &Cx) -> buckle_core::Result<HostPlan> {
+        self.inner.plan(job, cx).await
     }
 
     async fn apply(
         &self,
-        revision: Arc<Revision>,
-        ctx: &RunContext,
-        plan: &Plan,
-        events: mpsc::Sender<ApplyEvent>,
+        job: &Job,
+        planned: &HostPlan,
+        cx: &Cx,
     ) -> buckle_core::Result<ApplyOutcome> {
+        let revision = &job.revision.id;
         let mut state = self.state.load()?;
         self.started.notify_one();
         self.release.notified().await;
-        state.applied_revision = Some(revision.id.clone());
+        state.applied_revision = Some(revision.clone());
         state.facts.mount(
             "engine",
-            serde_json::json!({ "marker": revision.id.0 }),
+            serde_json::json!({ "marker": revision.0 }),
             chrono::Utc::now(),
         );
         self.state.save(&state)?;
-        self.inner.apply(revision, ctx, plan, events).await
+        self.inner.apply(job, planned, cx).await
     }
 
-    async fn health(
-        &self,
-        revision: Arc<Revision>,
-        ctx: &RunContext,
-        scope: HealthScope,
-        modules: Option<&[String]>,
-    ) -> buckle_core::Result<HealthReport> {
-        self.inner.health(revision, ctx, scope, modules).await
+    async fn check(&self, job: &Job, checks: &Checks<'_>) -> buckle_core::Result<HealthReport> {
+        self.inner.check(job, checks).await
+    }
+
+    async fn act(&self, job: &Job, act: &Act<'_>, cx: &Cx) -> buckle_core::Result<Acted> {
+        self.inner.act(job, act, cx).await
+    }
+}
+
+#[async_trait]
+impl Host for StateWritingHost {
+    async fn facts(&self, previous: &Facts) -> buckle_core::Result<Facts> {
+        self.inner.facts(previous).await
     }
 }
 
@@ -109,15 +90,15 @@ async fn wait_until(mut f: impl FnMut() -> bool) {
 
 #[tokio::test(start_paused = true)]
 async fn a_welcome_during_an_apply_keeps_the_stable_revision_and_the_engine_state() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
-    let slot: Arc<std::sync::Mutex<Option<Arc<StateWritingRunner>>>> = Arc::default();
+    let slot: Arc<std::sync::Mutex<Option<Arc<StateWritingHost>>>> = Arc::default();
     let (inner, built) = (fake.clone(), slot.clone());
     let mut h = Harness::start(Setup {
         runner: fake.clone(),
         custom_runner: Some(Box::new(move |dir: &Path| {
-            let runner = Arc::new(StateWritingRunner {
+            let runner = Arc::new(StateWritingHost {
                 inner,
                 state: FileStateStore::new(dir.join("state.cbor")),
                 started: Notify::new(),
@@ -179,21 +160,21 @@ async fn a_welcome_during_an_apply_keeps_the_stable_revision_and_the_engine_stat
 }
 
 /// A harness whose runner pauses every apply until released.
-async fn gated(fake: Arc<FakeRunner>) -> (Harness, Arc<StateWritingRunner>) {
+async fn gated(fake: Arc<FakeHost>) -> (Harness, Arc<StateWritingHost>) {
     gated_with(fake, Setup::default()).await
 }
 
 /// [`gated`], with the rest of the harness as `setup` says.
 pub(super) async fn gated_with(
-    fake: Arc<FakeRunner>,
+    fake: Arc<FakeHost>,
     setup: Setup,
-) -> (Harness, Arc<StateWritingRunner>) {
-    let slot: Arc<std::sync::Mutex<Option<Arc<StateWritingRunner>>>> = Arc::default();
+) -> (Harness, Arc<StateWritingHost>) {
+    let slot: Arc<std::sync::Mutex<Option<Arc<StateWritingHost>>>> = Arc::default();
     let (inner, built) = (fake.clone(), slot.clone());
     let h = Harness::start(Setup {
         runner: fake,
         custom_runner: Some(Box::new(move |dir: &Path| {
-            let runner = Arc::new(StateWritingRunner {
+            let runner = Arc::new(StateWritingHost {
                 inner,
                 state: FileStateStore::new(dir.join("state.cbor")),
                 started: Notify::new(),
@@ -211,7 +192,7 @@ pub(super) async fn gated_with(
 
 #[tokio::test(start_paused = true)]
 async fn an_apply_result_without_a_session_is_delivered_on_the_next_one_until_acked() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
     let (mut h, runner) = gated(fake.clone()).await;
@@ -333,7 +314,7 @@ fn bake_request(id: &str, seconds: i64) -> pb::server_message::Msg {
 }
 
 /// Welcome naming `stable1` (cached), then roll out rev1.
-async fn rolled_out(fake: Arc<FakeRunner>) -> (Harness, ServerSessionAlias) {
+async fn rolled_out(fake: Arc<FakeHost>) -> (Harness, ServerSessionAlias) {
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
     fake.with_plans(&rev("stable1"), vec![plan_with_changes(&rev("stable1"), 1)]);
@@ -363,7 +344,7 @@ type ServerSessionAlias = super::fake_server::ServerSession;
 
 #[tokio::test(start_paused = true)]
 async fn a_required_check_failing_past_settle_during_bake_rolls_its_module_back() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let (h, mut session) = rolled_out(fake.clone()).await;
     fake.with_health(|revision, scope| {
         crate::testing::health(scope, !(revision.0 == "rev1" && scope == HealthScope::Bake))
@@ -404,7 +385,7 @@ async fn a_required_check_failing_past_settle_during_bake_rolls_its_module_back(
     h.stop().await.expect("clean exit");
 }
 
-fn bake_runs(fake: &FakeRunner) -> usize {
+fn bake_runs(fake: &FakeHost) -> usize {
     fake.calls()
         .iter()
         .filter(|c| {
@@ -421,7 +402,7 @@ fn bake_runs(fake: &FakeRunner) -> usize {
 
 #[tokio::test(start_paused = true)]
 async fn a_check_that_recovers_inside_settle_is_a_flap_not_a_rollback() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let (h, session) = rolled_out(fake.clone()).await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = calls.clone();
@@ -445,7 +426,7 @@ async fn a_check_that_recovers_inside_settle_is_a_flap_not_a_rollback() {
 
 #[tokio::test(start_paused = true)]
 async fn bake_checks_run_at_their_own_intervals_until_the_deadline() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
     fake.with_health(|_, scope| HealthReport {
@@ -623,7 +604,7 @@ async fn a_host_update_reaches_a_connected_agent() {
 
 #[tokio::test(start_paused = true)]
 async fn a_host_paused_while_connected_stops_correcting_drift() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 2);
     let drift = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone(), drift.clone()]);
@@ -659,7 +640,7 @@ async fn a_host_paused_while_connected_stops_correcting_drift() {
 
 #[tokio::test(start_paused = true)]
 async fn a_resumed_module_is_caught_up_by_a_drift_pass_at_once() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 2);
     fake.with_plans(
         &rev("rev1"),
@@ -711,7 +692,7 @@ async fn a_resumed_module_is_caught_up_by_a_drift_pass_at_once() {
 
 #[tokio::test(start_paused = true)]
 async fn an_engine_stale_plan_is_reported_as_a_stale_plan_not_a_failure() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let approved = plan_with_changes(&rev("rev1"), 1);
     let fresh = plan_with_changes(&rev("rev1"), 2);
     // RequestPlan and the apply's own re-plan see the approved plan; the
@@ -770,7 +751,7 @@ async fn an_engine_stale_plan_is_reported_as_a_stale_plan_not_a_failure() {
 
 #[tokio::test(start_paused = true)]
 async fn an_apply_re_plans_with_the_select_of_the_approved_plan() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
     let mut h = Harness::start(Setup {
@@ -829,7 +810,7 @@ async fn an_apply_re_plans_with_the_select_of_the_approved_plan() {
 
 #[tokio::test(start_paused = true)]
 async fn facts_refreshed_while_planning_are_reported_and_top_up_secrets() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
     let mut h = Harness::start(Setup {
@@ -998,7 +979,7 @@ pub(super) fn assign_with(
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_waits_for_the_running_apply_and_starts_nothing_new() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
     let (mut h, runner) = gated(fake.clone()).await;
@@ -1036,7 +1017,7 @@ async fn shutdown_waits_for_the_running_apply_and_starts_nothing_new() {
 
 #[tokio::test(start_paused = true)]
 async fn the_watchdog_fallback_survives_a_new_stable_revision() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let (h, session) = rolled_out(fake.clone()).await;
     let store = Store::new(h.state_dir());
     wait_until(|| store.load_agent_state().watchdog.is_some()).await;
@@ -1126,7 +1107,7 @@ async fn secrets_of_a_revision_that_never_arrived_are_pruned_once_unwanted() {
 
 #[tokio::test(start_paused = true)]
 async fn health_reasons_never_carry_secret_values() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
     fake.with_health(|_, scope| HealthReport {
@@ -1184,7 +1165,7 @@ async fn health_reasons_never_carry_secret_values() {
 
 #[tokio::test(start_paused = true)]
 async fn a_local_rollback_renders_the_stable_revision_with_both_revisions_secrets() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
     fake.with_plans(&rev("stable1"), vec![plan_with_changes(&rev("stable1"), 1)]);
@@ -1249,7 +1230,7 @@ async fn a_local_rollback_renders_the_stable_revision_with_both_revisions_secret
 #[case::right_away(false)]
 #[tokio::test(start_paused = true)]
 async fn an_upgrade_when_idle_waits_for_queued_operations(#[case] when_idle: bool) {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
     let (mut h, runner) = gated(fake.clone()).await;
@@ -1288,7 +1269,7 @@ async fn an_upgrade_when_idle_waits_for_queued_operations(#[case] when_idle: boo
 
 #[tokio::test(start_paused = true)]
 async fn a_check_failing_at_the_end_of_the_bake_is_followed_through_settle() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let (h, mut session) = rolled_out(fake.clone()).await;
     let started = tokio::time::Instant::now();
     // Healthy at the first sample of a 60 s bake, failing from the second
@@ -1313,7 +1294,7 @@ async fn a_check_failing_at_the_end_of_the_bake_is_followed_through_settle() {
 
 #[tokio::test(start_paused = true)]
 async fn drift_passes_plan_and_correct_in_drift_mode() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 2);
     let drift = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone(), drift]);
@@ -1405,7 +1386,7 @@ fn targeted_assign(revision: &str, digest: &str) -> pb::server_message::Msg {
 
 #[tokio::test(start_paused = true)]
 async fn an_executor_plans_applies_and_checks_a_cluster_target_beside_its_host() {
-    let fake = FakeRunner::new();
+    let fake = FakeHost::new();
     let host_plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![host_plan.clone()]);
     let nomad = buckle_nomad::testing::FakeNomad::new();

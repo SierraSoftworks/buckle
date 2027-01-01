@@ -1,18 +1,19 @@
-//! Test doubles for the agent: a scripted [`FakeRunner`], a recording
+//! Test doubles for the agent: a scripted [`FakeHost`], a recording
 //! [`FakeUpdater`] and plan/health builders. Enabled for this crate's tests
 //! and, with the `testing` feature, for other crates'.
 
-use crate::runner::{RunContext, Runner};
+use crate::driver::host::{Host, HostPlan, Job, RunContext};
+use crate::driver::{Act, Acted, Checks, Cx, Driver};
 use crate::update::{UpdateOutcome, Updater};
 use async_trait::async_trait;
-use buckle_core::engine::{ApplyEvent, ApplyOutcome, ModuleOutcome, ModuleStatus, Revision};
+use buckle_core::engine::{ApplyEvent, ApplyOutcome, ModuleOutcome, ModuleStatus};
 use buckle_core::facts::Facts;
 use buckle_core::health::{HealthReport, HealthResult, HealthScope, HealthStatus};
 use buckle_core::model::RemovalPolicy;
 use buckle_core::plan::{Diff, ModulePlan, Plan, Planned, ResourceKey, RevisionId, Step, TaskRef};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 
 /// A plan for `revision` with `changes` changed steps in module `m`.
 pub fn plan_with_changes(revision: &RevisionId, changes: usize) -> Plan {
@@ -105,7 +106,7 @@ pub fn health(scope: HealthScope, passing: bool) -> HealthReport {
     }
 }
 
-/// A call the agent made on the runner.
+/// A call the agent made on the host driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Call {
     /// `facts`.
@@ -132,7 +133,7 @@ pub enum Call {
         /// Force.
         force: bool,
     },
-    /// `health`.
+    /// `check`.
     Health {
         /// The revision.
         revision: RevisionId,
@@ -141,7 +142,7 @@ pub enum Call {
         /// The modules.
         modules: Option<Vec<String>>,
     },
-    /// `run_action`.
+    /// `act`.
     Action {
         /// The revision.
         revision: RevisionId,
@@ -166,8 +167,8 @@ pub struct Suspension {
     pub catch_up: Vec<String>,
 }
 
-/// A scripted runner that records every call.
-pub struct FakeRunner {
+/// A scripted host that records every call.
+pub struct FakeHost {
     plans: Mutex<HashMap<RevisionId, VecDeque<Plan>>>,
     outcome: Mutex<OutcomeFn>,
     apply_error: Mutex<Option<ApplyErrorFn>>,
@@ -184,7 +185,7 @@ pub struct FakeRunner {
     reboot_error: Mutex<Option<String>>,
 }
 
-impl Default for FakeRunner {
+impl Default for FakeHost {
     fn default() -> Self {
         Self {
             plans: Mutex::new(HashMap::new()),
@@ -209,8 +210,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl FakeRunner {
-    /// A runner that plans nothing, applies successfully and is healthy.
+impl FakeHost {
+    /// A host that plans nothing, applies successfully and is healthy.
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -353,17 +354,16 @@ impl FakeRunner {
 }
 
 #[async_trait]
-impl Runner for FakeRunner {
-    async fn facts(&self, _previous: &Facts) -> buckle_core::Result<Facts> {
-        self.record(Call::Facts);
-        Ok(lock(&self.facts).clone())
+impl Driver for FakeHost {
+    type Job = Job;
+    type Planned = HostPlan;
+
+    fn name(&self) -> &'static str {
+        "host"
     }
 
-    async fn plan(
-        &self,
-        revision: Arc<Revision>,
-        ctx: &RunContext,
-    ) -> buckle_core::Result<(Plan, Facts)> {
+    async fn plan(&self, job: &Job, _cx: &Cx) -> buckle_core::Result<HostPlan> {
+        let Job { revision, ctx } = job;
         self.record(Call::Plan {
             revision: revision.id.clone(),
             select: ctx.select.clone(),
@@ -375,16 +375,17 @@ impl Runner for FakeRunner {
         let facts = lock(&self.plan_facts)
             .clone()
             .unwrap_or_else(|| ctx.facts.clone());
-        Ok((self.plan_for(&revision.id), facts))
+        let plan = self.plan_for(&revision.id);
+        Ok(HostPlan { plan, facts })
     }
 
     async fn apply(
         &self,
-        revision: Arc<Revision>,
-        ctx: &RunContext,
-        plan: &Plan,
-        events: mpsc::Sender<ApplyEvent>,
+        job: &Job,
+        planned: &HostPlan,
+        cx: &Cx,
     ) -> buckle_core::Result<ApplyOutcome> {
+        let (Job { revision, ctx }, plan) = (job, &planned.plan);
         self.record(Call::Apply {
             revision: revision.id.clone(),
             plan_digest: plan.digest.to_string(),
@@ -405,63 +406,54 @@ impl Runner for FakeRunner {
         }
         let scripted = lock(&self.events_per_apply).clone();
         for event in scripted {
-            let _ = events.send(event).await;
+            let _ = cx.events.send(event).await;
         }
         let outcome = (lock(&self.outcome))(plan);
         Ok(outcome)
     }
 
-    async fn health(
-        &self,
-        revision: Arc<Revision>,
-        _ctx: &RunContext,
-        scope: HealthScope,
-        modules: Option<&[String]>,
-    ) -> buckle_core::Result<HealthReport> {
+    async fn check(&self, job: &Job, checks: &Checks<'_>) -> buckle_core::Result<HealthReport> {
+        let revision = &job.revision.id;
         self.record(Call::Health {
-            revision: revision.id.clone(),
-            scope,
-            modules: modules.map(<[String]>::to_vec),
+            revision: revision.clone(),
+            scope: checks.scope,
+            modules: checks.units.map(<[String]>::to_vec),
         });
-        let report = (lock(&self.health))(&revision.id, scope);
+        let report = (lock(&self.health))(revision, checks.scope);
         Ok(report)
     }
 
-    async fn plan_action(
-        &self,
-        revision: Arc<Revision>,
-        ctx: &RunContext,
-        module: &str,
-        action: &str,
-    ) -> buckle_core::Result<(Plan, Facts)> {
+    async fn act(&self, job: &Job, act: &Act<'_>, cx: &Cx) -> buckle_core::Result<Acted> {
+        let Act { unit, action, .. } = *act;
         if action == "missing" {
             return Err(buckle_core::error::user(
-                format!("The module {module} declares no action '{action}'."),
+                format!("The module {unit} declares no action '{action}'."),
                 &["Pick another."],
             ));
         }
-        Ok((self.plan_for(&revision.id), ctx.facts.clone()))
-    }
-
-    async fn run_action(
-        &self,
-        revision: Arc<Revision>,
-        _ctx: &RunContext,
-        module: &str,
-        action: &str,
-        plan: &Plan,
-        events: mpsc::Sender<ApplyEvent>,
-    ) -> buckle_core::Result<ApplyOutcome> {
+        let revision = &job.revision.id;
+        let plan = self.plan_for(revision);
         self.record(Call::Action {
-            revision: revision.id.clone(),
-            module: module.to_owned(),
+            revision: revision.clone(),
+            module: unit.to_owned(),
             action: action.to_owned(),
         });
         let scripted = lock(&self.events_per_apply).clone();
         for event in scripted {
-            let _ = events.send(event).await;
+            let _ = cx.events.send(event).await;
         }
-        Ok((lock(&self.outcome))(plan))
+        Ok(Acted {
+            outcome: (lock(&self.outcome))(&plan),
+            facts: Some(job.ctx.facts.clone()),
+        })
+    }
+}
+
+#[async_trait]
+impl Host for FakeHost {
+    async fn facts(&self, _previous: &Facts) -> buckle_core::Result<Facts> {
+        self.record(Call::Facts);
+        Ok(lock(&self.facts).clone())
     }
 
     async fn boot_id(&self) -> Option<String> {

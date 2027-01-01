@@ -3,9 +3,14 @@
 //! [`buckle_kube`].
 
 use super::*;
+use crate::driver::Checks;
 use buckle_kube::object::ObjectKey as KubeKey;
 use buckle_kube::primitives::{ManifestSpec, SecretSpec};
 use buckle_kube::{Endpoint, Kube};
+
+/// How often a watch re-lists when the credential never expires (`local`,
+/// `workload`, `secret://`): the identity TTL it mirrors.
+const RESYNC: Duration = Duration::from_secs(15 * 60);
 
 /// Where an executor reaches a Kubernetes target, and with which of the
 /// host's credentials:
@@ -59,42 +64,24 @@ pub(super) fn endpoint(spec: &TargetSpec) -> buckle_core::Result<Endpoint> {
     Ok(endpoint)
 }
 
-impl Executor {
+impl Connections {
     /// A Kubernetes client for `a`'s cluster carrying a credential for
-    /// `purpose`.
-    pub(super) async fn kube_client(
-        &self,
-        a: &Assignment,
-        purpose: Purpose,
-        rollout: Option<&str>,
-    ) -> buckle_core::Result<Kube> {
-        self.kube_client_with_expiry(a, purpose, rollout)
-            .await
-            .map(|(kube, _)| kube)
-    }
-
-    /// [`Executor::kube_client`] with the credential's expiry, when it has
-    /// one (a Buckle-issued identity).
-    pub(super) async fn kube_client_with_expiry(
+    /// `purpose`, and when the credential expires (`None` for one of the
+    /// host's own that does not): a watch re-syncs when it is re-issued.
+    pub(super) async fn kube(
         &self,
         a: &Assignment,
         purpose: Purpose,
         rollout: Option<&str>,
     ) -> buckle_core::Result<(Kube, Option<chrono::DateTime<Utc>>)> {
-        let access = super::Access {
-            target: &a.target,
-            spec: &a.spec,
-            revision: Some(&a.revision.id),
-            secrets: Some(&a.secrets),
-        };
-        self.kube_as(access, purpose, rollout).await
+        self.kube_as(a.access(), purpose, rollout).await
     }
 
     /// A Kubernetes client for a cluster carrying a credential for
     /// `purpose`, and when the credential expires.
     pub(super) async fn kube_as(
         &self,
-        a: super::Access<'_>,
+        a: Access<'_>,
         purpose: Purpose,
         rollout: Option<&str>,
     ) -> buckle_core::Result<(Kube, Option<chrono::DateTime<Utc>>)> {
@@ -133,17 +120,70 @@ impl Executor {
             },
         }
     }
+}
 
-    /// [`Executor::plan`] for a Kubernetes cluster.
-    pub(super) async fn plan_kubernetes(
-        &self,
-        a: &Assignment,
-        rollout: Option<&str>,
-        scope: Option<&str>,
-    ) -> buckle_core::Result<ClusterPlan> {
-        let kube = self.kube_client(a, Purpose::Deploy, rollout).await?;
+pub(crate) struct KubernetesDriver {
+    pub(super) clusters: Arc<Connections>,
+}
+
+/// A workload's plan, with the context its apply uses.
+struct KubeUnit(buckle_kube::Context, buckle_kube::WorkloadPlan);
+
+#[async_trait]
+impl PlannedUnit for KubeUnit {
+    fn steps(&self) -> Vec<StepView> {
+        let steps = self.1.steps.iter();
+        steps
+            .map(|s| StepView {
+                key: s.key.key(),
+                kind: s.task_kind(),
+                change: s.is_change(),
+            })
+            .collect()
+    }
+
+    fn blocked(&self) -> Option<String> {
+        let (key, reason) = self.1.blocked()?;
+        Some(format!("{key} cannot be applied: {reason}"))
+    }
+
+    async fn apply(&self, i: usize, progress: Progress) -> buckle_core::Result<Applied> {
+        let cx = self.0.clone().with_progress(progress);
+        self.1.steps[i].apply(&cx).await
+    }
+}
+
+struct KubeRemoval(
+    buckle_kube::Orphan,
+    buckle_kube::Removal,
+    buckle_kube::Context,
+);
+
+#[async_trait]
+impl PlannedRemoval for KubeRemoval {
+    async fn remove(&self) -> buckle_core::Result<Applied> {
+        self.0.remove(&self.2, self.1).await
+    }
+}
+
+#[async_trait]
+impl Driver for KubernetesDriver {
+    type Job = Job;
+    type Planned = ClusterPlan;
+
+    fn name(&self) -> &'static str {
+        "kubernetes"
+    }
+
+    async fn plan(&self, job: &Job, cx: &Cx) -> buckle_core::Result<ClusterPlan> {
+        let Job {
+            assignment: a,
+            unit,
+        } = job;
+        let (scope, rollout) = (unit.as_deref(), cx.rollout.as_deref());
+        let (kube, _) = self.clusters.kube(a, Purpose::Deploy, rollout).await?;
         let ctx = a.context();
-        let (workloads, held) = a.spec.hold_paused(super::scoped(a.workloads(&ctx), scope));
+        let (workloads, held) = a.spec.hold_paused(scoped(a.workloads(&ctx), scope));
         let base = buckle_kube::Context::new(
             kube.clone(),
             &a.target,
@@ -262,7 +302,7 @@ impl Executor {
                     ));
                     units.push(Unit {
                         name,
-                        plan: UnitPlan::Kube(cx, plan),
+                        plan: Box::new(KubeUnit(cx, plan)),
                         after,
                     });
                 }
@@ -279,7 +319,7 @@ impl Executor {
         }
 
         let mut removals = Vec::new();
-        let mut steps = Vec::new();
+        let mut steps: Vec<Box<dyn PlannedRemoval>> = Vec::new();
         for orphan in buckle_kube::primitives::orphans(&base, &declared).await? {
             // A placement removes only what its own workload owned.
             if undecided.contains(&orphan.module) || scope.is_some_and(|s| s != orphan.module) {
@@ -312,21 +352,25 @@ impl Executor {
                 module: orphan.module.clone(),
                 ..base.clone()
             };
-            steps.push(RemovalStep::Kube(orphan, removal, ocx));
+            steps.push(Box::new(KubeRemoval(orphan, removal, ocx)));
         }
         Ok(finish(a, modules, removals, indeterminate, warnings, units, steps).holding(held))
     }
 
-    /// [`Executor::health`] for a Kubernetes cluster: each controller's
-    /// rollout and pods, and every other object with a status to follow.
-    pub(super) async fn health_kubernetes(
+    async fn apply(
         &self,
-        a: &Assignment,
-        scope: HealthScope,
-        modules: Option<&[String]>,
-        rollout: Option<&str>,
-    ) -> buckle_core::Result<HealthReport> {
-        let kube = self.kube_client(a, Purpose::Read, rollout).await?;
+        _job: &Job,
+        planned: &ClusterPlan,
+        cx: &Cx,
+    ) -> buckle_core::Result<ApplyOutcome> {
+        Ok(planned.apply(&cx.events).await)
+    }
+
+    /// Each controller's rollout and pods, and every other object with a
+    /// status to follow.
+    async fn check(&self, job: &Job, checks: &Checks<'_>) -> buckle_core::Result<HealthReport> {
+        let a = &job.assignment;
+        let (kube, _) = self.clusters.kube(a, Purpose::Read, None).await?;
         let ctx = a.context();
         let cx = buckle_kube::Context::new(
             kube.clone(),
@@ -342,7 +386,7 @@ impl Executor {
         let mut results = Vec::new();
         for w in a.workloads(&ctx) {
             let module = &w.config.name;
-            if modules.is_some_and(|m| !m.contains(module)) {
+            if !job.concerns(module, checks) {
                 continue;
             }
             let result =
@@ -395,10 +439,169 @@ impl Executor {
                 ));
             }
         }
-        Ok(HealthReport { scope, results })
+        Ok(HealthReport {
+            scope: checks.scope,
+            results,
+        })
     }
 }
 
+#[async_trait]
+impl ClusterDriver for KubernetesDriver {
+    async fn probe(&self, target: &str, spec: &TargetSpec) -> buckle_core::Result<()> {
+        let kube = self.clusters.connect.kubernetes(target, spec)?;
+        let resp = kube.send("GET", "/version", None, None).await?;
+        kube.ok("GET", "/version", resp).map(|_| ())
+    }
+
+    /// Streams watch events for every kind the cluster's index lists for the
+    /// target. The stream is trusted on its own; the full re-sync (a fresh
+    /// list, which the lane reads as a health pass) happens when the
+    /// credential is re-issued, every identity TTL.
+    async fn watch(
+        &self,
+        a: &Assignment,
+        events: mpsc::Sender<WatchEvent>,
+        cancel: CancellationToken,
+    ) {
+        let mut failed = false;
+        loop {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let opened = async {
+                let (kube, expires) = self.clusters.kube(a, Purpose::Read, None).await?;
+                let index = buckle_kube::index::read(&kube, &a.target).await?;
+                // A scoped target's credential can watch only inside its own
+                // namespaces, so it watches each kind there; a whole cluster
+                // watches each kind once, everywhere.
+                let scoped = a.spec.bounds.scoped();
+                let mut kinds: Vec<(String, String, String)> = index
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        let namespace = if scoped {
+                            e.key.namespace.clone()
+                        } else {
+                            String::new()
+                        };
+                        (e.key.api_version.clone(), e.key.kind.clone(), namespace)
+                    })
+                    .collect();
+                kinds.sort();
+                kinds.dedup();
+                let selector = format!(
+                    "{}={}",
+                    buckle_kube::object::TARGET_LABEL,
+                    buckle_kube::object::label_value(&a.target)
+                );
+                let mut streams = Vec::new();
+                for (api_version, kind, namespace) in kinds {
+                    let Some(resource) = kube.resource(&api_version, &kind).await? else {
+                        continue;
+                    };
+                    let path = buckle_kube::client::with_query(
+                        &resource.path(&namespace, None),
+                        "labelSelector",
+                        &selector,
+                    );
+                    streams.push(kube.watch(&path, "").await?);
+                }
+                Ok::<_, buckle_core::Error>((streams, expires))
+            };
+            let opened = tokio::select! {
+                r = opened => r,
+                _ = cancel.cancelled() => return,
+            };
+            let (streams, expires) = match opened {
+                Ok(v) => v,
+                Err(err) => {
+                    failed = true;
+                    if events
+                        .send(WatchEvent::Unreachable(err.description()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(RETRY) => {}
+                        _ = cancel.cancelled() => return,
+                    }
+                    continue;
+                }
+            };
+            if failed {
+                failed = false;
+                let _ = events.send(WatchEvent::Reachable).await;
+            }
+            // A fresh list: read everything once.
+            if events.send(WatchEvent::Changed).await.is_err() {
+                return;
+            }
+            let resync = expires
+                .and_then(|at| {
+                    (at - chrono::Utc::now() - crate::identity::RENEW_BEFORE)
+                        .to_std()
+                        .ok()
+                })
+                .filter(|d| !d.is_zero())
+                .unwrap_or(RESYNC);
+            let deadline = tokio::time::sleep(resync);
+            tokio::pin!(deadline);
+            let mut changes = futures::stream::select_all(streams);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = &mut deadline => {
+                        tracing::debug!(target = %a.target, "re-syncing the Kubernetes watch with a fresh identity");
+                        break;
+                    }
+                    event = changes.next() => match event {
+                        Some(Ok(event)) => {
+                            if event["type"].as_str() == Some("BOOKMARK") {
+                                continue;
+                            }
+                            if event["type"].as_str() == Some("ERROR") {
+                                tracing::debug!(target = %a.target, status = %event["object"], "the Kubernetes watch reported an error; reopening it");
+                                break;
+                            }
+                            if events.send(WatchEvent::Changed).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some(Err(err)) => {
+                            failed = true;
+                            if events.send(WatchEvent::Unreachable(err.description())).await.is_err() {
+                                return;
+                            }
+                            tokio::select! {
+                                _ = tokio::time::sleep(RETRY) => {}
+                                _ = cancel.cancelled() => return,
+                            }
+                            break;
+                        }
+                        // The API server closed the watches (it does so on its
+                        // own schedule) or none were open: reopen them.
+                        None => {
+                            if changes.is_empty() {
+                                tokio::select! {
+                                    _ = &mut deadline => {}
+                                    _ = cancel.cancelled() => return,
+                                }
+                            }
+                            break;
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    async fn node(&self, access: Access<'_>, task: NodeTask<'_>) -> buckle_core::Result<NodeReply> {
+        node::kubernetes(&self.clusters, access, task).await
+    }
+}
 /// Objects whose status says something about health (and that the `view`
 /// role a `read` credential carries may read).
 fn has_status(key: &KubeKey) -> bool {
@@ -426,19 +629,7 @@ async fn compile(
     ctx: &HostContext,
 ) -> buckle_core::Result<buckle_kube::Workload> {
     let cfg = &w.config;
-    let ctx = ctx.in_module(&cfg.name, &cfg.tags);
-    let mut templater = Templater::new();
-    for (path, source) in &w.templates {
-        templater.add_template(path.to_string_lossy().into_owned(), source.clone())?;
-    }
-    let raw = buckle_core::engine::layer_vars_over(
-        revision,
-        &cfg.vars,
-        &buckle_core::selectors::Vars::new(),
-        &ctx,
-    )?;
-    let vars = buckle_core::engine::render_vars(raw, &cfg.name, &templater, &ctx)?;
-    let ctx = ctx.with_vars(vars);
+    let (templater, ctx, _) = workload_templating(revision, w, ctx)?;
 
     let read = async |file: &str| -> buckle_core::Result<String> {
         let bytes = w.source.read(Path::new(file)).await?.ok_or_else(|| {
