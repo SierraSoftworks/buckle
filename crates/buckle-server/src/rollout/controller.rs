@@ -843,8 +843,21 @@ fn group_members(
     let needed: BTreeSet<String> = revision
         .modules
         .iter()
-        .flat_map(|m| m.config.needs())
-        .chain(revision.workloads.iter().flat_map(|w| w.config.needs()))
+        .flat_map(|m| m.config.needs.clone())
+        .chain(
+            revision
+                .workloads
+                .iter()
+                .flat_map(|w| w.config.needs.clone()),
+        )
+        .chain(
+            revision
+                .fleet
+                .fleet
+                .clusters
+                .values()
+                .flat_map(|c| c.needs.clone()),
+        )
         .chain(revision.stacks.iter().flat_map(|s| s.needs(revision)))
         .filter_map(|n| match n {
             Need::Group(g) => Some(g),
@@ -1838,7 +1851,7 @@ impl Controller {
                                 let (actor, note) =
                                     by.unwrap_or_else(|| ("controller".to_owned(), String::new()));
                                 if let Err(e) = self.lift(&actor, &host, &module, &note).await {
-                                    tracing::error!(host = %host, module = %module, error = %e.error.description(), "the module's @resume succeeded but its pause could not be lifted; resume it again");
+                                    tracing::error!(host = %host, module = %module, error = %e.error.description(), "the unit's @resume succeeded but its pause could not be lifted; resume it again");
                                 }
                             }
                         }
@@ -2274,7 +2287,7 @@ impl Controller {
                 let mut notes: Vec<String> = stale_error.iter().cloned().collect();
                 if !plan.module_errors.is_empty() {
                     notes.push(format!(
-                        "modules that could not be planned: {}",
+                        "units that could not be planned: {}",
                         plan.module_errors.join("; ")
                     ));
                 }
@@ -2603,7 +2616,7 @@ impl Controller {
                 )
             } else {
                 format!(
-                    "rolled module(s) {} back to {}",
+                    "rolled unit(s) {} back to {}",
                     lr.modules.join(", "),
                     short(&lr.to_revision)
                 )
@@ -2926,7 +2939,7 @@ impl Controller {
         if !hook && buckle_core::model::reserved_action(&action) {
             return Err(CommandError::invalid(
                 format!("'{action}' runs only when '{module}' is suspended or resumed."),
-                &["Suspend or resume the module instead."],
+                &["Suspend or resume the unit instead."],
             ));
         }
         if !hook && self.paused.contains(&(target.clone(), module.clone())) {
@@ -3204,7 +3217,7 @@ impl Controller {
         };
         if !self.has_capability(&session, UNIT_PAUSE_CAPABILITY) {
             return Err(CommandError::conflict(
-                format!("The agent on {session} predates suspending a module or a workload."),
+                format!("The agent on {session} predates suspending a unit or a workload."),
                 &["Upgrade the agent (its host page), then suspend again."],
             ));
         }
@@ -4167,7 +4180,7 @@ impl Controller {
                 }
                 if waive.is_empty() {
                     return Err(CommandError::invalid(
-                        "Name at least one check (module/check) to waive.",
+                        "Name at least one check (unit/check) to waive.",
                         &["Pass the failed checks shown on the host."],
                     ));
                 }
@@ -5142,9 +5155,8 @@ impl Controller {
                         let after = was
                             .iter()
                             .filter(|d| {
-                                d.config.needs().iter().any(|n| {
-                                    matches!(n, buckle_core::model::Need::Workload(x) if *x == w.config.name)
-                                })
+                                let needs = &mut d.config.needs.iter();
+                                needs.any(|n| n.path() == Some(&w.config.path()))
                             })
                             .map(|d| d.config.name.clone())
                             .collect();
@@ -5409,6 +5421,11 @@ impl Controller {
         staged.cycles
     }
 
+    fn cluster_driver(&self, cluster: &str) -> buckle_core::model::Driver {
+        let kind = self.clusters.get(cluster).map(|c| c.kind);
+        crate::targets::core_kind(kind.unwrap_or(buckle_api::ClusterKind::Nomad)).into()
+    }
+
     /// The node hosts of `cluster` among `rows`.
     fn cluster_nodes(
         &self,
@@ -5461,10 +5478,11 @@ impl Controller {
             .map(|w| stages::WorkloadUnit {
                 name: w.config.name.clone(),
                 phase,
-                needs: w.needs(),
+                needs: w.placement_needs(&live.revision, cluster),
             })
             .collect();
         Some(stages::ClusterInput {
+            driver: self.cluster_driver(cluster),
             id: cluster.clone(),
             family: self.family(cluster, &live.revision.fleet),
             phase,
@@ -5495,12 +5513,12 @@ impl Controller {
                     r.runtime
                         .after
                         .iter()
-                        .map(|a| buckle_core::model::Need::Workload(a.clone()))
+                        .map(|a| buckle_core::model::Need::unit(self.cluster_driver(cluster), a))
                         .collect()
                 } else {
                     live.revision
                         .workload(&r.workload)
-                        .map(|w| w.needs())
+                        .map(|w| w.placement_needs(&live.revision, cluster))
                         .unwrap_or_default()
                 };
                 stages::WorkloadUnit {
@@ -5511,6 +5529,7 @@ impl Controller {
             })
             .collect();
         Some(stages::ClusterInput {
+            driver: self.cluster_driver(cluster),
             id: cluster.to_owned(),
             family: self.family(cluster, &live.revision.fleet),
             phase: usize::MAX,
@@ -5623,7 +5642,7 @@ impl Controller {
     /// ([`SCHEDULED_NEEDS_CAPABILITY`]), or a stack, on one that predates
     /// those ([`STACKS_CAPABILITY`]).
     fn unplannable_need(&self, ri: usize, hi: usize, session: &str) -> Option<String> {
-        use buckle_core::model::Need;
+        use buckle_core::model::{Driver, Need};
         let live = &self.live[ri];
         let h = &live.hosts[hi];
         if h.runtime.kind != TargetKind::Host {
@@ -5640,12 +5659,17 @@ impl Controller {
             .filter_map(|key| live.revision.module(key.strip_prefix("module:")?))
             .flat_map(|m| m.needs())
             .find(|need| match need {
-                Need::Stack(_) => !stacks,
                 Need::Group(_) => !scheduled,
-                Need::Module(n) => !scheduled && !h.runtime.runs.contains(&format!("module:{n}")),
-                Need::Workload(_) | Need::Placement { .. } => false,
+                Need::Unit(u) => match u.driver {
+                    Driver::Terraform => !stacks,
+                    Driver::Host => {
+                        !scheduled && !h.runtime.runs.contains(&format!("module:{}", u.id))
+                    }
+                    Driver::Nomad | Driver::Kubernetes => false,
+                },
+                Need::Placement { .. } => false,
             })
-            .map(|need| need.qualified())
+            .map(|need| need.to_string())
     }
 
     /// The task selector of row `hi`'s current step (empty: the whole target).
@@ -8534,7 +8558,7 @@ impl Controller {
 
     /// The hosts that may steward cluster `target` now, in order of
     /// preference: connected and active, running an agent with a lane per
-    /// target, matching the cluster's `executors` selector (an in-cluster
+    /// target, whom the cluster's `served_by` selects (an in-cluster
     /// executor speaks for its own cluster only, and comes first: its lane
     /// survives every node's own rollout), then names sort.
     fn steward_candidates(
@@ -8550,11 +8574,11 @@ impl Controller {
         // whichever revision synced it last.
         let declared = fleet.fleet.clusters.get(target);
         let executors = match declared {
-            Some(d) => d.executors.clone().or_else(|| d.nodes.clone()),
+            Some(d) => d.served_by.clone(),
             None => self
                 .clusters
                 .get(target)
-                .and_then(|spec| buckle_core::Filter::new(spec.executors()?).ok()),
+                .and_then(|spec| buckle_core::Filter::new(spec.executors.as_deref()?).ok()),
         };
         let parent = match declared {
             Some(d) => d.cluster.as_deref(),

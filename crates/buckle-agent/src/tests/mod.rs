@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 /// A minimal buckle.yaml with the rollout policy the watchdog reads.
-pub const FLEET_YAML: &str = "version: 2\nrollout:\n  settle: 2m\n  local_rollback: { enabled: true, after: 5m, on_health: true }\n";
+pub const FLEET_YAML: &str = "version: 3\nrollout:\n  settle: 2m\n  local_rollback: { enabled: true, after: 5m, on_health: true }\n";
 
 /// A revision bundle with `yaml` as its buckle.yaml.
 pub fn bundle(yaml: &str) -> Vec<u8> {

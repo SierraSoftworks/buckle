@@ -83,7 +83,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/actions/runs", web::get().to(action_runs))
             .route("/stacks", web::get().to(stacks))
             .route("/stacks/{name}", web::get().to(stack))
-            .route("/stacks/{name}/unlock", web::post().to(stack_unlock))
+            .route("/terraform/{name}/unlock", web::post().to(stack_unlock))
             .route("/schedules", web::get().to(schedules))
             .route("/schedules/{name}", web::get().to(schedule))
             .route("/rollouts/{id}", web::get().to(rollout))
@@ -737,14 +737,23 @@ async fn target_executor(state: Data, _: Administrative, path: web::Path<String>
         .read(move |db| db.hosts().target(&lookup))
         .await?
         .ok_or_else(|| ApiError::not_found(format!("No target '{id}'.")))?;
-    let spec = record.cluster.map(|c| c.spec).ok_or_else(|| {
+    let ClusterInfo { spec, declared } = record.cluster.ok_or_else(|| {
         ApiError::bad_request(format!(
             "'{id}' is a host; only a cluster has an executor job."
         ))
     })?;
-    let rendered =
-        crate::executor_job::render(&id, &spec, state.joins.settings(), &state.server_version)
-            .map_err(ApiError::bad_request)?;
+    let revision = match declared {
+        true => crate::views::reference_revision(&state.store, &state.revisions).await,
+        false => None,
+    };
+    let rendered = crate::executor_job::render(
+        &id,
+        &spec,
+        revision.as_ref().map(|r| &r.fleet),
+        state.joins.settings(),
+        &state.server_version,
+    )
+    .map_err(ApiError::bad_request)?;
     Ok(HttpResponse::Ok().json(rendered))
 }
 
@@ -1023,7 +1032,7 @@ async fn cluster_view(
     let selector = summary
         .cluster
         .as_ref()
-        .and_then(|c| c.spec.executors())
+        .and_then(|c| c.spec.executors.as_deref())
         .and_then(|s| buckle_core::Filter::new(s).ok());
     let fleet = revision.fleet.clone();
     let Ok((Some(record), executors)) = state
@@ -1460,7 +1469,7 @@ async fn units_action(
     }
     if unit.is_none() && !body.workload {
         return Err(ApiError::bad_request(
-            "Name the module in `unit`: a host is paused as a whole with POST /hosts/{id}/pause.",
+            "Name the unit in `unit`: a host is paused as a whole with POST /hosts/{id}/pause.",
         ));
     }
     let single = target.zip(unit);

@@ -65,7 +65,8 @@ pub struct HostRecord {
 }
 
 /// `auth_method` of a host enrolled by workload identity: the prefix, then
-/// the cluster it executes for.
+/// the cluster it executes for, the issuer of its token and whom that names,
+/// separated by `|`. Rows of 2.x name the cluster alone.
 pub const WORKLOAD_AUTH_PREFIX: &str = "workload_identity:";
 
 impl HostRecord {
@@ -76,6 +77,15 @@ impl HostRecord {
         self.auth_method
             .as_deref()
             .and_then(|m| m.strip_prefix(WORKLOAD_AUTH_PREFIX))
+            .map(|m| m.split('|').next().unwrap_or(m))
+    }
+
+    /// The issuer and subject of the token that [`Self::executor_of`] goes
+    /// by, as last verified.
+    pub fn workload(&self) -> Option<(&str, &str)> {
+        let method = self.auth_method.as_deref()?;
+        let (_, token) = method.strip_prefix(WORKLOAD_AUTH_PREFIX)?.split_once('|')?;
+        token.split_once('|')
     }
 
     /// Agent labels overlaid with server labels (server labels win).
@@ -477,6 +487,17 @@ impl<'c> Hosts<'c> {
         Ok(())
     }
 
+    /// Records how the host proved who it is.
+    pub fn set_auth_method(&self, id: &str, method: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE hosts SET auth_method = ?2 WHERE host_id = ?1",
+                params![id, method],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
     /// Sets the issued per-host token's hash.
     pub fn set_token_hash(&self, id: &str, hash: &str) -> Result<()> {
         self.conn
@@ -832,7 +853,7 @@ mod tests {
             description: String::new(),
             api: None,
             ui: None,
-            nodes: Some("host.groups contains \"nomad\"".into()),
+            nodes: Some("target.groups contains \"nomad\"".into()),
             executors: None,
             identity: buckle_api::ClusterSpec::default_identity(),
             cluster: None,

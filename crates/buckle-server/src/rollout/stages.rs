@@ -1,7 +1,7 @@
 //! Dependency scheduling: what each target of a rollout waits for.
 //!
 //! `needs` may leave a target. A workload may need a module on its
-//! cluster's nodes (`module:nomad`), another workload on its cluster, a
+//! cluster's nodes (`host/nomad`), another workload on its cluster, a
 //! workload on one cluster (`workload:vault:nomad`) or a fleet group
 //! (`group:k3s-server`); a module may need a workload (on the cluster its
 //! host is a node of, else on every cluster that runs it), a group, or a
@@ -35,7 +35,7 @@
 //! decides it when the target comes up: done by then, already running, or
 //! missed.
 
-use buckle_core::model::Need;
+use buckle_core::model::{Driver, Need, UnitId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -70,6 +70,8 @@ pub struct WorkloadUnit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterInput {
     pub id: String,
+    /// The driver of its workloads.
+    pub driver: Driver,
     /// The cluster the target is a part of: itself, or for a scoped target
     /// the cluster it is scoped to. A workload's `needs` reach the other
     /// targets of the same cluster.
@@ -129,7 +131,7 @@ pub struct Wait {
 }
 
 impl Wait {
-    /// `k3s-agent needs group:k3s-server`, or `needs module:nomad`.
+    /// `k3s-agent needs group:k3s-server`, or `needs host/nomad`.
     pub fn label(&self) -> String {
         match &self.via {
             Some(via) => format!("{via} needs {}", self.need),
@@ -168,7 +170,7 @@ impl Step {
             None => String::new(),
             Some(modules) => modules
                 .iter()
-                .map(|m| format!("module.name == {}", serde_json::Value::String(m.clone())))
+                .map(|m| format!("unit.id == {}", serde_json::Value::String(m.clone())))
                 .collect::<Vec<_>>()
                 .join(" || "),
         }
@@ -215,6 +217,13 @@ enum Target {
     Whole(String),
     /// A row the rollout does not have.
     Absent(String),
+}
+
+/// What has the `needs`: a host, a workload (by id) on a cluster, or a stack.
+enum Here<'a> {
+    Host(&'a HostInput),
+    Cluster(&'a ClusterInput, &'a str),
+    Stack(&'a StackInput),
 }
 
 /// One `needs` entry of a unit, resolved.
@@ -428,20 +437,25 @@ impl<'a> Solver<'a> {
         Some(out)
     }
 
-    /// `workload:NAME:CLUSTER` as a target: the placement, in the rollout
-    /// or not.
-    fn placement(&self, workload: &str, cluster: &str) -> Target {
-        match self
-            .clusters
-            .get(cluster)
-            .and_then(|c| Self::workload_unit(c, workload))
-        {
-            Some(unit) => Target::Unit(unit),
-            None => Target::Absent(buckle_api::placement_key(cluster, Some(workload))),
-        }
+    /// `UNIT@TARGET`: the placement, in the rollout or not.
+    fn placement(&self, unit: &UnitId, target: &str) -> Target {
+        let here = match unit.driver {
+            Driver::Host => self
+                .modules_on(&unit.id, std::iter::once(target))
+                .pop()
+                .map(|(_, t)| t),
+            Driver::Terraform => return self.stack(&unit.id),
+            Driver::Nomad | Driver::Kubernetes => self
+                .clusters
+                .get(target)
+                .filter(|c| c.driver == unit.driver)
+                .and_then(|c| Self::workload_unit(c, &unit.id))
+                .map(Target::Unit),
+        };
+        here.unwrap_or_else(|| Target::Absent(buckle_api::placement_key(target, Some(&unit.id))))
     }
 
-    /// `stack:NAME` as a target: the stack, in the rollout or not.
+    /// A terraform unit as a target, in the rollout or not.
     fn stack(&self, name: &str) -> Target {
         let id = buckle_core::stacks::target(name);
         if self.stacks.contains_key(id.as_str()) {
@@ -451,42 +465,125 @@ impl<'a> Solver<'a> {
         }
     }
 
-    /// `module:NAME` on each of `hosts` that runs it.
-    fn modules_on<'h>(&self, module: &str, hosts: impl Iterator<Item = &'h str>) -> Vec<Target> {
+    /// The host unit `module` on each of `hosts` that runs it, with the
+    /// host.
+    fn modules_on<'h>(
+        &self,
+        module: &str,
+        hosts: impl Iterator<Item = &'h str>,
+    ) -> Vec<(&'h str, Target)> {
         hosts
             .filter(|h| {
                 self.host_modules
                     .get(h)
                     .is_some_and(|ms| ms.contains(module))
             })
-            .map(|h| Target::Unit(Unit::Module(h.to_owned(), module.to_owned())))
+            .map(|h| {
+                (
+                    h,
+                    Target::Unit(Unit::Module(h.to_owned(), module.to_owned())),
+                )
+            })
             .collect()
     }
 
-    /// What a stack's `needs` entry points at; `None` for its own group.
-    fn stack_need(&self, stack: &StackInput, need: &Need) -> Option<Vec<Target>> {
-        Some(match need {
-            // On the hosts that may run the stack; one none of them runs: on
-            // every host that does.
-            Need::Module(m) => {
-                let mine = self.modules_on(m, stack.runner_hosts.iter().map(String::as_str));
-                if mine.is_empty() {
-                    self.modules_on(m, self.fleet.hosts.iter().map(|h| h.id.as_str()))
+    /// The placements that `needs: [unit]` means for something on `here`:
+    /// the unit on the same target, else on the machines of its cluster (or
+    /// the cluster of its machine), else on every target that runs it.
+    fn unit_need(&self, unit: &UnitId, here: &Here) -> Vec<Target> {
+        let targets = |found: Vec<(&str, Target)>| -> Vec<Target> {
+            found.into_iter().map(|(_, t)| t).collect()
+        };
+        match unit.driver {
+            Driver::Terraform => vec![self.stack(&unit.id)],
+            Driver::Host => {
+                let on = |hosts: &[String]| {
+                    targets(self.modules_on(&unit.id, hosts.iter().map(String::as_str)))
+                };
+                let near = match here {
+                    Here::Host(h) => on(std::slice::from_ref(&h.id)),
+                    Here::Cluster(c, _) => on(&c.nodes),
+                    Here::Stack(s) => on(&s.runner_hosts),
+                };
+                if near.is_empty() {
+                    let all = self.fleet.hosts.iter().map(|h| h.id.as_str());
+                    targets(self.modules_on(&unit.id, all))
                 } else {
-                    mine
+                    near
                 }
             }
-            Need::Workload(w) => self
-                .fleet
-                .clusters
-                .iter()
-                .filter_map(|c| Self::workload_unit(c, w))
-                .map(Target::Unit)
-                .collect(),
-            Need::Placement { workload, cluster } => vec![self.placement(workload, cluster)],
-            Need::Group(g) => self.group(g, &stack.id)?,
-            Need::Stack(s) => vec![self.stack(s)],
-        })
+            Driver::Nomad | Driver::Kubernetes => {
+                let running: Vec<(&ClusterInput, Unit)> = self
+                    .fleet
+                    .clusters
+                    .iter()
+                    .filter(|c| c.driver == unit.driver)
+                    .filter_map(|c| Some((c, Self::workload_unit(c, &unit.id)?)))
+                    .collect();
+                let near: Vec<Unit> = match here {
+                    Here::Host(h) => running
+                        .iter()
+                        .filter(|(c, _)| c.nodes.contains(&h.id))
+                        .map(|(_, u)| u.clone())
+                        .collect(),
+                    Here::Cluster(c, own) => {
+                        if running.iter().any(|(o, _)| o.id == c.id) {
+                            // Inside a cluster that applies as one unit, the
+                            // apply orders them itself.
+                            return (c.placements && unit.id != *own)
+                                .then(|| Self::workload_unit(c, &unit.id).map(Target::Unit))
+                                .flatten()
+                                .into_iter()
+                                .collect();
+                        }
+                        // A part of a cluster reaches the rest of it.
+                        running
+                            .iter()
+                            .filter(|(o, _)| o.family == c.family)
+                            .map(|(_, u)| u.clone())
+                            .collect()
+                    }
+                    Here::Stack(_) => Vec::new(),
+                };
+                let found = match near.is_empty() {
+                    true => running.into_iter().map(|(_, u)| u).collect(),
+                    false => near,
+                };
+                found.into_iter().map(Target::Unit).collect()
+            }
+        }
+    }
+
+    /// `needs` resolved for something on `here`. One that points back at it,
+    /// or at its own group, is no edge.
+    fn edges(&self, needs: &[Need], here: Here) -> Vec<Edge> {
+        needs
+            .iter()
+            .filter_map(|need| {
+                let targets = match need {
+                    Need::Unit(unit) => self.unit_need(unit, &here),
+                    Need::Placement { unit, target } => {
+                        if matches!(&here, Here::Cluster(c, own) if *target == c.id && unit.id == *own)
+                        {
+                            return None;
+                        }
+                        vec![self.placement(unit, target)]
+                    }
+                    Need::Group(g) => self.group(
+                        g,
+                        match &here {
+                            Here::Host(h) => &h.id,
+                            Here::Cluster(c, _) => &c.id,
+                            Here::Stack(s) => &s.id,
+                        },
+                    )?,
+                };
+                Some(Edge {
+                    need: need.to_string(),
+                    targets,
+                })
+            })
+            .collect()
     }
 
     fn resolve(&mut self) {
@@ -494,112 +591,22 @@ impl<'a> Solver<'a> {
         let mut units = Vec::new();
         for h in &fleet.hosts {
             for m in &h.modules {
-                let mut edges = Vec::new();
-                for need in &m.needs {
-                    let targets = match need {
-                        // On this host; one the host does not run: on every
-                        // host that does.
-                        Need::Module(n)
-                            if self.host_modules[h.id.as_str()].contains(n.as_str()) =>
-                        {
-                            vec![Target::Unit(Unit::Module(h.id.clone(), n.clone()))]
-                        }
-                        Need::Module(n) => {
-                            self.modules_on(n, fleet.hosts.iter().map(|t| t.id.as_str()))
-                        }
-                        // On the clusters the host is a node of; a host
-                        // outside them waits for every placement.
-                        Need::Workload(w) => {
-                            let running: Vec<&ClusterInput> = fleet
-                                .clusters
-                                .iter()
-                                .filter(|c| c.workloads.iter().any(|x| x.name == *w))
-                                .collect();
-                            let mine: Vec<&ClusterInput> = running
-                                .iter()
-                                .copied()
-                                .filter(|c| c.nodes.iter().any(|n| n == &h.id))
-                                .collect();
-                            (if mine.is_empty() { running } else { mine })
-                                .into_iter()
-                                .filter_map(|c| Self::workload_unit(c, w))
-                                .map(Target::Unit)
-                                .collect()
-                        }
-                        Need::Placement { workload, cluster } => {
-                            vec![self.placement(workload, cluster)]
-                        }
-                        Need::Group(g) => match self.group(g, &h.id) {
-                            Some(targets) => targets,
-                            None => continue,
-                        },
-                        Need::Stack(s) => vec![self.stack(s)],
-                    };
-                    edges.push(Edge {
-                        need: need.qualified(),
-                        targets,
-                    });
-                }
+                let edges = self.edges(&m.needs, Here::Host(h));
                 units.push((Unit::Module(h.id.clone(), m.name.clone()), h.phase, edges));
             }
         }
         for c in &fleet.clusters {
             for w in &c.workloads {
-                let unit = Self::workload_unit(c, &w.name).expect("its own workload");
-                let mut edges = Vec::new();
-                for need in &w.needs {
-                    let targets = match need {
-                        Need::Module(m) => self.modules_on(m, c.nodes.iter().map(String::as_str)),
-                        // Between two placements of the cluster; inside one
-                        // cluster unit the apply orders them itself. A
-                        // workload the target does not run is looked for on
-                        // the other targets of its cluster (a scoped
-                        // target's workload needing one of the cluster's).
-                        Need::Workload(x) => match Self::workload_unit(c, x) {
-                            Some(unit) => (c.placements && *x != w.name)
-                                .then_some(Target::Unit(unit))
-                                .into_iter()
-                                .collect(),
-                            None => fleet
-                                .clusters
-                                .iter()
-                                .filter(|o| o.id != c.id && o.family == c.family)
-                                .filter_map(|o| Self::workload_unit(o, x))
-                                .map(Target::Unit)
-                                .collect(),
-                        },
-                        Need::Placement { workload, cluster } => {
-                            if *cluster == c.id && *workload == w.name {
-                                continue;
-                            }
-                            vec![self.placement(workload, cluster)]
-                        }
-                        Need::Group(g) => match self.group(g, &c.id) {
-                            Some(targets) => targets,
-                            None => continue,
-                        },
-                        Need::Stack(s) => vec![self.stack(s)],
-                    };
-                    edges.push(Edge {
-                        need: need.qualified(),
-                        targets,
-                    });
-                }
+                let Some(unit) = Self::workload_unit(c, &w.name) else {
+                    continue;
+                };
+                let edges = self.edges(&w.needs, Here::Cluster(c, &w.name));
                 let phase = if c.placements { w.phase } else { c.phase };
                 units.push((unit, phase, edges));
             }
         }
         for s in &fleet.stacks {
-            let edges = s
-                .needs
-                .iter()
-                .filter_map(|need| {
-                    Some(Edge {
-                        need: need.qualified(),
-                        targets: self.stack_need(s, need)?,
-                    })
-                })
-                .collect();
+            let edges = self.edges(&s.needs, Here::Stack(s));
             units.push((Unit::Stack(s.id.clone()), s.phase, edges));
         }
         self.units = units;
@@ -911,15 +918,11 @@ pub fn whole() -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buckle_core::model::Layer;
 
     fn module(name: &str, needs: &[&str]) -> ModuleUnit {
         ModuleUnit {
             name: name.into(),
-            needs: needs
-                .iter()
-                .map(|n| Need::parse(n, Layer::Module))
-                .collect(),
+            needs: needs.iter().map(|n| n.parse().unwrap()).collect(),
         }
     }
 
@@ -927,10 +930,7 @@ mod tests {
         WorkloadUnit {
             name: name.into(),
             phase: 0,
-            needs: needs
-                .iter()
-                .map(|n| Need::parse(n, Layer::Workload))
-                .collect(),
+            needs: needs.iter().map(|n| n.parse().unwrap()).collect(),
         }
     }
 
@@ -947,6 +947,7 @@ mod tests {
         ClusterInput {
             id: id.into(),
             family: id.into(),
+            driver: Driver::Nomad,
             phase: 0,
             nodes: nodes.iter().map(|n| (*n).to_owned()).collect(),
             workloads,
@@ -975,7 +976,7 @@ mod tests {
         StackInput {
             id: buckle_core::stacks::target(name),
             phase: 0,
-            needs: needs.iter().map(|n| Need::parse(n, Layer::Stack)).collect(),
+            needs: needs.iter().map(|n| n.parse().unwrap()).collect(),
             runner_hosts: runner_hosts.iter().map(|h| (*h).to_owned()).collect(),
         }
     }
@@ -1017,7 +1018,10 @@ mod tests {
     fn hosts_alone_are_whole_steps_that_wait_for_nothing() {
         let staged = layer(&fleet(
             vec![
-                host("a", vec![module("base", &[]), module("web", &["base"])]),
+                host(
+                    "a",
+                    vec![module("base", &[]), module("web", &["host/base"])],
+                ),
                 host("b", vec![]),
             ],
             vec![],
@@ -1039,7 +1043,7 @@ mod tests {
             vec![cluster(
                 "home",
                 &["pi-1", "pi-2"],
-                vec![workload("postgresql", &["module:nomad"])],
+                vec![workload("postgresql", &["host/nomad"])],
             )],
         ));
         assert_eq!(staged.stages[&0], 2);
@@ -1062,15 +1066,15 @@ mod tests {
                 "pi-1",
                 vec![
                     module("tailscale", &[]),
-                    module("nomad", &["tailscale"]),
-                    module("backup-agent", &["workload:postgresql"]),
-                    module("backup-cron", &["backup-agent"]),
+                    module("nomad", &["host/tailscale"]),
+                    module("backup-agent", &["nomad/postgresql"]),
+                    module("backup-cron", &["host/backup-agent"]),
                 ],
             )],
             vec![cluster(
                 "home",
                 &["pi-1"],
-                vec![workload("postgresql", &["module:nomad"])],
+                vec![workload("postgresql", &["host/nomad"])],
             )],
         ));
         assert!(staged.cycles.is_empty(), "{:?}", staged.cycles);
@@ -1083,7 +1087,7 @@ mod tests {
         );
         assert_eq!(
             steps[0].select(),
-            r#"module.name == "nomad" || module.name == "tailscale""#
+            r#"unit.id == "nomad" || unit.id == "tailscale""#
         );
         assert!(steps[0].needs.is_empty());
         assert_eq!((steps[1].stage, steps[1].modules.as_ref()), (2, None));
@@ -1099,23 +1103,20 @@ mod tests {
                 host("node", vec![module("nomad", &[])]),
                 host(
                     "app",
-                    vec![
-                        module("base", &[]),
-                        module("vault-agent", &["workload:vault"]),
-                    ],
+                    vec![module("base", &[]), module("vault-agent", &["nomad/vault"])],
                 ),
             ],
             vec![placed(
                 "home",
                 &["node"],
-                vec![workload("vault", &["module:nomad"])],
+                vec![workload("vault", &["host/nomad"])],
             )],
         ));
         assert_eq!(staged.steps["app"].len(), 1);
         assert_eq!(waits_for(&staged, "app", 0), ["home/vault"]);
         assert_eq!(
             staged.steps["app"][0].needs[0].label(),
-            "vault-agent needs workload:vault"
+            "vault-agent needs nomad/vault"
         );
         assert_eq!(stage(&staged, "app"), 2);
     }
@@ -1127,10 +1128,10 @@ mod tests {
     fn a_workload_need_binds_to_the_hosts_cluster_else_to_every_placement() {
         let staged = layer(&fleet(
             vec![
-                host("east-1", vec![module("agent", &["workload:vault"])]),
-                host("other", vec![module("agent", &["workload:vault"])]),
-                host("pinned", vec![module("pin", &["workload:vault:west"])]),
-                host("lost", vec![module("far", &["workload:vault:gone"])]),
+                host("east-1", vec![module("agent", &["nomad/vault"])]),
+                host("other", vec![module("agent", &["nomad/vault"])]),
+                host("pinned", vec![module("pin", &["nomad/vault@west"])]),
+                host("lost", vec![module("far", &["nomad/vault@gone"])]),
             ],
             vec![
                 placed("east", &["east-1"], vec![workload("vault", &[])]),
@@ -1188,19 +1189,19 @@ mod tests {
                         vec![
                             module("base", &[]),
                             module("buckle", &["group:server"]),
-                            module("nut-server", &["base"]),
-                            module("time-sync", &["ptp-server"]),
+                            module("nut-server", &["host/base"]),
+                            module("time-sync", &["host/ptp-server"]),
                         ],
                     ),
                     host(
                         "timepi",
                         vec![
                             module("base", &[]),
-                            module("alloy", &["base"]),
+                            module("alloy", &["host/base"]),
                             module("buckle", &["group:server"]),
-                            module("nut-client", &["nut-server"]),
-                            module("ptp-server", &["alloy"]),
-                            module("ups-alerts", &["nut-client"]),
+                            module("nut-client", &["host/nut-server"]),
+                            module("ptp-server", &["host/alloy"]),
+                            module("ups-alerts", &["host/nut-client"]),
                         ],
                     ),
                 ],
@@ -1280,8 +1281,8 @@ mod tests {
                 "home",
                 &["pi-1"],
                 vec![
-                    workload("platform", &["module:nomad"]),
-                    workload("paste", &["platform"]),
+                    workload("platform", &["host/nomad"]),
+                    workload("paste", &["nomad/platform"]),
                 ],
             )],
         ));
@@ -1298,14 +1299,14 @@ mod tests {
         let staged = layer(&fleet(
             vec![host(
                 "pi-1",
-                vec![module("nomad", &[]), module("backup", &["workload:paste"])],
+                vec![module("nomad", &[]), module("backup", &["nomad/paste"])],
             )],
             vec![placed(
                 "home",
                 &["pi-1"],
                 vec![
-                    workload("platform", &["module:nomad"]),
-                    workload("paste", &["platform"]),
+                    workload("platform", &["host/nomad"]),
+                    workload("paste", &["nomad/platform"]),
                     workload("monitoring", &[]),
                 ],
             )],
@@ -1327,12 +1328,12 @@ mod tests {
 
     /// A scoped target's workload may need one its cluster runs (the
     /// namespace it lands in, say): the need reaches across the targets of
-    /// one cluster, and no further.
+    /// one cluster before it reaches any other.
     #[test]
     fn a_need_reaches_the_other_targets_of_the_same_cluster() {
         let scoped = |id: &str, family: &str| ClusterInput {
             family: family.into(),
-            ..placed(id, &[], vec![workload("site", &["platform"])])
+            ..placed(id, &[], vec![workload("site", &["nomad/platform"])])
         };
         let staged = layer(&fleet(
             vec![],
@@ -1346,7 +1347,8 @@ mod tests {
             waits_for(&staged, "nomad-public/site", 0),
             ["nomad/platform"]
         );
-        assert!(waits_for(&staged, "elsewhere/site", 0).is_empty());
+        // No target of its own family runs it, so every one that does.
+        assert_eq!(waits_for(&staged, "elsewhere/site", 0), ["nomad/platform"]);
     }
 
     /// A removal placement names the placements that needed its workload as
@@ -1358,7 +1360,10 @@ mod tests {
             vec![placed(
                 "home",
                 &[],
-                vec![workload("paste", &[]), workload("platform", &["paste"])],
+                vec![
+                    workload("paste", &[]),
+                    workload("platform", &["nomad/paste"]),
+                ],
             )],
         ));
         assert_eq!(staged.stages[&0], 2);
@@ -1376,21 +1381,21 @@ mod tests {
             vec![
                 host("pi-1", vec![module("opentofu", &[])]),
                 host("pi-2", vec![module("opentofu", &[])]),
-                host("web", vec![module("nginx", &["stack:site"])]),
+                host("web", vec![module("nginx", &["terraform/site"])]),
             ],
             vec![placed(
                 "home",
                 &[],
                 vec![
-                    workload("grey", &["stack:site"]),
-                    workload("lost", &["stack:gone"]),
+                    workload("grey", &["terraform/site"]),
+                    workload("lost", &["terraform/gone"]),
                 ],
             )],
         );
         fleet.stacks = vec![
-            stack("dns", &["pi-1"], &["module:opentofu"]),
-            stack("site", &["elsewhere"], &["dns", "module:opentofu"]),
-            stack("late", &[], &["workload:grey", "group:infra"]),
+            stack("dns", &["pi-1"], &["host/opentofu"]),
+            stack("site", &["elsewhere"], &["terraform/dns", "host/opentofu"]),
+            stack("late", &[], &["nomad/grey", "group:infra"]),
         ];
         let staged = layer(&grouped(fleet, &[("infra", &["stack:dns"])]));
         assert!(staged.cycles.is_empty(), "{:?}", staged.cycles);
@@ -1416,11 +1421,11 @@ mod tests {
         let mut fleet = fleet(
             vec![host(
                 "pi-1",
-                vec![module("opentofu", &[]), module("web", &["stack:dns"])],
+                vec![module("opentofu", &[]), module("web", &["terraform/dns"])],
             )],
             vec![],
         );
-        fleet.stacks = vec![stack("dns", &["pi-1"], &["module:opentofu"])];
+        fleet.stacks = vec![stack("dns", &["pi-1"], &["host/opentofu"])];
         let staged = layer(&fleet);
         assert!(staged.cycles.is_empty(), "{:?}", staged.cycles);
         assert_eq!(staged.steps["pi-1"].len(), 2);

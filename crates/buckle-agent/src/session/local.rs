@@ -592,7 +592,7 @@ impl Shared {
         if !rolled_back.is_empty() && !include_rolled_back {
             return Err(buckle_core::error::user(
                 format!(
-                    "Modules of this revision were rolled back after a failure ({}) and wait for the server.",
+                    "Units of this revision were rolled back after a failure ({}) and wait for the server.",
                     rolled_back.join(", ")
                 ),
                 &[

@@ -1580,7 +1580,7 @@ async fn a_selected_module_needing_a_missing_one_is_a_user_error() {
     assert!(err.is(crate::error::Kind::User));
     assert!(err.message().contains("'nomad'"), "{}", err.message());
     assert!(
-        err.message().contains("no module named 'docker'"),
+        err.message().contains("no unit named 'docker'"),
         "{}",
         err.message()
     );
@@ -4843,7 +4843,7 @@ async fn an_action_with_nothing_to_do_changes_nothing() {
 
 #[rstest]
 #[case::unknown_action("web", "nope", "declares no action")]
-#[case::unknown_module("db", "rotate", "no such module")]
+#[case::unknown_module("db", "rotate", "no such unit")]
 #[case::when_false("web", "never", "not available")]
 #[tokio::test]
 async fn an_action_that_cannot_run_here_is_a_user_error(

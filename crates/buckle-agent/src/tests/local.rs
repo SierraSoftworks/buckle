@@ -132,7 +132,7 @@ async fn a_local_plan_is_of_the_revision_the_caller_chose(
         ("test-host", Some(rev("rev1")), Some(rev("rev2")))
     );
 
-    let select = "module.name == \"local\"".to_owned();
+    let select = "unit.id == \"local\"".to_owned();
     let request = Request::Plan {
         revision: choice,
         select: Some(select.clone()),

@@ -11,8 +11,8 @@ use std::time::Duration;
 
 const NOMAD: &str = "home-nomad";
 const KUBE: &str = "home-k8s";
-const NOMAD_FLEET: &str = "version: 2\nfleet:\n  clusters:\n    home-nomad: { kind: nomad }\n";
-const KUBE_FLEET: &str = "version: 2\nfleet:\n  clusters:\n    home-k8s: { kind: kubernetes }\n";
+const NOMAD_FLEET: &str = "version: 3\nfleet:\n  targets:\n    home-nomad: { driver: nomad }\n";
+const KUBE_FLEET: &str = "version: 3\nfleet:\n  targets:\n    home-k8s: { driver: kubernetes }\n";
 const PASTE_JOB: &str = r#"{"ID": "paste", "Type": "service", "TaskGroups": [{"Name": "api", "Count": 1, "Tasks": [{"Name": "paste"}]}]}"#;
 const GRAFANA: &str = r#"apiVersion: apps/v1
 kind: Deployment
@@ -136,10 +136,10 @@ fn paste_files() -> Vec<(&'static str, &'static str)> {
     vec![
         ("buckle.yaml", NOMAD_FLEET),
         (
-            "workloads/paste/workload.yaml",
-            "name: paste\nresources: [paste.nomad.hcl]\n",
+            "nomad/paste/unit.yaml",
+            "spec:\n  resources: [paste.nomad.hcl]\n",
         ),
-        ("workloads/paste/files/paste.nomad.hcl", PASTE_JOB),
+        ("nomad/paste/paste.nomad.hcl", PASTE_JOB),
     ]
 }
 
@@ -147,10 +147,10 @@ fn grafana_files() -> Vec<(&'static str, &'static str)> {
     vec![
         ("buckle.yaml", KUBE_FLEET),
         (
-            "workloads/grafana/workload.yaml",
-            "name: grafana\nnamespace: monitoring\nvars: { version: \"11.3.1\" }\nresources:\n  - grafana.yaml.j2\n",
+            "kubernetes/grafana/unit.yaml",
+            "vars: { version: \"11.3.1\" }\nspec:\n  namespace: monitoring\n  resources:\n    - grafana.yaml.j2\n",
         ),
-        ("workloads/grafana/files/grafana.yaml.j2", GRAFANA),
+        ("kubernetes/grafana/grafana.yaml.j2", GRAFANA),
     ]
 }
 
@@ -497,10 +497,10 @@ fn two_workloads() -> Vec<(&'static str, &'static str)> {
     let mut files = paste_files();
     files.extend([
         (
-            "workloads/web/workload.yaml",
-            "name: web\nresources: [web.nomad.hcl]\n",
+            "nomad/web/unit.yaml",
+            "spec:\n  resources: [web.nomad.hcl]\n",
         ),
-        ("workloads/web/files/web.nomad.hcl", WEB_JOB),
+        ("nomad/web/web.nomad.hcl", WEB_JOB),
     ]);
     files
 }

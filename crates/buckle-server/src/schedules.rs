@@ -185,9 +185,7 @@ impl Scheduler {
         decl: &ScheduleDecl,
         at: DateTime<Utc>,
     ) -> buckle_core::Result<()> {
-        let Some((module, workload)) = decl.target() else {
-            return Ok(());
-        };
+        let (module, workload) = target(decl);
         let body = buckle_api::StartActionRollout {
             module: module.to_owned(),
             action: decl.action.clone(),
@@ -382,7 +380,7 @@ impl Scheduler {
     ) -> ScheduleInfo {
         let now = self.clock.now();
         let parsed = decl.parsed().ok();
-        let (module, workload) = decl.target().unwrap_or(("", false));
+        let (module, workload) = target(decl);
         let waiting = self.waiting.lock().unwrap().get(name).cloned();
         // An occurrence waiting for a rollout under way is the latest.
         let last = match waiting {
@@ -457,9 +455,13 @@ impl Scheduler {
 }
 
 fn matches_action(f: &buckle_api::FleetAction, decl: &ScheduleDecl) -> bool {
-    decl.target().is_some_and(|(m, w)| {
-        f.workload == w && f.action.module == m && f.action.name == decl.action
-    })
+    let (id, workload) = target(decl);
+    f.workload == workload && f.action.module == id && f.action.name == decl.action
+}
+
+/// The unit declaring the action, and whether it is a cluster's.
+fn target(decl: &ScheduleDecl) -> (&str, bool) {
+    (&decl.unit.id, decl.unit.driver.cluster().is_some())
 }
 
 fn window_text(decl: &ScheduleDecl) -> String {
@@ -511,7 +513,7 @@ mod tests {
 
     /// Daily at 04:00 UTC, with an hour's window.
     fn daily() -> ScheduleDecl {
-        ScheduleDecl::parse("cron: '0 4 * * *'\nmodule: m\naction: a\n").unwrap()
+        ScheduleDecl::parse("cron: '0 4 * * *'\nunit: host/m\naction: a\n").unwrap()
     }
 
     #[test]

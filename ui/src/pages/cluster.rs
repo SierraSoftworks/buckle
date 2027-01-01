@@ -397,7 +397,7 @@ pub fn cluster_page(props: &Props) -> Html {
         <div class="cluster-executors" data-testid="cluster-executors">
             <h3 class="subhead">{ "Can run its operations" }</h3>
             if d.executors.is_empty() {
-                <p class="muted small">{ match spec.as_ref().and_then(|s| s.executors().map(str::to_owned)) {
+                <p class="muted small">{ match spec.as_ref().and_then(|s| s.executors.clone()) {
                     Some(sel) => html! { <>{ "No active agent matches " }<code class="mono">{ sel }</code>{ ": nothing can apply its workloads or run its actions." }</> },
                     None => html! { "It declares no executors selector: nothing can apply its workloads or run its actions." },
                 } }</p>

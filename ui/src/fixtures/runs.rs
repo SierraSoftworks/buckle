@@ -803,7 +803,7 @@ fn failed(start: DateTime<Utc>, now: DateTime<Utc>) -> RunReport {
                 "the running kernel (6.1.21-v8+) was built without BTF type information",
             ],
             &[
-                "Upgrade pi-5's kernel to the one the other Pis run, or select the module only where host.facts.kernel.btf is true.",
+                "Upgrade pi-5's kernel to the one the other Pis run, or select the module only where target.facts.kernel.btf is true.",
             ],
         ),
     );
@@ -971,7 +971,7 @@ fn needs_attention(start: DateTime<Utc>, now: DateTime<Utc>) -> RunReport {
     );
     let docker = noted(
         module("docker", ModuleState::Indeterminate, vec![], vec![]),
-        "Its selector reads host.facts.virt.kind, which the agent could not determine in this container.",
+        "Its selector reads target.facts.virt.kind, which the agent could not determine in this container.",
     );
     let common = module(
         "common",

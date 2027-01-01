@@ -115,7 +115,7 @@ pub struct ApplyArgs {
     /// Apply without confirming removals of packages, users or groups.
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Waive these checks (module/check) for this run.
+    /// Waive these checks (unit/check) for this run.
     #[arg(long = "waive")]
     pub waive_checks: Vec<String>,
     /// Do not reboot when the run asks for it (`system.reboot`); say so instead.
@@ -150,8 +150,8 @@ pub struct StatusArgs {
 pub struct HealthArgs {
     #[command(flatten)]
     pub local: LocalArgs,
-    /// Only these modules.
-    #[arg(long = "module")]
+    /// Only these units.
+    #[arg(long = "unit", alias = "module")]
     pub modules: Vec<String>,
     #[command(flatten)]
     pub agent: via_agent::RunArgs,
@@ -207,7 +207,7 @@ fn load_facts_file(path: &Path) -> buckle_core::Result<Facts> {
         buckle_core::error::wrap_user(
             e,
             format!("The facts file {} is not valid JSON.", path.display()),
-            &["The file must contain one JSON object: the facts tree mounted at host.facts."],
+            &["The file must contain one JSON object: the facts tree mounted at target.facts."],
         )
     })?;
     if !tree.is_object() {
@@ -564,7 +564,7 @@ pub async fn health(args: HealthArgs) -> buckle_core::Result<i32> {
         if args.local.select.is_some() {
             return Err(buckle_core::error::user(
                 "--select only applies to `buckle health` with a configuration directory.",
-                &["Pass --module NAME to check some of the agent's modules, or add --config DIR."],
+                &["Pass --unit NAME to check some of the agent's units, or add --config DIR."],
             ));
         }
         let (out, notes) = (&mut std::io::stdout(), &mut std::io::stderr());
@@ -712,12 +712,11 @@ pub(crate) async fn validate_to(
             let _ = writeln!(out, "  indeterminate: {} ({})", i.module, i.reason);
         }
     }
+    let units = revision.modules.len() + revision.workloads.len() + revision.stacks.len();
     let _ = writeln!(
         out,
-        "{} modules, {} workloads, {} stacks in {}: {} error{}, {} warning{}",
-        revision.modules.len(),
-        revision.workloads.len(),
-        revision.stacks.len(),
+        "{units} unit{} in {}: {} error{}, {} warning{}",
+        if units == 1 { "" } else { "s" },
         args.config.display(),
         report.errors.len(),
         if report.errors.len() == 1 { "" } else { "s" },
@@ -775,23 +774,23 @@ mod tests {
     fn write_config(dir: &Path, task_kind: &str) {
         std::fs::write(
             dir.join("buckle.yaml"),
-            "version: 2\nfleet:\n  groups:\n    home: 'host.labels.site == \"home\"'\n",
+            "version: 3\nfleet:\n  groups:\n    home: 'target.labels.site == \"home\"'\n",
         )
         .unwrap();
-        std::fs::create_dir_all(dir.join("modules/alpha")).unwrap();
-        std::fs::create_dir_all(dir.join("modules/beta")).unwrap();
+        std::fs::create_dir_all(dir.join("host/alpha")).unwrap();
+        std::fs::create_dir_all(dir.join("host/beta")).unwrap();
         std::fs::write(
-            dir.join("modules/alpha/module.yaml"),
+            dir.join("host/alpha/unit.yaml"),
             format!(
-                "name: alpha\ntasks:\n  - {task_kind}: {{ path: '{}/alpha-{{{{ host.facts.arch }}}}.txt' }}\n",
+                "spec:\n  tasks:\n    - {task_kind}: {{ path: '{}/alpha-{{{{ target.facts.arch }}}}.txt' }}\n",
                 dir.display()
             ),
         )
         .unwrap();
         std::fs::write(
-            dir.join("modules/beta/module.yaml"),
+            dir.join("host/beta/unit.yaml"),
             format!(
-                "name: beta\nneeds: [alpha]\nwhen: 'host.facts.os.family == \"debian\"'\ntasks:\n  - {task_kind}: {{ path: '{}/beta.txt' }}\n",
+                "needs: [host/alpha]\nwhen: 'target.facts.os.family == \"debian\"'\nspec:\n  tasks:\n    - {task_kind}: {{ path: '{}/beta.txt' }}\n",
                 dir.display()
             ),
         )
@@ -859,7 +858,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("selected  alpha beta    (2 of 2 modules)"),
+            text.contains("selected  alpha beta    (2 of 2 units)"),
             "{text}"
         );
         assert!(text.contains("\nalpha\n"), "{text}");
@@ -867,7 +866,7 @@ mod tests {
         assert!(text.contains("alpha-aarch64.txt"), "{text}");
         assert!(
             text.contains(
-                "summary  2 modules changed · 2 changes · 0 removals · 0 deferred · plan digest "
+                "summary  2 units changed · 2 changes · 0 removals · 0 deferred · plan digest "
             ),
             "{text}"
         );
@@ -933,7 +932,7 @@ mod tests {
         assert_eq!(code, 1, "{text}");
         assert!(text.contains("no.such_kind"), "{text}");
         assert!(
-            text.contains("modules/alpha/module.yaml tasks[0]"),
+            text.contains("host/alpha/unit.yaml spec.tasks[0]"),
             "{text}"
         );
 
@@ -959,21 +958,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_applies_labels_to_every_fixture_and_reports_groups_and_indeterminate_modules()
-    {
+    async fn validate_applies_labels_to_every_fixture_and_reports_groups() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("buckle.yaml"),
-            "version: 2\nfleet:\n  groups:\n    canary: 'host.labels.canary == true'\n    rack3: 'host.labels.rack == 3'\n    named: 'host.labels.name == \"3\"'\n",
+            "version: 3\nfleet:\n  groups:\n    canary: 'target.labels.canary == true'\n    rack3: 'target.labels.rack == 3'\n    named: 'target.labels.name == \"3\"'\n",
         )
         .unwrap();
-        std::fs::create_dir_all(dir.path().join("modules/canaried")).unwrap();
+        std::fs::create_dir_all(dir.path().join("host/canaried")).unwrap();
         std::fs::write(
-            dir.path().join("modules/canaried/module.yaml"),
-            "name: canaried\nwhen: 'host.groups contains \"canary\"'\n",
+            dir.path().join("host/canaried/unit.yaml"),
+            "when: 'target.groups contains \"canary\"'\n",
         )
         .unwrap();
-        std::fs::create_dir_all(dir.path().join("modules/half/files")).unwrap();
         let mut out = Vec::new();
         let code = validate_to(
             ValidateArgs {
@@ -996,7 +993,6 @@ mod tests {
             2,
             "labels apply to every fixture, typed: {text}"
         );
-        assert!(text.contains("indeterminate: half"), "{text}");
     }
 
     #[tokio::test]
@@ -1004,7 +1000,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path(), "cli.test_file");
         let mut args = local_args(dir.path(), OutputFormat::Text);
-        args.select = Some("host.labels.role ==".into());
+        args.select = Some("target.labels.role ==".into());
         let err = plan_to(
             PlanArgs {
                 local: args,

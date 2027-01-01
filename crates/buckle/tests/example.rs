@@ -187,7 +187,7 @@ impl Example {
             .modules
             .iter()
             .filter_map(|module| {
-                let scoped = host.in_module(&module.config.name, &module.config.tags);
+                let scoped = host.in_unit(module.config.scope());
                 let vars = self.vars_for(module, &scoped);
                 let ctx = scoped.with_vars(vars);
                 let applies = module.config.when.as_ref().is_none_or(|w| ctx.matches(w));
@@ -371,16 +371,11 @@ fn every_module_file_a_task_names_exists(example: Example) {
             match (decl.kind.as_str(), src) {
                 ("file.template", Some(src)) => assert!(
                     templates.contains(src),
-                    "{name}: template {src} is not a .j2 file under files/"
+                    "{name}: template {src} is not a .j2 file of the unit"
                 ),
                 ("file.copy", Some(src)) => assert!(
-                    example_dir()
-                        .join("modules")
-                        .join(name)
-                        .join("files")
-                        .join(src)
-                        .is_file(),
-                    "{name}: file {src} does not exist under files/"
+                    example_dir().join("host").join(name).join(src).is_file(),
+                    "{name}: file {src} does not exist"
                 ),
                 _ => {}
             }
@@ -397,7 +392,6 @@ fn secrets_are_declared_and_used(example: Example) {
         strings_in(&to_json(&module.config), &mut texts);
         texts.extend(module.templates.iter().map(|(_, source)| source.clone()));
     }
-    strings_in(&to_json(&example.revision.fleet.fleet), &mut texts);
     strings_in(&to_json(&example.revision.fleet.vars), &mut texts);
     strings_in(&to_json(&example.revision.fleet.rollout), &mut texts);
     texts.iter().for_each(|t| collect(t));
@@ -553,7 +547,7 @@ fn vars_resolve_by_the_documented_precedence(
 ) {
     let host = example.host(host);
     let module = example.module(module);
-    let scoped = host.in_module(&module.config.name, &module.config.tags);
+    let scoped = host.in_unit(module.config.scope());
     let vars = example.vars_for(module, &scoped);
     assert_eq!(vars.get(var), Some(&expected), "{var} on {}", host.host.id);
 }

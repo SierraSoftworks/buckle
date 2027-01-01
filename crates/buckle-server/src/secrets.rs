@@ -12,7 +12,7 @@ use buckle_core::engine::Revision;
 use buckle_core::secrets::providers::{ExecProvider, FileProvider, ScopedEnvProvider};
 use buckle_core::secrets::sinks::TransportSink;
 use buckle_core::secrets::{InstallKey, Resolver, Secret, SecretStore};
-use buckle_core::selectors::HostContext;
+use buckle_core::selectors::{HostContext, PluginIdentity};
 use buckle_core::stacks::OutputRef;
 use buckle_proto::v1::{SecretBundle, SecretValue};
 use std::collections::BTreeSet;
@@ -98,7 +98,7 @@ impl ServerSecrets {
         &self,
         revision: &Revision,
         ctx: &HostContext,
-        executor: &HostContext,
+        executor: &PluginIdentity,
         identity: Option<&str>,
     ) -> SecretBundle {
         let mut names = buckle_core::engine::secret_names_for_cluster(revision, ctx, identity);
@@ -107,19 +107,18 @@ impl ServerSecrets {
         self.bundle(revision, &names, &reads).await
     }
 
-    /// Drops from `names` the secrets whose `hosts` does not select the
-    /// receiving host. `receiver` is its trust context, so nothing its agent
-    /// reports can widen what it is sent.
-    pub fn cap(revision: &Revision, receiver: &HostContext, names: &mut BTreeSet<String>) {
+    /// Drops from `names` the secrets whose `allow` does not select the
+    /// receiving plugin, so nothing it reports can widen what it is sent.
+    pub fn cap(revision: &Revision, receiver: &PluginIdentity, names: &mut BTreeSet<String>) {
         names.retain(|name| {
             let allowed = revision
                 .fleet
                 .secrets
                 .get(name)
-                .and_then(|decl| decl.hosts.as_ref())
-                .is_none_or(|hosts| receiver.matches(hosts));
+                .and_then(|decl| decl.allow.as_ref())
+                .is_none_or(|allow| receiver.matches(allow));
             if !allowed {
-                tracing::debug!(secret = %name, buckle.host = %receiver.host.id, "a secret's `hosts` does not select the host; withheld");
+                tracing::debug!(secret = %name, buckle.plugin = %receiver, "a secret's `allow` does not select the plugin; withheld");
             }
             allowed
         });
@@ -233,7 +232,7 @@ impl ServerSecrets {
         &self,
         revision: &Revision,
         ctx: &HostContext,
-        trusted: &HostContext,
+        trusted: &PluginIdentity,
     ) -> SecretBundle {
         let mut names = self.scoped_names(revision, ctx).await;
         Self::cap(revision, trusted, &mut names);
@@ -248,7 +247,7 @@ impl ServerSecrets {
         &self,
         revision: &Revision,
         ctx: &HostContext,
-        trusted: &HostContext,
+        trusted: &PluginIdentity,
         requested: &[String],
     ) -> SecretBundle {
         let mut allowed = self.scoped_names(revision, ctx).await;
@@ -287,29 +286,30 @@ mod tests {
             repo.path(),
             "buckle.yaml",
             &format!(
-                "version: 2\nfleet:\n  groups:\n    nomad: 'host.labels.role == \"worker\"'\nsecrets:\n  nomad_token: {{ file: {0}/nomad_token }}\n  backup_key: {{ file: {0}/backup_key }}\n  unused: {{ env: NOPE }}\n",
+                "version: 3\nfleet:\n  groups:\n    nomad: 'target.labels.role == \"worker\"'\nsecrets:\n  nomad_token: {{ file: {0}/nomad_token }}\n  backup_key: {{ file: {0}/backup_key }}\n  unused: {{ env: NOPE }}\n",
                 secrets.path().display()
             ),
         );
         write(
             repo.path(),
-            "modules/nomad/module.yaml",
-            "name: nomad\nwhen: 'host.groups contains \"nomad\"'\ntasks:\n  - file.template: { src: nomad.hcl.j2, dest: /etc/nomad.hcl }\n",
+            "host/nomad/unit.yaml",
+            "when: 'target.groups contains \"nomad\"'\nspec:\n  tasks:\n    - file.template: { src: nomad.hcl.j2, dest: /etc/nomad.hcl }\n",
         );
         write(
             repo.path(),
-            "modules/nomad/files/nomad.hcl.j2",
+            "host/nomad/nomad.hcl.j2",
             "token = \"{{ secrets.nomad_token }}\"\n",
         );
         write(
             repo.path(),
-            "modules/backup/module.yaml",
-            "name: backup\nwhen: 'host.labels.backup == true'\ntasks:\n  - command.run: { run: [\"rustic\"], env: { KEY: \"{{ secrets.backup_key }}\" } }\n",
+            "host/backup/unit.yaml",
+            "when: 'target.labels.backup == true'\nspec:\n  tasks:\n    - command.run: { run: [\"rustic\"], env: { KEY: \"{{ secrets.backup_key }}\" } }\n",
         );
         let rev = buckle_core::engine::loader::load_dir(repo.path(), RevisionId::new("r")).unwrap();
         let mut labels = BTreeMap::new();
         labels.insert("role".to_string(), "worker".to_string());
         let ctx = crate::fleet::host_context("pi-1", &labels, &serde_json::Value::Null, &rev.fleet);
+        let plugin = PluginIdentity::default();
         let names = ServerSecrets::scoped_names_with(&rev, &ctx);
         assert_eq!(names.into_iter().collect::<Vec<_>>(), vec!["nomad_token"]);
 
@@ -324,7 +324,7 @@ mod tests {
             },
             InstallKey::from_bytes([3; 32]),
         );
-        let bundle = server.for_host(&rev, &ctx, &ctx).await;
+        let bundle = server.for_host(&rev, &ctx, &plugin).await;
         assert_eq!(bundle.secrets.len(), 1);
         assert_eq!(bundle.secrets[0].name, "nomad_token");
         assert_eq!(bundle.secrets[0].value, b"nomad-value");
@@ -334,7 +334,7 @@ mod tests {
             .fetch(
                 &rev,
                 &ctx,
-                &ctx,
+                &plugin,
                 &["backup_key".into(), "nomad_token".into(), "unused".into()],
             )
             .await;
@@ -359,33 +359,36 @@ mod tests {
         write(
             repo.path(),
             "buckle.yaml",
-            "version: 2\nsecrets: { key: { file: key } }\nfleet:\n  runners: { home: { hosts: 'true' } }\n  stacks: { state_key: key }\n",
+            "version: 3\nsecrets: { key: { file: key } }\nfleet:\n  targets:\n    home: { driver: terraform, served_by: 'true' }\n  state: { key: key }\n",
         );
+        write(repo.path(), "terraform/dns/unit.yaml", "");
         write(
             repo.path(),
-            "stacks/dns/stack.yaml",
-            "name: dns\nrunner: home\n",
-        );
-        write(
-            repo.path(),
-            "stacks/dns/main.tf",
+            "terraform/dns/main.tf",
             "output \"token\" {\n  value = \"x\"\n}\n",
         );
         write(
             repo.path(),
-            "modules/web/module.yaml",
-            "name: web
-when: 'host.labels.role == \"web\"'
-tasks:
-  - command.run: { run: [\"x\"], env: { T: \"{{ stacks.dns.outputs.token }}\" } }
+            "host/web/unit.yaml",
+            "when: 'target.labels.role == \"web\"'
+spec:
+  tasks:
+    - command.run: { run: [\"x\"], env: { T: \"{{ units['terraform/dns'].outputs.token }}\" } }
 ",
         );
         let rev = buckle_core::engine::loader::load_dir(repo.path(), RevisionId::new("r")).unwrap();
         let labels = [("role".to_owned(), role.to_owned())].into();
         let ctx = crate::fleet::host_context("h", &labels, &serde_json::Value::Null, &rev.fleet);
+        let plugin = PluginIdentity::default();
         let server = file_server(repo.path());
         let token = OutputRef::new("dns", "token");
-        assert!(server.for_host(&rev, &ctx, &ctx).await.secrets.is_empty());
+        assert!(
+            server
+                .for_host(&rev, &ctx, &plugin)
+                .await
+                .secrets
+                .is_empty()
+        );
 
         let mut published = SecretStore::new();
         let outputs = [("token".to_owned(), StackOutput::Sensitive)].into();
@@ -398,9 +401,9 @@ tasks:
         ));
         server.outputs.save("dns", &published).unwrap();
         for bundle in [
-            server.for_host(&rev, &ctx, &ctx).await,
+            server.for_host(&rev, &ctx, &plugin).await,
             server
-                .fetch(&rev, &ctx, &ctx, std::slice::from_ref(&name))
+                .fetch(&rev, &ctx, &plugin, std::slice::from_ref(&name))
                 .await,
         ] {
             assert_eq!(bundle.secrets.iter().any(|s| s.name == name), given);
@@ -408,7 +411,7 @@ tasks:
         let other = ["stacks.dns.outputs.other".to_owned()];
         assert!(
             server
-                .fetch(&rev, &ctx, &ctx, &other)
+                .fetch(&rev, &ctx, &plugin, &other)
                 .await
                 .secrets
                 .is_empty()
@@ -433,21 +436,21 @@ tasks:
         write(
             repo.path(),
             "buckle.yaml",
-            "version: 2
+            "version: 3
 fleet:
   labels:
     reserved: [zone]
 secrets:
-  backup_key: { file: backup_key, hosts: 'host.labels.zone == \"home\"' }
+  backup_key: { file: backup_key, allow: 'plugin.labels.zone == \"home\"' }
 ",
         );
         write(
             repo.path(),
-            "modules/backup/module.yaml",
-            "name: backup
-when: 'host.labels.role == \"backup\"'
-tasks:
-  - command.run: { run: [\"x\"], env: { K: \"{{ secrets.backup_key }}\" } }
+            "host/backup/unit.yaml",
+            "when: 'target.labels.role == \"backup\"'
+spec:
+  tasks:
+    - command.run: { run: [\"x\"], env: { K: \"{{ secrets.backup_key }}\" } }
 ",
         );
         let rev = buckle_core::engine::loader::load_dir(repo.path(), RevisionId::new("r")).unwrap();
@@ -507,22 +510,22 @@ tasks:
         write(
             repo.path(),
             "buckle.yaml",
-            "version: 2\nsecrets:\n  license: { file: license }\n  pro_key: { file: pro_key }\n  ent_key: { file: ent_key }\n  missing: { file: nope }\n",
+            "version: 3\nsecrets:\n  license: { file: license }\n  pro_key: { file: pro_key }\n  ent_key: { file: ent_key }\n  missing: { file: nope }\n",
         );
         write(
             repo.path(),
-            "modules/pro/module.yaml",
-            "name: pro\nwhen: 'secrets.license == \"pro\"'\ntasks:\n  - command.run: { run: [\"x\"], env: { K: \"{{ secrets.pro_key }}\" } }\n",
+            "host/pro/unit.yaml",
+            "when: 'secrets.license == \"pro\"'\nspec:\n  tasks:\n    - command.run: { run: [\"x\"], env: { K: \"{{ secrets.pro_key }}\" } }\n",
         );
         write(
             repo.path(),
-            "modules/ent/module.yaml",
-            "name: ent\nwhen: 'secrets.license == \"enterprise\"'\ntasks:\n  - command.run: { run: [\"x\"], env: { K: \"{{ secrets.ent_key }}\" } }\n",
+            "host/ent/unit.yaml",
+            "when: 'secrets.license == \"enterprise\"'\nspec:\n  tasks:\n    - command.run: { run: [\"x\"], env: { K: \"{{ secrets.ent_key }}\" } }\n",
         );
         write(
             repo.path(),
-            "modules/opt/module.yaml",
-            "name: opt\nwhen: 'secrets.missing.present'\ntasks:\n  - command.run: { run: [\"x\"], env: { K: \"{{ secrets.missing }}\" } }\n",
+            "host/opt/unit.yaml",
+            "when: 'secrets.missing.present'\nspec:\n  tasks:\n    - command.run: { run: [\"x\"], env: { K: \"{{ secrets.missing }}\" } }\n",
         );
         let rev = buckle_core::engine::loader::load_dir(repo.path(), RevisionId::new("r")).unwrap();
         let ctx = crate::fleet::host_context(
@@ -552,7 +555,7 @@ tasks:
         write(
             repo.path(),
             "buckle.yaml",
-            "version: 2\nsecrets:\n  own: { env: SERVER_ONLY_TEST_VAR }\n  prefixed: { env: BUCKLE_SECRETS_TEST_VAR }\n  fleet: { env: FLEET_SECRETS_TEST_VAR }\n",
+            "version: 3\nsecrets:\n  own: { env: SERVER_ONLY_TEST_VAR }\n  prefixed: { env: BUCKLE_SECRETS_TEST_VAR }\n  fleet: { env: FLEET_SECRETS_TEST_VAR }\n",
         );
         let rev = buckle_core::engine::loader::load_dir(repo.path(), RevisionId::new("r")).unwrap();
         let server = file_server(repo.path());

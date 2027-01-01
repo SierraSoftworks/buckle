@@ -61,7 +61,7 @@ impl DirSource {
                     "The source path '{}' must be relative and may not contain '..'.",
                     path.display()
                 ),
-                &["Reference files relative to the module's files/ directory."],
+                &["Reference files relative to the unit's folder."],
             ));
         }
         Ok(self.root.join(path))
@@ -761,7 +761,7 @@ pub fn lookup(kind: &str) -> crate::Result<&'static dyn DynTask> {
                 known.join(", ")
             ),
             &[
-                "Check the spelling of the task kind in module.yaml.",
+                "Check the spelling of the task kind in unit.yaml.",
                 "Run `buckle catalog` to list the available kinds.",
             ],
         )

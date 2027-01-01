@@ -15,7 +15,7 @@ fn hooked(n: u32) -> Fleet {
     Fleet::with_phases("", ONE_PHASE)
         .module(
             "app",
-            "name: app\ntasks:\n  - file.copy: { src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }\nhealth:\n  - name: healthy\n    interval: 1s\n    file: { path: /run/app.healthy }\nactions:\n  '@suspend':\n    file.copy: { src: marker, dest: /run/app.suspended, mode: \"0644\" }\n  '@resume':\n    file.copy: { src: marker, dest: /run/app.resumed, mode: \"0644\" }\n",
+            "health:\n  - name: healthy\n    interval: 1s\n    file: { path: /run/app.healthy }\nspec:\n  tasks:\n    - file.copy: { src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }\n  actions:\n    '@suspend':\n      file.copy: { src: marker, dest: /run/app.suspended, mode: \"0644\" }\n    '@resume':\n      file.copy: { src: marker, dest: /run/app.resumed, mode: \"0644\" }\n",
         )
         .file("app", "app.conf", common::app_conf(n))
         .file("app", "marker", "done\n")

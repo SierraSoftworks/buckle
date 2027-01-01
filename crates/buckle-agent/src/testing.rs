@@ -427,7 +427,7 @@ impl Driver for FakeHost {
         let Act { unit, action, .. } = *act;
         if action == "missing" {
             return Err(buckle_core::error::user(
-                format!("The module {unit} declares no action '{action}'."),
+                format!("The unit {unit} declares no action '{action}'."),
                 &["Pick another."],
             ));
         }

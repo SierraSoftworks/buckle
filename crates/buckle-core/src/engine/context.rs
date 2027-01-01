@@ -316,7 +316,7 @@ impl VarResolver<'_> {
             cycle.push(name);
             return Err(crate::error::user(
                 format!(
-                    "The vars of module '{}' reference each other in a cycle: {}.",
+                    "The vars of unit '{}' reference each other in a cycle: {}.",
                     self.module,
                     cycle.join(" -> ")
                 ),
@@ -339,7 +339,7 @@ impl VarResolver<'_> {
                 crate::error::wrap_user(
                     e,
                     format!(
-                        "The var '{name}' of module '{}' is not a valid template.",
+                        "The var '{name}' of unit '{}' is not a valid template.",
                         self.module
                     ),
                     &["Fix the template syntax in the var's value."],
@@ -359,11 +359,11 @@ impl VarResolver<'_> {
             } else {
                 return Err(crate::error::user(
                     format!(
-                        "The var '{name}' of module '{}' references 'vars.{dep}', which is not defined.",
+                        "The var '{name}' of unit '{}' references 'vars.{dep}', which is not defined.",
                         self.module
                     ),
                     &[
-                        "Define the variable in the module's vars, a fleet overlay or the agent's vars.",
+                        "Define the variable in the unit's vars, a fleet overlay or the agent's vars.",
                         "Use `{{ vars.name | default('x') }}` when the variable is optional.",
                     ],
                 ));
@@ -381,7 +381,7 @@ impl VarResolver<'_> {
             crate::error::wrap_user(
                 e,
                 format!(
-                    "The var '{name}' of module '{}' could not be rendered.",
+                    "The var '{name}' of unit '{}' could not be rendered.",
                     self.module
                 ),
                 &[

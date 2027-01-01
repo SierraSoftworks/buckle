@@ -521,7 +521,7 @@ impl Default for WatchConfig {
 pub enum RevisionSource {
     /// A directory to load in place (local mode).
     Directory(PathBuf),
-    /// A verified gzip tarball of `buckle.yaml`, `modules/` and `vars/`.
+    /// A verified gzip tarball of `buckle.yaml`, the units and `vars/`.
     Tarball(Vec<u8>),
 }
 

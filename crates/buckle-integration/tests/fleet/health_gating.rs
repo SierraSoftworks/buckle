@@ -31,7 +31,7 @@ fn fleet(baseline: &str, settle: &str, bake: &str, n: u32) -> Fleet {
     fleet
         .module(
             "app",
-            "name: app\ntasks:\n  - file.copy: { src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }\n  - file.copy: { src: marker, dest: /run/app.healthy }\nhealth:\n  - name: healthy\n    interval: 1s\n    file: { path: /run/app.healthy }\n",
+            "health:\n  - name: healthy\n    interval: 1s\n    file: { path: /run/app.healthy }\nspec:\n  tasks:\n    - file.copy: { src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }\n    - file.copy: { src: marker, dest: /run/app.healthy }\n",
         )
         .file("app", "marker", "ok\n")
 }

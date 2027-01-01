@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tracing::instrument;
 
-/// Copies a file from the module's `files/` directory to `dest`.
+/// Copies a file from the unit's folder to `dest`.
 ///
 /// ```yaml
 /// - file.copy:
-///     src: nomad/client.hcl        # relative to the module's files/ directory
+///     src: nomad/client.hcl        # relative to the unit's folder
 ///     dest: /etc/nomad.d/client.hcl
 ///     mode: "0640"                  # optional; owner and group too
 ///     owner: root
@@ -38,7 +38,7 @@ use tracing::instrument;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
-    /// Source path, relative to the module's `files/` directory.
+    /// Source path, relative to the unit's folder.
     pub src: String,
     /// Absolute destination path on the host.
     pub dest: PathBuf,
@@ -128,7 +128,7 @@ impl Task for FileCopy {
     const KIND: &'static str = "file.copy";
     const PLATFORMS: Platforms = Platforms::ALL;
     const DESCRIPTION: &'static str =
-        "Copy a file from the module's files/ directory to the host, with mode, owner and group.";
+        "Copy a file from the unit's folder to the host, with mode, owner and group.";
 
     fn key(spec: &Spec) -> String {
         spec.dest.display().to_string()

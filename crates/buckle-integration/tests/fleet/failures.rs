@@ -22,7 +22,7 @@ fn v2() -> Fleet {
     )
     .module(
         "app",
-        "name: app\ntasks:\n  - file.copy: { src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }\n  - command.run: { run: [deploy-app], creates: /etc/app/deployed }\nhealth:\n  - name: healthy\n    interval: 1s\n    file: { path: /run/app.healthy }\n",
+        "health:\n  - name: healthy\n    interval: 1s\n    file: { path: /run/app.healthy }\nspec:\n  tasks:\n    - file.copy: { src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }\n    - command.run: { run: [deploy-app], creates: /etc/app/deployed }\n",
     )
     .file("app", "app.conf", common::app_conf(2))
 }

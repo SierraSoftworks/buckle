@@ -219,8 +219,8 @@ mod tests {
     fn a_directory_goes_with_its_run() {
         let base = tempfile::tempdir().unwrap();
         let dir = WorkDir::create(base.path()).unwrap();
-        dir.write(Path::new("stacks/dns/main.tf"), b"").unwrap();
-        assert!(dir.repo().join("stacks/dns/main.tf").is_file());
+        dir.write(Path::new("terraform/dns/main.tf"), b"").unwrap();
+        assert!(dir.repo().join("terraform/dns/main.tf").is_file());
         assert!(dir.write(Path::new("../x"), b"").is_err());
         let path = dir.path.clone();
         drop(dir);

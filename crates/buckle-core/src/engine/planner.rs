@@ -38,7 +38,7 @@ pub(super) fn build_templater(revision: &Revision) -> crate::Result<Templater> {
                     crate::error::wrap_user(
                         e,
                         format!(
-                            "The template {name} in module '{}' does not compile.",
+                            "The template {name} in unit '{}' does not compile.",
                             module.config.name
                         ),
                         &["Fix the template syntax; the internal error names the line."],
@@ -579,10 +579,10 @@ impl<'a> Planner<'a> {
                 } else if self.revision.module(&need).is_none() {
                     return Err(crate::error::user(
                         format!(
-                            "The module '{name}' is selected on host '{}' but needs '{need}', and there is no module named '{need}'.",
+                            "The unit '{name}' is selected on host '{}' but needs '{need}', and there is no unit named '{need}'.",
                             self.host.id
                         ),
-                        &["Name a module of the revision, or remove the `needs` entry."],
+                        &["Name a unit of the revision, or remove the `needs` entry."],
                     ));
                 }
             }
@@ -590,8 +590,8 @@ impl<'a> Planner<'a> {
         }
         let order = graph.topo_order().map_err(|cycle| {
             crate::error::user(
-                format!("The module `needs` form a cycle: {}.", cycle.join(" -> ")),
-                &["Remove one of the `needs` entries so that modules form a tree or DAG."],
+                format!("The unit `needs` form a cycle: {}.", cycle.join(" -> ")),
+                &["Remove one of the `needs` entries so that units form a tree or DAG."],
             )
         })?;
         Ok(Selection {
@@ -705,7 +705,7 @@ impl<'a> Planner<'a> {
                 let other = &module.config.tasks[previous];
                 return Err(crate::error::user(
                     format!(
-                        "Two tasks in module '{name}' resolve to the same resource {key}: {} and {}.",
+                        "Two tasks in unit '{name}' resolve to the same resource {key}: {} and {}.",
                         task_label(name, previous, other),
                         label
                     ),
@@ -863,21 +863,21 @@ impl<'a> Planner<'a> {
         for (index, (owner_name, handler)) in notified.into_iter().enumerate() {
             let owner = self.revision.module(&owner_name).ok_or_else(|| {
                 crate::error::user(
-                    format!("Module '{module}' notifies '{owner_name}:{handler}', but there is no module '{owner_name}'."),
-                    &["Check the `notify` entries in module.yaml; use `module:handler` for another module's handler."],
+                    format!("Unit '{module}' notifies '{owner_name}:{handler}', but there is no unit '{owner_name}'."),
+                    &["Check the `notify` entries in unit.yaml; use `host/UNIT:HANDLER` for another unit's handler."],
                 )
             })?;
             let decl = owner.config.handlers.get(&handler).ok_or_else(|| {
                 crate::error::user(
-                    format!("Module '{module}' notifies '{owner_name}:{handler}', but module '{owner_name}' declares no handler '{handler}'."),
-                    &["Declare the handler under `handlers:` in the owning module."],
+                    format!("Unit '{module}' notifies '{owner_name}:{handler}', but unit '{owner_name}' declares no handler '{handler}'."),
+                    &["Declare the handler under `handlers:` in the owning unit."],
                 )
             })?;
             let owner_ctx = match notifier_ctx {
                 Some(ctx) if owner_name == module => ctx.clone(),
                 _ => self.module_context(contexts, &owner.config)?,
             };
-            let label = format!("The handler '{handler}' of module '{owner_name}'");
+            let label = format!("The handler '{handler}' of unit '{owner_name}'");
             let task = super::validate::kind_of(decl).map_err(|e| {
                 crate::error::wrap_user(
                     e,
@@ -1043,7 +1043,7 @@ impl<'a> Planner<'a> {
                     to: to.clone(),
                     kind: RehomeKind::Moved,
                     summary: format!(
-                        "moved to module '{}': the record (introduced in {}) is kept, nothing is removed",
+                        "moved to unit '{}': the record (introduced in {}) is kept, nothing is removed",
                         to.module, record.introduced_in
                     ),
                 });
@@ -1103,8 +1103,8 @@ impl<'a> Planner<'a> {
     ) -> crate::Result<(DeferredPlan, Vec<(Removal, RichRemoval)>)> {
         let module = self.revision.module(name).ok_or_else(|| {
             crate::error::user(
-                format!("The revision {} has no module '{name}'.", self.revision.id),
-                &["The module was removed from the configuration; nothing can be planned for it."],
+                format!("The revision {} has no unit '{name}'.", self.revision.id),
+                &["The unit was removed from the configuration; nothing can be planned for it."],
             )
         })?;
         let contexts = self.contexts(facts);
@@ -1282,7 +1282,7 @@ fn unsupported_platform(label: &str, kind: &str, platform: crate::Platform) -> c
     crate::error::user(
         format!("{label} uses the {kind} task kind, which does not support {platform}."),
         &[
-            "Give the task (or its module) a `when` that excludes this platform.",
+            "Give the task (or its unit) a `when` that excludes this platform.",
             "Run `buckle catalog` to see which platforms each kind supports.",
         ],
     )
@@ -1291,11 +1291,11 @@ fn unsupported_platform(label: &str, kind: &str, platform: crate::Platform) -> c
 fn task_label(module: &str, index: usize, decl: &TaskDecl) -> String {
     match &decl.name {
         Some(n) => format!(
-            "task #{} '{n}' ({}) of module '{module}'",
+            "task #{} '{n}' ({}) of unit '{module}'",
             index + 1,
             decl.kind
         ),
-        None => format!("task #{} ({}) of module '{module}'", index + 1, decl.kind),
+        None => format!("task #{} ({}) of unit '{module}'", index + 1, decl.kind),
     }
 }
 
@@ -1342,23 +1342,23 @@ pub(super) async fn plan_action_with(
             None if planner.revision.module(module).is_some() => {
                 "it is not selected on this host".to_owned()
             }
-            None => "the revision has no such module".to_owned(),
+            None => "the revision has no such unit".to_owned(),
         };
         return Err(crate::error::user(
             format!("The action {module}/{action} cannot run on {host}: {why}."),
-            &["Actions run on the modules a host applies; check the module's `when`."],
+            &["Actions run on the units a host applies; check the unit's `when`."],
         ));
     };
     if let Some(reason) = selection.broken.get(module) {
         return Err(crate::error::user(
             format!("The action {module}/{action} cannot be planned on {host}: {reason}."),
-            &["Fix the module's vars, then run the action again."],
+            &["Fix the unit's vars, then run the action again."],
         ));
     }
     let Some(decl) = loaded.config.actions.get(action) else {
         return Err(crate::error::user(
-            format!("The module '{module}' declares no action '{action}'."),
-            &["The actions a module offers are listed under `actions:` in its module.yaml."],
+            format!("The unit '{module}' declares no action '{action}'."),
+            &["The actions a unit offers are listed under `actions:` in its unit.yaml."],
         ));
     };
     let mut task = decl.task.clone();
@@ -1817,12 +1817,12 @@ pub(super) fn warnings(plan: &Plan) -> Vec<String> {
     for i in &plan.indeterminate {
         if i.plan_error {
             out.push(format!(
-                "module '{}' could not be planned: {}; it will not be applied and its resources are kept",
+                "unit '{}' could not be planned: {}; it will not be applied and its resources are kept",
                 i.module, i.reason
             ));
         } else {
             out.push(format!(
-                "module '{}' is indeterminate: {}; it will not be applied and its resources are kept",
+                "unit '{}' is indeterminate: {}; it will not be applied and its resources are kept",
                 i.module, i.reason
             ));
         }
@@ -1839,7 +1839,7 @@ pub(super) fn warnings(plan: &Plan) -> Vec<String> {
         out.push(format!("not removed: {} — {}", r.from, r.summary));
     }
     for h in &plan.held {
-        out.push(format!("module '{}' is held: {}", h.module, h.reason));
+        out.push(format!("unit '{}' is held: {}", h.module, h.reason));
     }
     for step in plan.steps() {
         if step.always_runs {
@@ -1909,7 +1909,7 @@ pub(super) async fn dry_run(
             let json = planner.render_spec(task, &decl.spec, &task_ctx).map_err(|e| {
                 crate::error::wrap_user(
                     e,
-                    format!("The handler '{name}' of module '{}' has a field that could not be rendered.", module.config.name),
+                    format!("The handler '{name}' of unit '{}' has a field that could not be rendered.", module.config.name),
                     &["Check the template expressions in the handler's fields."],
                 )
             })?;
@@ -1917,13 +1917,19 @@ pub(super) async fn dry_run(
         }
         for (index, decl) in module.config.health.iter().enumerate() {
             let check = crate::health::lookup(&decl.check.kind)?;
-            let json = planner.render_check_spec(check, &decl.check.spec, &ctx).map_err(|e| {
-                crate::error::wrap_user(
-                    e,
-                    format!("Health check #{} of module '{}' has a field that could not be rendered.", index + 1, module.config.name),
-                    &["Check the template expressions in the check's fields."],
-                )
-            })?;
+            let json = planner
+                .render_check_spec(check, &decl.check.spec, &ctx)
+                .map_err(|e| {
+                    crate::error::wrap_user(
+                        e,
+                        format!(
+                            "Health check #{} of unit '{}' has a field that could not be rendered.",
+                            index + 1,
+                            module.config.name
+                        ),
+                        &["Check the template expressions in the check's fields."],
+                    )
+                })?;
             check.parse(json)?;
         }
         Ok(())

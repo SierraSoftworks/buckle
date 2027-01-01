@@ -42,7 +42,7 @@ use tracing::instrument;
 /// the task, reverts it: appended tokens are deleted and deleted tokens are put
 /// back where they were. A missing file (or `key` line) plans as blocked, so
 /// the task can run on every host and changes only those that have the file.
-/// Edits of one file are serialised across modules.
+/// Edits of one file are serialised across units.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {

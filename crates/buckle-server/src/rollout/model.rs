@@ -629,7 +629,11 @@ impl StackRow {
             first,
             apply_seconds: apply.as_secs(),
             runner: config.runner.clone(),
-            hosts: runner.map_or_else(String::new, |r| r.hosts.raw().to_owned()),
+            hosts: runner.map_or_else(String::new, |r| {
+                r.served_by
+                    .as_ref()
+                    .map_or_else(String::new, |f| f.raw().to_owned())
+            }),
             inputs: None,
         }
     }

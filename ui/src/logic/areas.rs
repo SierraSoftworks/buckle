@@ -1057,7 +1057,7 @@ mod tests {
                 "modules": [{
                     "module": "web", "hosts": names,
                     "steps": [{
-                        "task": "conf", "kind": "file.template", "key": "/etc/«fact:host.id».conf",
+                        "task": "conf", "kind": "file.template", "key": "/etc/«fact:target.id».conf",
                         "variants": [{"hosts": names, "value": {
                             "kind": "file.template", "key": "/etc/web.conf", "outcome": "change",
                             "diff": "create", "summary": "create /etc/web.conf",
@@ -1067,7 +1067,7 @@ mod tests {
                         "handler": "restart", "kind": "systemd.restart", "summary": "restart web",
                     }}],
                 }, {"module": "idle", "hosts": names, "steps": []}],
-                "facts": [{"path": "host.id", "distinct": 2, "samples": [],
+                "facts": [{"path": "target.id", "distinct": 2, "samples": [],
                     "values": names.iter().map(|n| (*n, *n)).collect::<BTreeMap<_, _>>()}],
             },
         }))
@@ -1356,7 +1356,7 @@ mod tests {
         let mut plan = rollout(&[("a", "home", "planned")]).fleet.unwrap();
         plan.warnings = [
             "web/command.run[x] always runs",
-            "Changing file.template[/etc/«fact:host.id».conf] restarts it",
+            "Changing file.template[/etc/«fact:target.id».conf] restarts it",
             "webhook/command.run[x] always runs",
         ]
         .into_iter()

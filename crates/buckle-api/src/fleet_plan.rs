@@ -2,7 +2,7 @@
 //! [`PlanView`], each change marked with the hosts it applies to.
 //!
 //! * Facts as placeholders: before hosts' plans are compared, host-specific
-//!   values (`host.id`, `host.labels.*`, `host.facts.*`) that differ across
+//!   values (`target.id`, `target.labels.*`, `target.facts.*`) that differ across
 //!   the fleet are replaced by `«fact:PATH»` tokens, so a change that only
 //!   differs by a host's name or address reads as one change. A step's
 //!   diff text is taken from the agent's display copy ([`StepView::display`]),
@@ -29,7 +29,7 @@ use crate::plan::{HandlerView, ModuleNote, PlanView, RehomeView, RemovalView, St
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Opens a fact token: `«fact:host.facts.os.codename»`.
+/// Opens a fact token: `«fact:target.facts.os.codename»`.
 pub const FACT_TOKEN_PREFIX: &str = "\u{ab}fact:";
 const OPEN: char = '\u{ab}';
 const CLOSE: char = '\u{bb}';
@@ -182,7 +182,7 @@ impl FleetStep {
 /// Values a fact takes across the fleet.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactSamples {
-    /// `host.facts.os.codename`.
+    /// `target.facts.os.codename`.
     pub path: String,
     /// How many distinct values the fleet holds.
     pub distinct: u32,
@@ -273,7 +273,7 @@ impl FleetPlan {
             .iter()
             .map(|h| {
                 let mut out = Vec::new();
-                flatten("host", &h.context, &mut out);
+                flatten("target", &h.context, &mut out);
                 out
             })
             .collect();
@@ -683,7 +683,7 @@ fn share<T: PartialEq + Clone>(list: &mut Vec<Shared<T>>, host: &str, value: &T)
     }
 }
 
-/// String leaves of `value` by template path (`host.facts.net.ipv4[0]`).
+/// String leaves of `value` by template path (`target.facts.net.ipv4[0]`).
 fn flatten(path: &str, value: &serde_json::Value, out: &mut Vec<(String, String)>) {
     match value {
         serde_json::Value::String(s) => out.push((path.to_owned(), s.clone())),
@@ -768,8 +768,8 @@ fn exemplars<'a>(path: &str, all: impl Iterator<Item = (&'a str, &'a str)>) -> F
 /// Replaces one host's fact values with tokens.
 struct Tokeniser {
     /// `(value, path)` of the facts worth a token, longest value first;
-    /// among equal values, the shortest path first (`host.id` over
-    /// `host.facts.os.hostname`), so the first one a step allows is the one
+    /// among equal values, the shortest path first (`target.id` over
+    /// `target.facts.os.hostname`), so the first one a step allows is the one
     /// its text is given.
     facts: Vec<(String, String)>,
     /// Every value of the host by path, to show a placeholder the agent put
@@ -1009,12 +1009,12 @@ mod tests {
             ),
         ]);
         let step = &plan.modules[0].steps[0];
-        assert_eq!(step.key, "/etc/nomad.d/\u{ab}fact:host.id\u{bb}.hcl");
+        assert_eq!(step.key, "/etc/nomad.d/\u{ab}fact:target.id\u{bb}.hcl");
         assert_eq!(step.variants.len(), 1, "{step:#?}");
         assert!(plan.is_fleet_wide(&step.variants[0].hosts));
         let unified = step.variants[0].value.unified.as_deref().unwrap();
         assert!(
-            unified.contains("\u{ab}fact:host.facts.net.ipv4[0]\u{bb}"),
+            unified.contains("\u{ab}fact:target.facts.net.ipv4[0]\u{bb}"),
             "{unified}"
         );
         assert!(
@@ -1024,8 +1024,8 @@ mod tests {
 
         // Facts shared by every host are left as text, and get no exemplars.
         let paths: Vec<&str> = plan.facts.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, ["host.facts.net.ipv4[0]", "host.id"]);
-        let id = plan.fact("host.id").unwrap();
+        assert_eq!(paths, ["target.facts.net.ipv4[0]", "target.id"]);
+        let id = plan.fact("target.id").unwrap();
         assert_eq!(id.distinct, 2);
         assert_eq!(id.samples.len(), 2);
 
@@ -1040,7 +1040,7 @@ mod tests {
 
         // A phase's exemplars come from its own hosts.
         let phase = plan.restrict(&["prophet".to_owned()]);
-        let id = phase.fact("host.id").unwrap();
+        let id = phase.fact("target.id").unwrap();
         assert_eq!(id.samples.len(), 1);
         assert_eq!(id.samples[0].host, "prophet");
     }
@@ -1165,19 +1165,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case::whole_word("host seer up", "host \u{ab}fact:host.id\u{bb} up")]
+    #[case::whole_word("host seer up", "host \u{ab}fact:target.id\u{bb} up")]
     #[case::inside_a_word("overseer", "overseer")]
     #[case::prefix_of_a_word("seers", "seers")]
     #[case::punctuated(
         "seer-data/seer.conf",
-        "\u{ab}fact:host.id\u{bb}-data/\u{ab}fact:host.id\u{bb}.conf"
+        "\u{ab}fact:target.id\u{bb}-data/\u{ab}fact:target.id\u{bb}.conf"
     )]
     #[case::inside_a_secret("\u{ab}secret:seer@ab12\u{bb}", "\u{ab}secret:seer@ab12\u{bb}")]
-    #[case::longest_wins("seer.lan", "\u{ab}fact:host.facts.fqdn\u{bb}")]
+    #[case::longest_wins("seer.lan", "\u{ab}fact:target.facts.fqdn\u{bb}")]
     fn tokenising_matches_whole_values_only(#[case] text: &str, #[case] expected: &str) {
         let leaves = [
-            ("host.id".to_owned(), "seer".to_owned()),
-            ("host.facts.fqdn".to_owned(), "seer.lan".to_owned()),
+            ("target.id".to_owned(), "seer".to_owned()),
+            ("target.facts.fqdn".to_owned(), "seer.lan".to_owned()),
         ];
         assert_eq!(Tokeniser::new(leaves.iter(), &[]).text(text), expected);
     }
@@ -1199,7 +1199,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::traced(Some(vec!["host.id".to_owned()]), 1)]
+    #[case::traced(Some(vec!["target.id".to_owned()]), 1)]
     #[case::untraced_agent(None, 2)]
     fn only_values_a_template_emitted_become_tokens(
         #[case] facts: Option<Vec<String>>,
@@ -1215,14 +1215,14 @@ mod tests {
             let unified = step.variants[0].value.unified.as_deref().unwrap();
             assert!(unified.contains("[global]"), "{unified}");
             assert!(unified.contains("\"/backup\""), "{unified}");
-            assert!(unified.contains("\u{ab}fact:host.id\u{bb}"), "{unified}");
+            assert!(unified.contains("\u{ab}fact:target.id\u{bb}"), "{unified}");
             assert_eq!(step.variants[0].value.facts, None);
         }
     }
 
     /// A traced step: the agent's display copy of its diff carries
-    /// placeholders where its template emitted `host.id` and the (fleet-wide
-    /// equal) `host.facts.os.family`; its removed line holds the old name.
+    /// placeholders where its template emitted `target.id` and the (fleet-wide
+    /// equal) `target.facts.os.family`; its removed line holds the old name.
     fn traced(name: &str, family: &str) -> FleetHost {
         let unified = format!(
             "--- current\n+++ planned\n@@ -1,3 +1,3 @@\n [global]\n-host = \"old-{name}\"\n+host = \"{name}\"\n family = {family}\n"
@@ -1230,18 +1230,18 @@ mod tests {
         let display = unified
             .replace(
                 &format!("+host = \"{name}\""),
-                "+host = \"\u{ab}fact:host.id\u{bb}\"",
+                "+host = \"\u{ab}fact:target.id\u{bb}\"",
             )
             .replace(
                 &format!(" family = {family}"),
-                " family = \u{ab}fact:host.facts.os.family\u{bb}",
+                " family = \u{ab}fact:target.facts.os.family\u{bb}",
             );
         let mut h = host(
             name,
             "10.0.0.1",
             vec![StepView {
                 display: Some(display),
-                facts: Some(vec!["host.facts.os.family".into(), "host.id".into()]),
+                facts: Some(vec!["target.facts.os.family".into(), "target.id".into()]),
                 ..change("rustic", "/etc/rustic/rustic.toml", &unified)
             }],
         );
@@ -1263,12 +1263,12 @@ mod tests {
         assert_eq!(
             shown.unified.as_deref(),
             Some(
-                "--- current\n+++ planned\n@@ -1,3 +1,3 @@\n [global]\n-host = \"old-\u{ab}fact:host.id\u{bb}\"\n+host = \"\u{ab}fact:host.id\u{bb}\"\n family = debian\n"
+                "--- current\n+++ planned\n@@ -1,3 +1,3 @@\n [global]\n-host = \"old-\u{ab}fact:target.id\u{bb}\"\n+host = \"\u{ab}fact:target.id\u{bb}\"\n family = debian\n"
             )
         );
         assert_eq!((shown.facts.as_ref(), shown.display.as_ref()), (None, None));
         let paths: Vec<&str> = plan.facts.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, ["host.id"]);
+        assert_eq!(paths, ["target.id"]);
     }
 
     /// A step only one host plans (a cluster's job, say) keeps its text,
@@ -1304,7 +1304,7 @@ mod tests {
                 .unified
                 .as_deref()
                 .unwrap()
-                .contains("\u{ab}fact:host.id\u{bb}")
+                .contains("\u{ab}fact:target.id\u{bb}")
         );
         assert_eq!(plan.facts.len(), 1);
 
@@ -1358,11 +1358,11 @@ mod tests {
         assert_eq!(plan.removals[0].hosts, ["seer"]);
         assert_eq!(
             plan.removals[1].value.summary,
-            "released on \u{ab}fact:host.id\u{bb}"
+            "released on \u{ab}fact:target.id\u{bb}"
         );
         assert_eq!(plan.removals[1].hosts, ["seer", "prophet"]);
         let paths: Vec<&str> = plan.facts.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, ["host.id"]);
+        assert_eq!(paths, ["target.id"]);
     }
 
     /// An untraced step whose text names a user one host has: the hosts'
@@ -1400,30 +1400,34 @@ mod tests {
         assert_eq!(plan.warnings[0].hosts, ["seer", "prophet"]);
         assert_eq!(
             plan.removals[0].value.summary,
-            "released on \u{ab}fact:host.id\u{bb}"
+            "released on \u{ab}fact:target.id\u{bb}"
         );
         let paths: Vec<&str> = plan.facts.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, ["host.id"]);
+        assert_eq!(paths, ["target.id"]);
     }
 
     #[test]
     fn equal_values_take_the_shortest_path() {
         let leaves = [
-            ("host.facts.os.hostname".to_owned(), "seer".to_owned()),
-            ("host.id".to_owned(), "seer".to_owned()),
+            ("target.facts.os.hostname".to_owned(), "seer".to_owned()),
+            ("target.id".to_owned(), "seer".to_owned()),
         ];
         assert_eq!(
             Tokeniser::new(leaves.iter(), &[]).text("seer"),
-            "\u{ab}fact:host.id\u{bb}"
+            "\u{ab}fact:target.id\u{bb}"
         );
     }
 
     #[test]
     fn flatten_names_paths_as_templates_read_them() {
         let mut out = Vec::new();
-        flatten("host", &json!({"a": {"b-c": "x", "d": ["y", 3]}}), &mut out);
+        flatten(
+            "target",
+            &json!({"a": {"b-c": "x", "d": ["y", 3]}}),
+            &mut out,
+        );
         let paths: Vec<&str> = out.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(paths, ["host.a[\"b-c\"]", "host.a.d[0]"]);
+        assert_eq!(paths, ["target.a[\"b-c\"]", "target.a.d[0]"]);
     }
 
     #[test]

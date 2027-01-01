@@ -10,7 +10,7 @@ async fn a_change_that_differs_only_by_host_name_is_one_fleet_wide_change() {
         let base = Fleet::with_phases("", &ONE_PHASE.replace("approval: auto", approval));
         base.module(
             "svc",
-            "name: svc\ntasks:\n  - file.template: { src: svc.j2, dest: /etc/svc.conf }\n",
+            "spec:\n  tasks:\n    - file.template: { src: svc.j2, dest: /etc/svc.conf }\n",
         )
         .file("svc", "svc.j2", template)
     };
@@ -21,7 +21,7 @@ async fn a_change_that_differs_only_by_host_name_is_one_fleet_wide_change() {
     }
     world.converge(&v1, &["svc-1", "svc-2"]).await;
     let v2 = world
-        .publish(&fleet("name = {{ host.id }}\n", "approval: required"))
+        .publish(&fleet("name = {{ target.id }}\n", "approval: required"))
         .await
         .id;
     let id = world.rollout_for(&v2).await.summary.id;
@@ -47,8 +47,8 @@ async fn a_change_that_differs_only_by_host_name_is_one_fleet_wide_change() {
         .unified
         .as_deref()
         .unwrap_or_default();
-    assert!(unified.contains("+name = «fact:host.id»"), "{unified}");
-    let samples = fleet.fact("host.id").expect("host.id exemplars");
+    assert!(unified.contains("+name = «fact:target.id»"), "{unified}");
+    let samples = fleet.fact("target.id").expect("target.id exemplars");
     assert_eq!(samples.distinct, 2);
     world.shutdown().await;
 }

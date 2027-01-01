@@ -21,18 +21,14 @@ async fn the_agent_transport_enrols_is_assigned_and_fetches_a_verified_revision(
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("cfg");
-    std::fs::create_dir_all(source.join("modules/motd/files")).unwrap();
+    std::fs::create_dir_all(source.join("host/motd")).unwrap();
     std::fs::write(
         source.join("buckle.yaml"),
-        "version: 2\nrollout:\n  health: { bake: 1s }\n",
+        "version: 3\nrollout:\n  health: { bake: 1s }\n",
     )
     .unwrap();
-    std::fs::write(source.join("modules/motd/module.yaml"), "name: motd\n").unwrap();
-    std::fs::write(
-        source.join("modules/motd/files/motd.j2"),
-        "hello {{ host.id }}\n",
-    )
-    .unwrap();
+    std::fs::write(source.join("host/motd/unit.yaml"), "").unwrap();
+    std::fs::write(source.join("host/motd/motd.j2"), "hello {{ target.id }}\n").unwrap();
     // Port 0: a port picked here and released could be taken by another
     // process's client socket (k3s and Nomad share the CI runner) before the
     // server binds it, and the server would exit on start-up.

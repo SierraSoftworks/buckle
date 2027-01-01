@@ -444,9 +444,9 @@ mod tests {
         commit(
             &work,
             &[
-                ("buckle.yaml", "version: 2\n"),
-                ("modules/motd/module.yaml", "name: motd\n"),
-                ("modules/motd/files/motd.j2", "hello {{ host.id }}\n"),
+                ("buckle.yaml", "version: 3\n"),
+                ("host/motd/unit.yaml", ""),
+                ("host/motd/motd.j2", "hello {{ target.id }}\n"),
             ],
             "first revision",
         );
@@ -478,12 +478,7 @@ mod tests {
         assert_eq!(first.message, "first revision");
         assert_eq!(first.module_count, 1);
         assert!(cache.tarball(&first.id).is_file());
-        assert!(
-            cache
-                .dir(&first.id)
-                .join("modules/motd/files/motd.j2")
-                .is_file()
-        );
+        assert!(cache.dir(&first.id).join("host/motd/motd.j2").is_file());
         assert!(
             watcher.poll_once().await.unwrap().is_none(),
             "no change, no revision"
@@ -491,7 +486,7 @@ mod tests {
 
         commit(
             &work,
-            &[("modules/motd/module.yaml", "name: motd\ntasks: [[[")],
+            &[("host/motd/unit.yaml", "spec:\n  tasks: [[[")],
             "break it",
         );
         let broken = watcher
@@ -568,11 +563,11 @@ mod tests {
     #[tokio::test]
     async fn every_new_commit_becomes_a_revision_in_order() {
         let r = repo().await;
-        commit(&r.work, &[("buckle.yaml", "version: 2\n")], "one");
+        commit(&r.work, &[("buckle.yaml", "version: 3\n")], "one");
         r.watcher.poll_once().await.unwrap().expect("first");
-        commit(&r.work, &[("modules/a/module.yaml", "name: a\n")], "two");
-        commit(&r.work, &[("modules/b/module.yaml", "name: b\n")], "three");
-        commit(&r.work, &[("modules/c/module.yaml", "name: c\n")], "four");
+        commit(&r.work, &[("host/a/unit.yaml", "")], "two");
+        commit(&r.work, &[("host/b/unit.yaml", "")], "three");
+        commit(&r.work, &[("host/c/unit.yaml", "")], "four");
         let tip = r.watcher.poll_once().await.unwrap().expect("the tip");
         assert_eq!(tip.message, "four");
         assert_eq!(
@@ -586,10 +581,10 @@ mod tests {
     #[tokio::test]
     async fn a_branch_moved_back_to_a_built_commit_is_announced_again() {
         let r = repo().await;
-        commit(&r.work, &[("buckle.yaml", "version: 2\n")], "good");
+        commit(&r.work, &[("buckle.yaml", "version: 3\n")], "good");
         let good = head(&r.work);
         r.watcher.poll_once().await.unwrap().expect("good");
-        commit(&r.work, &[("modules/a/module.yaml", "name: a\n")], "bad");
+        commit(&r.work, &[("host/a/unit.yaml", "")], "bad");
         r.watcher.poll_once().await.unwrap().expect("bad");
         git(&r.work, &["reset", "-q", "--hard", &good]);
         git(&r.work, &["push", "-q", "--force", "origin", "HEAD:main"]);
@@ -607,7 +602,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_fetch_builds_nothing() {
         let r = repo().await;
-        commit(&r.work, &[("buckle.yaml", "version: 2\n")], "one");
+        commit(&r.work, &[("buckle.yaml", "version: 3\n")], "one");
         let cancel = CancellationToken::new();
         cancel.cancel();
         assert!(r.watcher.poll(&cancel).await.unwrap().is_none());

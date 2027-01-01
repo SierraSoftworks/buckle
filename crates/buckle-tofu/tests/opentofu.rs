@@ -116,13 +116,13 @@ fn revision(tf: &str, vars: &str) -> (Revision, tempfile::TempDir) {
     let files = [
         (
             "buckle.yaml",
-            "version: 2\nfleet:\n  runners:\n    home: { hosts: 'host.id == \"pi\"' }\n  stacks: { state_key: STATE }\nsecrets: { CF: { env: CF }, STATE: { env: STATE } }\n".to_owned(),
+            "version: 3\nfleet:\n  targets:\n    home: { driver: terraform, served_by: 'plugin.host == \"pi\"' }\n  state: { key: STATE }\nsecrets: { CF: { env: CF }, STATE: { env: STATE } }\n".to_owned(),
         ),
         (
-            "stacks/site/stack.yaml",
-            format!("name: site\nrunner: home\nenv: {{ CLOUDFLARE_API_TOKEN: '{{{{ secrets.CF }}}}' }}\nvars: {vars}\n"),
+            "terraform/site/unit.yaml",
+            format!("vars: {vars}\nspec:\n  env: {{ CLOUDFLARE_API_TOKEN: '{{{{ secrets.CF }}}}' }}\n"),
         ),
-        ("stacks/site/main.tf", tf.to_owned()),
+        ("terraform/site/main.tf", tf.to_owned()),
         (
             "terraform/echo/main.tf",
             "variable \"x\" {}\nresource \"terraform_data\" \"echo\" {\n  input = var.x\n}\n".to_owned(),

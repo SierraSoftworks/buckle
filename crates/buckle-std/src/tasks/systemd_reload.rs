@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Intended as a handler: the unit re-reads its configuration without
 /// dropping connections when it supports `ExecReload=`, and is restarted
-/// when it does not. A restart handler for the same unit in the same module
+/// when it does not. A restart handler for the same unit in the same unit
 /// makes this one redundant and the engine runs only the restart. It always
 /// plans a change. There is nothing to undo on removal.
 pub struct SystemdReload;

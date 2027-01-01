@@ -10,33 +10,27 @@ use buckle_api::{ClusterInfo, ClusterSpec, HostStatus, StackInfo, StackRemoval, 
 use buckle_core::Filter;
 use buckle_core::engine::{LoadedStack, Revision};
 use buckle_core::model::{ClusterDecl, ClusterIdentity, FleetConfig};
-use buckle_core::selectors::selector_namespaces;
+use buckle_core::selectors::{SelectorUse, selector_problems};
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The API's view of a `fleet.clusters` entry.
+/// The API's view of a cluster target that `buckle.yaml` declares. Whose
+/// tokens it accepts is in `fleet.issuers`, so it has no `trust` of its own.
 pub fn spec_from_decl(decl: &ClusterDecl) -> ClusterSpec {
     ClusterSpec {
         kind: api_kind(decl.kind),
         description: decl.description.clone(),
         api: decl.api.clone(),
         ui: decl.ui.clone(),
-        nodes: decl.nodes.as_ref().map(|f| f.raw().to_owned()),
-        executors: decl.executors.as_ref().map(|f| f.raw().to_owned()),
+        nodes: decl.hosts.as_ref().map(|f| f.raw().to_owned()),
+        executors: decl.served_by.as_ref().map(|f| f.raw().to_owned()),
         identity: decl.identity.to_string(),
         cluster: decl.cluster.clone(),
         scope: buckle_api::ClusterScope {
             namespaces: decl.scope.namespaces.clone(),
         },
-        trust: decl.trust.as_ref().map(|t| {
-            Box::new(buckle_api::ClusterTrust {
-                jwks_url: t.jwks_url.clone(),
-                keys: t.keys_json(),
-                issuer: t.issuer.clone(),
-                subjects: t.subjects.clone(),
-            })
-        }),
+        trust: None,
         watch: (!decl.watch.is_default()).then_some(buckle_api::ClusterWatch {
             health_seconds: decl.watch.health.as_secs(),
             drift_seconds: decl.watch.drift.as_secs(),
@@ -67,16 +61,25 @@ pub fn check_spec(
     targets: &[HostRecord],
     revision: Option<&Revision>,
 ) -> Result<(), String> {
-    for (key, selector) in [("nodes", &spec.nodes), ("executors", &spec.executors)] {
+    let reserved = revision.map_or(&[][..], |r| r.fleet.reserved_labels());
+    for (key, selector, used) in [
+        ("nodes", &spec.nodes, SelectorUse::Select),
+        (
+            "executors",
+            &spec.executors,
+            SelectorUse::Trust { reserved },
+        ),
+    ] {
         if let Some(raw) = selector {
             Filter::new(raw.as_str())
                 .map_err(|e| format!("`{key}` is not a valid selector: {e}"))?;
-            if selector_namespaces(raw).cluster {
-                return Err(format!(
-                    "`{key}` selects on `cluster.*`, but it chooses the hosts that belong to the cluster; select on `host.*` instead."
-                ));
+            if let Some(problem) = selector_problems(raw, used).first() {
+                return Err(format!("`{key}` {problem}."));
             }
         }
+    }
+    if spec.cluster.is_none() && spec.executors.is_none() && spec.trust.is_none() {
+        return Err("Nothing may plan or apply there: give `executors`, a selector over `plugin.*`, or the `trust` of an executor inside the cluster.".to_owned());
     }
     let identity = ClusterIdentity::parse(&spec.identity)
         .map_err(|e| format!("`identity` is not valid: {e}"))?;
@@ -93,9 +96,12 @@ pub fn check_spec(
             return Err("A scoped target is served by its cluster's executors; set `trust` on the cluster instead.".to_owned());
         }
         if let Some(problem) =
-            buckle_core::model::trust_problem(trust.jwks_url.as_deref(), trust.keys.as_deref())
+            buckle_core::model::keys_problem(trust.jwks_url.as_deref(), trust.keys.as_deref())
         {
-            return Err(format!("{problem}."));
+            return Err(format!(
+                "`trust` {}.",
+                problem.replace("`jwks`", "`jwks_url`")
+            ));
         }
         if let Some(keys) = &trust.keys
             && serde_json::from_str::<jsonwebtoken::jwk::JwkSet>(keys).is_err()
@@ -287,8 +293,11 @@ pub fn stack_info(stack: &LoadedStack, revision: &Revision) -> StackInfo {
     StackInfo {
         description: config.description.clone(),
         runner: config.runner.clone(),
-        runner_hosts: runner.map_or_else(String::new, |r| r.hosts.raw().to_owned()),
-        tags: config.tags.clone(),
+        runner_hosts: runner.map_or_else(String::new, |r| {
+            r.served_by
+                .as_ref()
+                .map_or_else(String::new, |f| f.raw().to_owned())
+        }),
         removal: match config.removal {
             buckle_core::model::StackRemoval::Keep => StackRemoval::Keep,
             buckle_core::model::StackRemoval::Destroy => StackRemoval::Destroy,
@@ -297,16 +306,16 @@ pub fn stack_info(stack: &LoadedStack, revision: &Revision) -> StackInfo {
     }
 }
 
-/// The hosts of `targets` that a runner's `hosts` selects.
+/// The hosts of `targets` that a terraform target's `served_by` selects.
 pub fn runner_hosts<'a>(
-    hosts: &'a Filter,
+    served_by: Option<&'a Filter>,
     fleet: &'a FleetConfig,
     targets: &'a [(HostRecord, Arc<serde_json::Value>)],
 ) -> impl Iterator<Item = &'a (HostRecord, Arc<serde_json::Value>)> {
     targets.iter().filter(move |(h, _)| {
         h.kind == TargetKind::Host
             && h.executor_of().is_none()
-            && crate::fleet::trust_context(h, fleet).matches(hosts)
+            && served_by.is_some_and(|f| crate::fleet::trust_context(h, fleet).matches(f))
     })
 }
 
@@ -339,11 +348,13 @@ pub fn without_runner(
     lacks: impl Fn(&HostRecord, &Arc<serde_json::Value>) -> Option<String>,
 ) -> Option<String> {
     let mut problems = Vec::new();
-    for (host, facts) in runner_hosts(hosts, fleet, targets) {
+    for (host, facts) in runner_hosts(Some(hosts), fleet, targets) {
         problems.push(format!("{} {}", host.id, lacks(host, facts)?));
     }
     if problems.is_empty() {
-        return Some(format!("no host can run it: runner '{name}' selects none"));
+        return Some(format!(
+            "no host can run it: the `served_by` of the target {name} selects none"
+        ));
     }
     problems.sort();
     let shown = crate::rollout::some_of(&problems);
@@ -373,13 +384,10 @@ mod tests {
         buckle_core::engine::loader::load_dir(dir.path(), RevisionId::new("r")).unwrap()
     }
 
-    const DECLARED: &str = "version: 2
+    const DECLARED: &str = "version: 3
 fleet:
-  clusters:
-    home-nomad:
-      kind: nomad
-      nodes: 'host.groups contains \"nomad\"'
-      labels: { site: home }
+  targets:
+    home-nomad: { driver: nomad, labels: { site: home }, served_by: 'plugin.host == \"n1\"', hosts: 'target.groups contains \"nomad\"' }
 secrets:
   NOMAD: { env: NOMAD }
 ";
@@ -432,7 +440,7 @@ secrets:
         assert_eq!(rows[0].labels["tier"], "gold");
 
         // Dropped from the repository: the row stays, operator-owned.
-        let rev3 = Arc::new(revision("version: 2\n"));
+        let rev3 = Arc::new(revision("version: 3\n"));
         let rows = store
             .call(move |db| {
                 assert_eq!(sync_declared(db, &rev3, now)?, vec!["home-nomad"]);
@@ -449,8 +457,8 @@ secrets:
             description: String::new(),
             api: None,
             ui: None,
-            nodes: Some("host.labels.nomad == true".into()),
-            executors: None,
+            nodes: Some("target.labels.nomad == true".into()),
+            executors: Some("plugin.host == \"n1\"".into()),
             identity: ClusterSpec::default_identity(),
             cluster: None,
             scope: Default::default(),
@@ -466,15 +474,15 @@ secrets:
         assert_eq!(check_spec("c", &ok, &[], Some(&rev)), Ok(()));
 
         let mut bad = ok.clone();
-        bad.nodes = Some("cluster.labels.x == 1".into());
+        bad.nodes = Some("plugin.host == \"n1\"".into());
         assert!(
             check_spec("c", &bad, &[], None)
                 .unwrap_err()
-                .contains("cluster.*")
+                .contains("plugin.")
         );
 
         let mut bad = ok.clone();
-        bad.nodes = Some("host.labels.x ==".into());
+        bad.nodes = Some("target.labels.x ==".into());
         assert!(
             check_spec("c", &bad, &[], None)
                 .unwrap_err()

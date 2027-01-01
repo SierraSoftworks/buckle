@@ -227,6 +227,16 @@ pub(super) fn yaml_strings<'a>(value: &'a serde_yaml::Value, out: &mut Vec<&'a s
     }
 }
 
+/// Every string in `value` as the templater reads it, one per line: what to
+/// search for the names a template may mention. YAML would escape the quotes
+/// in `units['terraform/dns']`.
+pub fn template_text(value: &impl serde::Serialize) -> String {
+    let value = serde_yaml::to_value(value).unwrap_or_default();
+    let mut strings = Vec::new();
+    yaml_strings(&value, &mut strings);
+    strings.join("\n")
+}
+
 /// Static validation of a revision (design §03, §04, §05, §06): `needs`
 /// resolve and form a DAG, task and health kinds exist, handler
 /// references resolve, every referenced secret is declared, templates compile.
@@ -777,9 +787,7 @@ pub fn secret_names_for_host(revision: &Revision, ctx: &HostContext) -> BTreeSet
     let mut names = BTreeSet::new();
     for module in possible_modules(revision, ctx) {
         let cfg = &module.config;
-        if let Ok(yaml) = serde_yaml::to_string(cfg) {
-            names.extend(secret_references(&yaml));
-        }
+        names.extend(secret_references(&template_text(cfg)));
         for (_, template) in &module.templates {
             names.extend(secret_references(template));
         }
@@ -791,14 +799,11 @@ pub fn secret_names_for_host(revision: &Revision, ctx: &HostContext) -> BTreeSet
         {
             continue;
         }
-        if let Ok(yaml) = serde_yaml::to_string(&overlay.values) {
-            names.extend(secret_references(&yaml));
-        }
+        names.extend(secret_references(&template_text(&overlay.values)));
         if let Some(file) = &overlay.file
             && let Some(value) = revision.var_files.get(file)
-            && let Ok(yaml) = serde_yaml::to_string(value)
         {
-            names.extend(secret_references(&yaml));
+            names.extend(secret_references(&template_text(value)));
         }
     }
     names.retain(|n| revision.fleet.secrets.contains_key(n));
@@ -850,9 +855,7 @@ pub fn secret_names_for_cluster(
 ) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for workload in super::targets::selected_workloads(revision, ctx) {
-        if let Ok(yaml) = serde_yaml::to_string(&workload.config) {
-            names.extend(secret_references(&yaml));
-        }
+        names.extend(secret_references(&template_text(&workload.config)));
         for (_, template) in &workload.templates {
             names.extend(secret_references(template));
         }
@@ -863,14 +866,11 @@ pub fn secret_names_for_cluster(
         {
             continue;
         }
-        if let Ok(yaml) = serde_yaml::to_string(&overlay.values) {
-            names.extend(secret_references(&yaml));
-        }
+        names.extend(secret_references(&template_text(&overlay.values)));
         if let Some(file) = &overlay.file
             && let Some(value) = revision.var_files.get(file)
-            && let Ok(yaml) = serde_yaml::to_string(value)
         {
-            names.extend(secret_references(&yaml));
+            names.extend(secret_references(&template_text(value)));
         }
     }
     names.extend(identity.map(str::to_owned));
@@ -919,6 +919,33 @@ mod secret_scope_tests {
         );
         let rev = super::super::loader::load_dir(repo.path(), RevisionId::new("r")).unwrap();
         (repo, rev)
+    }
+
+    /// A name in quotes is found in a unit's own keys as in a template file,
+    /// however YAML would quote the string around it.
+    #[test]
+    fn names_in_quotes_are_found_in_a_units_keys() {
+        let config = crate::model::ModuleConfig::parse(
+            "web",
+            r#"spec:
+  tasks:
+    - command.run:
+        run: [echo, "{{ units['terraform/dns'].outputs.zone }}"]
+        env: { A: "{{ secrets['TOKEN'] }}" }
+"#,
+        )
+        .unwrap();
+        let text = template_text(&config);
+        assert_eq!(
+            secret_references(&text).into_iter().collect::<Vec<_>>(),
+            ["TOKEN"]
+        );
+        let reads = crate::stacks::output_references(&text);
+        assert!(
+            reads
+                .into_iter()
+                .eq([crate::stacks::OutputRef::new("dns", "zone")])
+        );
     }
 
     fn host(site: &str) -> HostIdentity {

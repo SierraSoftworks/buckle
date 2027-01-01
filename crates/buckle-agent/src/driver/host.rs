@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn drift_runs_never_remove_and_planning_may_only_write_the_scratch_dir() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("buckle.yaml"), "version: 2\n").expect("write");
+        std::fs::write(dir.path().join("buckle.yaml"), "version: 3\n").expect("write");
         let revision = Arc::new(
             buckle_core::engine::loader::load_dir(
                 dir.path(),
@@ -320,19 +320,19 @@ mod tests {
         const SECRET: &str = "hunter2-SENTINEL";
         let dir = tempfile::tempdir().expect("tempdir");
         let (repo, file) = (dir.path().join("repo"), dir.path().join("app.conf"));
-        std::fs::create_dir_all(repo.join("modules/app")).expect("mkdir");
+        std::fs::create_dir_all(repo.join("host/app")).expect("mkdir");
         std::fs::write(
             repo.join("buckle.yaml"),
-            "version: 2\nsecrets:\n  DB: { env: DB }\n",
+            "version: 3\nsecrets:\n  DB: { env: DB }\n",
         )
         .expect("write");
         let module = format!(
-            "name: app\ntasks:\n  - file.template: {{ dest: {file:?}, src: app.conf.j2 }}\nhealth:\n  - file: {{ path: {file:?} }}\n"
+            "health:\n  - file: {{ path: {file:?} }}\nspec:\n  tasks:\n    - file.template: {{ dest: {file:?}, src: app.conf.j2 }}\n"
         );
-        std::fs::write(repo.join("modules/app/module.yaml"), module).expect("write");
-        std::fs::create_dir_all(repo.join("modules/app/files")).expect("mkdir");
+        std::fs::write(repo.join("host/app/unit.yaml"), module).expect("write");
+        std::fs::create_dir_all(repo.join("host/app")).expect("mkdir");
         std::fs::write(
-            repo.join("modules/app/files/app.conf.j2"),
+            repo.join("host/app/app.conf.j2"),
             "password={{ secrets.DB }}\n",
         )
         .expect("write");

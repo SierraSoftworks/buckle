@@ -26,7 +26,7 @@ fn fleet(template: &str) -> Fleet {
     common::app_module(base.buckle_yaml(yaml), 1)
         .module(
             "db",
-            "name: db\ntasks:\n  - file.template: { src: credentials.j2, dest: /etc/db/credentials, mode: \"0600\" }\n",
+            "spec:\n  tasks:\n    - file.template: { src: credentials.j2, dest: /etc/db/credentials, mode: \"0600\" }\n",
         )
         .file("db", "credentials.j2", template)
 }
@@ -180,7 +180,7 @@ fn task_field_fleet() -> Fleet {
     );
     common::app_module(base.buckle_yaml(yaml), 1).module(
         "accounts",
-        "name: accounts\ntasks:\n  - user.account:\n      name: alice\n      password: '{{ secrets.db_password }}'\n  - command.run:\n      run: [\"echo\", \"hi\"]\n      unless: [\"probe\"]\n      env:\n        TOKEN: '{{ secrets.db_password }}'\n",
+        "spec:\n  tasks:\n    - user.account:\n        name: alice\n        password: '{{ secrets.db_password }}'\n    - command.run:\n        run: [\"echo\", \"hi\"]\n        unless: [\"probe\"]\n        env:\n          TOKEN: '{{ secrets.db_password }}'\n",
     )
 }
 

@@ -11,7 +11,7 @@ use buckle_integration::{World, rollout_host};
 const REVIEWED: &str =
     "    - { name: everyone, select: 'true', parallel: 10, approval: required, bake: 1s }\n";
 
-const DB_MODULE: &str = "name: db\nwhen: 'host.labels.role == \"db\"'\ntasks:\n  - file.copy: { src: db.conf, dest: /etc/db.conf }\n";
+const DB_MODULE: &str = "when: 'target.labels.role == \"db\"'\nspec:\n  tasks:\n    - file.copy: { src: db.conf, dest: /etc/db.conf }\n";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_revision_is_validated_rolled_out_and_planned_everywhere_with_plans_grouped_by_digest()

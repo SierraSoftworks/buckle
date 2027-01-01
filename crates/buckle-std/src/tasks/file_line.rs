@@ -59,7 +59,7 @@ use tracing::instrument;
 /// The resource is identified by `path` and `regex` when a `regex` is given
 /// (else by `path` and `line`), so changing the `line` of a regex task updates
 /// the same line in place and removal still restores the text from before
-/// Buckle's first edit. Edits of one file are serialised across modules.
+/// Buckle's first edit. Edits of one file are serialised across units.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {

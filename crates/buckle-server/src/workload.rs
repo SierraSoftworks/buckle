@@ -1,19 +1,22 @@
 //! Workload identity for executors running inside a cluster
 //! (`agents.auth: workload_identity`). The executor presents the token its
 //! scheduler gave it (a Nomad workload identity, a projected ServiceAccount
-//! token); the server accepts it when it is signed by one of the cluster's
-//! keys, is meant for `buckle`, and names one of the cluster's `trust`
-//! subjects.
+//! token); the server accepts it when it is signed by one of the issuer's
+//! keys, is meant for `buckle`, and names someone who may serve a cluster:
+//! whom its `served_by` lets in (`fleet.issuers` and `fleet.targets` in
+//! buckle.yaml), or for a cluster added through the API one of the subjects
+//! of its own `trust`.
 //!
-//! Keys come from three places: the `trust.jwks_url` the server fetches
-//! (cached for an hour, refetched at most once a minute for an unknown
-//! `kid`), the `trust.keys` pinned in the cluster's spec, and keys learned
-//! from the executor. An executor relays the key set it reads inside the
+//! Keys come from three places: the URL the server fetches (cached for an
+//! hour, refetched at most once a minute for an unknown `kid`), the keys
+//! pinned in the configuration, and keys learned from the executor. An executor relays the key set it reads inside the
 //! cluster; the server learns it only once the token has verified against
 //! a key it already trusted and the relayed set holds that same key, so a
 //! relay can follow the cluster's key rotation but never introduce trust.
 
-use buckle_api::{ClusterKind, ClusterTrust};
+use buckle_api::ClusterTrust;
+use buckle_core::engine::Revision;
+use buckle_core::selectors::{PluginIdentity, references};
 use jsonwebtoken::jwk::{Jwk, JwkSet};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -37,27 +40,104 @@ const ACCEPTED_ALGORITHMS: &[jsonwebtoken::Algorithm] = &[
     jsonwebtoken::Algorithm::EdDSA,
 ];
 
-/// The kv key holding the key set learned for a cluster.
-pub fn learned_key(cluster: &str) -> String {
-    format!("trust/{cluster}/jwks")
+/// The kv key holding the key set learned for an issuer.
+pub fn learned_key(issuer: &str) -> String {
+    format!("trust/{issuer}/jwks")
 }
 
-/// A cluster that might accept a token.
+/// A cluster that might accept a token of an issuer.
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub cluster: String,
-    pub kind: ClusterKind,
+    /// What `plugin.issuer` reads: the issuer's name in `fleet.issuers`, or
+    /// `target:ID` for a cluster added through the API, which no name there
+    /// can be.
+    pub issuer: String,
     pub trust: ClusterTrust,
+    pub accepts: Accepts,
     /// The key set learned from its executors before (JWKS JSON).
     pub learned: Option<String>,
+}
+
+/// Whose tokens of its issuer a cluster accepts.
+#[derive(Debug, Clone)]
+pub enum Accepts {
+    Subjects(Vec<String>),
+    /// A target's `served_by`.
+    Plugins(buckle_core::Filter),
+}
+
+impl Accepts {
+    /// A selector that reads no `plugin.subject` was not written with the
+    /// jobs of an issuer in mind (`plugin.host != "edge"`), so it lets none
+    /// of them in.
+    fn admits(&self, issuer: &str, subject: &str) -> bool {
+        match self {
+            Accepts::Subjects(subjects) => subjects.iter().any(|s| s == subject),
+            Accepts::Plugins(served_by) => {
+                references(served_by.raw())
+                    .iter()
+                    .any(|k| k == "plugin.subject")
+                    && PluginIdentity {
+                        issuer: Some(issuer.to_owned()),
+                        subject: Some(subject.to_owned()),
+                        ..Default::default()
+                    }
+                    .matches(served_by)
+            }
+        }
+    }
+}
+
+/// The clusters a token may be for: each that `revision` declares with each
+/// of its issuers, and each of `clusters` that was added through the API and
+/// has a `trust` of its own. Parts of a cluster are served by its executor.
+pub fn candidates(
+    revision: Option<&Revision>,
+    clusters: &[crate::store::HostRecord],
+) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    if let Some(fleet) = revision.map(|r| &r.fleet.fleet) {
+        for (cluster, decl) in &fleet.clusters {
+            let (None, Some(served_by)) = (&decl.cluster, &decl.served_by) else {
+                continue;
+            };
+            out.extend(fleet.issuers.iter().map(|(name, issuer)| Candidate {
+                cluster: cluster.clone(),
+                issuer: name.clone(),
+                trust: ClusterTrust {
+                    jwks_url: issuer.jwks.clone(),
+                    keys: issuer.keys_json(),
+                    issuer: issuer.issuer.clone(),
+                    subjects: Vec::new(),
+                },
+                accepts: Accepts::Plugins(served_by.clone()),
+                learned: None,
+            }));
+        }
+    }
+    for row in clusters {
+        let Some(info) = &row.cluster else { continue };
+        if let (false, None, Some(trust)) = (info.declared, &info.spec.cluster, &info.spec.trust) {
+            out.push(Candidate {
+                cluster: row.id.clone(),
+                issuer: format!("target:{}", row.id),
+                accepts: Accepts::Subjects(trust.subjects(info.spec.kind)),
+                trust: (**trust).clone(),
+                learned: None,
+            });
+        }
+    }
+    out
 }
 
 /// A token one cluster accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
     pub cluster: String,
+    pub issuer: String,
     pub subject: String,
-    /// A key set to remember for the cluster, when the executor relayed one
+    /// A key set to remember for the issuer, when the executor relayed one
     /// that holds the key that verified its token and differs from what
     /// was learned before.
     pub learn: Option<String>,
@@ -121,7 +201,7 @@ impl WorkloadTrust {
         }
         match accepted.len() {
             0 if refusals.is_empty() => Err(
-                "No cluster's trust holds the key that signed this workload identity token."
+                "No issuer that the fleet knows holds the key that signed this workload identity token."
                     .to_owned(),
             ),
             0 => Err(format!(
@@ -132,12 +212,13 @@ impl WorkloadTrust {
                 let (c, subject, jwk) = accepted.remove(0);
                 Ok(Verified {
                     cluster: c.cluster.clone(),
+                    issuer: c.issuer.clone(),
                     subject,
                     learn: learnable(relayed, &kid, &jwk, c.learned.as_deref()),
                 })
             }
             _ => Err(format!(
-                "The workload identity token is accepted by several clusters ({}); give each cluster its own subjects.",
+                "The workload identity token is accepted by several clusters ({}); let each cluster's executor have its own job or ServiceAccount, and name it in the cluster's `served_by`.",
                 accepted
                     .iter()
                     .map(|(c, ..)| c.cluster.as_str())
@@ -265,29 +346,31 @@ fn check(
         _ => "the token's signature or claims do not verify".to_owned(),
     })?
     .claims;
-    let subject =
-        subject(c.kind, &claims).ok_or_else(|| "the token names no subject".to_owned())?;
-    if c.trust.subjects(c.kind).contains(&subject) {
+    let subject = subject(&claims).ok_or_else(|| "the token names no subject".to_owned())?;
+    if c.accepts.admits(&c.issuer, &subject) {
         Ok(subject)
     } else {
-        Err(format!("'{subject}' is not one of its trusted subjects"))
+        Err(match &c.accepts {
+            Accepts::Subjects(_) => format!("'{subject}' is not one of its trusted subjects"),
+            Accepts::Plugins(_) => format!(
+                "its `served_by` does not select '{subject}' of the issuer '{}'",
+                c.issuer
+            ),
+        })
     }
 }
 
 /// Who a token names: `namespace/job` for a Nomad workload identity, else
 /// `sub`.
-fn subject(
-    kind: ClusterKind,
-    claims: &serde_json::Map<String, serde_json::Value>,
-) -> Option<String> {
+fn subject(claims: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     let text = |k: &str| {
         claims
             .get(k)
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
     };
-    match (kind, text("nomad_namespace"), text("nomad_job_id")) {
-        (ClusterKind::Nomad, Some(ns), Some(job)) => Some(format!("{ns}/{job}")),
+    match (text("nomad_namespace"), text("nomad_job_id")) {
+        (Some(ns), Some(job)) => Some(format!("{ns}/{job}")),
         _ => text("sub").map(str::to_owned),
     }
 }

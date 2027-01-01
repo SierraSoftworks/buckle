@@ -59,7 +59,8 @@ pub(crate) fn mint(key: &Key, kid: &str, claims: &serde_json::Value) -> String {
 fn pinned(cluster: &str, keys: &[&Key]) -> Candidate {
     Candidate {
         cluster: cluster.into(),
-        kind: ClusterKind::Nomad,
+        issuer: "nomad".into(),
+        accepts: Accepts::Subjects(vec!["default/buckle-executor".into()]),
         trust: ClusterTrust {
             keys: Some(jwks(keys)),
             ..Default::default()
@@ -108,7 +109,7 @@ async fn tokens_the_cluster_did_not_mean_for_its_executor_are_refused(
 async fn an_issuer_and_subjects_narrow_what_is_accepted() {
     let mut c = pinned("home-nomad", &[&CLUSTER]);
     c.trust.issuer = Some("https://other".into());
-    c.trust.subjects = vec!["ops/runner".into()];
+    c.accepts = Accepts::Subjects(vec!["ops/runner".into()]);
     let token = mint(&CLUSTER, "k1", &nomad_claims("buckle-executor"));
     let err = WorkloadTrust::default()
         .verify(&[c.clone()], &token, None)
@@ -163,7 +164,8 @@ async fn keys_are_fetched_from_the_clusters_jwks_url() {
         .await;
     let c = Candidate {
         cluster: "home-nomad".into(),
-        kind: ClusterKind::Nomad,
+        issuer: "nomad".into(),
+        accepts: Accepts::Subjects(vec!["default/buckle-executor".into()]),
         trust: ClusterTrust {
             jwks_url: Some(format!("{}/.well-known/jwks.json", server.uri())),
             ..Default::default()
@@ -236,10 +238,10 @@ async fn a_token_two_clusters_accept_is_refused() {
 
 #[test]
 fn kubernetes_tokens_are_named_by_their_subject() {
-    let claims = serde_json::json!({ "sub": "system:serviceaccount:buckle-system:buckle-executor", "nomad_job_id": "x" });
+    let claims = serde_json::json!({ "sub": "system:serviceaccount:buckle-system:buckle-executor", "kubernetes.io": {} });
     let claims = claims.as_object().unwrap();
     assert_eq!(
-        subject(ClusterKind::Kubernetes, claims).as_deref(),
+        subject(claims).as_deref(),
         Some("system:serviceaccount:buckle-system:buckle-executor")
     );
 }

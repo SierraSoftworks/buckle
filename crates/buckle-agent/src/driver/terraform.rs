@@ -102,7 +102,7 @@ pub(crate) fn state_key(rev: &Revision, secrets: &SecretStore) -> buckle_core::R
     key.ok_or_else(|| {
         buckle_core::error::user(
             "The server did not send the secret that the state of stacks is encrypted with.",
-            &["Check that the secret `fleet.stacks.state_key` names has a value on the server, and that its `hosts` select this host."],
+            &["Check that the secret that `fleet.state.key` names has a value on the server, and that its `allow` selects this host."],
         )
     })
 }
@@ -299,16 +299,16 @@ mod tests {
             let all = std::fs::Permissions::from_mode(0o755);
             std::fs::set_permissions(dir.path(), all).expect("chmod");
         }
-        let stack = dir.path().join("repo/stacks/dns");
+        let stack = dir.path().join("repo/terraform/dns");
         std::fs::create_dir_all(&stack).expect("mkdir");
         for (path, content) in [
             (
                 "../../buckle.yaml",
-                "version: 2\nsecrets:\n  state_key: { file: state_key }\n  DB: { file: db }\nfleet:\n  runners: { home: { hosts: 'true' } }\n  stacks: { state_key: state_key }\n",
+                "version: 3\nsecrets:\n  state_key: { file: state_key }\n  DB: { file: db }\nfleet:\n  targets:\n    home: { driver: terraform, served_by: 'true' }\n  state: { key: state_key }\n",
             ),
             (
-                "stack.yaml",
-                "name: dns\nrunner: home\nvars: { db: '{{ secrets.DB }}' }\nhealth:\n  - file: { path: / }\n",
+                "unit.yaml",
+                "vars: { db: '{{ secrets.DB }}' }\nhealth:\n  - file: { path: / }\n",
             ),
             (
                 "main.tf",

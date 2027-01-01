@@ -1,0 +1,39 @@
+description: Docker Engine from Docker's own apt repository, with log rotation configured.
+when: 'target.groups contains "nomad-clients"'
+labels: { docker: true }
+vars:
+  docker_log_opts: { max-size: 10m, max-file: "3" }     # a typed map, rendered with `to_json`
+
+health:
+  - name: daemon
+    systemd: { unit: docker, state: active, min_uptime: 15s }
+spec:
+  tasks:
+    - apt.repository:
+        name: docker
+        uri: 'https://download.docker.com/linux/{{ vars.apt_distro }}'
+        suites: ['{{ target.facts.os.codename }}']
+        components: [stable]
+        signed_by: { url: 'https://download.docker.com/linux/{{ vars.apt_distro }}/gpg' }
+      tags: [network]
+
+    - apt.package:
+        names: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin]
+      # Dropping this unit from the config must not apt-remove the engine from
+      # under containers that are still running; uninstalling it is a deliberate act.
+      removal: keep
+
+    - file.directory: { path: /etc/docker, mode: "0755" }
+    - file.template:
+        src: daemon.json.j2
+        dest: /etc/docker/daemon.json
+        mode: "0644"
+      # The engine restarts, and so must Nomad: its Docker driver only fingerprints
+      # the daemon at start. Another unit's handler is named as `host/unit:handler`.
+      notify: [restart, host/nomad:restart]
+
+    - systemd.unit: { name: docker, enabled: true, active: true }
+
+  handlers:
+    restart:
+      systemd.restart: { name: docker }

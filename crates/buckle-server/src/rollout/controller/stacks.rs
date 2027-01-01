@@ -22,7 +22,7 @@
 
 use super::super::model::{AppliedStack, SettledStack, StackRow};
 use super::*;
-use buckle_core::model::Need;
+use buckle_core::model::Driver;
 use buckle_core::stacks::{OutputRef, of_target};
 use std::sync::Arc;
 
@@ -160,7 +160,7 @@ impl Controller {
                         theirs.stack(other).is_some_and(|s| {
                             s.needs(theirs)
                                 .iter()
-                                .any(|n| matches!(n, Need::Stack(s) if s == name))
+                                .any(|n| n.on(Driver::Terraform) == Some(name))
                         })
                     })
                     .map(|(other, ..)| (*other).clone())
@@ -484,7 +484,7 @@ impl Controller {
         }
         let info = &self.stacks.get(target)?.info;
         let hosts = match fleet.fleet.runners.get(&info.runner) {
-            Some(runner) => runner.hosts.clone(),
+            Some(runner) => runner.served_by.clone()?,
             None => buckle_core::Filter::new(&info.runner_hosts).ok()?,
         };
         Some((info.runner.clone(), hosts))
@@ -501,7 +501,7 @@ impl Controller {
         let Some((_, hosts)) = self.runner_of(target, fleet) else {
             return Vec::new();
         };
-        let mut found: Vec<String> = crate::targets::runner_hosts(&hosts, fleet, targets)
+        let mut found: Vec<String> = crate::targets::runner_hosts(Some(&hosts), fleet, targets)
             .filter(|(h, facts)| self.runner_lacks(h, facts).is_none())
             .map(|(h, _)| h.id.clone())
             .collect();

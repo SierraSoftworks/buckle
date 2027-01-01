@@ -95,12 +95,12 @@ async fn a_paused_host_stops_correcting_drift() {
 async fn a_phase_over_its_failure_budget_does_not_complete_while_the_failure_stands() {
     let fleet = |n: u32| {
         let deploy = if n > 1 {
-            "  - command.run: { run: [deploy-app], creates: /etc/app/deployed }\n"
+            "    - command.run: { run: [deploy-app], creates: /etc/app/deployed }\n"
         } else {
             ""
         };
         Fleet::with_phases("", "    - { name: fleet, select: 'true', parallel: 10, approval: auto, bake: 1s, max_failures: 0 }\n")
-            .module("app", format!("name: app\ntasks:\n  - file.copy: {{ src: app.conf, dest: /etc/app/app.conf }}\n{deploy}"))
+            .module("app", format!("spec:\n  tasks:\n    - file.copy: {{ src: app.conf, dest: /etc/app/app.conf }}\n{deploy}"))
             .file("app", "app.conf", common::app_conf(n))
     };
     let mut world = World::start(fleet(1)).await;
@@ -171,7 +171,7 @@ async fn a_rotated_secret_is_a_fingerprint_change_on_the_line_that_uses_it() {
         base.buckle_yaml(yaml)
             .module(
                 "svc",
-                "name: svc\ntasks:\n  - file.template: { src: svc.j2, dest: /etc/svc.conf }\n",
+                "spec:\n  tasks:\n    - file.template: { src: svc.j2, dest: /etc/svc.conf }\n",
             )
             .file("svc", "svc.j2", template)
     };
@@ -213,7 +213,7 @@ async fn a_boolean_label_selects_the_same_modules_on_the_agent_as_on_the_server(
     let fleet = common::app(ONE_PHASE, 1)
         .module(
             "canary_only",
-            "name: canary_only\nwhen: 'host.labels.canary == true'\ntasks:\n  - file.copy: { src: flag, dest: /etc/canary }\n",
+            "when: 'target.labels.canary == true'\nspec:\n  tasks:\n    - file.copy: { src: flag, dest: /etc/canary }\n",
         )
         .file("canary_only", "flag", "yes\n");
     let mut world = World::start(fleet).await;

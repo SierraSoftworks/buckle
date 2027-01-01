@@ -428,7 +428,7 @@ pub async fn start_rollout(
         ));
     }
     if !found.suspended.is_empty() {
-        tracing::info!(module = %body.module, action = %body.action, suspended = ?found.suspended, "the action leaves out the targets its module is suspended on");
+        tracing::info!(module = %body.module, action = %body.action, suspended = ?found.suspended, "the action leaves out the targets its unit is suspended on");
     }
     let found = found.action;
     if found.action.confirm && body.note.trim().is_empty() {

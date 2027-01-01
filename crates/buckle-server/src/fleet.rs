@@ -1,12 +1,11 @@
 //! Evaluating the fleet configuration against targets: labels, groups,
-//! phases. A host's context reads as `host.*`, a cluster target's as
-//! `cluster.*`, a stack's as `stack.*`; the same groups and phase selectors
-//! are evaluated against each, matching only the kind they are written for.
+//! phases. Every target reads as `target.*`, a placement's unit as `unit.*`,
+//! so the same groups and phase selectors are evaluated against each.
 
 use crate::store::HostRecord;
 use buckle_api::TargetKind;
-use buckle_core::model::{FleetConfig, PhasePolicy, RolloutPolicy};
-use buckle_core::selectors::{HostContext, HostIdentity, Labels, StackScope};
+use buckle_core::model::{Driver, FleetConfig, PhasePolicy, RolloutPolicy, UnitId};
+use buckle_core::selectors::{HostContext, HostIdentity, Labels, PluginIdentity, UnitScope};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -66,12 +65,20 @@ pub fn missing_reserved(labels: &BTreeMap<String, String>, fleet: &FleetConfig) 
         .collect()
 }
 
-/// The context `fleet`'s trust decisions are evaluated in for a host
-/// (`executors`, an identity's `hosts`, a secret's `hosts`): its id, the
-/// tags the server verified and its reserved labels. Nothing the agent
-/// reports is in it.
-pub fn trust_context(host: &HostRecord, fleet: &FleetConfig) -> HostContext {
-    buckle_core::engine::trust::trust_context(
+/// Who the plugin on `host` is to `fleet`'s trust decisions (`served_by`,
+/// an identity's or a secret's `allow`): its host, the tags the server
+/// verified and its reserved labels, or for one inside a cluster the token
+/// it proved itself with. Nothing the plugin reports is in it.
+pub fn trust_context(host: &HostRecord, fleet: &FleetConfig) -> PluginIdentity {
+    if host.executor_of().is_some() {
+        let workload = host.workload();
+        return PluginIdentity {
+            issuer: workload.map(|(issuer, _)| issuer.to_owned()),
+            subject: workload.map(|(_, subject)| subject.to_owned()),
+            ..Default::default()
+        };
+    }
+    buckle_core::engine::trust::agent_identity(
         fleet,
         &host.id,
         host.verified_tags.as_deref(),
@@ -96,8 +103,7 @@ pub fn host_context(
     with_groups(ctx, fleet)
 }
 
-/// The selector context of a cluster target: `cluster.id`, `cluster.kind`,
-/// `cluster.labels.*` and the groups written over `cluster.*`.
+/// The selector context of a cluster target.
 pub fn cluster_context(
     id: &str,
     kind: buckle_api::ClusterKind,
@@ -109,7 +115,7 @@ pub fn cluster_context(
             id: id.to_owned(),
             labels: labels_to_core(labels),
         },
-        crate::targets::core_kind(kind),
+        crate::targets::core_kind(kind).into(),
     );
     with_groups(ctx, fleet)
 }
@@ -144,12 +150,19 @@ pub fn record_context(
         }
         (TargetKind::Stack, _) => {
             let info = host.stack.clone().unwrap_or_default();
-            let ctx = HostContext::for_stack(StackScope {
-                name: crate::targets::stack_name(host).to_owned(),
-                runner: info.runner,
-                labels: labels_to_core(&host.effective_labels()),
-                tags: info.tags,
-            });
+            let runner = fleet.fleet.runners.get(&info.runner);
+            let ctx = HostContext::for_stack(
+                HostIdentity {
+                    labels: runner
+                        .map(|r| buckle_core::model::selector_labels(&r.labels))
+                        .unwrap_or_default(),
+                    id: info.runner,
+                },
+                UnitScope {
+                    path: UnitId::new(Driver::Terraform, crate::targets::stack_name(host)),
+                    labels: labels_to_core(&host.effective_labels()),
+                },
+            );
             with_groups(ctx, fleet)
         }
         _ => {
@@ -187,7 +200,7 @@ pub fn effective_phases(policy: &RolloutPolicy) -> Vec<PhasePolicy> {
     }
 }
 
-/// How the cluster target `name` grants identities: its `fleet.clusters`
+/// How the cluster target `name` grants identities: its `fleet.targets`
 /// declaration in `fleet`, else the stored cluster record (one created
 /// through the API, or no longer declared). `None` when neither defines it.
 pub fn cluster_trust(
@@ -200,8 +213,8 @@ pub fn cluster_trust(
         return Some(crate::identity::ClusterTrust {
             target: name.to_owned(),
             cluster: decl.cluster.clone().unwrap_or_else(|| name.to_owned()),
-            nodes: decl.nodes.clone(),
-            executors: decl.executors().cloned(),
+            nodes: decl.hosts.clone(),
+            executors: decl.served_by.clone(),
             scoped: decl.cluster.is_some(),
             buckle_jwt: decl.identity == ClusterIdentity::BuckleJwt,
         });
@@ -214,7 +227,7 @@ pub fn cluster_trust(
         target: name.to_owned(),
         cluster: info.spec.cluster.clone().unwrap_or_else(|| name.to_owned()),
         nodes: filter(info.spec.nodes.as_deref()),
-        executors: filter(info.spec.executors()),
+        executors: filter(info.spec.executors.as_deref()),
         scoped: info.spec.cluster.is_some(),
         buckle_jwt: ClusterIdentity::parse(&info.spec.identity) == Ok(ClusterIdentity::BuckleJwt),
     })
@@ -231,16 +244,16 @@ mod tests {
     use rstest::rstest;
 
     const FLEET: &str = r#"
-version: 2
+version: 3
 fleet:
   groups:
-    canary: 'host.labels.canary == true'
-    home: 'host.labels.site == "home"'
-    home_canary: 'host.groups contains "home" && host.groups contains "canary"'
+    canary: 'target.labels.canary == true'
+    home: 'target.labels.site == "home"'
+    home_canary: 'target.groups contains "home" && target.groups contains "canary"'
 rollout:
   phases:
-    - { name: canary, select: 'host.groups contains "canary"' }
-    - { name: home, select: 'host.groups contains "home"' }
+    - { name: canary, select: 'target.groups contains "canary"' }
+    - { name: home, select: 'target.groups contains "home"' }
 "#;
 
     fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -275,32 +288,33 @@ rollout:
     }
 
     const ZONED: &str = r#"
-version: 2
+version: 3
 fleet:
   labels:
     reserved: [zone]
   groups:
-    home: 'host.labels.zone == "home"'
-    edge: 'host.facts.tailscale.tags contains "tag:edge"'
-    workers: 'host.labels.role == "worker"'
+    home: 'target.labels.zone == "home"'
+    edge: 'target.facts.tailscale.tags contains "tag:edge"'
+    workers: 'target.labels.role == "worker"'
 "#;
 
     /// What a host is selected on, against what it says about itself: a
     /// reserved label and its tags come from the server, everything else
     /// may be the agent's report.
     #[rstest]
-    #[case::report_alone(&[("zone", "home"), ("role", "worker")], &[], None, &["edge", "workers"], &[])]
-    #[case::server_set(&[("zone", "public")], &[("zone", "home")], None, &["home", "edge"], &["home"])]
-    #[case::reported_tags_stand_without_whois(&[], &[], None, &["edge"], &[])]
-    #[case::verified_tags_replace_the_report(&[], &[], Some(&["tag:core"][..]), &[], &[])]
-    #[case::verified_tag(&[("role", "worker")], &[], Some(&["tag:edge"][..]), &["edge", "workers"], &["edge"])]
+    #[case::report_alone(&[("zone", "home"), ("role", "worker")], &[], None, &["edge", "workers"], false, false)]
+    #[case::server_set(&[("zone", "public")], &[("zone", "home")], None, &["home", "edge"], true, false)]
+    #[case::reported_tags_stand_without_whois(&[], &[], None, &["edge"], false, false)]
+    #[case::verified_tags_replace_the_report(&[], &[], Some(&["tag:core"][..]), &[], false, false)]
+    #[case::verified_tag(&[("role", "worker")], &[], Some(&["tag:edge"][..]), &["edge", "workers"], false, true)]
     #[tokio::test]
     async fn selection_reads_reports_and_trust_reads_only_the_server(
         #[case] reported: &[(&str, &str)],
         #[case] set: &[(&str, &str)],
         #[case] verified: Option<&[&str]>,
         #[case] groups: &[&str],
-        #[case] trusted_groups: &[&str],
+        #[case] trusted_zone: bool,
+        #[case] trusted_tag: bool,
     ) {
         let fleet = FleetConfig::parse(ZONED).unwrap();
         let host = HostRecord::fixture("pi-1", reported, set, verified).await;
@@ -308,7 +322,11 @@ fleet:
         let facts = serde_json::json!({"tailscale": {"tags": ["tag:edge"]}});
         let selected = record_context(&host, &Arc::new(facts), &fleet);
         assert_eq!(selected.groups, groups);
-        assert_eq!(trust_context(&host, &fleet).groups, trusted_groups);
+        let plugin = trust_context(&host, &fleet);
+        let trusts = |f: &str| plugin.matches(&buckle_core::Filter::new(f).unwrap());
+        assert_eq!(trusts(r#"plugin.labels.zone == "home""#), trusted_zone);
+        assert_eq!(trusts(r#"plugin.tags contains "tag:edge""#), trusted_tag);
+        assert!(!trusts(r#"plugin.labels.role == "worker""#));
     }
 
     #[tokio::test]
@@ -336,7 +354,7 @@ fleet:
 
     #[test]
     fn no_phases_means_one_phase_for_everyone() {
-        let fleet = FleetConfig::parse("version: 2\n").unwrap();
+        let fleet = FleetConfig::parse("version: 3\n").unwrap();
         let phases = effective_phases(&fleet.rollout);
         assert_eq!(phases.len(), 1);
         let ctx = host_context("h", &BTreeMap::new(), &serde_json::Value::Null, &fleet);

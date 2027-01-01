@@ -219,7 +219,6 @@ fn info(description: &str) -> StackInfo {
         description: description.into(),
         runner: "home".into(),
         runner_hosts: SELECTOR.into(),
-        tags: vec![],
         removal: StackRemoval::Keep,
         drift_seconds: 24 * 3600,
     }

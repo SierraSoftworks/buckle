@@ -17,8 +17,8 @@ use std::path::PathBuf;
 /// `name` is the sysctl key (`net.ipv4.ip_forward`) and `value` its value; a
 /// bare YAML number or boolean is fine (`value: 1`). With `persist: true`
 /// (the default) the setting is written as `name = value` to `file`, which
-/// defaults to `/etc/sysctl.d/90-buckle-<module>.conf`; every `sysctl.param` in
-/// a module shares that file and other lines in it are preserved. Applying
+/// defaults to `/etc/sysctl.d/90-buckle-<unit>.conf`; every `sysctl.param` in
+/// a unit shares that file and other lines in it are preserved. Applying
 /// also runs `sysctl -w name=value` so the change takes effect immediately.
 /// With `persist: false` only the live value is managed.
 ///
@@ -40,7 +40,7 @@ pub struct Spec {
     /// Also write the setting to a sysctl.d file so it survives reboots.
     #[serde(default = "default_true")]
     pub persist: bool,
-    /// The file to persist into; defaults to `/etc/sysctl.d/90-buckle-<module>.conf`.
+    /// The file to persist into; defaults to `/etc/sysctl.d/90-buckle-<unit>.conf`.
     #[serde(default)]
     pub file: Option<PathBuf>,
 }

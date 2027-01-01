@@ -109,13 +109,13 @@ mod tests {
     #[test]
     fn tarballs_are_deterministic_and_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("buckle.yaml"), "version: 2\n").unwrap();
-        std::fs::create_dir_all(dir.path().join("modules/a/files")).unwrap();
-        std::fs::write(dir.path().join("modules/a/module.yaml"), "name: a\n").unwrap();
-        std::fs::write(dir.path().join("modules/a/files/x.j2"), "hi").unwrap();
-        std::fs::create_dir_all(dir.path().join("stacks/a/.terraform")).unwrap();
-        std::fs::write(dir.path().join("stacks/a/.terraform/x"), "x").unwrap();
-        std::fs::write(dir.path().join("stacks/a/.terraform.lock.hcl"), "lock").unwrap();
+        std::fs::write(dir.path().join("buckle.yaml"), "version: 3\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("host/a")).unwrap();
+        std::fs::write(dir.path().join("host/a/unit.yaml"), "").unwrap();
+        std::fs::write(dir.path().join("host/a/x.j2"), "hi").unwrap();
+        std::fs::create_dir_all(dir.path().join("terraform/a/.terraform")).unwrap();
+        std::fs::write(dir.path().join("terraform/a/.terraform/x"), "x").unwrap();
+        std::fs::write(dir.path().join("terraform/a/.terraform.lock.hcl"), "lock").unwrap();
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
         std::fs::write(dir.path().join(".git/HEAD"), "ref").unwrap();
         let a = build(dir.path()).unwrap();
@@ -129,11 +129,11 @@ mod tests {
         let target = out.path().join("tree");
         extract(&path, &target).unwrap();
         assert_eq!(
-            std::fs::read_to_string(target.join("modules/a/files/x.j2")).unwrap(),
+            std::fs::read_to_string(target.join("host/a/x.j2")).unwrap(),
             "hi"
         );
         assert!(!target.join(".git").exists());
-        assert!(target.join("stacks/a/.terraform.lock.hcl").exists());
-        assert!(!target.join("stacks/a/.terraform").exists());
+        assert!(target.join("terraform/a/.terraform.lock.hcl").exists());
+        assert!(!target.join("terraform/a/.terraform").exists());
     }
 }

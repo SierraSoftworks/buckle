@@ -20,7 +20,7 @@ pub fn app_module(fleet: Fleet, n: u32) -> Fleet {
     fleet
         .module(
             "app",
-            "name: app\ntasks:\n  - file.copy: { src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }\n",
+            "spec:\n  tasks:\n    - file.copy: { src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }\n",
         )
         .file("app", "app.conf", app_conf(n))
 }
@@ -37,7 +37,7 @@ pub fn checked_app_module_baking(fleet: Fleet, n: u32, bake: Option<&str>) -> Fl
     fleet
         .module(
             "app",
-            format!("name: app\n{bake}tasks:\n  - file.copy: {{ src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }}\nhealth:\n  - name: healthy\n    interval: 1s\n    file: {{ path: /run/app.healthy }}\n"),
+            format!("{bake}spec:\n  tasks:\n    - file.copy: {{ src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }}\nhealth:\n  - name: healthy\n    interval: 1s\n    file: {{ path: /run/app.healthy }}\n"),
         )
         .file("app", "app.conf", app_conf(n))
 }
@@ -47,7 +47,7 @@ pub const ONE_PHASE: &str =
     "    - { name: fleet, select: 'true', parallel: 10, approval: auto, bake: 1s }\n";
 
 /// Canary (one host, approval required) then everyone else.
-pub const CANARY_THEN_REST: &str = "    - { name: canary, select: 'host.groups contains \"canary\"', parallel: 1, approval: required, bake: 1s }\n    - { name: rest, select: 'true', parallel: 2, approval: auto, bake: 1s }\n";
+pub const CANARY_THEN_REST: &str = "    - { name: canary, select: 'target.groups contains \"canary\"', parallel: 1, approval: required, bake: 1s }\n    - { name: rest, select: 'true', parallel: 2, approval: auto, bake: 1s }\n";
 
 /// A fleet with `phases` and the unchecked `app` module at revision `n`.
 pub fn app(phases: &str, n: u32) -> Fleet {

@@ -465,13 +465,9 @@ mod tests {
         let cache = Arc::new(RevisionCache::new(data.path()));
         let builder = RevisionBuilder::new(store.clone(), cache.clone(), EventBus::default());
         let tree = data.path().join("tree");
-        std::fs::create_dir_all(tree.join("modules/a")).unwrap();
-        std::fs::write(tree.join("buckle.yaml"), "version: 2\n").unwrap();
-        std::fs::write(
-            tree.join("modules/a/module.yaml"),
-            "name: a\ntasks: {{{ broken",
-        )
-        .unwrap();
+        std::fs::create_dir_all(tree.join("host/a")).unwrap();
+        std::fs::write(tree.join("buckle.yaml"), "version: 3\n").unwrap();
+        std::fs::write(tree.join("host/a/unit.yaml"), "spec:\n  tasks: {{{ broken").unwrap();
         let rec = builder
             .build(
                 CommitInfo {
@@ -487,7 +483,7 @@ mod tests {
             .unwrap();
         assert_eq!(rec.status, RevisionStatus::Rejected);
         assert!(
-            rec.errors[0].contains("modules/a/module.yaml"),
+            rec.errors[0].contains("host/a/unit.yaml"),
             "{:?}",
             rec.errors
         );
@@ -510,7 +506,7 @@ mod tests {
     ) {
         let dir = cache.dir(id);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("buckle.yaml"), "version: 2\n").unwrap();
+        std::fs::write(dir.join("buckle.yaml"), "version: 3\n").unwrap();
         let rec = RevisionRecord {
             id: id.into(),
             commit: id.into(),
@@ -561,18 +557,15 @@ mod tests {
         for (id, on_disk) in [("counted", true), ("gone", false)] {
             if on_disk {
                 let dir = cache.dir(id);
-                std::fs::create_dir_all(dir.join("workloads/paste/files")).unwrap();
-                std::fs::write(dir.join("buckle.yaml"), "version: 2\n").unwrap();
+                std::fs::create_dir_all(dir.join("nomad/paste")).unwrap();
+                std::fs::write(dir.join("buckle.yaml"), "version: 3\n").unwrap();
                 std::fs::write(
-                    dir.join("workloads/paste/workload.yaml"),
-                    "name: paste\nresources: [paste.nomad.hcl]\n",
+                    dir.join("nomad/paste/unit.yaml"),
+                    "spec:\n  resources: [paste.nomad.hcl]\n",
                 )
                 .unwrap();
-                std::fs::write(
-                    dir.join("workloads/paste/files/paste.nomad.hcl"),
-                    "job \"paste\" {}",
-                )
-                .unwrap();
+                std::fs::write(dir.join("nomad/paste/paste.nomad.hcl"), "job \"paste\" {}")
+                    .unwrap();
             }
             let rec = RevisionRecord {
                 id: id.into(),

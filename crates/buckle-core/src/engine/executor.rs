@@ -235,7 +235,7 @@ pub(super) async fn apply_action(
             run.outcome
                 .error
                 .clone()
-                .map(|e| format!("module '{module}': {e}"))
+                .map(|e| format!("unit '{module}': {e}"))
         })
         .flatten();
     let failed_module = run.failed.then(|| module.to_owned());
@@ -1058,7 +1058,7 @@ impl<'a> Executor<'a> {
                         failing.join(", ")
                     ))
                     .with_advice([
-                        "Look at the failing checks on the host; the module was rolled back where a stable revision was available.",
+                        "Look at the failing checks on the host; the unit was rolled back where a stable revision was available.",
                     ]),
                 );
             }
@@ -1090,7 +1090,7 @@ impl<'a> Executor<'a> {
         let contexts = planner.contexts(facts);
         let selection = planner.select(&contexts)?;
         if let Some(i) = selection.indeterminate.iter().find(|i| i.module == module) {
-            tracing::warn!(buckle.module = module, reason = %i.reason, "the stable revision's selection of the module is indeterminate; not rolling back");
+            tracing::warn!(buckle.module = module, reason = %i.reason, "the stable revision's selection of the unit is indeterminate; not rolling back");
             return Ok(None);
         }
         // The whole stable selection's desired set, so that a resource another
@@ -1105,7 +1105,7 @@ impl<'a> Executor<'a> {
                 Ok(p) => prepared.push(p),
                 Err(err) if m.config.name == module => return Err(err),
                 Err(err) => {
-                    tracing::warn!(buckle.module = %m.config.name, error = %self.scrub(&err.message()), "a module of the stable revision could not be prepared; the rollback removes nothing");
+                    tracing::warn!(buckle.module = %m.config.name, error = %self.scrub(&err.message()), "a unit of the stable revision could not be prepared; the rollback removes nothing");
                     complete = false;
                 }
             }
@@ -1401,7 +1401,7 @@ impl<'a> Executor<'a> {
                             _ => None,
                         });
                         if let Some(why) = diverged {
-                            tracing::warn!(buckle.module = %name, why, "a deferred module diverged from its approved preview");
+                            tracing::warn!(buckle.module = %name, why, "a deferred unit diverged from its approved preview");
                             started_modules.insert(name.clone());
                             let mut outcome = ModuleOutcome::new(name, ModuleStatus::Failed)
                                 .with_error(ErrorReport::user(format!(
@@ -1435,7 +1435,7 @@ impl<'a> Executor<'a> {
                             }
                             Err(err) => {
                                 let report = self.report(&err);
-                                tracing::error!(buckle.module = %name, error = %report.message, causes = ?report.causes, "planning the deferred module failed");
+                                tracing::error!(buckle.module = %name, error = %report.message, causes = ?report.causes, "planning the deferred unit failed");
                                 // Nothing of it ran, so there is nothing to
                                 // roll back; its dependents never become ready.
                                 started_modules.insert(name.clone());
@@ -1691,11 +1691,7 @@ impl<'a> Executor<'a> {
                         || plan_errors.contains(&r.module)
                         || blocked_modules.contains(&r.module)
                 })
-                .filter_map(|r| {
-                    r.error
-                        .clone()
-                        .map(|e| format!("module '{}': {e}", r.module))
-                })
+                .filter_map(|r| r.error.clone().map(|e| format!("unit '{}': {e}", r.module)))
                 .collect();
             parts.extend(errors.iter().map(ErrorReport::one_line));
             if parts.is_empty() {

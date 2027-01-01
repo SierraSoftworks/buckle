@@ -31,7 +31,7 @@ pub fn render_plan(plan: &Plan, revision: &str, facts: Option<&serde_json::Value
     let total = selected.len() + plan.skipped.len();
     let _ = writeln!(
         out,
-        "selected  {}    ({} of {total} modules)",
+        "selected  {}    ({} of {total} units)",
         if selected.is_empty() {
             "(none)".to_owned()
         } else {
@@ -135,7 +135,7 @@ pub fn render_plan(plan: &Plan, revision: &str, facts: Option<&serde_json::Value
             !plan
                 .indeterminate
                 .iter()
-                .any(|i| w.starts_with(&format!("module '{}' ", i.module)))
+                .any(|i| w.starts_with(&format!("unit '{}' ", i.module)))
         })
         .collect();
     if !other_warnings.is_empty() {
@@ -150,7 +150,7 @@ pub fn render_plan(plan: &Plan, revision: &str, facts: Option<&serde_json::Value
     out.push('\n');
     let _ = writeln!(
         out,
-        "summary  {changed_modules} modules changed · {} changes · {} removals · {} deferred · plan digest {}",
+        "summary  {changed_modules} units changed · {} changes · {} removals · {} deferred · plan digest {}",
         plan.changes(),
         plan.removals.len(),
         plan.deferred.len(),
@@ -470,7 +470,7 @@ pub fn summary_line(outcome: &ApplyOutcome) -> String {
     );
     let mut parts = vec![result.to_owned()];
     if !modules.is_empty() {
-        parts.push(format!("modules: {}", join_counts(&modules)));
+        parts.push(format!("units: {}", join_counts(&modules)));
     }
     if !steps.is_empty() {
         parts.push(format!("steps: {}", join_counts(&steps)));
@@ -684,7 +684,7 @@ fn status_word(status: ModuleStatus) -> &'static str {
 pub fn render_health(report: &HealthReport, waived: &[String]) -> String {
     let mut out = String::new();
     if report.results.is_empty() {
-        out.push_str("no health checks declared for the selected modules\n");
+        out.push_str("no health checks declared for the selected units\n");
         return out;
     }
     for r in &report.results {
@@ -810,7 +810,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("selected  nomad profiler    (2 of 2 modules)"),
+            text.contains("selected  nomad profiler    (2 of 2 units)"),
             "{text}"
         );
         assert!(text.contains("nomad    needs: docker"), "{text}");
@@ -834,7 +834,7 @@ mod tests {
         );
         assert!(
             text.contains(&format!(
-                "summary  1 modules changed · 1 changes · 1 removals · 1 deferred · plan digest {}",
+                "summary  1 units changed · 1 changes · 1 removals · 1 deferred · plan digest {}",
                 plan.digest.short()
             )),
             "{text}"
@@ -1061,7 +1061,7 @@ mod tests {
         );
         let summary = text.lines().last().unwrap();
         assert!(
-            summary.contains("modules: 1 applied, 1 FAILED, 1 not started"),
+            summary.contains("units: 1 applied, 1 FAILED, 1 not started"),
             "{summary}"
         );
         assert!(
@@ -1190,7 +1190,7 @@ mod tests {
             ]);
         let mut plan = plan;
         plan.warnings = vec![
-            "module 'nomad' could not be planned: dump; it will not be applied".into(),
+            "unit 'nomad' could not be planned: dump; it will not be applied".into(),
             "something else".into(),
         ];
         let text = render_plan(&plan, "w", None);

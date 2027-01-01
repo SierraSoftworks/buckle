@@ -89,7 +89,7 @@ pub struct ApplyRunArgs {
     #[arg(long, conflicts_with = "config")]
     pub no_wait: bool,
 
-    /// Without --config: also apply modules that were rolled back after a
+    /// Without --config: also apply units that were rolled back after a
     /// failure and wait for the server.
     #[arg(long, conflicts_with = "config")]
     pub include_rolled_back: bool,

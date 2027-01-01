@@ -26,7 +26,7 @@ fn breaking_v2() -> Fleet {
     common::checked_app_module(Fleet::with_phases(POLICY, PHASE), 2).module(
         "network",
         format!(
-            "name: network\nneeds: [app]\ntasks:\n  - file.absent: {{ path: {HEALTHY} }}\n  - command.run: {{ run: [restart-network] }}\n"
+            "needs: [host/app]\nspec:\n  tasks:\n    - file.absent: {{ path: {HEALTHY} }}\n    - command.run: {{ run: [restart-network] }}\n"
         ),
     )
 }

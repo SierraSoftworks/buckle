@@ -48,10 +48,10 @@ fn fact_token(props: &FactProps) -> Html {
         let at = at.clone();
         Callback::from(move |_: Event| at.set(None))
     };
-    // `tailscale.ip` for `host.facts.tailscale.ip`; `host.id` as it is.
+    // `tailscale.ip` for `target.facts.tailscale.ip`; `target.id` as it is.
     let label = props
         .path
-        .strip_prefix("host.facts.")
+        .strip_prefix("target.facts.")
         .unwrap_or(&props.path)
         .to_string();
     html! {

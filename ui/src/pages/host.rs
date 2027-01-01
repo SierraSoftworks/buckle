@@ -349,7 +349,7 @@ pub fn host_page(props: &Props) -> Html {
                         ("Groups", html! { <>{ for h.groups.iter().map(|g| html! { <Badge>{ g.clone() }</Badge> }) }</> }),
                         ("Verified tags", match &h.verified_tags {
                             Some(tags) if !tags.is_empty() => html! {
-                                <span data-testid="verified-tags" title="The ACL tags the server's own tailscaled verified for this host: what trust selectors read as host.facts.tailscale.tags">
+                                <span data-testid="verified-tags" title="The ACL tags the server's own tailscaled verified for this host: what trust selectors read as target.facts.tailscale.tags">
                                     { for tags.iter().map(|t| html! { <Badge mono=true>{ t.clone() }</Badge> }) }
                                 </span>
                             },

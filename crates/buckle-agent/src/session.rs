@@ -562,7 +562,7 @@ impl CheckSchedule {
 fn module_selector(modules: &[String]) -> String {
     modules
         .iter()
-        .map(|m| format!("module.name == {}", serde_json::Value::String(m.clone())))
+        .map(|m| format!("unit.id == {}", serde_json::Value::String(m.clone())))
         .collect::<Vec<_>>()
         .join(" || ")
 }
@@ -1360,7 +1360,7 @@ impl Shared {
             .cloned()
             .collect();
         if data.agent.paused_modules != paused {
-            tracing::info!(paused = ?paused, "the server changed which modules are suspended here");
+            tracing::info!(paused = ?paused, "the server changed which units are suspended here");
             data.agent.paused_modules = paused.to_vec();
         }
         data.agent.resumed_modules.retain(|m| !paused.contains(m));
@@ -1805,7 +1805,7 @@ impl Shared {
             stable
         };
         if !self.store.has_revision(&stable) {
-            tracing::debug!(stable = %stable.short(), "stable revision not cached; module rollback disabled for this run");
+            tracing::debug!(stable = %stable.short(), "stable revision not cached; unit rollback disabled for this run");
             return None;
         }
         let dir = match self.store.revision_dir(&stable) {
@@ -1836,7 +1836,7 @@ impl Shared {
                 Some(loaded)
             }
             Err(err) => {
-                tracing::warn!(stable = %stable.short(), error = %err.description(), "the cached stable revision does not load; module rollback disabled for this run");
+                tracing::warn!(stable = %stable.short(), error = %err.description(), "the cached stable revision does not load; unit rollback disabled for this run");
                 None
             }
         }
@@ -2570,10 +2570,10 @@ impl Shared {
         );
         let stable = self.data.lock().await.agent.stable_revision.clone();
         let Some(stable) = stable.filter(|s| s != applied && self.store.has_revision(s)) else {
-            tracing::warn!(modules = ?modules, %reason, "a module failed its bake but no cached stable revision differs from the applied one; leaving it to the server");
+            tracing::warn!(modules = ?modules, %reason, "a unit failed its bake but no cached stable revision differs from the applied one; leaving it to the server");
             return;
         };
-        tracing::warn!(modules = ?modules, stable = %stable.short(), %reason, "rolling failed modules back to the stable revision");
+        tracing::warn!(modules = ?modules, stable = %stable.short(), %reason, "rolling failed units back to the stable revision");
         let selector = module_selector(&modules);
         let result = async {
             let rev = self.ensure_revision(&stable, None).await?;
@@ -2594,7 +2594,7 @@ impl Shared {
                     outcome
                         .error
                         .clone()
-                        .unwrap_or_else(|| "a module failed".into())
+                        .unwrap_or_else(|| "a unit failed".into())
                 }),
                 serde_json::to_value(&outcome).ok(),
             ),
@@ -2713,7 +2713,7 @@ impl Shared {
                     .filter(|m| !ctx.paused.iter().any(|p| p == m))
                     .collect();
                 if !uncertain.is_empty() {
-                    tracing::warn!(held = ?uncertain, "drift held modules whose selection is uncertain");
+                    tracing::warn!(held = ?uncertain, "drift held units whose selection is uncertain");
                 }
                 let drifted = !plan.is_empty();
                 let mut corrected = false;
@@ -2724,7 +2724,7 @@ impl Shared {
                         "drift detected"
                     );
                     if self.config.drift.correct && !rolled_back.is_empty() {
-                        tracing::warn!(modules = ?rolled_back, "not correcting drift: modules were rolled back after a failure; waiting for the server");
+                        tracing::warn!(modules = ?rolled_back, "not correcting drift: units were rolled back after a failure; waiting for the server");
                     }
                 }
                 // With nothing to change, a resumed module is still applied:
@@ -2818,7 +2818,7 @@ impl Shared {
         if missing.is_empty() {
             return;
         }
-        tracing::info!(revision = %revision.short(), count = missing.len(), "fetching secrets the selected modules need but this host does not hold");
+        tracing::info!(revision = %revision.short(), count = missing.len(), "fetching secrets the selected units need but this host does not hold");
         match self.transport.fetch_secrets(revision, &missing).await {
             Ok(wire) if !wire.is_empty() => {
                 let mut data = self.data.lock().await;
@@ -3141,7 +3141,7 @@ impl Shared {
                     outcome
                         .error
                         .clone()
-                        .unwrap_or_else(|| "a module failed".into())
+                        .unwrap_or_else(|| "a unit failed".into())
                 }),
                 serde_json::to_value(&outcome).ok(),
             ),

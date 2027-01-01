@@ -149,7 +149,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("cfg");
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("buckle.yaml"), "version: 2\n").unwrap();
+        std::fs::write(root.join("buckle.yaml"), "version: 3\n").unwrap();
         let store = Store::in_memory().await.unwrap();
         let cache = Arc::new(RevisionCache::new(&tmp.path().join("data")));
         let watcher = PathWatcher::new(
@@ -159,7 +159,7 @@ mod tests {
         let first = watcher.scan().await.unwrap().expect("first scan builds");
         assert_eq!(first.id.len(), 64);
         assert!(watcher.scan().await.unwrap().is_none(), "unchanged tree");
-        std::fs::write(root.join("buckle.yaml"), "version: 2\nsecrets: {}\n").unwrap();
+        std::fs::write(root.join("buckle.yaml"), "version: 3\nsecrets: {}\n").unwrap();
         let second = watcher.scan().await.unwrap().expect("changed tree builds");
         assert_ne!(first.id, second.id);
     }

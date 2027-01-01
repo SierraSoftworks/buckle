@@ -9,17 +9,17 @@ use buckle_core::task::{Applied, Cx, Mode, Task};
 use buckle_core::testing::{CxBuilder, FakeSystem, MemorySource};
 use serde::de::DeserializeOwned;
 
-/// A context in apply mode over `sys` with an empty module source.
+/// A context in apply mode over `sys` with an empty unit source.
 pub fn cx(sys: &FakeSystem) -> Cx {
     CxBuilder::new(sys.clone()).build()
 }
 
-/// A context with module files.
+/// A context with unit files.
 pub fn cx_src(sys: &FakeSystem, source: MemorySource) -> Cx {
     CxBuilder::new(sys.clone()).source(source).build()
 }
 
-/// A context with module files and secrets.
+/// A context with unit files and secrets.
 pub fn cx_secrets(sys: &FakeSystem, source: MemorySource, secrets: SecretStore) -> Cx {
     CxBuilder::new(sys.clone())
         .source(source)

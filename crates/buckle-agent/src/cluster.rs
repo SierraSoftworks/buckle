@@ -148,8 +148,8 @@ impl Assignment {
         }
     }
 
-    /// The cluster's selector context: `cluster.id`, `cluster.kind`,
-    /// `cluster.labels.*`, its groups, and the assigned secrets.
+    /// The cluster's selector context: `target.id`, `target.driver`,
+    /// `target.labels.*`, its groups, and the assigned secrets.
     pub fn context(&self) -> HostContext {
         buckle_core::engine::cluster_context(
             &self.revision,
@@ -531,14 +531,13 @@ fn order(selected: Vec<&LoadedWorkload>) -> Vec<&LoadedWorkload> {
         let before = rest.len();
         let mut later = Vec::new();
         for w in rest {
-            let ready = w.config.needs().iter().all(|n| match n {
-                buckle_core::model::Need::Workload(dep) => {
-                    !names.contains(dep.as_str()) || done.contains(dep)
-                }
-                // Other targets' (a module, a group, another cluster's
-                // placement): the rollout's to order.
-                _ => true,
-            });
+            // What is on other targets is the rollout's to order.
+            let ready = w
+                .config
+                .needs
+                .iter()
+                .filter_map(|n| n.on(w.config.kind.into()))
+                .all(|dep| !names.contains(dep) || done.contains(dep));
             if ready {
                 done.insert(w.config.name.clone());
                 out.push(w);
@@ -563,7 +562,7 @@ fn workload_templating(
     ctx: &HostContext,
 ) -> buckle_core::Result<(Templater, HostContext, buckle_core::selectors::Vars)> {
     let cfg = &w.config;
-    let ctx = ctx.in_module(&cfg.name, &cfg.tags);
+    let ctx = ctx.in_unit(cfg.scope());
     let mut templater = Templater::new();
     for (path, source) in &w.templates {
         templater.add_template(path.to_string_lossy().into_owned(), source.clone())?;
@@ -811,15 +810,25 @@ pub(crate) fn scoped<'a>(
 
 /// A workload's steps (resource key, kind, plan) as a module plan; `facts`
 /// are the cluster values its templates emitted ([`Step::facts`]).
+fn needs_of(w: &LoadedWorkload) -> Vec<String> {
+    let needs = w.config.needs.iter();
+    needs
+        .map(|n| match n.on(w.config.kind.into()) {
+            Some(id) => id.to_owned(),
+            None => n.to_string(),
+        })
+        .collect()
+}
+
 fn module_plan(
     name: &str,
-    needs: &[String],
+    needs: Vec<String>,
     facts: Vec<String>,
     steps: impl Iterator<Item = (String, &'static str, buckle_core::plan::Planned)>,
 ) -> ModulePlan {
     ModulePlan {
         module: name.to_owned(),
-        needs: needs.to_vec(),
+        needs,
         steps: steps
             .map(|(key, kind, planned)| Step {
                 task: TaskRef {

@@ -147,7 +147,7 @@ pub struct HostSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reserved_labels: Vec<ReservedLabel>,
     /// The ACL tags the server's own tailscaled verified for the host,
-    /// which `host.facts.tailscale.tags` reads; absent for a host the
+    /// which `target.facts.tailscale.tags` reads; absent for a host the
     /// server did not authenticate over the tailnet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_tags: Option<Vec<String>>,

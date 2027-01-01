@@ -226,28 +226,18 @@ impl Driver for KubernetesDriver {
             let name = w.config.name.clone();
             let mut after: BTreeSet<String> = w
                 .config
-                .needs()
-                .into_iter()
-                .filter_map(|n| match n {
-                    buckle_core::model::Need::Workload(dep) if selected.contains(&dep) => Some(dep),
-                    _ => None,
-                })
+                .needs
+                .iter()
+                .filter_map(|n| n.on(w.config.kind.into()))
+                .filter(|dep| selected.contains(*dep))
+                .map(str::to_owned)
                 .collect();
             after.extend(landing.iter().cloned());
             let emitted = std::sync::Arc::new(buckle_core::template::Emitted::default());
-            let compiled = if w.config.uses_nomad_keys() {
-                Err(buckle_core::error::user(
-                    format!(
-                        "The workload {name} lists Nomad resources, but {} is a Kubernetes cluster.",
-                        a.target
-                    ),
-                    &["Narrow the workload's `when` to `cluster.kind == \"nomad\"`."],
-                ))
-            } else {
-                // The workload's renders are traced, so the fleet view marks
-                // only the cluster values its templates emitted.
-                compile(&a.revision, w, &ctx.clone().with_emitted(emitted.clone())).await
-            };
+            // The workload's renders are traced, so the fleet view marks
+            // only the cluster values its templates emitted.
+            let compiled =
+                compile(&a.revision, w, &ctx.clone().with_emitted(emitted.clone())).await;
             let planned = match compiled {
                 Ok(mut workload) => {
                     if let Some(ns) = w.config.namespace.as_deref()
@@ -294,7 +284,7 @@ impl Driver for KubernetesDriver {
                     }
                     modules.push(module_plan(
                         &name,
-                        &w.config.needs,
+                        needs_of(w),
                         emitted.paths(),
                         plan.steps
                             .iter()
@@ -734,7 +724,7 @@ async fn compile(
                         cfg.name,
                         entry.describe()
                     ),
-                    &["Narrow the workload's `when` to `cluster.kind == \"nomad\"`."],
+                    &["Move the unit to `nomad/`."],
                 ));
             }
         }

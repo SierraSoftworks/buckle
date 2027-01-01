@@ -165,7 +165,7 @@ const KEY: [u8; 32] = [9; 32];
 /// or empty) and the `rollout` section.
 fn fleet_yaml_with(rollout: &str, clusters: &str) -> String {
     format!(
-        "version: 2\nfleet:\n  labels:\n    reserved: [tier]\n  groups:\n    canary: 'host.labels.tier == \"canary\"'\n    web: 'host.labels.tier == \"web\"'\n    db: 'host.labels.tier == \"db\"'\n    nomad: 'host.labels.tier == \"nomad\"'\n{clusters}rollout:\n{rollout}"
+        "version: 3\nfleet:\n  labels:\n    reserved: [tier]\n  groups:\n    canary: 'target.labels.tier == \"canary\"'\n    web: 'target.labels.tier == \"web\"'\n    db: 'target.labels.tier == \"db\"'\n    nomad: 'target.labels.tier == \"nomad\"'\n{clusters}rollout:\n{rollout}"
     )
 }
 
@@ -323,7 +323,7 @@ impl Harness {
         let dir = self.revisions.dir(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("buckle.yaml"), fleet_yaml_with(rollout, clusters)).unwrap();
-        let web = "modules/web/module.yaml";
+        let web = "host/web/unit.yaml";
         if files.is_empty()
             && let Some(bake) = regex::Regex::new(r"health: \{[^}]*bake: (\w+)")
                 .unwrap()
@@ -331,11 +331,7 @@ impl Harness {
         {
             let path = dir.join(web);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(
-                path,
-                format!("name: web\nbake: {}\nmax_failures: 100%\n", &bake[1]),
-            )
-            .unwrap();
+            std::fs::write(path, format!("bake: {}\nmax_failures: 100%\n", &bake[1])).unwrap();
         }
         for (path, content) in files {
             let path = dir.join(path);
@@ -1045,9 +1041,9 @@ fn host<'a>(hosts: &'a [RolloutHostRecord], id: &str) -> &'a RolloutHostRecord {
         .expect("host in rollout")
 }
 
-const TWO_PHASES: &str = "  settle: 2m\n  health: { bake: 1m }\n  phases:\n    - { name: canary, select: 'host.groups contains \"canary\"', approval: required }\n    - { name: web, select: 'host.groups contains \"web\"', parallel: 2 }\n";
+const TWO_PHASES: &str = "  settle: 2m\n  health: { bake: 1m }\n  phases:\n    - { name: canary, select: 'target.groups contains \"canary\"', approval: required }\n    - { name: web, select: 'target.groups contains \"web\"', parallel: 2 }\n";
 
-const GATED_SECOND: &str = "  settle: 2m\n  health: { bake: 5m }\n  phases:\n    - { name: canary, select: 'host.groups contains \"canary\"' }\n    - { name: web, select: 'host.groups contains \"web\"', approval: required }\n";
+const GATED_SECOND: &str = "  settle: 2m\n  health: { bake: 5m }\n  phases:\n    - { name: canary, select: 'target.groups contains \"canary\"' }\n    - { name: web, select: 'target.groups contains \"web\"', approval: required }\n";
 
 #[tokio::test(start_paused = true)]
 async fn a_phase_is_approved_only_once_the_phases_before_it_finish() {
@@ -1421,9 +1417,9 @@ async fn a_host_bakes_for_the_longest_bake_among_the_modules_it_changed() {
         "  health: { bake: 1m }\n  phases:\n    - { name: web, select: 'true', parallel: 3 }\n",
         "",
         &[
-            ("modules/web/module.yaml", "name: web\n"),
-            ("modules/nomad/module.yaml", "name: nomad\nbake: 10m\n"),
-            ("modules/shell/module.yaml", "name: shell\nbake: 5s\n"),
+            ("host/web/unit.yaml", ""),
+            ("host/nomad/unit.yaml", "bake: 10m\n"),
+            ("host/shell/unit.yaml", "bake: 5s\n"),
         ],
     )
     .await;
@@ -1635,7 +1631,7 @@ async fn a_reapply_of_the_stable_revision_has_nothing_to_roll_back_to() {
 #[tokio::test(start_paused = true)]
 async fn rollback_applies_the_stable_revision_newest_phase_first() {
     let mut h = Harness::new().await;
-    let three = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'host.groups contains \"canary\"' }\n    - { name: web, select: 'host.groups contains \"web\"' }\n    - { name: db, select: 'host.groups contains \"db\"' }\n";
+    let three = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.groups contains \"canary\"' }\n    - { name: web, select: 'target.groups contains \"web\"' }\n    - { name: db, select: 'target.groups contains \"db\"' }\n";
     h.revision("r1", three).await;
     h.revision("r2", three).await;
     h.enrol("c1", "canary").await;
@@ -3537,7 +3533,7 @@ async fn a_host_forgotten_mid_rollout_is_skipped_and_can_register_again() {
     assert_eq!(host(&hosts, "a").phase, "web");
 }
 
-const THREE_PHASES: &str = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'host.groups contains \"canary\"' }\n    - { name: web, select: 'host.groups contains \"web\"' }\n    - { name: db, select: 'host.groups contains \"db\"' }\n";
+const THREE_PHASES: &str = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.groups contains \"canary\"' }\n    - { name: web, select: 'target.groups contains \"web\"' }\n    - { name: db, select: 'target.groups contains \"db\"' }\n";
 
 /// Three hosts converged on r1 (stable), ready for a rollout of r2 whose
 /// policy appends `extra` to THREE_PHASES' rollout section.
@@ -4563,7 +4559,7 @@ async fn a_target_appearing_mid_rollout_joins_a_phase_not_yet_started() {
 // ---------------------------------------------------------------- clusters
 
 /// A Nomad cluster whose nodes (and so executors) are the `nomad` tier.
-const NOMAD_CLUSTER: &str = "  clusters:\n    home-nomad:\n      kind: nomad\n      nodes: 'host.groups contains \"nomad\"'\n";
+const NOMAD_CLUSTER: &str = "  targets:\n    home-nomad:\n      driver: nomad\n      served_by: 'plugin.labels.tier == \"nomad\"'\n      hosts: 'target.groups contains \"nomad\"'\n";
 const CLUSTER: &str = "home-nomad";
 const ONE_PHASE_ALL: &str =
     "  health: { bake: 30s }\n  phases:\n    - { name: all, select: 'true', parallel: 4 }\n";
@@ -4573,37 +4569,28 @@ const ONE_PHASE_ALL: &str =
 /// bakes, each for 30s.
 const LAYERED: &[(&str, &str)] = &[
     (
-        "modules/nomad/module.yaml",
-        "name: nomad\nwhen: 'host.groups contains \"nomad\"'\n",
+        "host/nomad/unit.yaml",
+        "when: 'target.groups contains \"nomad\"'\n",
     ),
     (
-        "modules/backup/module.yaml",
-        "name: backup\nwhen: 'host.groups contains \"nomad\"'\nneeds: ['workload:postgres']\n",
+        "host/backup/unit.yaml",
+        "when: 'target.groups contains \"nomad\"'\nneeds: ['nomad/postgres']\n",
     ),
     (
-        "workloads/postgres/workload.yaml",
-        "name: postgres\nneeds: ['module:nomad']\nresources: [postgres.nomad.hcl]\nbake: 30s\n",
+        "nomad/postgres/unit.yaml",
+        "needs: ['host/nomad']\nbake: 30s\nspec:\n  resources: [postgres.nomad.hcl]\n",
     ),
-    (
-        "modules/web/module.yaml",
-        "name: web\nbake: 30s\nmax_failures: 100%\n",
-    ),
-    (
-        "workloads/postgres/files/postgres.nomad.hcl",
-        "job \"postgres\" {}\n",
-    ),
+    ("host/web/unit.yaml", "bake: 30s\nmax_failures: 100%\n"),
+    ("nomad/postgres/postgres.nomad.hcl", "job \"postgres\" {}\n"),
 ];
 
 /// One workload with no cross-layer needs: one stage.
 const FLAT: &[(&str, &str)] = &[
     (
-        "workloads/postgres/workload.yaml",
-        "name: postgres\nresources: [postgres.nomad.hcl]\nbake: 30s\n",
+        "nomad/postgres/unit.yaml",
+        "bake: 30s\nspec:\n  resources: [postgres.nomad.hcl]\n",
     ),
-    (
-        "workloads/postgres/files/postgres.nomad.hcl",
-        "job \"postgres\" {}\n",
-    ),
+    ("nomad/postgres/postgres.nomad.hcl", "job \"postgres\" {}\n"),
 ];
 
 /// The cluster a message is aimed at, if any.
@@ -4746,8 +4733,10 @@ async fn a_cluster_is_staged_between_its_nodes_modules_and_applied_through_an_ex
 #[tokio::test(start_paused = true)]
 async fn an_in_cluster_executor_serves_only_its_cluster() {
     let mut h = Harness::new().await;
-    let other = "  clusters:\n    home-nomad:\n      kind: nomad\n      nodes: 'host.groups contains \"nomad\"'\n    lab-nomad:\n      kind: nomad\n";
-    h.revision_with("r1", ONE_PHASE_ALL, other, FLAT).await;
+    let other = format!(
+        "{NOMAD_CLUSTER}    lab-nomad: {{ driver: nomad, served_by: 'plugin.host == \"lab-1\"' }}\n"
+    );
+    h.revision_with("r1", ONE_PHASE_ALL, &other, FLAT).await;
     h.enrol("n1", "nomad").await;
     h.script("n1", |s| s.no_targets = true);
     h.enrol_executor("home-nomad-executor", CLUSTER).await;
@@ -4849,17 +4838,14 @@ async fn an_applied_cluster_stays_leased_between_rollouts(
     }
 }
 
-/// A revision that changes a cluster's `executors` moves its steward before
+/// A revision that changes a cluster's `served_by` moves its steward before
 /// the cluster is planned when the steward no longer matches (it would be
 /// refused an identity), and keeps it when it still does.
 #[rstest::rstest]
-#[case::narrowed_away("'host.id == \"n2\"'", "n2")]
-#[case::still_eligible("'host.id == \"n1\"'", "n1")]
+#[case::narrowed_away("plugin.host == \"n2\"", "n2")]
+#[case::still_eligible("plugin.host == \"n1\"", "n1")]
 #[tokio::test(start_paused = true)]
-async fn a_changed_executors_selector_reelects_the_steward(
-    #[case] executors: &str,
-    #[case] expected: &str,
-) {
+async fn a_changed_served_by_reelects_the_steward(#[case] served_by: &str, #[case] expected: &str) {
     let mut h = Harness::new().await;
     h.revision_with("r1", ONE_PHASE_ALL, NOMAD_CLUSTER, FLAT)
         .await;
@@ -4874,7 +4860,7 @@ async fn a_changed_executors_selector_reelects_the_steward(
         Some("n1")
     );
 
-    let narrowed = format!("{NOMAD_CLUSTER}      executors: {executors}\n");
+    let narrowed = NOMAD_CLUSTER.replace("plugin.labels.tier == \"nomad\"", served_by);
     h.revision_with("r2", ONE_PHASE_ALL, &narrowed, FLAT).await;
     let before = h.sent(|_, _| true).len();
     let id = h.start("r2").await;
@@ -4899,18 +4885,15 @@ async fn a_changed_executors_selector_reelects_the_steward(
 /// `postgres` on the cluster itself and `site` on the target scoped to it.
 const SCOPED: &[(&str, &str)] = &[
     (
-        "workloads/postgres/workload.yaml",
-        "name: postgres\nwhen: 'cluster.id == \"home-nomad\"'\nresources: [postgres.nomad.hcl]\n",
+        "nomad/postgres/unit.yaml",
+        "when: 'target.id == \"home-nomad\"'\nspec:\n  resources: [postgres.nomad.hcl]\n",
     ),
+    ("nomad/postgres/postgres.nomad.hcl", "job \"postgres\" {}\n"),
     (
-        "workloads/postgres/files/postgres.nomad.hcl",
-        "job \"postgres\" {}\n",
+        "nomad/site/unit.yaml",
+        "when: 'target.id == \"public\"'\nspec:\n  namespace: edge\n  resources: [site.nomad.hcl]\n",
     ),
-    (
-        "workloads/site/workload.yaml",
-        "name: site\nwhen: 'cluster.id == \"public\"'\nnamespace: edge\nresources: [site.nomad.hcl]\n",
-    ),
-    ("workloads/site/files/site.nomad.hcl", "job \"site\" {}\n"),
+    ("nomad/site/site.nomad.hcl", "job \"site\" {}\n"),
 ];
 
 /// A scoped target takes its cluster's executors and reaches them with the
@@ -4925,7 +4908,7 @@ async fn a_scoped_target_is_served_by_its_clusters_executors_within_its_namespac
 ) {
     let mut h = Harness::new().await;
     let clusters = format!(
-        "{NOMAD_CLUSTER}    public:\n      kind: nomad\n      cluster: home-nomad\n      scope: {{ namespaces: [edge] }}\n"
+        "{NOMAD_CLUSTER}    public: {{ driver: nomad, spec: {{ cluster: home-nomad, namespaces: [edge] }} }}\n"
     );
     h.revision_with("r1", ONE_PHASE_ALL, &clusters, SCOPED)
         .await;
@@ -5248,7 +5231,7 @@ async fn a_skipped_bake_no_longer_counts_towards_the_phase_bake() {
         "r1",
         "  settle: 10m\n  health: { bake: 1m }\n  phases:\n    - { name: web, select: 'true', parallel: 2 }\n",
         "",
-        &[("modules/web/module.yaml", "name: web\nbake: 1h\n")],
+        &[("host/web/unit.yaml", "bake: 1h\n")],
     )
     .await;
     h.enrol("a", "web").await;
@@ -5303,7 +5286,7 @@ async fn skipping_a_phase_bake_needs_a_baking_phase(
     let mut h = Harness::new().await;
     h.revision(
         "r1",
-        "  health: { bake: 1h }\n  phases:\n    - { name: web, select: 'host.groups contains \"web\"' }\n    - { name: db, select: 'host.groups contains \"db\"' }\n",
+        "  health: { bake: 1h }\n  phases:\n    - { name: web, select: 'target.groups contains \"web\"' }\n    - { name: db, select: 'target.groups contains \"db\"' }\n",
     )
     .await;
     h.enrol("a", "web").await;
@@ -5332,8 +5315,7 @@ async fn skipping_a_phase_bake_needs_a_baking_phase(
 
 /// `web` without a `bake` of its own (and tolerating failures, so only the
 /// phases limit).
-const WEB_UNBAKED: &[(&str, &str)] =
-    &[("modules/web/module.yaml", "name: web\nmax_failures: 100%\n")];
+const WEB_UNBAKED: &[(&str, &str)] = &[("host/web/unit.yaml", "max_failures: 100%\n")];
 
 /// A phase's `bake` is its own window, counted from its last apply: a
 /// target without a `bake` of its own is healthy after one passing reading
@@ -5347,7 +5329,7 @@ async fn a_phase_bakes_from_its_last_apply_and_holds_only_the_next_phase(#[case]
     let mut h = Harness::new().await;
     h.revision_with(
         "r1",
-        "  health: { bake: 10m }\n  phases:\n    - { name: canary, select: 'host.groups contains \"canary\"' }\n    - { name: web, select: 'host.groups contains \"web\"' }\n",
+        "  health: { bake: 10m }\n  phases:\n    - { name: canary, select: 'target.groups contains \"canary\"' }\n    - { name: web, select: 'target.groups contains \"web\"' }\n",
         "",
         WEB_UNBAKED,
     )
@@ -5538,7 +5520,7 @@ async fn a_planned_host_can_be_planned_again_before_it_applies() {
 
 // ---------------------------------------------------------------- previews
 
-const TWO_AUTO_PHASES: &str = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'host.groups contains \"canary\"' }\n    - { name: web, select: 'host.groups contains \"web\"' }\n";
+const TWO_AUTO_PHASES: &str = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.groups contains \"canary\"' }\n    - { name: web, select: 'target.groups contains \"web\"' }\n";
 
 fn plans_to(h: &Harness, to: &str, target: &str) -> usize {
     h.sent(|x, m| x == to && matches!(m, SMsg::Plan(p) if p.target == target))
@@ -5728,7 +5710,7 @@ async fn an_action_is_refused_while_its_target_applies_in_a_rollout() {
 
 // ---------------------------------------------------------------- action rollouts
 
-const ACTION_PHASES: &str = "  health: { bake: 1m }\n  phases:\n    - { name: canary, select: 'host.groups contains \"canary\"' }\n    - { name: web, select: 'host.groups contains \"web\"', parallel: 1 }\n";
+const ACTION_PHASES: &str = "  health: { bake: 1m }\n  phases:\n    - { name: canary, select: 'target.groups contains \"canary\"' }\n    - { name: web, select: 'target.groups contains \"web\"', parallel: 1 }\n";
 
 /// Hosts c1 (canary), w1, w2 (web) and x (web, not targeted), connected on
 /// a stable r1 with `rollout`.
@@ -5908,7 +5890,7 @@ async fn an_action_that_reboots_bakes_once_the_host_is_back() {
 #[tokio::test(start_paused = true)]
 async fn a_cluster_action_rollout_runs_on_its_workloads_placement(#[case] no_workloads: bool) {
     let mut h = Harness::new().await;
-    let phases = "  health: { bake: 30s }\n  phases:\n    - { name: pg, select: 'workload.name == \"postgres\"' }\n";
+    let phases = "  health: { bake: 30s }\n  phases:\n    - { name: pg, select: 'unit.id == \"postgres\"' }\n";
     h.revision_with("r1", phases, NOMAD_CLUSTER, FLAT).await;
     h.stable("r1").await;
     h.enrol("n1", "nomad").await;
@@ -6011,7 +5993,7 @@ async fn unchanged_targets_start_past_the_parallel_cap() {
     let mut h = Harness::new().await;
     h.revision(
         "r1",
-        "  health: { bake: 1m }\n  phases:\n    - { name: web, select: 'host.groups contains \"web\"', parallel: 1 }\n",
+        "  health: { bake: 1m }\n  phases:\n    - { name: web, select: 'target.groups contains \"web\"', parallel: 1 }\n",
     )
     .await;
     for (w, unchanged) in [("w1", true), ("w2", false), ("w3", true), ("w4", false)] {
@@ -6090,49 +6072,43 @@ async fn a_cluster_is_gated_on_the_workloads_it_changes(
 /// `postgres` and `app`, which needs it: two placements on the cluster.
 const TWO_WORKLOADS: &[(&str, &str)] = &[
     (
-        "workloads/postgres/workload.yaml",
-        "name: postgres\nresources: [postgres.nomad.hcl]\n",
+        "nomad/postgres/unit.yaml",
+        "spec:\n  resources: [postgres.nomad.hcl]\n",
     ),
+    ("nomad/postgres/postgres.nomad.hcl", "job \"postgres\" {}\n"),
     (
-        "workloads/postgres/files/postgres.nomad.hcl",
-        "job \"postgres\" {}\n",
+        "nomad/app/unit.yaml",
+        "needs: [nomad/postgres]\nspec:\n  resources: [app.nomad.hcl]\n",
     ),
-    (
-        "workloads/app/workload.yaml",
-        "name: app\nneeds: [postgres]\nresources: [app.nomad.hcl]\n",
-    ),
-    ("workloads/app/files/app.nomad.hcl", "job \"app\" {}\n"),
+    ("nomad/app/app.nomad.hcl", "job \"app\" {}\n"),
 ];
 
 /// `app` labelled `tier: canary`, with or without a need on `postgres`.
 fn labelled(needs_postgres: bool) -> Vec<(&'static str, String)> {
     let needs = if needs_postgres {
-        "needs: [postgres]\n"
+        "needs: [nomad/postgres]\n"
     } else {
         ""
     };
     vec![
         (
-            "workloads/postgres/workload.yaml",
-            "name: postgres\nresources: [postgres.nomad.hcl]\n".to_owned(),
+            "nomad/postgres/unit.yaml",
+            "spec:\n  resources: [postgres.nomad.hcl]\n".to_owned(),
         ),
         (
-            "workloads/postgres/files/postgres.nomad.hcl",
+            "nomad/postgres/postgres.nomad.hcl",
             "job \"postgres\" {}\n".to_owned(),
         ),
         (
-            "workloads/app/workload.yaml",
-            format!("name: app\nlabels: {{ tier: canary }}\n{needs}resources: [app.nomad.hcl]\n"),
+            "nomad/app/unit.yaml",
+            format!("labels: {{ tier: canary }}\n{needs}spec:\n  resources: [app.nomad.hcl]\n"),
         ),
-        (
-            "workloads/app/files/app.nomad.hcl",
-            "job \"app\" {}\n".to_owned(),
-        ),
+        ("nomad/app/app.nomad.hcl", "job \"app\" {}\n".to_owned()),
     ]
 }
 
 /// A canary phase of the placements labelled `tier: canary`, then everything.
-const CANARY_WORKLOADS: &str = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'workload.labels.tier == \"canary\"', parallel: 4 }\n    - { name: all, select: 'true', parallel: 4 }\n";
+const CANARY_WORKLOADS: &str = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'unit.labels.tier == \"canary\"', parallel: 4 }\n    - { name: all, select: 'true', parallel: 4 }\n";
 
 fn placement<'a>(
     hosts: &'a [RolloutHostRecord],
@@ -6546,12 +6522,12 @@ async fn a_clusters_drift_check_goes_to_its_steward(#[case] workload: Option<&st
 fn tiers(server: &str, agent: &str) -> Vec<(&'static str, String)> {
     vec![
         (
-            "modules/server/module.yaml",
-            format!("name: server\nwhen: 'host.groups contains \"db\"'\nbake: 30s\n{server}"),
+            "host/server/unit.yaml",
+            format!("when: 'target.groups contains \"db\"'\nbake: 30s\n{server}"),
         ),
         (
-            "modules/agent/module.yaml",
-            format!("name: agent\nwhen: 'host.groups contains \"web\"'\nbake: 30s\n{agent}"),
+            "host/agent/unit.yaml",
+            format!("when: 'target.groups contains \"web\"'\nbake: 30s\n{agent}"),
         ),
     ]
 }
@@ -6601,7 +6577,7 @@ const TOLERANT: &str = "  health: { bake: 30s }\n  phases:\n    - { name: all, s
 /// orders the targets of one phase; what needs nothing does not wait.
 #[rstest::rstest]
 #[case::a_group("needs: ['group:db']\n")]
-#[case::a_module_of_other_hosts("needs: [server]\n")]
+#[case::a_module_of_other_hosts("needs: [host/server]\n")]
 #[tokio::test(start_paused = true)]
 async fn a_need_outside_the_host_orders_one_phase(#[case] needs: &str) {
     let h = scheduled(
@@ -6939,10 +6915,7 @@ async fn an_agent_that_predates_group_needs_is_not_asked_to_plan_them() {
 #[tokio::test(start_paused = true)]
 async fn an_action_rollout_honours_limits_and_needs() {
     let mut files = tiers("parallel: 1\n", "needs: ['group:db']\n");
-    files.push((
-        "modules/common/module.yaml",
-        "name: common\nbake: 1m\n".to_owned(),
-    ));
+    files.push(("host/common/unit.yaml", "bake: 1m\n".to_owned()));
     let mut h = Harness::new().await;
     let borrowed: Vec<(&str, &str)> = files.iter().map(|(p, c)| (*p, c.as_str())).collect();
     h.revision_with(
@@ -7023,13 +6996,12 @@ async fn a_rollout_laid_out_before_an_upgrade_keeps_its_order() {
 /// workload after them.
 #[tokio::test(start_paused = true)]
 async fn a_phase_of_hosts_and_placements_is_ordered_by_needs() {
-    const NODES: &str = "host.labels.tier in [\"nomad\", \"canary\"]";
-    let clusters =
-        format!("  clusters:\n    home-nomad:\n      kind: nomad\n      nodes: '{NODES}'\n");
-    let rollout = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'host.labels.tier == \"canary\" || workload.labels.tier == \"canary\"', parallel: 1 }\n    - { name: prod, select: 'host.groups contains \"nomad\" || cluster.kind == \"nomad\"', parallel: 4 }\n";
-    let nomad = format!("name: nomad\nwhen: '{NODES}'\nparallel: 1\n");
+    const NODES: &str = "target.labels.tier in [\"nomad\", \"canary\"]";
+    let clusters = NOMAD_CLUSTER.replace("target.groups contains \"nomad\"", NODES);
+    let rollout = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.labels.tier == \"canary\" || unit.labels.tier == \"canary\"', parallel: 1 }\n    - { name: prod, select: 'target.groups contains \"nomad\" || target.driver == \"nomad\"', parallel: 4 }\n";
+    let nomad = format!("when: '{NODES}'\nparallel: 1\n");
     let workload = |name: &str, extra: &str| {
-        format!("name: {name}\n{extra}needs: ['module:nomad']\nresources: [{name}.nomad.hcl]\n")
+        format!("{extra}needs: [host/nomad]\nspec:\n  resources: [{name}.nomad.hcl]\n")
     };
     let (app, postgres) = (
         workload("app", "labels: { tier: canary }\n"),
@@ -7041,15 +7013,12 @@ async fn a_phase_of_hosts_and_placements_is_ordered_by_needs() {
         rollout,
         &clusters,
         &[
-            ("modules/nomad/module.yaml", nomad.as_str()),
+            ("host/nomad/unit.yaml", nomad.as_str()),
             WEB_BAKES,
-            ("workloads/app/workload.yaml", app.as_str()),
-            ("workloads/app/files/app.nomad.hcl", "job \"app\" {}\n"),
-            ("workloads/postgres/workload.yaml", postgres.as_str()),
-            (
-                "workloads/postgres/files/postgres.nomad.hcl",
-                "job \"postgres\" {}\n",
-            ),
+            ("nomad/app/unit.yaml", app.as_str()),
+            ("nomad/app/app.nomad.hcl", "job \"app\" {}\n"),
+            ("nomad/postgres/unit.yaml", postgres.as_str()),
+            ("nomad/postgres/postgres.nomad.hcl", "job \"postgres\" {}\n"),
         ],
     )
     .await;
@@ -7102,10 +7071,10 @@ async fn a_phase_of_hosts_and_placements_is_ordered_by_needs() {
 /// `web` with both hooks and an action of its own; `plain` with neither.
 const HOOKED: &[(&str, &str)] = &[
     (
-        "modules/web/module.yaml",
-        "name: web\nactions:\n  '@suspend': { command.run: { run: [\"true\"] } }\n  '@resume': { command.run: { run: [\"true\"] } }\n  restart: { command.run: { run: [\"true\"] } }\n",
+        "host/web/unit.yaml",
+        "spec:\n  actions:\n    '@suspend': { command.run: { run: [\"true\"] } }\n    '@resume': { command.run: { run: [\"true\"] } }\n    restart: { command.run: { run: [\"true\"] } }\n",
     ),
-    ("modules/plain/module.yaml", "name: plain\n"),
+    ("host/plain/unit.yaml", ""),
 ];
 
 impl Harness {
@@ -7412,10 +7381,7 @@ async fn hosted_as(workload: &str) -> Harness {
 }
 
 /// The `web` module (what a host's run changes) baking for `BAKE`.
-const WEB_BAKES: (&str, &str) = (
-    "modules/web/module.yaml",
-    "name: web\nbake: 30s\nmax_failures: 100%\n",
-);
+const WEB_BAKES: (&str, &str) = ("host/web/unit.yaml", "bake: 30s\nmax_failures: 100%\n");
 
 /// A fleet whose cluster runs this server as the workload `app`, which the
 /// first phase selects, with `postgres` and the node `n1` in the last; each
@@ -7424,7 +7390,7 @@ async fn self_hosted() -> Harness {
     let mut h = hosted_as("app").await;
     let mut files = labelled(false);
     for (path, content) in &mut files {
-        if path.ends_with("workload.yaml") {
+        if path.starts_with("nomad/") && path.ends_with("unit.yaml") {
             content.push_str("bake: 30s\n");
         }
     }
@@ -7626,9 +7592,7 @@ fn a_server_knows_its_placement_from_its_environment(
 /// `home-nomad` takes its nodes (the `nomad` tier) out of scheduling
 /// around a run that disrupts them (`maintenance.drain: POLICY`).
 fn maintained(policy: &str) -> String {
-    format!(
-        "  clusters:\n    home-nomad:\n      kind: nomad\n      nodes: 'host.groups contains \"nomad\"'\n      maintenance: {{ drain: {policy}, deadline: 10m }}\n"
-    )
+    format!("{NOMAD_CLUSTER}      spec: {{ maintenance: {{ drain: {policy}, deadline: 10m }} }}\n")
 }
 
 /// One host at a time, each baking 30s.
@@ -7639,13 +7603,13 @@ const ONE_BY_ONE: &str =
 /// reboot handler, and offers an action that does.
 const NODE_MODULES: &[(&str, &str)] = &[
     (
-        "modules/nomad-agent/module.yaml",
-        "name: nomad-agent\ndisrupts: node\nwhen: 'host.groups contains \"nomad\"'\n",
+        "host/nomad-agent/unit.yaml",
+        "when: 'target.groups contains \"nomad\"'\nspec:\n  disrupts: node\n",
     ),
-    ("modules/web/module.yaml", "name: web\n"),
+    ("host/web/unit.yaml", ""),
     (
-        "modules/os/module.yaml",
-        "name: os\nhandlers:\n  reboot: { system.reboot: { only_if: test -f /run/reboot-required } }\nactions:\n  upgrade:\n    apt.upgrade: {}\n    notify: [reboot]\n  status: { command.run: { run: uptime } }\n",
+        "host/os/unit.yaml",
+        "spec:\n  handlers:\n    reboot: { system.reboot: { only_if: test -f /run/reboot-required } }\n  actions:\n    upgrade:\n      apt.upgrade: {}\n      notify: [reboot]\n    status: { command.run: { run: uptime } }\n",
     ),
 ];
 

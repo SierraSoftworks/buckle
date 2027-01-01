@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-const PHASES: &str = "    - { name: canary, select: 'host.groups contains \"canary\"', parallel: 1, approval: required, bake: 1s }\n    - { name: rest, select: 'true', parallel: 2, approval: auto, bake: 3s }\n";
+const PHASES: &str = "    - { name: canary, select: 'target.groups contains \"canary\"', parallel: 1, approval: required, bake: 1s }\n    - { name: rest, select: 'true', parallel: 2, approval: auto, bake: 3s }\n";
 const HOSTS: [&str; 3] = ["canary-1", "web-1", "web-2"];
 
 /// A converged three-host fleet with a rollout of revision 2 in progress.
@@ -48,12 +48,12 @@ fn held_bake_v2() -> Fleet {
     Fleet::with_phases("", PHASES)
         .module(
             "app",
-            "name: app\ntasks:\n  - file.copy: { src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }\nhealth:\n  - name: healthy\n    interval: 1s\n    timeout: 60s\n    command: { run: [app-health], timeout: 60s }\n",
+            "health:\n  - name: healthy\n    interval: 1s\n    timeout: 60s\n    command: { run: [app-health], timeout: 60s }\nspec:\n  tasks:\n    - file.copy: { src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }\n",
         )
         .file("app", "app.conf", common::app_conf(2))
         .module(
             "bake-hold",
-            "name: bake-hold\nneeds: [app]\ntasks:\n  - command.run: { run: [hold-bake] }\n",
+            "needs: [host/app]\nspec:\n  tasks:\n    - command.run: { run: [hold-bake] }\n",
         )
 }
 

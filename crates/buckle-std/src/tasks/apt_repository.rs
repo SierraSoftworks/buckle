@@ -453,7 +453,7 @@ struct Prior {
 }
 
 /// The files a failed apply must put back. A failed task records no resource,
-/// so neither removal nor the module rollback will ever touch these files: a
+/// so neither removal nor the unit rollback will ever touch these files: a
 /// source apt rejects would otherwise break every later `apt-get update`.
 #[derive(Default)]
 struct Undo(Vec<Prior>);

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 /// Runs `systemctl restart <name>`.
 ///
 /// Intended as a handler notified by the tasks that change the unit's files or
-/// configuration; the engine runs each handler once per module and a restart
+/// configuration; the engine runs each handler once per unit and a restart
 /// subsumes a reload of the same unit. It always plans a change. Restarting a
 /// unit that is not running starts it. There is nothing to undo on removal.
 pub struct SystemdRestart;

@@ -1,4 +1,4 @@
-//! Revision bundles: the gzip tarball of `buckle.yaml`, `modules/` and
+//! Revision bundles: the gzip tarball of `buckle.yaml`, the units and
 //! `vars/` the server streams through `FetchRevision`, and the content digest
 //! local mode uses as a synthetic revision id.
 
@@ -220,9 +220,9 @@ mod tests {
 
     fn tree() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("buckle.yaml"), "version: 2\n").expect("write");
-        std::fs::create_dir_all(dir.path().join("modules/motd")).expect("mkdir");
-        std::fs::write(dir.path().join("modules/motd/module.yaml"), "name: motd\n").expect("write");
+        std::fs::write(dir.path().join("buckle.yaml"), "version: 3\n").expect("write");
+        std::fs::create_dir_all(dir.path().join("host/motd")).expect("mkdir");
+        std::fs::write(dir.path().join("host/motd/unit.yaml"), "").expect("write");
         std::fs::create_dir_all(dir.path().join(".git")).expect("mkdir");
         std::fs::write(dir.path().join(".git/HEAD"), "ref").expect("write");
         std::fs::write(dir.path().join(".terraform.lock.hcl"), "lock").expect("write");
@@ -237,8 +237,8 @@ mod tests {
         let dest = out.path().join("revisions/abc");
         extract_atomic(&bytes, &dest).expect("extract");
         assert_eq!(
-            std::fs::read_to_string(dest.join("modules/motd/module.yaml")).expect("read"),
-            "name: motd\n"
+            std::fs::read_to_string(dest.join("host/motd/unit.yaml")).expect("read"),
+            ""
         );
         assert!(!dest.join(".git").exists());
         assert!(dest.join(".terraform.lock.hcl").exists());
@@ -264,7 +264,7 @@ mod tests {
             before,
             "hidden files do not count"
         );
-        std::fs::write(src.path().join("buckle.yaml"), "version: 2\n# edit\n").expect("write");
+        std::fs::write(src.path().join("buckle.yaml"), "version: 3\n# edit\n").expect("write");
         assert_ne!(tree_digest(src.path()).expect("digest"), before);
     }
 
@@ -286,7 +286,7 @@ mod tests {
         header.set_entry_type(tar::EntryType::Symlink);
         header.set_size(0);
         builder
-            .append_link(&mut header, "modules/evil", "/etc/passwd")
+            .append_link(&mut header, "host/evil", "/etc/passwd")
             .expect("append");
         let bytes = builder.into_inner().expect("tar").finish().expect("gzip");
         let out = tempfile::tempdir().expect("tempdir");

@@ -1,4 +1,4 @@
-//! Fleet configuration trees: `buckle.yaml` plus modules, written into the
+//! Fleet configuration trees: `buckle.yaml` plus units, written into the
 //! directory the server's path source watches.
 //!
 //! [`Fleet`] is a value; tests derive the next revision from the previous one
@@ -44,7 +44,7 @@ impl Fleet {
             .map(|l| format!("{l}\n"))
             .collect();
         Self::new(format!(
-            "version: 2\nfleet:\n  groups:\n    canary: 'host.labels.canary == true'\nrollout:\n{defaults}{rollout_extra}  phases:\n{phases}"
+            "version: 3\nfleet:\n  groups:\n    canary: 'target.labels.canary == true'\nrollout:\n{defaults}{rollout_extra}  phases:\n{phases}"
         ))
     }
 
@@ -62,21 +62,17 @@ impl Fleet {
             .unwrap_or("")
     }
 
-    /// Sets `modules/<name>/module.yaml`.
+    /// Sets `host/<name>/unit.yaml`.
     pub fn module(mut self, name: &str, yaml: impl Into<String>) -> Self {
-        self.files.insert(
-            Path::new("modules").join(name).join("module.yaml"),
-            yaml.into(),
-        );
+        self.files
+            .insert(Path::new("host").join(name).join("unit.yaml"), yaml.into());
         self
     }
 
-    /// Sets `modules/<module>/files/<path>`.
+    /// Sets `host/<module>/<path>`.
     pub fn file(mut self, module: &str, path: &str, content: impl Into<String>) -> Self {
-        self.files.insert(
-            Path::new("modules").join(module).join("files").join(path),
-            content.into(),
-        );
+        self.files
+            .insert(Path::new("host").join(module).join(path), content.into());
         self
     }
 
@@ -86,9 +82,9 @@ impl Fleet {
         self
     }
 
-    /// Removes a module and its files.
+    /// Removes a host unit and its files.
     pub fn without_module(mut self, name: &str) -> Self {
-        let prefix = Path::new("modules").join(name);
+        let prefix = Path::new("host").join(name);
         self.files.retain(|p, _| !p.starts_with(&prefix));
         self
     }
@@ -109,7 +105,7 @@ impl Fleet {
                 continue;
             }
             if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).expect("create a module directory");
+                std::fs::create_dir_all(parent).expect("create a unit's directory");
             }
             std::fs::write(&path, content).expect("write a configuration file");
         }

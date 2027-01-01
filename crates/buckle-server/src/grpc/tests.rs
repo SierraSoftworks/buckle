@@ -573,7 +573,7 @@ async fn fetch_revision_code(addr: SocketAddr, token: &str, revision: &str) -> t
 }
 
 async fn build_revision(s: &Server, id: &str) -> crate::store::RevisionRecord {
-    build_revision_with(s, id, "version: 2\n").await
+    build_revision_with(s, id, "version: 3\n").await
 }
 
 async fn build_revision_with(
@@ -582,13 +582,9 @@ async fn build_revision_with(
     buckle_yaml: &str,
 ) -> crate::store::RevisionRecord {
     let tree = s.data.path().join(format!("tree-{id}"));
-    std::fs::create_dir_all(tree.join("modules/m")).unwrap();
+    std::fs::create_dir_all(tree.join("host/m")).unwrap();
     std::fs::write(tree.join("buckle.yaml"), buckle_yaml).unwrap();
-    std::fs::write(
-        tree.join("modules/m/module.yaml"),
-        format!("name: m\n# {id}\n"),
-    )
-    .unwrap();
+    std::fs::write(tree.join("host/m/unit.yaml"), format!("# {id}\n")).unwrap();
     RevisionBuilder::new(s.store.clone(), s.revisions.clone(), EventBus::default())
         .build(
             CommitInfo {
@@ -775,13 +771,13 @@ async fn revisions_stream_in_chunks_with_total_and_digest() {
     let token = expect_welcome(reply).issued_token;
 
     let tree = s.data.path().join("tree");
-    std::fs::create_dir_all(tree.join("modules/m/files")).unwrap();
-    std::fs::write(tree.join("buckle.yaml"), "version: 2\n").unwrap();
-    std::fs::write(tree.join("modules/m/module.yaml"), "name: m\n").unwrap();
+    std::fs::create_dir_all(tree.join("host/m")).unwrap();
+    std::fs::write(tree.join("buckle.yaml"), "version: 3\n").unwrap();
+    std::fs::write(tree.join("host/m/unit.yaml"), "").unwrap();
     let big: Vec<u8> = (0u64..(2 * 1024 * 1024 + 17))
         .map(|i| (i * 7919 % 251) as u8)
         .collect();
-    std::fs::write(tree.join("modules/m/files/blob.bin"), &big).unwrap();
+    std::fs::write(tree.join("host/m/blob.bin"), &big).unwrap();
     let builder = RevisionBuilder::new(s.store.clone(), s.revisions.clone(), EventBus::default());
     let rec = builder
         .build(
@@ -1671,37 +1667,22 @@ async fn a_requested_upgrade_is_resent_until_the_agent_reconnects_on_it() {
 
 // ------------------------------------------------------------ identity issuance
 
-const CLUSTERS: &str = r#"version: 2
+const CLUSTERS: &str = r#"version: 3
 fleet:
   labels:
     reserved: [role]
-  clusters:
-    home-nomad:
-      kind: nomad
-      nodes: 'host.labels.nomad == true'
-      executors: 'host.labels.role == "server"'
-      pools:
-        - { name: public, when: 'host.labels.role == "edge"' }
-        - { name: boundary, when: 'host.facts.tailscale.tags contains "tag:z2"' }
-    tagged-nomad:
-      kind: nomad
-      executors: 'host.facts.tailscale.tags contains "tag:buckle"'
-    public-nomad:
-      kind: nomad
-      cluster: home-nomad
-      scope: { namespaces: [public] }
-      executors: 'host.labels.role == "server"'
-    lab-k3s:
-      kind: kubernetes
-      nodes: 'true'
-      identity: local
+  targets:
+    home-nomad: { driver: nomad, served_by: 'plugin.labels.role == "server"', hosts: 'target.labels.nomad == true', spec: { pools: [{ name: public, when: 'plugin.labels.role == "edge"' }, { name: boundary, when: 'plugin.tags contains "tag:z2"' }] } }
+    tagged-nomad: { driver: nomad, served_by: 'plugin.tags contains "tag:buckle"' }
+    public-nomad: { driver: nomad, served_by: 'plugin.labels.role == "server"', spec: { cluster: home-nomad, namespaces: [public] } }
+    lab-k3s: { driver: kubernetes, served_by: 'true', hosts: 'true', spec: { identity: local } }
   identities:
     vault:
       audience: https://vault.example
-      hosts: 'host.labels.role == "server"'
+      allow: 'plugin.labels.role == "server"'
     shadow:
       audience: home-nomad
-      hosts: 'true'
+      allow: 'true'
 "#;
 
 /// An active host `pi-1` with the server-set `labels`, enrolled by token, on
@@ -2246,8 +2227,8 @@ async fn identities_need_the_per_host_token() {
 }
 
 #[rstest::rstest]
-#[case::executor(r#"host.labels.role == "server""#, tonic::Code::Ok)]
-#[case::not_an_executor(r#"host.labels.role == "db""#, tonic::Code::PermissionDenied)]
+#[case::executor(r#"plugin.labels.role == "server""#, tonic::Code::Ok)]
+#[case::not_an_executor(r#"plugin.labels.role == "db""#, tonic::Code::PermissionDenied)]
 #[tokio::test]
 async fn clusters_created_through_the_api_grant_by_their_selectors(
     #[case] executors: &'static str,
@@ -2605,13 +2586,13 @@ async fn an_untrusted_peer_cannot_forward_an_address(#[case] trusted: &[&str]) {
     assert!(!welcomed, "the header is not read from an untrusted peer");
 }
 
-const STACKS: &str = r#"version: 2
+const STACKS: &str = r#"version: 3
 fleet:
   labels:
     reserved: [role]
-  runners:
-    home: { hosts: 'host.labels.role == "runner"' }
-  stacks: { state_key: STATE }
+  targets:
+    home: { driver: terraform, served_by: 'plugin.labels.role == "runner"' }
+  state: { key: STATE }
 secrets:
   STATE: { file: state }
   TOKEN: { file: token }
@@ -2624,7 +2605,7 @@ async fn stack_host(reported: &[(&str, &str)], labels: &[(&str, &str)]) -> (Serv
     stack_host_of(s, STACK, reported, labels).await
 }
 
-const STACK: &str = "name: dns\nrunner: home\nenv: { CF: '{{ secrets.TOKEN }}' }\n";
+const STACK: &str = "spec:\n  env: { CF: '{{ secrets.TOKEN }}' }\n";
 
 async fn stack_host_of(
     s: Server,
@@ -2633,14 +2614,14 @@ async fn stack_host_of(
     labels: &[(&str, &str)],
 ) -> (Server, String) {
     let secrets = s.data.path().join("secrets");
-    let stack = s.data.path().join("tree-abc/stacks/dns");
+    let stack = s.data.path().join("tree-abc/terraform/dns");
     for dir in [&secrets, &stack] {
         std::fs::create_dir_all(dir).unwrap();
     }
     for name in ["state", "token", "other"] {
         std::fs::write(secrets.join(name), format!("{name}-value")).unwrap();
     }
-    std::fs::write(stack.join("stack.yaml"), config).unwrap();
+    std::fs::write(stack.join("unit.yaml"), config).unwrap();
     std::fs::write(stack.join("main.tf"), "locals {}\n").unwrap();
     enrolled_host(s, "pi-1", "boot", STACKS, reported, labels).await
 }
@@ -2765,7 +2746,7 @@ async fn a_stack_is_opened_by_its_runner_only(
 #[tokio::test]
 async fn a_run_of_a_stack_with_an_identity_is_given_its_token() {
     use buckle_proto::v1::StackOperation;
-    let config = format!("{STACK}identity: {{ audience: cloud }}\n");
+    let config = format!("{STACK}  identity: {{ audience: cloud }}\n");
     let labels = [("role", "runner")];
     let issuer = crate::stacks::StackIssuer::testing();
     let with_issuer = |issuer| {

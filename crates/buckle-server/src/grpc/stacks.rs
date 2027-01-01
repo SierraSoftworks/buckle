@@ -7,7 +7,7 @@ use crate::stacks::{Fault, Holder, StackGrant, StackIssuer, StateError, States};
 use crate::store::NewAudit;
 use buckle_core::error::ErrorReport;
 use buckle_core::secrets::{Fingerprint, SecretStore};
-use buckle_core::selectors::HostContext;
+use buckle_core::selectors::PluginIdentity;
 use buckle_core::stacks::IDENTITY_TOKEN;
 use buckle_core::{Digest, engine::Revision};
 use buckle_proto::v1::{
@@ -116,7 +116,7 @@ impl FleetService {
         &self,
         host: &str,
         run: &StackRun,
-    ) -> Result<(Arc<Revision>, HostContext), Status> {
+    ) -> Result<(Arc<Revision>, PluginIdentity), Status> {
         if run.run_id.is_empty() {
             return Err(Status::invalid_argument("name the run"));
         }
@@ -148,8 +148,10 @@ impl FleetService {
             Some(stack) => {
                 let runner = &stack.config.runner;
                 match loaded.fleet.fleet.runners.get(runner) {
-                    Some(decl) if trusted.matches(&decl.hosts) => return Ok((loaded, trusted)),
-                    _ => format!("the runner {runner} does not select the host"),
+                    Some(decl) if decl.served_by.as_ref().is_some_and(|f| trusted.matches(f)) => {
+                        return Ok((loaded, trusted));
+                    }
+                    _ => format!("the `served_by` of the target {runner} does not select the host"),
                 }
             }
         };

@@ -5,12 +5,12 @@ A fictional fleet that exercises the Buckle standard library: three Raspberry Pi
 ```
 nomad-cluster/
 ├── buckle.yaml            the fleet
-│   ├── fleet.groups       pis, cloud, nomad-clients, nomad-servers, canary (filt-rs over labels and facts such as host.facts.hardware.arch)
+│   ├── fleet.groups       pis, cloud, nomad-clients, nomad-servers, canary (filt-rs over labels and facts such as target.facts.hardware.arch)
 │   ├── vars               overlays, in precedence order: base → platform → group → host
 │   ├── secrets            references only: three file providers, one env provider
 │   └── rollout            canary → pis → cloud, health bake, local rollback, stragglers
 ├── vars/                  the overlay files buckle.yaml lists
-└── modules/               one concern per module
+└── host/                  one concern per unit
     ├── packages           apt baseline, unattended upgrades
     ├── users              admin group, accounts, authorised keys, sudoers (checked with visudo before it is written)
     ├── ssh                sshd hardening (checked with sshd -t), user-CA trust, reload handler
@@ -21,7 +21,7 @@ nomad-cluster/
     ├── tailscale          provides the tailscale fact; command.run guarded by `unless`
     ├── rustic             pis only; release binary, templated config, oneshot unit + timer
     ├── nomad              needs tailscale + docker; CNI archive; conf.d fragments; config checked with nomad config validate; 3 health checks
-    ├── docker             apt repository + engine; notifies nomad:restart
+    ├── docker             apt repository + engine; notifies host/nomad:restart
     └── otel-ebpf-profiler cloud only; pulled image + systemd unit + unit health check
 ```
 
@@ -37,10 +37,10 @@ nomad-cluster/
 ## Things worth reading
 
 - **Overlay precedence** — the comment above `vars:` in `buckle.yaml` says which layer wins and why; `oci-1` (arm64 *and* cloud) and `pi-1` (in two groups) are the deliberate conflicts.
-- **Removal** — everything is cleaned up when it leaves the config unless a task says `removal: leave` (a module can set a default with `removal: { policy: leave }`; the order is task, then module, then the kind's own default); look for it in `users`, `docker`, `nomad`, `rustic`, `tailscale`.
-- **Handlers** — module-scoped and deduplicated, and only a task that really changed something fires them; `docker` calls `nomad:restart` across modules, which runs once at the end of `nomad`.
+- **Removal** — everything is cleaned up when it leaves the config unless a task says `removal: keep` (a unit can set a default the same way; the order is task, then unit, then the kind's own default); look for it in `users`, `docker`, `nomad`, `rustic`, `tailscale`.
+- **Handlers** — unit-scoped and deduplicated, and only a task that really changed something fires them; `docker` calls `host/nomad:restart` in another unit, which runs once at the end of `nomad`.
 - **`validate:`** — `file.template` in `users`, `ssh` and `nomad` names a command that checks the rendered file before it replaces the destination (`{path}` is a private copy under the state directory's `tmp/`; a failure leaves the destination untouched). `visudo` for `/etc/sudoers.d/*` would also run automatically; the `sshd -t` entry is needed because the automatic check covers only a file named `sshd_config`, not a drop-in. On a host that has no `nomad` yet, that step is *blocked* (not an error) and is checked again at apply, after the package task has installed it.
-- **Lock-out guard** — `ufw.state` (and an incoming-deny `ufw.default` on an active firewall) is refused unless a rule keeps SSH or `tailscale0` reachable; the `firewall` module enables ufw last, after the `tailscale0` rule and the rate-limited SSH rule, so it passes the guard (`allow_lockout: true` would override it).
+- **Lock-out guard** — `ufw.state` (and an incoming-deny `ufw.default` on an active firewall) is refused unless a rule keeps SSH or `tailscale0` reachable; the `firewall` unit enables ufw last, after the `tailscale0` rule and the rate-limited SSH rule, so it passes the guard (`allow_lockout: true` would override it).
 - **Secrets** — only ever in a template body, a user password hash or a `command.run` environment. Never in vars or plain fields.
 
 ## Try it

@@ -12,23 +12,23 @@
 #   nomad_server=true    pi-1, pi-2 and pi-3 also run a Nomad server
 #   site=home|oci|azure  where the machine lives
 #   canary=true          pi-4 only
-version: 2
+version: 3
 
 fleet:
   # Groups are derived, never enumerated. Selectors are filt-rs expressions over
-  # host.labels.* and host.facts.*; the result is exposed as host.groups.
+  # target.labels.* and target.facts.*; the result is exposed as target.groups.
   groups:
-    pis:           'host.labels.site == "home" && host.facts.hardware.arch == "aarch64"'
-    cloud:         'host.facts.cloud.provider in ["oci", "azure"]'
-    nomad-clients: 'host.labels.role == "worker"'
-    nomad-servers: 'host.labels.nomad_server == true'
-    canary:        'host.labels.canary == true'
+    pis:           'target.labels.site == "home" && target.facts.hardware.arch == "aarch64"'
+    cloud:         'target.facts.cloud.provider in ["oci", "azure"]'
+    nomad-clients: 'target.labels.role == "worker"'
+    nomad-servers: 'target.labels.nomad_server == true'
+    canary:        'target.labels.canary == true'
 
 # Variable overlays. Precedence is the order of this list: later wins, and every
-# overlay beats the `vars:` defaults of the module that reads the variable.
+# overlay beats the `vars:` defaults of the unit that reads the variable.
 # The layering is deliberate, broad to narrow:
 #
-#   module defaults  <  base  <  platform  <  group  <  host
+#   unit defaults  <  base  <  platform  <  group  <  host
 #
 # Where two overlays set the same variable, the later one is meant to win:
 #   oci-1 is arm64 (platform says nomad_node_class "arm") and a cloud host
@@ -42,28 +42,28 @@ vars:
   - file: vars/defaults.yaml
 
   # 2. platform: what the machine is.
-  - when: 'host.facts.os.id == "ubuntu"'
+  - when: 'target.facts.os.id == "ubuntu"'
     file: vars/platform-ubuntu.yaml
-  - when: 'host.facts.hardware.arch == "aarch64"'
+  - when: 'target.facts.hardware.arch == "aarch64"'
     file: vars/platform-arm64.yaml
 
   # 3. group: what the machine is for.
-  - when: 'host.groups contains "pis"'
+  - when: 'target.groups contains "pis"'
     file: vars/group-pis.yaml
-  - when: 'host.groups contains "cloud"'
+  - when: 'target.groups contains "cloud"'
     file: vars/group-cloud.yaml
-  - when: 'host.groups contains "nomad-servers"'
+  - when: 'target.groups contains "nomad-servers"'
     file: vars/group-nomad-servers.yaml
 
   # 4. host: the rare per-machine exception, as inline values. (Hosts are
   #    otherwise never named; prefer a label when more than one host needs it.)
-  - when: 'host.id == "pi-4"'
+  - when: 'target.id == "pi-4"'
     values:
       swap_profile: small          # unlike the other Pis, pi-4 boots from NVMe
-  - when: 'host.id == "oci-2"'
+  - when: 'target.id == "oci-2"'
     values:
       nomad_node_class: batch      # beats the "cloud" group and the "arm" platform value
-  - when: 'host.id == "az-1"'
+  - when: 'target.id == "az-1"'
     values:
       swap_profile: large          # 4 GiB of RAM, the smallest machine in the fleet
 
@@ -95,18 +95,18 @@ rollout:
     approval: auto
   phases:
     - name: canary
-      select: 'host.labels.canary == true'
+      select: 'target.labels.canary == true'
       parallel: 1
       approval: required   # a person signs off the plan digest before pi-4 changes
       bake: 10m
       max_failures: 0
     - name: pis
-      select: 'host.groups contains "pis"'
+      select: 'target.groups contains "pis"'
       parallel: 2
       bake: 5m
       max_failures: 0
     - name: cloud
-      select: 'host.groups contains "cloud"'
+      select: 'target.groups contains "cloud"'
       parallel: 50%        # of the phase's hosts, rounded up
       approval: if_destructive   # stop for sign-off when the plan removes anything
       bake: 5m

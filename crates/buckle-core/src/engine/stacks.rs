@@ -4,7 +4,7 @@
 //! stack declares, not what it would do.
 
 use super::loader::LOCK_FILE;
-use super::validate::{Texts, ValidationReport, secret_references, yaml_strings};
+use super::validate::{Texts, ValidationReport, secret_references, template_text, yaml_strings};
 use super::{LoadedModule, LoadedWorkload, Revision};
 use crate::model::{Driver, Need, StackConfig, UnitId, selector_labels};
 use crate::secrets::SecretStore;
@@ -104,7 +104,7 @@ pub(super) fn load(root: &Path, config: StackConfig) -> LoadedStack {
     while let Some((from, source)) = queue.pop() {
         let Some(path) = resolve(&from, &source).filter(|p| root.join(p).is_dir()) else {
             declared.problems.push(format!(
-                "{} uses the module '{source}', which is not a directory of this repository",
+                "{} uses the unit '{source}', which is not a directory of this repository",
                 from.to_string_lossy().replace('\\', "/")
             ));
             continue;
@@ -482,7 +482,7 @@ impl LoadedStack {
 impl LoadedModule {
     /// The stack outputs the module's tasks, checks and templates read.
     pub fn reads(&self) -> BTreeSet<OutputRef> {
-        let config = serde_yaml::to_string(&self.config).unwrap_or_default();
+        let config = template_text(&self.config);
         reads(
             std::iter::once(config.as_str()).chain(self.templates.iter().map(|(_, t)| t.as_str())),
         )
@@ -497,7 +497,7 @@ impl LoadedModule {
 impl LoadedWorkload {
     /// The stack outputs the workload's vars, items and templates read.
     pub fn reads(&self) -> BTreeSet<OutputRef> {
-        let config = serde_yaml::to_string(&self.config).unwrap_or_default();
+        let config = template_text(&self.config);
         reads(
             std::iter::once(config.as_str()).chain(self.templates.iter().map(|(_, t)| t.as_str())),
         )
@@ -722,7 +722,7 @@ pub(super) fn validate_stacks(report: &mut ValidationReport, revision: &Revision
     // Outputs read by the other layers.
     for m in &revision.modules {
         let name = m.config.name.as_str();
-        let config = serde_yaml::to_string(&m.config).unwrap_or_default();
+        let config = template_text(&m.config);
         let owner = Some(name);
         check_reads(
             report,
@@ -739,7 +739,7 @@ pub(super) fn validate_stacks(report: &mut ValidationReport, revision: &Revision
     }
     for w in &revision.workloads {
         let name = w.config.name.as_str();
-        let config = serde_yaml::to_string(&w.config).unwrap_or_default();
+        let config = template_text(&w.config);
         let owner = Some(name);
         check_reads(
             report,
