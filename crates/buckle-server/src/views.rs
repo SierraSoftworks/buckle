@@ -1,5 +1,6 @@
 //! Host views shared by the gRPC and HTTP fronts.
 
+pub mod plugins;
 mod report;
 pub mod stacks;
 

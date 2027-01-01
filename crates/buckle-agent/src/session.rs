@@ -709,6 +709,7 @@ impl Agent {
             let hello = shared.hello().await;
             tracing::debug!(?hello, "connecting");
             let used_bootstrap = hello.bootstrap;
+            let shown = hello.workload_token.clone();
             let connected = tokio::select! {
                 result = tokio::time::timeout(
                     shared.options.welcome_timeout,
@@ -732,7 +733,7 @@ impl Agent {
                     }
                     match shared
                         .clone()
-                        .drive(session, &queue, &shutdown)
+                        .drive(session, shown, &queue, &shutdown)
                         .instrument(span)
                         .await
                     {
@@ -1021,7 +1022,34 @@ impl Shared {
             boot_id: self.current_boot(),
             workload_token,
             workload_jwks,
+            drivers: self.drivers(),
         }
+    }
+
+    /// Every driver of Buckle's own. An agent that lives in a cluster leaves
+    /// the machine that it happens to be on alone.
+    fn drivers(&self) -> Vec<buckle_core::model::Driver> {
+        use buckle_core::model::Driver;
+        let machine = self.config.workload_identity.is_none();
+        let all = Driver::ALL.into_iter();
+        all.filter(|d| machine || *d != Driver::Host).collect()
+    }
+
+    /// Presents a token that the scheduler has renewed, if it has: `shown` is
+    /// the one that the server has seen.
+    async fn present_again(&self, shown: &mut Option<String>) {
+        let Some(wi) = &self.config.workload_identity else {
+            return;
+        };
+        // What is wrong with the file is said when a session is opened.
+        let token = tokio::fs::read_to_string(&wi.token_file).await;
+        let token = token.map(|t| t.trim().to_owned()).unwrap_or_default();
+        if token.is_empty() || shown.as_ref() == Some(&token) {
+            return;
+        }
+        let hello = self.hello().await;
+        *shown = hello.workload_token.clone();
+        self.sink.send(Report::Hello(Box::new(hello))).await;
     }
 
     /// The workload identity token (read afresh: the scheduler rotates it)
@@ -1070,6 +1098,7 @@ impl Shared {
     async fn drive(
         self: Arc<Self>,
         mut session: Session,
+        mut shown: Option<String>,
         queue: &Queue,
         shutdown: &CancellationToken,
     ) -> SessionEnd {
@@ -1092,6 +1121,9 @@ impl Shared {
             self.options.facts_interval,
         );
         facts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut identity =
+            tokio::time::interval_at(start + self.options.heartbeat, self.options.heartbeat);
+        identity.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let welcome_deadline = tokio::time::sleep(self.options.welcome_timeout);
         tokio::pin!(welcome_deadline);
 
@@ -1206,6 +1238,9 @@ impl Shared {
                         applied_revision: applied,
                         busy: self.busy.load(Ordering::SeqCst) || self.lanes.busy(),
                     }).await;
+                },
+                _ = identity.tick() => if welcomed {
+                    self.present_again(&mut shown).await;
                 },
                 _ = drift.tick() => if welcomed
                     && !self.busy.load(Ordering::SeqCst)

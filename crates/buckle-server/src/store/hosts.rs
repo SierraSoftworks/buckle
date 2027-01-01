@@ -11,7 +11,8 @@ use super::cache::Caches;
 use super::kv::keys;
 use super::{db_error, from_json, parse_ts, parse_ts_opt, to_json, ts};
 use buckle_api::{
-    ClusterInfo, Connection as LinkState, HealthSummary, HostStatus, StackInfo, TargetKind,
+    ClusterInfo, Connection as LinkState, HealthSummary, HostStatus, OfferedDriver, StackInfo,
+    TargetKind,
 };
 use buckle_core::Result;
 use chrono::{DateTime, Utc};
@@ -66,12 +67,22 @@ pub struct HostRecord {
     pub reachable: Option<bool>,
     /// Why the cluster is unreachable, when it is.
     pub reachable_error: Option<String>,
+    /// Whose token the plugin presented, by the issuer's name in
+    /// `fleet.issuers`, or `target:ID` for the cluster ID that was added
+    /// through the API. `None` for one that is known by its host.
+    pub issuer: Option<String>,
+    /// Whom that token names. `None` until a plugin that Buckle 2 enrolled is
+    /// back.
+    pub subject: Option<String>,
+    /// When the token that Buckle gave the plugin stops counting.
+    pub token_until: Option<DateTime<Utc>>,
+    /// What the plugin offers; `None` until one of Buckle 3 said so.
+    pub drivers: Option<Vec<OfferedDriver>>,
 }
 
-/// `auth_method` of a host enrolled by workload identity: the prefix, then
-/// the cluster it executes for, the issuer of its token and whom that names,
-/// separated by `|`. Rows of 2.x name the cluster alone.
-pub const WORKLOAD_AUTH_PREFIX: &str = "workload_identity:";
+/// `auth_method` of a plugin that proves itself with a token from where it
+/// runs.
+pub const WORKLOAD_IDENTITY: &str = "workload_identity";
 
 impl HostRecord {
     /// The revision the target is on: the one it last applied, or a later
@@ -81,22 +92,67 @@ impl HostRecord {
         settled.or(self.applied_revision.as_deref())
     }
 
-    /// For an executor running inside a cluster, the cluster it speaks for.
-    /// Such a host runs no modules of its own; it only executes for that
-    /// cluster and the targets scoped to it.
-    pub fn executor_of(&self) -> Option<&str> {
-        self.auth_method
-            .as_deref()
-            .and_then(|m| m.strip_prefix(WORKLOAD_AUTH_PREFIX))
-            .map(|m| m.split('|').next().unwrap_or(m))
+    /// A plugin that nothing is stored of, as it says it is.
+    pub fn unknown(
+        id: &str,
+        (issuer, subject): (&str, &str),
+        drivers: Option<Vec<OfferedDriver>>,
+        at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            kind: TargetKind::Host,
+            cluster: None,
+            stack: None,
+            agent_labels: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            verified_tags: None,
+            status: HostStatus::Active,
+            notes: String::new(),
+            token_hash: None,
+            platform: None,
+            arch: None,
+            agent_version: None,
+            applied_revision: None,
+            settled_revision: None,
+            last_plan_digest: None,
+            connection: LinkState::Online,
+            auth_method: Some(WORKLOAD_IDENTITY.to_owned()),
+            first_seen: at,
+            last_seen: Some(at),
+            health: HealthSummary::Unknown,
+            health_at: None,
+            drifted: false,
+            drift_at: None,
+            steward: None,
+            reachable: None,
+            reachable_error: None,
+            issuer: Some(issuer.to_owned()),
+            subject: Some(subject.to_owned()),
+            token_until: None,
+            drivers,
+        }
     }
 
-    /// The issuer and subject of the token that [`Self::executor_of`] goes
-    /// by, as last verified.
+    /// Whether the plugin manages the machine that it runs on. One that
+    /// proves itself with a token from a cluster does not: it runs no units of
+    /// its own, and only serves targets.
+    pub fn has_machine(&self) -> bool {
+        self.issuer.is_none()
+    }
+
+    /// The issuer and subject of the token that the plugin proved itself
+    /// with, as last verified.
     pub fn workload(&self) -> Option<(&str, &str)> {
-        let method = self.auth_method.as_deref()?;
-        let (_, token) = method.strip_prefix(WORKLOAD_AUTH_PREFIX)?.split_once('|')?;
-        token.split_once('|')
+        Some((self.issuer.as_deref()?, self.subject.as_deref()?))
+    }
+
+    /// Whether the plugin offers `driver`, as far as it said.
+    pub fn offers(&self, driver: buckle_core::model::Driver) -> bool {
+        let named = |d: &OfferedDriver| d.name == driver.as_str();
+        self.drivers
+            .as_ref()
+            .is_none_or(|all| all.iter().any(named))
     }
 
     /// Agent labels overlaid with server labels (server labels win).
@@ -138,7 +194,7 @@ pub struct Hosts<'c> {
     caches: &'c Caches,
 }
 
-const COLUMNS: &str = "host_id, agent_labels, labels, status, notes, token_hash, platform, arch, agent_version, applied_revision, last_plan_digest, connection, auth_method, first_seen, last_seen, health, health_at, drifted, kind, cluster, steward, reachable, reachable_error, drift_at, verified_tags, stack, settled_revision";
+const COLUMNS: &str = "host_id, agent_labels, labels, status, notes, token_hash, platform, arch, agent_version, applied_revision, last_plan_digest, connection, auth_method, first_seen, last_seen, health, health_at, drifted, kind, cluster, steward, reachable, reachable_error, drift_at, verified_tags, stack, settled_revision, issuer, subject, token_until, drivers";
 
 pub(crate) fn status_str(s: HostStatus) -> &'static str {
     match s {
@@ -203,6 +259,10 @@ fn row(r: &Row<'_>) -> rusqlite::Result<RawHost> {
         verified_tags: r.get(24)?,
         stack: r.get(25)?,
         settled_revision: r.get(26)?,
+        issuer: r.get(27)?,
+        subject: r.get(28)?,
+        token_until: r.get(29)?,
+        drivers: r.get(30)?,
     })
 }
 
@@ -234,6 +294,10 @@ struct RawHost {
     verified_tags: Option<String>,
     stack: Option<String>,
     settled_revision: Option<String>,
+    issuer: Option<String>,
+    subject: Option<String>,
+    token_until: Option<String>,
+    drivers: Option<String>,
 }
 
 impl RawHost {
@@ -278,6 +342,10 @@ impl RawHost {
                 _ => None,
             },
             reachable_error: self.reachable_error.filter(|e| !e.is_empty()),
+            issuer: self.issuer,
+            subject: self.subject,
+            token_until: parse_ts_opt(self.token_until)?,
+            drivers: self.drivers.map(|d| from_json(&d)).transpose()?,
         })
     }
 }
@@ -502,12 +570,29 @@ impl<'c> Hosts<'c> {
         Ok(())
     }
 
-    /// Records how the host proved who it is.
-    pub fn set_auth_method(&self, id: &str, method: &str) -> Result<()> {
+    /// Records whose token the plugin proved itself with, and until when that
+    /// holds.
+    pub fn set_workload(
+        &self,
+        id: &str,
+        (issuer, subject): (&str, &str),
+        until: DateTime<Utc>,
+    ) -> Result<()> {
         self.conn
             .execute(
-                "UPDATE hosts SET auth_method = ?2 WHERE host_id = ?1",
-                params![id, method],
+                "UPDATE hosts SET auth_method = ?2, issuer = ?3, subject = ?4, token_until = ?5 WHERE host_id = ?1",
+                params![id, WORKLOAD_IDENTITY, issuer, subject, ts(until)],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Records the drivers that the plugin offers.
+    pub fn set_drivers(&self, id: &str, drivers: Option<&[OfferedDriver]>) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE hosts SET drivers = ?2 WHERE host_id = ?1",
+                params![id, drivers.map(|d| to_json(&d)).transpose()?],
             )
             .map_err(db_error)?;
         Ok(())

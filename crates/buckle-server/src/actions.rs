@@ -177,7 +177,7 @@ pub async fn units(
     let mut out = Vec::new();
     for (record, facts) in &targets {
         if record.status != buckle_api::HostStatus::Active
-            || record.executor_of().is_some()
+            || !record.has_machine()
             || (record.kind != TargetKind::Host) != workload
             || target.is_some_and(|t| t != record.id)
         {
@@ -276,7 +276,7 @@ pub async fn offered(
     let mut out: Vec<Offered> = Vec::new();
     for (record, facts) in &targets {
         // An in-cluster executor runs no modules of its own.
-        if record.status != buckle_api::HostStatus::Active || record.executor_of().is_some() {
+        if record.status != buckle_api::HostStatus::Active || !record.has_machine() {
             continue;
         }
         let Some(applied) = record.applied_revision.clone() else {

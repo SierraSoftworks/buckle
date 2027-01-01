@@ -65,6 +65,7 @@ impl LocalTransport {
 /// Logs a report the way local mode shows it.
 pub fn log_report(report: &Report) {
     match report {
+        Report::Hello(_) => {}
         Report::For {
             target,
             workload,

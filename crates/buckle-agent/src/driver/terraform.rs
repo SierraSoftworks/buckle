@@ -9,7 +9,7 @@
 //! An apply is over only once the server has every state it saved.
 
 use super::host::{self, Host};
-use super::{Checks, Covers, Cx, Driver, Planned};
+use super::{Checks, Cx, Driver, Planned};
 use crate::stacks::{Left, RunState, StackRun, Stacks};
 use async_trait::async_trait;
 use buckle_core::engine::{ApplyOutcome, LoadedStack, ModuleStatus, Revision};
@@ -165,10 +165,6 @@ impl Driver for Terraform {
     }
 
     /// An attribute's value is what a resource is, so each was approved.
-    fn approval_covers(&self) -> Covers {
-        Covers::Everything
-    }
-
     async fn plan(&self, job: &Job, cx: &Cx) -> buckle_core::Result<StackPlan> {
         let (started, started_at) = (Instant::now(), chrono::Utc::now());
         let tofu = buckle_tofu::Tofu::find().await?;

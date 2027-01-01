@@ -917,7 +917,7 @@ fn group_members(
         return members;
     }
     for (host, facts) in targets {
-        if host.status != HostStatus::Active || host.executor_of().is_some() {
+        if host.status != HostStatus::Active || !host.has_machine() {
             continue;
         }
         let ctx = crate::fleet::record_context(host, facts, &revision.fleet);
@@ -3060,7 +3060,7 @@ impl Controller {
                 .flatten()
                 .unwrap_or_default();
             if record.status == HostStatus::Active
-                && record.executor_of().is_none()
+                && record.has_machine()
                 && let Ok(rev) = self.revisions.load(&stable).await
             {
                 let h = record.id.clone();
@@ -5127,7 +5127,7 @@ impl Controller {
             self.host_seen
                 .insert(host.id.clone(), (host.status, host.effective_labels()));
             // An in-cluster executor runs no modules of its own.
-            if host.status != HostStatus::Active || host.executor_of().is_some() {
+            if host.status != HostStatus::Active || !host.has_machine() {
                 continue;
             }
             let target_revision = match &only {
@@ -8135,7 +8135,7 @@ impl Controller {
         let given = self.given(&fleet).await;
         for (host, facts) in &candidates {
             let carried_here = carried.contains(&host.id);
-            if host.status != HostStatus::Active || host.executor_of().is_some() {
+            if host.status != HostStatus::Active || !host.has_machine() {
                 continue;
             }
             if !carried_here && host.applied_revision.as_deref() == Some(revision.as_str()) {
@@ -8395,7 +8395,7 @@ impl Controller {
         if let Some(c) = &record.cluster {
             self.clusters.insert(record.id.clone(), c.spec.clone());
         }
-        if record.status != HostStatus::Active || record.executor_of().is_some() {
+        if record.status != HostStatus::Active || !record.has_machine() {
             return;
         }
         if crate::targets::is_cluster(&record) {
@@ -8820,10 +8820,9 @@ impl Controller {
     }
 
     /// The hosts that may steward cluster `target` now, in order of
-    /// preference: connected and active, whom the cluster's `served_by`
-    /// selects (an in-cluster executor speaks for its own cluster only, and
-    /// comes first: its lane survives every node's own rollout), then names
-    /// sort.
+    /// preference: connected and active, offering its driver, and whom its
+    /// `served_by` selects. One without a machine of its own comes first: no
+    /// host's rollout interrupts it. Then names sort.
     fn steward_candidates(
         &self,
         target: &str,
@@ -8833,20 +8832,6 @@ impl Controller {
         if buckle_core::stacks::of_target(target).is_some() {
             return self.runners(target, fleet, targets);
         }
-        // `fleet`'s own declaration wins over the stored row, which follows
-        // whichever revision synced it last.
-        let declared = fleet.fleet.clusters.get(target);
-        let executors = match declared {
-            Some(d) => d.served_by.clone(),
-            None => self
-                .clusters
-                .get(target)
-                .and_then(|spec| crate::fleet::stored_trust(spec.executors.as_deref()?, fleet)),
-        };
-        let parent = match declared {
-            Some(d) => d.cluster.as_deref(),
-            None => self.clusters.get(target).and_then(|s| s.cluster.as_deref()),
-        };
         let mut inside: Vec<String> = Vec::new();
         let mut outside: Vec<String> = Vec::new();
         for (h, _) in targets {
@@ -8857,22 +8842,13 @@ impl Controller {
             {
                 continue;
             }
-            match h.executor_of() {
-                Some(c)
-                    if (c == target || parent == Some(c))
-                        && crate::workload::still_admitted(h, fleet, self.clusters.get(c)) =>
-                {
-                    inside.push(h.id.clone())
-                }
-                Some(_) => {}
-                None => {
-                    // The same trust decision IssueIdentity makes, so a
-                    // steward is never one the server would then refuse.
-                    if executors.as_ref().is_some_and(|executors| {
-                        crate::fleet::trust_context(h, fleet).matches(executors)
-                    }) {
-                        outside.push(h.id.clone());
-                    }
+            // The same decision that Credential makes, so a steward is never
+            // one that the server would then refuse.
+            let stored = |id: &str| self.clusters.get(id).cloned();
+            if crate::workload::serves(h, target, fleet, stored) {
+                match h.has_machine() {
+                    false => inside.push(h.id.clone()),
+                    true => outside.push(h.id.clone()),
                 }
             }
         }
@@ -8892,11 +8868,9 @@ impl Controller {
         targets: &[(crate::store::HostRecord, Arc<serde_json::Value>)],
     ) -> Option<String> {
         let candidates = self.steward_candidates(target, fleet, targets);
-        let in_cluster = candidates.iter().find(|c| {
-            targets
-                .iter()
-                .any(|(h, _)| &h.id == *c && h.executor_of().is_some())
-        });
+        let in_cluster = candidates
+            .iter()
+            .find(|c| targets.iter().any(|(h, _)| &h.id == *c && !h.has_machine()));
         if let Some(c) = in_cluster {
             return Some(c.clone());
         }
@@ -9058,7 +9032,7 @@ impl Controller {
         let revision = self.live[ri].record.revision.clone();
         let candidate = |this: &Self, host: &crate::store::HostRecord| {
             host.status == HostStatus::Active
-                && host.executor_of().is_none()
+                && host.has_machine()
                 && !this.live[ri].takes_part(&host.id)
                 && !this.live[ri].record.runtime.untargeted.contains(&host.id)
                 && host.applied_revision.as_deref() != Some(revision.as_str())
@@ -10206,7 +10180,7 @@ fn in_cluster_executor(
 ) -> bool {
     targets
         .iter()
-        .any(|(h, _)| h.id == host && h.executor_of().is_some())
+        .any(|(h, _)| h.id == host && !h.has_machine())
 }
 
 fn short(s: &str) -> &str {

@@ -72,7 +72,7 @@ pub fn missing_reserved(labels: &BTreeMap<String, String>, fleet: &FleetConfig) 
 /// verified and its reserved labels, or for one inside a cluster the token
 /// it proved itself with. Nothing the plugin reports is in it.
 pub fn trust_context(host: &HostRecord, fleet: &FleetConfig) -> PluginIdentity {
-    if host.executor_of().is_some() {
+    if !host.has_machine() {
         let workload = host.workload();
         return PluginIdentity {
             issuer: workload.map(|(issuer, _)| issuer.to_owned()),

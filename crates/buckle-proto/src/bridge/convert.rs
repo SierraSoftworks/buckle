@@ -484,6 +484,7 @@ fn hello(r: v3::Register) -> v1::Hello {
         workload_token: r.identity,
         workload_jwks: r.identity_keys,
         unreported_local_runs: r.unreported_runs,
+        drivers: r.drivers,
     }
 }
 
@@ -904,7 +905,7 @@ fn register(h: v1::Hello) -> v3::Register {
         token: h.token,
         identity: h.workload_token,
         identity_keys: h.workload_jwks,
-        drivers: Vec::new(),
+        drivers: h.drivers,
         machine: Some(v3::Machine {
             platform: h.platform,
             arch: h.arch,

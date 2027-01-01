@@ -90,6 +90,7 @@ async fn the_agent_transport_enrols_is_assigned_and_fetches_a_verified_revision(
             boot_id: None,
             workload_token: None,
             workload_jwks: None,
+            drivers: vec![],
         })
         .await
         .expect("the session opens over pinned TLS");

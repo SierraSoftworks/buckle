@@ -34,7 +34,7 @@ pub use changes::{ChangeFeed, Changed};
 pub use drift::Drift;
 pub use health::{HEALTH_EPOCHS, HEALTH_RETENTION, HealthEventRecord, HealthEvents};
 pub(crate) use hosts::status_str as hosts_status_str;
-pub use hosts::{HostRecord, Hosts, NewCluster, NewHost, WORKLOAD_AUTH_PREFIX};
+pub use hosts::{HostRecord, Hosts, NewCluster, NewHost, WORKLOAD_IDENTITY};
 pub use kv::Kv;
 pub use notifications::Notifications;
 pub use paused::PausedUnits;
@@ -677,6 +677,22 @@ WHEN (OLD.state, OLD.detail, OLD.finished_at) IS NOT (NEW.state, NEW.detail, NEW
     DELETE FROM changes WHERE kind = 'rollout' AND id = NEW.id AND part = '';
     INSERT INTO changes (kind, id) VALUES ('rollout', NEW.id);
 END;
+"#,
+    // Who a plugin is that proves itself with a token from where it runs, and
+    // the drivers that each plugin offers. Until now the first was packed into
+    // `auth_method`, in 2.x with the plugin's cluster alone.
+    r#"
+ALTER TABLE hosts ADD COLUMN issuer TEXT;
+ALTER TABLE hosts ADD COLUMN subject TEXT;
+ALTER TABLE hosts ADD COLUMN token_until TEXT;
+ALTER TABLE hosts ADD COLUMN drivers TEXT;
+UPDATE hosts SET issuer = 'target:' || substr(auth_method, 19), auth_method = 'workload_identity'
+WHERE auth_method LIKE 'workload_identity:%' AND instr(auth_method, '|') = 0;
+UPDATE hosts SET auth_method = substr(auth_method, instr(auth_method, '|') + 1) WHERE auth_method LIKE 'workload_identity:%';
+UPDATE hosts SET issuer = substr(auth_method, 1, instr(auth_method, '|') - 1),
+    subject = substr(auth_method, instr(auth_method, '|') + 1), auth_method = 'workload_identity'
+WHERE instr(auth_method, '|') > 0;
+DELETE FROM kv WHERE key LIKE 'trust/%';
 "#,
 ];
 

@@ -32,6 +32,7 @@ use buckle_core::engine::task_actions::Instances;
 use buckle_core::engine::{ApplyEvent, ApplyOutcome};
 use buckle_core::facts::Facts;
 use buckle_core::health::{HealthReport, HealthScope};
+use buckle_core::model::Traits;
 use buckle_core::plan::Plan;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -48,9 +49,18 @@ pub trait Driver: Send + Sync + 'static {
     /// What errors and logs call the driver.
     fn name(&self) -> &'static str;
 
+    /// What the server does differently for it.
+    fn traits(&self) -> Traits {
+        let ours = self.name().parse::<buckle_core::model::Driver>();
+        ours.map(|driver| driver.traits()).unwrap_or_default()
+    }
+
     /// How much of a plan its approval covers.
     fn approval_covers(&self) -> Covers {
-        Covers::Intent
+        match self.traits().exact_approval {
+            true => Covers::Everything,
+            false => Covers::Intent,
+        }
     }
 
     /// What applying `job` now would change.

@@ -126,6 +126,31 @@ pub fn hello_to_proto(hello: &Hello) -> pb::Hello {
         boot_id: hello.boot_id.clone().unwrap_or_default(),
         workload_token: hello.workload_token.clone().unwrap_or_default(),
         workload_jwks: hello.workload_jwks.clone().unwrap_or_default(),
+        drivers: hello
+            .drivers
+            .iter()
+            .map(|d| driver_to_proto(*d, &hello.agent_version))
+            .collect(),
+    }
+}
+
+/// A driver of this agent, which has the agent's own version.
+fn driver_to_proto(driver: buckle_core::model::Driver, version: &str) -> buckle_proto::v3::Driver {
+    let t = driver.traits();
+    buckle_proto::v3::Driver {
+        name: driver.to_string(),
+        version: version.to_owned(),
+        traits: Some(buckle_proto::v3::Traits {
+            whole_target: t.whole_target,
+            one_target: t.one_target,
+            state: t.state,
+            lock: t.lock,
+            outputs: t.outputs,
+            machines: t.machines,
+            drains: t.drains,
+            renders: t.renders,
+            exact_approval: t.exact_approval,
+        }),
     }
 }
 
@@ -561,6 +586,7 @@ fn local_rollback_to_proto(record: &LocalRollbackRecord) -> pb::LocalRollback {
 pub fn report_to_proto(report: &Report) -> pb::AgentMessage {
     use pb::agent_message::Msg;
     let msg = match report {
+        Report::Hello(hello) => Msg::Hello(hello_to_proto(hello)),
         Report::Facts(facts) => Msg::Facts(pb::Facts {
             target: String::new(),
             json: json_bytes(&facts.tree),

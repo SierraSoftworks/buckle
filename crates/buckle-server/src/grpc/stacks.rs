@@ -12,8 +12,10 @@ use crate::stacks::{
     Fault, Holder, Lock, Seal, Sealed, StackGrant, StackIssuer, StateError, States, key,
 };
 use crate::store::NewAudit;
+use crate::workload::takes;
 use buckle_core::engine::{LoadedStack, Revision};
 use buckle_core::error::ErrorReport;
+use buckle_core::model::Driver;
 use buckle_core::secrets::{Fingerprint, SecretStore};
 use buckle_core::selectors::PluginIdentity;
 use buckle_core::{Digest, stacks::of_target};
@@ -215,10 +217,13 @@ impl FleetService {
                 )
             }
             Some(_) => match loaded.fleet.fleet.runners.get(target) {
-                // Only an enrolled host runs stacks, as when one is chosen.
                 Some(decl)
-                    if record.executor_of().is_none()
-                        && decl.served_by.as_ref().is_some_and(|f| plugin.matches(f)) =>
+                    if takes(
+                        decl.served_by.as_ref(),
+                        Driver::Terraform,
+                        &record,
+                        &loaded.fleet,
+                    ) =>
                 {
                     return Ok(Served {
                         stack: stack.to_owned(),
@@ -226,7 +231,7 @@ impl FleetService {
                         plugin,
                     });
                 }
-                _ => format!("the `served_by` of the target {target} does not select the host"),
+                _ => format!("the `served_by` of the target {target} does not select {host}"),
             },
         };
         tracing::warn!(buckle.host = %host, buckle.unit = %unit, reason, "a unit was refused");

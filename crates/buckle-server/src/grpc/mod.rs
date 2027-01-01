@@ -9,7 +9,7 @@ mod stacks;
 pub mod tls;
 
 pub use auth::{LocalApiWhois, Whois, WhoisIdentity};
-pub use guard::{LiveSessions, SessionGuard};
+pub use guard::{IdlePlugins, LiveSessions, SessionGuard};
 pub use proxy::{Peer, ProxyHop};
 pub use service::{FleetService, serve};
 

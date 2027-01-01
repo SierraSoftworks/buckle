@@ -50,6 +50,31 @@ impl Driver {
         Self::ALL.map(Driver::as_str).join(", ")
     }
 
+    /// What the server does differently for it.
+    pub fn traits(self) -> Traits {
+        let none = Traits::default();
+        match self {
+            Driver::Host => Traits {
+                whole_target: true,
+                machines: true,
+                renders: true,
+                ..none
+            },
+            Driver::Nomad | Driver::Kubernetes => Traits {
+                machines: true,
+                drains: true,
+                ..none
+            },
+            Driver::Terraform => Traits {
+                one_target: true,
+                state: true,
+                outputs: true,
+                exact_approval: true,
+                ..none
+            },
+        }
+    }
+
     /// The scheduler, for a driver of clusters.
     pub fn cluster(self) -> Option<ClusterKind> {
         match self {
@@ -57,6 +82,40 @@ impl Driver {
             Driver::Kubernetes => Some(ClusterKind::Kubernetes),
             Driver::Host | Driver::Terraform => None,
         }
+    }
+}
+
+/// The differences between drivers that the server acts on. Everything else is
+/// a driver's own business.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Traits {
+    /// One run covers everything on the target. Otherwise each unit has its
+    /// own.
+    pub whole_target: bool,
+    /// A unit is on one target, which it names.
+    pub one_target: bool,
+    /// Keeps state with the server, and so locks.
+    pub state: bool,
+    /// Locks a unit while it applies, without keeping state.
+    pub lock: bool,
+    /// Its units publish values that others read.
+    pub outputs: bool,
+    /// Lists the machines that a target runs on.
+    pub machines: bool,
+    /// Takes a machine out of use, and back, when its host asks.
+    pub drains: bool,
+    /// Renders the templates of its units.
+    pub renders: bool,
+    /// An approval holds for the very plan that was shown, and not for
+    /// another that means to do the same.
+    pub exact_approval: bool,
+}
+
+impl Traits {
+    /// Whether the server locks a unit before its apply.
+    pub fn locks(self) -> bool {
+        self.state || self.lock
     }
 }
 

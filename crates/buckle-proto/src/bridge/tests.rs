@@ -201,6 +201,11 @@ fn only_hosts_say() -> Vec<Said> {
             boot_id: s("b1"),
             workload_token: s("jwt"),
             workload_jwks: s("{}"),
+            drivers: vec![crate::v3::Driver {
+                name: s("host"),
+                version: s("3.0.0"),
+                traits: Some(Default::default()),
+            }],
             ..Default::default()
         }),
         Said::Heartbeat(Heartbeat {

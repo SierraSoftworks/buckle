@@ -124,6 +124,24 @@ async fn applied(h: &Harness, stack: (&str, &str)) {
     h.wait_state(&id, RolloutState::Completed).await;
 }
 
+/// A plugin that lives in a cluster runs stacks as a host does.
+#[tokio::test(start_paused = true)]
+async fn a_stack_runs_on_a_plugin_inside_a_cluster() {
+    let mut h = Harness::new().await;
+    h.enrol_executor("inside", "nomad").await;
+    h.script("inside", |s| {
+        s.target_digest = Some("stack-plan".into());
+    });
+    has_opentofu(&h, "inside", "1.10.0").await;
+    h.connect("inside", None);
+    let inside = "  targets:\n    home: { driver: terraform, served_by: 'plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }\n";
+    h.revision_with("r1", ONE_PHASE, inside, &[DNS, TF]).await;
+    let id = h.start("r1").await;
+    planned_and_approved(&h, &id, "stack:dns").await;
+    h.wait_state(&id, RolloutState::Completed).await;
+    assert_eq!(applies_to(&h, "stack:dns").remove(0).0, "inside");
+}
+
 /// The first apply of a stack asks even in a phase that does not, what reads
 /// from it waits, and what does not goes ahead.
 #[tokio::test(start_paused = true)]

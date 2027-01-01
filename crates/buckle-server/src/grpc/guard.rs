@@ -2,10 +2,11 @@
 //! session (so an operator's forget can close it), a per-address limiter for
 //! bootstrap-token enrolment, and how long a new stream may take to say Hello.
 
+use crate::store::HostRecord;
 use crate::web::auth::RateLimiter;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -67,6 +68,59 @@ impl LiveSessions {
     }
 }
 
+/// The plugins that are connected and that no target takes.
+#[derive(Debug, Default)]
+pub struct IdlePlugins {
+    inner: Mutex<(u64, BTreeMap<u64, HostRecord>)>,
+}
+
+/// How many of them may be connected at once.
+const MOST_IDLE: usize = 200;
+
+/// Lists an idle plugin for as long as it is kept.
+#[derive(Debug)]
+pub struct Listed {
+    plugins: Arc<IdlePlugins>,
+    number: u64,
+}
+
+impl Listed {
+    /// Which of them it is, of all that there were.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        lock(&self.plugins.inner).1.remove(&self.number);
+    }
+}
+
+impl IdlePlugins {
+    /// Lists `plugin`, unless there are too many.
+    pub fn add(self: &Arc<Self>, plugin: HostRecord) -> Option<Listed> {
+        let mut inner = lock(&self.inner);
+        if inner.1.len() >= MOST_IDLE {
+            return None;
+        }
+        inner.0 += 1;
+        let number = inner.0;
+        inner.1.insert(number, plugin);
+        Some(Listed {
+            plugins: self.clone(),
+            number,
+        })
+    }
+
+    pub fn all(&self) -> Vec<HostRecord> {
+        lock(&self.inner).1.values().cloned().collect()
+    }
+}
+
+/// How many refused plugins are audited an hour for each address.
+const REFUSALS_PER_HOUR: u32 = 6;
+
 /// What the gRPC front shares between calls.
 pub struct SessionGuard {
     /// Live sessions, closable by host.
@@ -79,6 +133,10 @@ pub struct SessionGuard {
     /// reserved labels), so a standing disagreement is audited once and not
     /// on every reconnect.
     pub disagreements: Mutex<HashMap<String, String>>,
+    /// The plugins that no target takes.
+    pub idle: Arc<IdlePlugins>,
+    /// Refused plugins that were audited, per peer address.
+    pub refusals: RateLimiter,
 }
 
 impl std::fmt::Debug for SessionGuard {
@@ -96,6 +154,8 @@ impl Default for SessionGuard {
             enrolment: RateLimiter::new(ENROLMENT_ATTEMPTS_PER_MINUTE, Duration::from_secs(60)),
             hello_timeout: HELLO_TIMEOUT,
             disagreements: Default::default(),
+            idle: Default::default(),
+            refusals: RateLimiter::new(REFUSALS_PER_HOUR, Duration::from_secs(3600)),
         }
     }
 }

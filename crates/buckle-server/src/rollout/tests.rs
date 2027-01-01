@@ -397,27 +397,21 @@ impl Harness {
         self.connect(host, on);
     }
 
-    /// An in-cluster executor of `cluster`, enrolled by workload identity.
-    async fn enrol_executor(&mut self, host: &str, cluster: &str) {
+    /// A plugin that lives in a cluster, whose token `issuer` gave it.
+    async fn enrol_executor(&mut self, host: &str, issuer: &str) {
         let now = self.clock.now();
-        let (h, method) = (
-            host.to_owned(),
-            format!(
-                "{}{cluster}|nomad|default/buckle",
-                crate::store::WORKLOAD_AUTH_PREFIX
-            ),
-        );
+        let (h, who) = (host.to_owned(), issuer.to_owned());
         self.store
             .call(move |db| {
-                db.hosts()
-                    .create(&NewHost {
-                        id: h,
-                        status: HostStatus::Active,
-                        token_hash: None,
-                        auth_method: method,
-                        at: now,
-                    })
-                    .map(|_| ())
+                db.hosts().create(&NewHost {
+                    id: h.clone(),
+                    status: HostStatus::Active,
+                    token_hash: None,
+                    auth_method: crate::store::WORKLOAD_IDENTITY.into(),
+                    at: now,
+                })?;
+                let until = now + chrono::Duration::days(365);
+                db.hosts().set_workload(&h, (&who, "default/buckle"), until)
             })
             .await
             .unwrap();
@@ -4930,7 +4924,7 @@ async fn an_in_cluster_executor_serves_only_its_cluster() {
     h.revision_with("r1", ONE_PHASE_ALL, &other, FLAT).await;
     h.enrol("n1", "nomad").await;
     h.script("n1", |s| s.outdated = true);
-    h.enrol_executor("home-nomad-executor", CLUSTER).await;
+    h.enrol_executor("home-nomad-executor", "nomad").await;
     h.connect("n1", None);
     h.connect("home-nomad-executor", None);
     let id = h.start("r1").await;

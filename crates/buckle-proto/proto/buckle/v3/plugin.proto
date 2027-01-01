@@ -31,7 +31,9 @@ import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 
 service Plugins {
-  // The session. The plugin sends Register first. The server answers with
+  // The session. The plugin sends Register first, and again with a fresh
+  // `identity` before the one it presented expires: the session ends with it.
+  // The server answers with
   // Welcome, or with a status: UNAVAILABLE to try again soon, any other when
   // trying again changes nothing.
   rpc Connect(stream FromPlugin) returns (stream ToPlugin);
@@ -129,7 +131,7 @@ message Register {
   // The token that Buckle gave it: the host's own, or one to enrol with.
   string token = 3;
   // A token from where it runs: a Nomad workload identity or a Kubernetes
-  // service account.
+  // service account. Within a session, a Register is read for this alone.
   string identity = 4;
   // The keys that `identity` is signed with (JWKS), where the server cannot
   // fetch them.
@@ -146,6 +148,32 @@ message Register {
 
 message Driver {
   string name = 1;
+  string version = 2;
+  Traits traits = 3;
+}
+
+// What the server does differently for a driver. Everything else is the
+// driver's own business.
+message Traits {
+  // One run covers everything on the target. Otherwise each unit has its own.
+  bool whole_target = 1;
+  // A unit is on one target, which it names.
+  bool one_target = 2;
+  // Keeps state with the server, and so locks.
+  bool state = 3;
+  // Locks a unit while it applies, without keeping state.
+  bool lock = 4;
+  // Its units publish values that others read.
+  bool outputs = 5;
+  // Lists the machines that a target runs on.
+  bool machines = 6;
+  // Takes a machine out of use, and back, when its host asks.
+  bool drains = 7;
+  // Renders the templates of its units. Otherwise the server does.
+  bool renders = 8;
+  // An approval holds for the very plan that was shown, and not for another
+  // that means to do the same.
+  bool exact_approval = 9;
 }
 
 message Machine {

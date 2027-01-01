@@ -56,11 +56,10 @@ pub(crate) fn mint(key: &Key, kid: &str, claims: &serde_json::Value) -> String {
     .unwrap()
 }
 
-fn pinned(cluster: &str, keys: &[&Key]) -> Candidate {
-    Candidate {
-        cluster: cluster.into(),
-        issuer: "nomad".into(),
-        accepts: Accepts::Subjects(vec!["default/buckle-executor".into()]),
+fn pinned(name: &str, keys: &[&Key]) -> Issuer {
+    Issuer {
+        name: name.into(),
+        subjects: None,
         trust: ClusterTrust {
             keys: Some(jwks(keys)),
             ..Default::default()
@@ -76,30 +75,33 @@ fn with(claims: serde_json::Value, edit: impl FnOnce(&mut serde_json::Value)) ->
 }
 
 #[tokio::test]
-async fn the_default_executor_job_is_accepted_for_its_cluster() {
+async fn a_token_says_who_the_plugin_is_and_until_when() {
     let token = mint(&CLUSTER, "k1", &nomad_claims("buckle-executor"));
     let verified = WorkloadTrust::default()
-        .verify(&[pinned("home-nomad", &[&CLUSTER])], &token, None)
+        .verify(&[pinned("nomad", &[&CLUSTER])], &token, None)
         .await
         .unwrap();
-    assert_eq!(verified.cluster, "home-nomad");
-    assert_eq!(verified.subject, "default/buckle-executor");
+    assert_eq!(
+        (verified.issuer.as_str(), verified.subject.as_str()),
+        ("nomad", "default/buckle-executor")
+    );
+    let left = (verified.until - Utc::now()).num_seconds();
+    assert!((3500..=3700).contains(&left), "{left}");
 }
 
 #[rstest]
-#[case::another_job(nomad_claims("paste"), &*CLUSTER, "not one of its trusted subjects")]
 #[case::another_audience(with(nomad_claims("buckle-executor"), |c| c["aud"] = "vault".into()), &*CLUSTER, "not meant for")]
 #[case::expired(with(nomad_claims("buckle-executor"), |c| c["exp"] = (chrono::Utc::now().timestamp() - 600).into()), &*CLUSTER, "expired")]
 #[case::forged(nomad_claims("buckle-executor"), &*FORGER, "do not verify")]
 #[tokio::test]
-async fn tokens_the_cluster_did_not_mean_for_its_executor_are_refused(
+async fn tokens_that_were_not_meant_for_buckle_are_refused(
     #[case] claims: serde_json::Value,
     #[case] signer: &Key,
     #[case] reason: &str,
 ) {
     let token = mint(signer, "k1", &claims);
     let err = WorkloadTrust::default()
-        .verify(&[pinned("home-nomad", &[&CLUSTER])], &token, None)
+        .verify(&[pinned("nomad", &[&CLUSTER])], &token, None)
         .await
         .unwrap_err();
     assert!(err.contains(reason), "{err}");
@@ -107,9 +109,9 @@ async fn tokens_the_cluster_did_not_mean_for_its_executor_are_refused(
 
 #[tokio::test]
 async fn an_issuer_and_subjects_narrow_what_is_accepted() {
-    let mut c = pinned("home-nomad", &[&CLUSTER]);
+    let mut c = pinned("nomad", &[&CLUSTER]);
     c.trust.issuer = Some("https://other".into());
-    c.accepts = Accepts::Subjects(vec!["ops/runner".into()]);
+    c.subjects = Some(vec!["ops/runner".into()]);
     let token = mint(&CLUSTER, "k1", &nomad_claims("buckle-executor"));
     let err = WorkloadTrust::default()
         .verify(&[c.clone()], &token, None)
@@ -118,6 +120,12 @@ async fn an_issuer_and_subjects_narrow_what_is_accepted() {
     assert!(err.contains("issuer"), "{err}");
 
     c.trust.issuer = Some("https://nomad.home".into());
+    let err = WorkloadTrust::default()
+        .verify(&[c.clone()], &token, None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("not one of its trusted subjects"), "{err}");
+
     let ok = mint(
         &CLUSTER,
         "k1",
@@ -145,7 +153,7 @@ async fn an_issuer_and_subjects_narrow_what_is_accepted() {
 #[tokio::test]
 async fn malformed_tokens_are_refused(#[case] token: String, #[case] reason: &str) {
     let err = WorkloadTrust::default()
-        .verify(&[pinned("home-nomad", &[&CLUSTER])], &token, None)
+        .verify(&[pinned("nomad", &[&CLUSTER])], &token, None)
         .await
         .unwrap_err();
     assert!(err.contains(reason), "{err}");
@@ -162,10 +170,9 @@ async fn keys_are_fetched_from_the_clusters_jwks_url() {
         .expect(1)
         .mount(&server)
         .await;
-    let c = Candidate {
-        cluster: "home-nomad".into(),
-        issuer: "nomad".into(),
-        accepts: Accepts::Subjects(vec!["default/buckle-executor".into()]),
+    let c = Issuer {
+        name: "nomad".into(),
+        subjects: None,
         trust: ClusterTrust {
             jwks_url: Some(format!("{}/.well-known/jwks.json", server.uri())),
             ..Default::default()
@@ -185,7 +192,7 @@ async fn keys_are_fetched_from_the_clusters_jwks_url() {
 #[tokio::test]
 async fn a_relayed_key_set_is_learned_only_when_it_holds_the_trusted_key() {
     let trust = WorkloadTrust::default();
-    let c = pinned("home-nomad", &[&CLUSTER]);
+    let c = pinned("nomad", &[&CLUSTER]);
     let token = mint(&CLUSTER, "k1", &nomad_claims("buckle-executor"));
 
     let forged = jwks(&[&FORGER, &ROTATED]);
@@ -206,7 +213,7 @@ async fn a_relayed_key_set_is_learned_only_when_it_holds_the_trusted_key() {
         .learn
         .expect("the rotated set is learned");
 
-    assert_eq!(key, learned_key(&c));
+    assert_eq!(key, learned_key(&c, "default/buckle-executor"));
 
     // After rotation the cluster signs with the new key the pinned set lacks.
     let after = mint(&ROTATED, "k2", &nomad_claims("buckle-executor"));
@@ -216,7 +223,7 @@ async fn a_relayed_key_set_is_learned_only_when_it_holds_the_trusted_key() {
             .await
             .is_err()
     );
-    let c = Candidate {
+    let c = Issuer {
         learned: Some(learned.clone()),
         ..c
     };
@@ -224,64 +231,61 @@ async fn a_relayed_key_set_is_learned_only_when_it_holds_the_trusted_key() {
     assert_eq!(again.learn, None, "nothing new to learn");
 }
 
-/// What one cluster's executor relays says nothing for another of the same
-/// issuer, nor once the issuer is declared with other keys.
+/// What one plugin relays says nothing of another, nor once the issuer is
+/// declared with other keys.
 #[test]
-fn learned_keys_are_for_one_cluster_and_one_declaration() {
-    let home = pinned("home", &[&CLUSTER]);
-    let keys = [
-        learned_key(&home),
-        learned_key(&pinned("edge", &[&CLUSTER])),
-        learned_key(&pinned("home", &[&ROTATED])),
-    ];
-    assert_eq!(keys[0], learned_key(&home));
-    assert!(keys[0] != keys[1] && keys[0] != keys[2], "{keys:?}");
+fn learned_keys_are_for_one_subject_and_one_declaration() {
+    let nomad = pinned("nomad", &[&CLUSTER]);
+    let key = learned_key(&nomad, "default/a");
+    assert_eq!(key, learned_key(&nomad, "default/a"));
+    assert_ne!(key, learned_key(&nomad, "default/b"));
+    let declared_anew = pinned("nomad", &[&ROTATED]);
+    assert_ne!(key, learned_key(&declared_anew, "default/a"));
 }
 
-/// A cluster's executor is let go of once `served_by` or the issuers no
-/// longer take it, without waiting for it to reconnect.
-#[rstest::rstest]
-#[case::as_it_enrolled(
-    "plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"",
-    "nomad",
-    true
-)]
-#[case::another_job(
-    "plugin.issuer == \"nomad\" && plugin.subject == \"default/other\"",
-    "nomad",
-    false
-)]
-#[case::hosts_only("plugin.host == \"a\"", "nomad", false)]
-#[case::the_issuer_left(
-    "plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"",
-    "k3s",
-    false
-)]
-fn an_executor_serves_only_while_the_repository_takes_it(
+fn offering(drivers: &[&str]) -> Option<Vec<buckle_api::OfferedDriver>> {
+    let drivers = drivers.iter().map(|name| buckle_api::OfferedDriver {
+        name: (*name).into(),
+        ..Default::default()
+    });
+    Some(drivers.collect())
+}
+
+/// Each target takes the plugins that its `served_by` names, of those that
+/// offer its driver; a plugin is let go of once that is no longer so, without
+/// waiting for it to come back.
+#[rstest]
+#[case::named(OURS, "nomad", offering(&["nomad"]), &["edge", "home"])]
+#[case::it_did_not_say_what_it_offers(OURS, "nomad", None, &["edge", "home", "runs"])]
+#[case::another_driver(OURS, "nomad", offering(&["terraform"]), &["runs"])]
+#[case::another_job("plugin.issuer == \"nomad\" && plugin.subject == \"default/other\"", "nomad", None, &[])]
+#[case::hosts_only("plugin.host == \"a\"", "nomad", None, &[])]
+#[case::open_to_everyone("true", "nomad", None, &[])]
+#[case::the_issuer_left(OURS, "k3s", None, &[])]
+fn a_target_takes_the_plugins_that_it_names(
     #[case] served_by: &str,
     #[case] issuer: &str,
-    #[case] serves: bool,
+    #[case] drivers: Option<Vec<buckle_api::OfferedDriver>>,
+    #[case] expected: &[&str],
 ) {
-    let fleet = buckle_core::model::FleetConfig::parse(&format!(
-        "version: 3\nfleet:\n  targets:\n    home: {{ driver: nomad, served_by: '{served_by}' }}\n  issuers: {{ {issuer}: {{ jwks: 'http://a' }} }}\n"
+    let fleet = FleetConfig::parse(&format!(
+        "version: 3\nfleet:\n  targets:\n    home: {{ driver: nomad, served_by: '{served_by}' }}\n    edge: {{ driver: nomad, spec: {{ cluster: home, namespaces: [edge] }} }}\n    runs: {{ driver: terraform, served_by: '{served_by}' }}\n  issuers: {{ {issuer}: {{ jwks: 'http://a' }} }}\n"
     ))
     .unwrap();
-    let job = ("nomad", "default/buckle");
-    assert_eq!(takes("home", job, &fleet, None), serves);
+    let who = ("nomad", "default/buckle");
+    let plugin = HostRecord::unknown("p", who, drivers, Utc::now());
+    assert_eq!(served(&plugin, &fleet, &BTreeMap::new()), expected);
 }
 
+const OURS: &str = "plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"";
+
 #[tokio::test]
-async fn a_token_two_clusters_accept_is_refused() {
+async fn a_token_of_two_issuers_is_refused() {
     let token = mint(&CLUSTER, "k1", &nomad_claims("buckle-executor"));
-    let err = WorkloadTrust::default()
-        .verify(
-            &[pinned("a", &[&CLUSTER]), pinned("b", &[&CLUSTER])],
-            &token,
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert!(err.contains("several clusters"), "{err}");
+    let both = [pinned("a", &[&CLUSTER]), pinned("b", &[&CLUSTER])];
+    let trust = WorkloadTrust::default();
+    let err = trust.verify(&both, &token, None).await.unwrap_err();
+    assert!(err.contains("several issuers"), "{err}");
 }
 
 #[test]

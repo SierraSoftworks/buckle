@@ -2528,7 +2528,10 @@ async fn an_in_cluster_executor_enrols_with_its_workload_identity() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(host.executor_of(), Some("home-nomad"));
+    assert_eq!(
+        host.workload(),
+        Some(("target:home-nomad", "default/buckle-executor"))
+    );
     assert_eq!(
         host.token_hash.as_deref(),
         Some(auth::hash_token(&first.issued_token).as_str()),
@@ -2588,6 +2591,148 @@ async fn workload_identities_are_refused_with_a_reason(
     let rejected = expect_rejected(reply);
     assert!(rejected.reason.contains(reason), "{}", rejected.reason);
     assert!(!rejected.retry);
+}
+
+/// A server whose repository has the issuer `nomad`, with the test cluster's
+/// key, and a target `inside` that takes the job `default/JOB` of it.
+async fn plugin_server() -> Server {
+    let s = server(
+        Registration::Approve,
+        None,
+        vec![AgentAuth::WorkloadIdentity],
+    )
+    .await;
+    takes_job(&s, "r1", "buckle").await;
+    s
+}
+
+/// Makes a revision the stable one whose target `inside` takes `job`.
+async fn takes_job(s: &Server, revision: &'static str, job: &str) {
+    use crate::workload::tests::{CLUSTER, jwks};
+    let keys = jwks(&[&CLUSTER]);
+    let fleet = format!(
+        "version: 3\nfleet:\n  issuers: {{ nomad: {{ keys: {keys} }} }}\n  targets:\n    inside: {{ driver: nomad, served_by: 'plugin.issuer == \"nomad\" && plugin.subject == \"default/{job}\"' }}\n"
+    );
+    build_revision_with(s, revision, &fleet).await;
+    s.store
+        .call(move |db| {
+            db.kv()
+                .set(crate::store::kv::keys::STABLE_REVISION, revision)
+        })
+        .await
+        .unwrap();
+}
+
+/// A Hello of `host` with a token for `job` that counts for `seconds`.
+fn plugin_hello(host: &str, job: &str, seconds: i64) -> AgentMessage {
+    use crate::workload::tests::{CLUSTER, mint, nomad_claims};
+    let mut claims = nomad_claims(job);
+    claims["exp"] = (chrono::Utc::now().timestamp() + seconds).into();
+    let mut hello = workload_hello(host, &mint(&CLUSTER, "k1", &claims));
+    if let Some(agent_message::Msg::Hello(h)) = &mut hello.msg {
+        h.drivers = vec![buckle_proto::v3::Driver {
+            name: "nomad".into(),
+            version: "3.1".into(),
+            traits: Some(buckle_proto::v3::Traits {
+                drains: true,
+                ..Default::default()
+            }),
+        }];
+    }
+    hello
+}
+
+async fn plugins(s: &Server) -> Vec<buckle_api::Plugin> {
+    let now = chrono::Utc::now();
+    crate::views::plugins::list(&s.store, &s.revisions, &s.guard.idle, now)
+        .await
+        .unwrap()
+}
+
+/// Waits for the end of a session, which has to come within a few seconds.
+async fn ends(stream: &mut Inbound) -> bool {
+    let end = async { while stream.message().await.is_ok_and(|m| m.is_some()) {} };
+    let most = std::time::Duration::from_secs(5);
+    tokio::time::timeout(most, end).await.is_ok()
+}
+
+/// A plugin that no target takes stays connected, is listed with what would
+/// select it, and is stored nowhere. Once a target takes it, it enrols.
+#[tokio::test]
+async fn a_plugin_that_no_target_takes_waits_until_one_does() {
+    let s = plugin_server().await;
+    let (_tx, mut stream, reply) = open(s.addr, plugin_hello("p", "other", 600)).await;
+    assert_eq!(expect_welcome(reply).status, "idle");
+
+    let listed = plugins(&s).await;
+    let [p] = listed.as_slice() else {
+        panic!("{listed:?}")
+    };
+    assert_eq!(p.status.state, buckle_api::State::Waiting);
+    assert_eq!((p.machine, p.serves.len()), (false, 0));
+    assert_eq!(p.drivers[0].traits, ["drains"]);
+    assert_eq!(
+        p.selector,
+        "plugin.issuer == \"nomad\" && plugin.subject == \"default/other\""
+    );
+    let stored = s.store.call(|db| db.hosts().get("p")).await.unwrap();
+    assert!(stored.is_none());
+
+    takes_job(&s, "r2", "other").await;
+    assert!(ends(&mut stream).await, "so that it registers again");
+    let (_tx, _stream, reply) = open(s.addr, plugin_hello("p", "other", 600)).await;
+    assert_eq!(expect_welcome(reply).status, "active");
+    let listed = plugins(&s).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].subject.as_deref(), Some("default/other"));
+}
+
+/// A session ends with the token that it was opened with, unless the plugin
+/// presents a fresh one of its own. Its other calls end with it.
+#[rstest::rstest]
+#[case::not_renewed("buckle", None, true)]
+#[case::renewed("buckle", Some("buckle"), false)]
+#[case::renewed_while_idle("other", Some("other"), false)]
+#[case::with_the_token_of_another("buckle", Some("other"), true)]
+#[tokio::test]
+async fn a_session_ends_with_its_token(
+    #[case] job: &str,
+    #[case] renewed: Option<&str>,
+    #[case] over: bool,
+) {
+    let s = plugin_server().await;
+    // It counts 30 seconds longer, for clocks that differ.
+    let (tx, mut stream, reply) = open(s.addr, plugin_hello("p", job, -28)).await;
+    let issued = expect_welcome(reply).issued_token;
+    if let Some(job) = renewed {
+        tx.send(plugin_hello("p", job, 600)).await.unwrap();
+    }
+    assert_eq!(ends(&mut stream).await, over);
+    if job == "buckle" {
+        let got = issue(
+            &s,
+            &issued,
+            "inside",
+            buckle_proto::v1::IdentityPurpose::Read,
+        )
+        .await;
+        let refused = got.is_err_and(|e| e.code() == tonic::Code::Unauthenticated);
+        assert_eq!(refused, over);
+    }
+}
+
+/// A refused plugin that keeps trying is in the audit log once.
+#[tokio::test]
+async fn a_refused_plugin_is_audited_once() {
+    let s = plugin_server().await;
+    for _ in 0..3 {
+        let (_tx, _stream, reply) = open(s.addr, workload_hello("p", "made up")).await;
+        assert!(!expect_rejected(reply).retry);
+    }
+    let audit = s.store.call(|db| db.audit().list(&Default::default()));
+    let (audit, _) = audit.await.unwrap();
+    let refused = audit.iter().filter(|a| a.action == "plugin.refused");
+    assert_eq!(refused.count(), 1);
 }
 
 #[tokio::test]

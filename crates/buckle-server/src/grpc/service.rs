@@ -12,7 +12,10 @@ use crate::secrets::ServerSecrets;
 use crate::source::cache::RevisionCache;
 use crate::store::{HealthEventRecord, NewAudit, NewHost, RunRecord, Store};
 use buckle_api::Stands as _;
-use buckle_api::{Connection as LinkState, HealthSummary, HostStatus, LiveEvent, RevisionStatus};
+use buckle_api::{
+    Connection as LinkState, HealthSummary, HostStatus, LiveEvent, OfferedDriver, RevisionStatus,
+};
+use buckle_core::engine::Revision;
 use buckle_proto::bridge::{AgentStream, Backend, Bridge, ServerStream};
 use buckle_proto::v1::fleet_server::{Fleet, FleetServer};
 use buckle_proto::v1::{
@@ -21,6 +24,7 @@ use buckle_proto::v1::{
     agent_message, server_message,
 };
 use buckle_proto::v3::plugins_server::PluginsServer;
+use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -66,6 +70,15 @@ pub struct FleetService {
     /// server.yaml does not say where clouds read its keys.
     pub stack_identity: Option<Arc<crate::stacks::StackIssuer>>,
 }
+
+/// How a plugin that no target takes stands.
+const IDLE: &str = "idle";
+
+/// How often the server looks whether a target takes an idle plugin now.
+const SELECTED_AGAIN: std::time::Duration = std::time::Duration::from_millis(match cfg!(test) {
+    true => 100,
+    false => 15_000,
+});
 
 /// How long a host's node operation waits for the steward's answer.
 const NODE_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
@@ -132,6 +145,65 @@ struct Authenticated {
     status: HostStatus,
     /// The ACL tags whois reported, when the tailnet authenticated the host.
     tags: Option<Vec<String>>,
+    /// When the token that it goes by stops counting, and the session ends.
+    until: Option<DateTime<Utc>>,
+}
+
+/// What becomes of a plugin whose token is good.
+enum Admitted {
+    /// It has a record here: it serves something, or did.
+    Enrolled(Authenticated),
+    /// No target takes it. Nothing is stored of it.
+    Idle(crate::workload::Verified),
+}
+
+impl Admitted {
+    fn refused(reason: impl Into<String>) -> Result<Self, (String, bool)> {
+        Err((reason.into(), false))
+    }
+}
+
+/// The drivers that `hello` offers, or `None` when it names none.
+fn offered(hello: &Hello) -> Option<Vec<OfferedDriver>> {
+    let traits = |t: &buckle_proto::v3::Traits| {
+        let all = [
+            ("whole_target", t.whole_target),
+            ("one_target", t.one_target),
+            ("state", t.state),
+            ("lock", t.lock),
+            ("outputs", t.outputs),
+            ("machines", t.machines),
+            ("drains", t.drains),
+            ("renders", t.renders),
+            ("exact_approval", t.exact_approval),
+        ];
+        let set = all.into_iter().filter(|(_, set)| *set);
+        set.map(|(name, _)| name.to_owned()).collect()
+    };
+    let named = hello
+        .drivers
+        .iter()
+        .filter(|d| auth::valid_host_id(&d.name));
+    let drivers: Vec<_> = named
+        .take(MOST_DRIVERS)
+        .map(|d| OfferedDriver {
+            name: d.name.clone(),
+            version: d.version.chars().take(64).collect(),
+            traits: d.traits.as_ref().map(traits).unwrap_or_default(),
+        })
+        .collect();
+    (!drivers.is_empty()).then_some(drivers)
+}
+
+/// More than this, and a plugin is not telling the truth.
+const MOST_DRIVERS: usize = 32;
+
+/// Waits until `until`, or for ever.
+async fn expiry(until: Option<DateTime<Utc>>, now: DateTime<Utc>) {
+    match until {
+        Some(until) => tokio::time::sleep((until - now).to_std().unwrap_or_default()).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// What a token says the server knows about `record`'s host: its verified
@@ -555,9 +627,6 @@ impl FleetService {
         // not ask (tailscaled restarted, its socket went stale). Whatever the
         // token path then says, the agent is told to retry on its normal
         // backoff rather than the slow one for refused hosts.
-        if !hello.workload_token.is_empty() {
-            return self.authenticate_workload(hello).await;
-        }
         let peer = conn.addr;
         let mut whois_error = None;
         if self.uses(AgentAuth::Tailscale)
@@ -673,6 +742,7 @@ impl FleetService {
                         issued_token: None,
                         status: created.0,
                         tags: Some(identity.tags),
+                        until: None,
                     });
                 }
                 Ok(None) => {}
@@ -696,116 +766,290 @@ impl FleetService {
         }
     }
 
-    /// An executor inside a cluster, by its workload identity: the cluster
-    /// that accepts the token speaks for the host, which is enrolled
-    /// (active) on first contact and bound to that cluster. Each session
-    /// issues a fresh per-host token for the agent's other calls.
-    async fn authenticate_workload(&self, hello: &Hello) -> Result<Authenticated, (String, bool)> {
+    /// Whose token a plugin presented: see [`crate::workload`].
+    async fn verify_workload(
+        &self,
+        hello: &Hello,
+        revision: Option<&Revision>,
+        clusters: &[crate::store::HostRecord],
+    ) -> Result<crate::workload::Verified, (String, bool)> {
+        let mut issuers = crate::workload::issuers(revision, clusters);
+        if let Some(subject) = crate::workload::claimed_subject(&hello.workload_token) {
+            let learned = |i: &crate::workload::Issuer| crate::workload::learned_key(i, &subject);
+            let keys: Vec<String> = issuers.iter().map(learned).collect();
+            let found = self.store.read(move |db| {
+                let sets = keys.iter().map(|key| db.kv().get(key));
+                sets.collect::<buckle_core::Result<Vec<_>>>()
+            });
+            let found = found
+                .await
+                .map_err(|e| (e.description().to_string(), true))?;
+            for (issuer, learned) in issuers.iter_mut().zip(found) {
+                issuer.learned = learned;
+            }
+        }
+        let jwks = (!hello.workload_jwks.is_empty()).then_some(hello.workload_jwks.as_str());
+        let verified = self.workload.verify(&issuers, &hello.workload_token, jwks);
+        verified.await.map_err(|reason| (reason, false))
+    }
+
+    /// A plugin that runs in a cluster, by the token it has from there. It is
+    /// enrolled, as active, once a target takes it: the repository's
+    /// `served_by` is the operator's approval. Each session issues a token for
+    /// the plugin's other calls.
+    async fn authenticate_workload(&self, hello: &Hello) -> Result<Admitted, (String, bool)> {
+        let failed = |e: buckle_core::Error| (e.description().to_string(), true);
         if !self.uses(AgentAuth::WorkloadIdentity) {
-            return Err((
-                "This server does not accept workload identities; add `workload_identity` to agents.auth.".into(),
-                false,
-            ));
+            return Admitted::refused(
+                "This server does not accept workload identities; add `workload_identity` to agents.auth.",
+            );
         }
         if !auth::valid_host_id(&hello.host_id) {
-            return Err((
-                "An in-cluster executor needs a host_id of letters, digits, '.', '_' or '-'."
-                    .into(),
-                false,
-            ));
+            return Admitted::refused(
+                "A plugin needs a name (host_id) of letters, digits, '.', '_' or '-'.",
+            );
         }
         let revision = crate::views::reference_revision(&self.store, &self.revisions).await;
-        let candidates = self
-            .store
-            .call(move |db| {
-                let clusters = db.hosts().clusters()?;
-                let mut out = crate::workload::candidates(revision.as_deref(), &clusters);
-                for c in &mut out {
-                    c.learned = db.kv().get(&crate::workload::learned_key(c))?;
-                }
-                Ok(out)
-            })
-            .await
-            .map_err(|e| (e.description().to_string(), true))?;
-        let jwks = (!hello.workload_jwks.is_empty()).then_some(hello.workload_jwks.as_str());
-        let verified = self
-            .workload
-            .verify(&candidates, &hello.workload_token, jwks)
-            .await
-            .map_err(|reason| (reason, false))?;
         let id = hello.host_id.clone();
-        let method = format!(
-            "{}{}|{}|{}",
-            crate::store::WORKLOAD_AUTH_PREFIX,
-            verified.cluster,
-            verified.issuer,
-            verified.subject
-        );
-        let issued = auth::new_token();
-        let issued_hash = auth::hash_token(&issued);
-        let now = self.now();
-        let learn = verified.learn.clone();
-        let cluster = verified.cluster.clone();
-        let outcome = self
+        let found = self
             .store
-            .transaction(move |db| {
-                if let Some((key, keys)) = &learn {
-                    db.kv().set(key, keys)?;
-                }
-                match db.hosts().target(&id)? {
-                    Some(h) if h.executor_of() != Some(cluster.as_str()) => Ok(Err(h.id)),
-                    Some(h) => {
-                        if h.auth_method.as_deref() != Some(method.as_str()) {
-                            db.hosts().set_auth_method(&h.id, &method)?;
-                        }
-                        db.hosts().set_token_hash(&h.id, &issued_hash)?;
-                        Ok(Ok((h.status, false)))
-                    }
-                    None => {
-                        db.hosts().create(&NewHost {
-                            id: id.clone(),
-                            status: HostStatus::Active,
-                            token_hash: Some(issued_hash),
-                            auth_method: method,
-                            at: now,
-                        })?;
-                        Ok(Ok((HostStatus::Active, true)))
-                    }
-                }
-            })
-            .await
-            .map_err(|e| (e.description().to_string(), true))?;
-        let (status, created) = outcome.map_err(|id| {
-            (
-                format!(
-                    "'{id}' is already registered and is not {}'s executor; give the in-cluster executor its own host_id.",
-                    verified.cluster
-                ),
-                false,
-            )
-        })?;
-        if verified.learn.is_some() {
-            tracing::info!(buckle.target = %verified.cluster, "learned the cluster's signing keys from its executor");
+            .read(move |db| Ok((db.hosts().clusters()?, db.hosts().target(&id)?)));
+        let (clusters, known) = found.await.map_err(failed)?;
+        let verified = self
+            .verify_workload(hello, revision.as_deref(), &clusters)
+            .await?;
+        let who = (verified.issuer.as_str(), verified.subject.as_str());
+        let specs = crate::workload::specs(&clusters);
+        let served = {
+            let drivers = offered(hello);
+            let plugin =
+                crate::store::HostRecord::unknown(&hello.host_id, who, drivers, self.now());
+            let fleet = crate::workload::fleet_of(revision.as_deref());
+            fleet.map_or_else(Vec::new, |f| crate::workload::served(&plugin, f, &specs))
+        };
+        let ours = known.as_ref().is_none_or(|h| match h.workload() {
+            Some(before) => before == who,
+            // Buckle 2 only noted which cluster it was for.
+            None => {
+                let cluster = h.issuer.as_deref().and_then(|i| i.strip_prefix("target:"));
+                cluster.is_some_and(|c| served.iter().any(|t| t == c))
+            }
+        });
+        if !ours {
+            return Admitted::refused(format!(
+                "'{}' is already the name of something else; give this plugin its own host_id, or forget the other first.",
+                hello.host_id
+            ));
         }
-        if created {
+        if known.is_none() && served.is_empty() {
+            return Ok(Admitted::Idle(verified));
+        }
+        let issued = auth::new_token();
+        let (id, hash) = (hello.host_id.clone(), auth::hash_token(&issued));
+        let (v, now) = (verified.clone(), self.now());
+        let new = known.is_none();
+        let status = self.store.transaction(move |db| {
+            if let Some((key, keys)) = &v.learn {
+                db.kv().set(key, keys)?;
+            }
+            if new {
+                db.hosts().create(&NewHost {
+                    id: id.clone(),
+                    status: HostStatus::Active,
+                    token_hash: None,
+                    auth_method: crate::store::WORKLOAD_IDENTITY.into(),
+                    at: now,
+                })?;
+            }
+            db.hosts()
+                .set_workload(&id, (&v.issuer, &v.subject), v.until)?;
+            db.hosts().set_token_hash(&id, &hash)?;
+            Ok(db.hosts().get(&id)?.map(|h| h.status))
+        });
+        let status = status.await.map_err(failed)?.unwrap_or(HostStatus::Active);
+        if verified.learn.is_some() {
+            tracing::info!(issuer = %verified.issuer, subject = %verified.subject, "learned an issuer's signing keys from a plugin it names");
+        }
+        if new {
             self.controller.host_registered(&hello.host_id);
             self.audit(
                 "controller",
                 "host.enrolled",
                 &hello.host_id,
                 format!(
-                    "{} enrolled as an executor of {} with its workload identity ({})",
-                    hello.host_id, verified.cluster, verified.subject
+                    "{} enrolled as '{}' of the issuer {}, which {} {}",
+                    hello.host_id,
+                    verified.subject,
+                    verified.issuer,
+                    match served.len() {
+                        1 => "may serve",
+                        _ => "may serve the targets",
+                    },
+                    served.join(", "),
                 ),
             )
             .await;
         }
-        Ok(Authenticated {
+        Ok(Admitted::Enrolled(Authenticated {
             host: hello.host_id.clone(),
             issued_token: Some(issued),
             status,
             tags: None,
+            until: Some(verified.until),
+        }))
+    }
+
+    /// The plugin of `host` presents a fresh token within its session. Returns
+    /// until when that holds, or `None` for one that goes by no such token.
+    async fn presented_again(
+        &self,
+        host: &str,
+        hello: &Hello,
+    ) -> Result<Option<DateTime<Utc>>, String> {
+        if hello.workload_token.is_empty() {
+            return Ok(None);
+        }
+        let revision = crate::views::reference_revision(&self.store, &self.revisions).await;
+        let id = host.to_owned();
+        let found = self
+            .store
+            .read(move |db| Ok((db.hosts().clusters()?, db.hosts().get(&id)?)));
+        let (clusters, record) = found.await.map_err(|e| e.description().to_string())?;
+        let verified = self
+            .verify_workload(hello, revision.as_deref(), &clusters)
+            .await
+            .map_err(|(reason, _)| reason)?;
+        let who = (verified.issuer.as_str(), verified.subject.as_str());
+        if record.as_ref().and_then(|r| r.workload()) != Some(who) {
+            return Err("It names somebody else than the session's first token.".into());
+        }
+        let (id, v) = (host.to_owned(), verified.clone());
+        let stored = self.store.call(move |db| {
+            if let Some((key, keys)) = &v.learn {
+                db.kv().set(key, keys)?;
+            }
+            db.hosts()
+                .set_workload(&id, (&v.issuer, &v.subject), v.until)
+        });
+        stored.await.map_err(|e| e.description().to_string())?;
+        Ok(Some(verified.until))
+    }
+
+    /// The session of a plugin that no target takes. It is listed while it
+    /// lasts, and ends as soon as a target does take it, so that it enrols.
+    async fn idle_session(
+        &self,
+        hello: Hello,
+        verified: crate::workload::Verified,
+        mut inbound: AgentStream,
+    ) -> ServerStream {
+        let plugin = crate::store::HostRecord {
+            agent_version: Some(hello.agent_version.clone()),
+            ..crate::store::HostRecord::unknown(
+                &hello.host_id,
+                (&verified.issuer, &verified.subject),
+                offered(&hello),
+                self.now(),
+            )
+        };
+        let Some(listed) = self.guard.idle.add(plugin.clone()) else {
+            return rejected(
+                "Too many plugins that no target takes are connected already.",
+                true,
+            );
+        };
+        tracing::info!(plugin = %plugin.id, issuer = %verified.issuer, subject = %verified.subject, "a plugin that no target takes connected");
+        let welcome = Welcome {
+            server_version: self.server_version.clone(),
+            session_id: format!("idle-{}", listed.number()),
+            status: IDLE.into(),
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel::<ServerMessage>(1);
+        let svc = self.clone();
+        tokio::spawn(async move {
+            let _listed = listed;
+            let (_open, mut until) = (tx, verified.until);
+            let mut again = tokio::time::interval(SELECTED_AGAIN);
+            loop {
+                tokio::select! {
+                    message = inbound.next() => match message {
+                        Some(Ok(AgentMessage { msg: Some(agent_message::Msg::Hello(h)) })) => {
+                            match svc.still_idle(&plugin, Some(&h)).await {
+                                Some(fresh) => until = fresh.unwrap_or(until),
+                                None => break,
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) | None => break,
+                    },
+                    _ = expiry(Some(until), svc.now()) => break,
+                    _ = again.tick() => if svc.still_idle(&plugin, None).await.is_none() {
+                        break;
+                    },
+                }
+            }
+            tracing::info!(plugin = %plugin.id, "the session of a plugin that no target took is over");
+        });
+        let first = ServerMessage {
+            msg: Some(server_message::Msg::Welcome(welcome)),
+        };
+        let rest = tokio_stream::wrappers::ReceiverStream::new(rx);
+        Box::pin(
+            futures::stream::once(async move { first })
+                .chain(rest)
+                .map(Ok),
+        )
+    }
+
+    /// Whether `plugin` is still whom it was and no target takes it. With the
+    /// `fresh` Hello that it sent, also until when its new token holds.
+    async fn still_idle(
+        &self,
+        plugin: &crate::store::HostRecord,
+        fresh: Option<&Hello>,
+    ) -> Option<Option<DateTime<Utc>>> {
+        let revision = crate::views::reference_revision(&self.store, &self.revisions).await;
+        let clusters = self.store.read(|db| db.hosts().clusters()).await.ok()?;
+        let fleet = crate::workload::fleet_of(revision.as_deref())?;
+        let specs = crate::workload::specs(&clusters);
+        if !crate::workload::served(plugin, fleet, &specs).is_empty() {
+            return None;
+        }
+        let Some(hello) = fresh.filter(|h| !h.workload_token.is_empty()) else {
+            return Some(None);
+        };
+        let verified = self.verify_workload(hello, revision.as_deref(), &clusters);
+        let verified = verified.await.ok()?;
+        let same = plugin.workload() == Some((&verified.issuer, &verified.subject));
+        same.then_some(Some(verified.until))
+    }
+
+    /// Notes that a plugin was refused for good. One that keeps trying is
+    /// noted once for each reason, and a few times an hour at most.
+    async fn refused(&self, peer: Option<SocketAddr>, name: &str, reason: &str) {
+        let from = peer.map(|p| p.ip());
+        let key = format!(
+            "refused {}",
+            from.map(|ip| ip.to_string()).unwrap_or_default()
+        );
+        let name: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
+        if !self.guard.disagrees(&key, format!("{name}: {reason}"))
+            || !self.guard.refusals.allow(from)
+        {
+            return;
+        }
+        self.audit_entry(NewAudit {
+            at: self.now(),
+            actor: "controller".into(),
+            action: "plugin.refused".into(),
+            outcome: "denied".into(),
+            subject: Some(name.clone()).filter(|n| !n.is_empty()),
+            message: format!("A plugin that calls itself '{name}' was refused: {reason}"),
+            detail: from.map(|ip| serde_json::json!({ "address": ip.to_string() })),
+            trace_id: None,
         })
+        .await;
     }
 
     /// Token authentication and bootstrap enrolment.
@@ -851,6 +1095,7 @@ impl FleetService {
                 issued_token: None,
                 status: host.status,
                 tags: None,
+                until: None,
             });
         }
         // Anything that is not a per-host token is an enrolment attempt;
@@ -946,6 +1191,7 @@ impl FleetService {
                     issued_token: Some(issued),
                     status,
                     tags: None,
+                    until: None,
                 })
             }
         }
@@ -1018,6 +1264,7 @@ impl FleetService {
             .call(move |db| db.hosts().by_token_hash(&hash))
             .await
             .map_err(internal)?
+            .filter(|h| h.token_until.is_none_or(|until| until > self.now()))
             .map(|h| h.id)
             .ok_or_else(|| Status::unauthenticated("the token is not recognised"))
     }
@@ -1111,7 +1358,7 @@ impl FleetService {
         let stable = crate::views::stable_revision(&self.store, &self.revisions).await;
         let secrets = match (&stable, record.status) {
             // An in-cluster executor runs no modules, so it holds no host secrets.
-            (Some(rev), HostStatus::Active) if record.executor_of().is_none() => {
+            (Some(rev), HostStatus::Active) if record.has_machine() => {
                 let ctx = crate::fleet::record_context(&record, &facts, &rev.fleet);
                 let trusted = crate::fleet::trust_context(&record, &rev.fleet);
                 Some(self.secrets.for_host(rev, &ctx, &trusted).await)
@@ -2251,9 +2498,30 @@ impl FleetService {
             )));
         }
         let proxy = conn.proxy.as_ref().map(ProxyHop::to_string);
-        let authed = match self.authenticate(&conn, &hello, metadata_token).await {
-            Ok(a) => a,
+        let admitted = match hello.workload_token.is_empty() {
+            true => {
+                let known = self.authenticate(&conn, &hello, metadata_token).await;
+                known.map(Admitted::Enrolled)
+            }
+            false => self.authenticate_workload(&hello).await,
+        };
+        let authed = match admitted {
+            Ok(Admitted::Enrolled(a)) => a,
+            Ok(Admitted::Idle(verified)) if protocol == Protocol::V1 => {
+                let reason = format!(
+                    "No target's `served_by` selects '{}' of the issuer {}.",
+                    verified.subject, verified.issuer
+                );
+                return Ok(Response::new(rejected(reason, false)));
+            }
+            Ok(Admitted::Idle(verified)) => {
+                let session = self.idle_session(hello, verified, inbound);
+                return Ok(Response::new(session.await));
+            }
             Err((reason, retry)) => {
+                if !retry {
+                    self.refused(peer, &hello.host_id, &reason).await;
+                }
                 tracing::warn!(peer = ?peer, proxy = ?proxy, host = %hello.host_id, reason = %reason, "agent rejected");
                 return Ok(Response::new(rejected(reason, retry)));
             }
@@ -2264,8 +2532,10 @@ impl FleetService {
             let (h, hello2) = (host.clone(), hello.clone());
             let labels: BTreeMap<String, String> = hello.labels.clone().into_iter().collect();
             let tags = authed.tags.clone();
+            let drivers = offered(&hello);
             self.store
                 .call(move |db| {
+                    db.hosts().set_drivers(&h, drivers.as_deref())?;
                     db.hosts().set_verified_tags(&h, tags.as_deref())?;
                     let known = db.hosts().target(&h)?.and_then(|r| r.applied_revision);
                     db.hosts().record_hello(
@@ -2342,9 +2612,15 @@ impl FleetService {
         let svc = self.clone();
         let reader_host = host.clone();
         let reader_closed = closed.clone();
+        let mut until = authed.until;
         tokio::spawn(async move {
             loop {
                 let next = tokio::select! {
+                    _ = expiry(until, svc.now()) => {
+                        tracing::info!(buckle.host = %reader_host, session = session_id, "the session ends with the token that it was opened with");
+                        reader_closed.cancel();
+                        break;
+                    }
                     _ = reader_closed.cancelled() => {
                         tracing::info!(buckle.host = %reader_host, session = session_id, "session closed by the server");
                         break;
@@ -2352,6 +2628,14 @@ impl FleetService {
                     m = inbound.next() => m,
                 };
                 match next {
+                    Some(Ok(AgentMessage {
+                        msg: Some(agent_message::Msg::Hello(hello)),
+                    })) => match svc.presented_again(&reader_host, &hello).await {
+                        Ok(fresh) => until = fresh.or(until),
+                        Err(reason) => {
+                            tracing::warn!(buckle.host = %reader_host, session = session_id, %reason, "a fresh token was refused; the one before still counts");
+                        }
+                    },
                     Some(Ok(AgentMessage { msg: Some(m) })) => {
                         if !outdated || still_counts(&m) {
                             svc.route(&reader_host, m).await;
@@ -2693,7 +2977,7 @@ impl Backend for FleetService {
         };
         self.entitled_to(&host, &revision).await?;
         let (h, rollout, t) = (host.clone(), req.rollout_id.clone(), req.target.clone());
-        let (record, facts, rollout_known, stored) = self
+        let (record, facts, rollout_known, stored, clusters) = self
             .store
             .call(move |db| {
                 Ok((
@@ -2701,6 +2985,7 @@ impl Backend for FleetService {
                     db.hosts().facts_or_null(&h)?,
                     rollout.is_empty() || db.rollouts().get(&rollout)?.is_some(),
                     db.hosts().target(&t)?,
+                    crate::workload::specs(&db.hosts().clusters()?),
                 ))
             })
             .await
@@ -2735,14 +3020,14 @@ impl Backend for FleetService {
             self.audit_entry(denied(reason.clone())).await;
             return Err(Status::not_found(reason));
         };
-        // One inside a cluster speaks for that cluster and its parts only.
-        let elsewhere = record
-            .executor_of()
-            .filter(|own| *own != trust.target && *own != trust.cluster)
-            .map(|own| format!("{host} is the executor inside {own}"));
-        let refused = match elsewhere {
-            Some(reason) => Err(reason),
-            None => trust.authorise(&ctx, &trusted, purpose),
+        // One that is known by a token has to be named for the target.
+        let named = record.has_machine()
+            || crate::workload::serves(&record, &req.target, &loaded.fleet, |id| {
+                clusters.get(id).cloned()
+            });
+        let refused = match named {
+            false => Err(format!("its `served_by` does not name {host}")),
+            true => trust.authorise(&ctx, &trusted, purpose),
         };
         if let Err(reason) = refused {
             self.audit_entry(denied(reason.clone())).await;

@@ -117,8 +117,8 @@ count. A stack that is not planned shows as done in its phase. A
 [repair](../operations/rollouts.md#repair-what-drifted) plans the stacks it names.
 
 A host that the target's `served_by` selects does the work, its *runner*: one that is connected and
-has OpenTofu. Until there is
-one, the stack says what each host lacks, and misses its phase as an offline host does. The host
+has OpenTofu. An agent that lives [in a cluster](../agent/server.md#in-cluster-executors) can be one
+too. Until there is one, the stack says what each host lacks, and misses its phase as an offline host does. The host
 applies nothing of its own meanwhile, and stacks on one target go up to its `parallel` at a time.
 
 ### What asks for approval

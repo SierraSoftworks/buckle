@@ -391,6 +391,7 @@ pub async fn run_with(
         VERSION.to_owned(),
     );
     state.agent_sessions = guard.sessions.clone();
+    state.idle = guard.idle.clone();
     state.upgrades = upgrades;
     state.joins = joins;
     state.trace_url_template = config.telemetry.trace_url_template.clone();

@@ -55,6 +55,8 @@ pub struct Hello {
     pub workload_token: Option<String>,
     /// The cluster's key set as the executor read it (JWKS JSON).
     pub workload_jwks: Option<String>,
+    /// The drivers this agent offers.
+    pub drivers: Vec<buckle_core::model::Driver>,
 }
 
 impl std::fmt::Debug for Hello {
@@ -80,6 +82,7 @@ impl std::fmt::Debug for Hello {
                 &self.workload_token.as_ref().map(|_| "<redacted>"),
             )
             .field("workload_jwks", &self.workload_jwks.is_some())
+            .field("drivers", &self.drivers)
             .finish()
     }
 }
@@ -657,6 +660,9 @@ fn no_stacks() -> buckle_core::Error {
 /// converts these to protobuf; the local transport logs them.
 #[derive(Debug, Clone)]
 pub enum Report {
+    /// The agent again, with a fresh token from its cluster: the session may
+    /// not outlive the one that it was opened with.
+    Hello(Box<Hello>),
     /// The full facts tree (on connect and whenever it changes).
     Facts(buckle_core::facts::Facts),
     /// Liveness.

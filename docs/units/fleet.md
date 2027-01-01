@@ -315,6 +315,10 @@ fleet:
 (`system:serviceaccount:NAMESPACE:NAME`) for Kubernetes. A `served_by` that reads `plugin.issuer`
 has to read `plugin.subject` too, or anything the cluster runs could speak for it.
 
+Let in an agent outside the cluster as well (`… || plugin.host == "boundary"`). If the only one runs
+on the cluster itself, a bad rollout can take away what would repair it; `buckle validate` warns
+about that.
+
 ## Identities
 
 `fleet.identities` lets hosts prove who they are to a service that is not a cluster (Vault, a

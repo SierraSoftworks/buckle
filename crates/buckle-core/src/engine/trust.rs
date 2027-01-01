@@ -108,13 +108,7 @@ pub(super) fn validate_trust(report: &mut ValidationReport, fleet: &FleetConfig)
                 let reads = |key: &str| reads.iter().any(|k| k == key);
                 let issuers = &fleet.fleet.issuers;
                 if reads("plugin.issuer") || reads("plugin.subject") {
-                    if fleet.fleet.runners.contains_key(name) {
-                        report.error(
-                            None,
-                            &location,
-                            "names a job or service account, and only enrolled hosts can serve a terraform target; select them with `plugin.host`, `plugin.tags` or `plugin.labels`",
-                        );
-                    } else if issuers.keys().any(|issuer| admits_anyone(filter, issuer))
+                    if issuers.keys().any(|issuer| admits_anyone(filter, issuer))
                         || !literals(filter.raw()).iter().any(|subject| {
                             issuers
                                 .keys()
@@ -131,6 +125,20 @@ pub(super) fn validate_trust(report: &mut ValidationReport, fleet: &FleetConfig)
                                 } else {
                                     issuers.keys().cloned().collect::<Vec<_>>().join(", ")
                                 }
+                            ),
+                        );
+                    } else if !["plugin.host", "plugin.tags", "plugin.labels"]
+                        .iter()
+                        .any(|key| reads(key))
+                        && let Some(issuer) = literals(filter.raw())
+                            .into_iter()
+                            .find(|issuer| issues_for(fleet, issuer, name))
+                    {
+                        report.warning(
+                            None,
+                            &location,
+                            format!(
+                                "takes only plugins that run on '{name}' itself (`fleet.issuers.{issuer}`): a bad rollout there can take away what would repair it; let in an agent outside of it too, as in `… || plugin.host == \"boundary\"`"
                             ),
                         );
                     }
@@ -166,6 +174,24 @@ pub(super) fn validate_trust(report: &mut ValidationReport, fleet: &FleetConfig)
             }
         }
     }
+}
+
+/// Whether the tokens of `issuer` are given out by the cluster `target` to what
+/// runs there, as far as their names and addresses tell.
+fn issues_for(fleet: &FleetConfig, issuer: &str, target: &str) -> bool {
+    let Some(decl) = fleet.fleet.issuers.get(issuer) else {
+        return false;
+    };
+    let Some(cluster) = fleet.fleet.clusters.get(target) else {
+        return false;
+    };
+    let host = |address: &Option<String>| {
+        let (_, rest) = address.as_deref()?.split_once("://")?;
+        let host = rest.split(['/', '?']).next().filter(|h| !h.is_empty())?;
+        Some(host.to_ascii_lowercase())
+    };
+    let api = host(&cluster.api);
+    issuer == target || api.is_some() && [host(&decl.jwks), host(&decl.issuer)].contains(&api)
 }
 
 #[cfg(test)]
@@ -237,7 +263,7 @@ fleet:
     #[case::served_by_one_job(
         "{ driver: nomad, served_by: 'plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }",
         0,
-        0
+        1
     )]
     #[case::served_by_a_job_of_any_issuer(
         "{ driver: nomad, served_by: 'plugin.subject == \"default/buckle\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }",
@@ -271,7 +297,22 @@ fleet:
     )]
     #[case::terraform_served_by_a_job(
         "{ driver: terraform, served_by: 'plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }",
-        1,
+        0,
+        0
+    )]
+    #[case::served_by_itself_by_address(
+        "{ driver: nomad, served_by: 'plugin.issuer == \"home\" && plugin.subject == \"default/buckle\"', spec: { api: 'http://nomad:4646' } }\n  issuers: { home: { jwks: 'http://nomad:4646/jwks' } }",
+        0,
+        1
+    )]
+    #[case::served_by_another_cluster(
+        "{ driver: nomad, served_by: 'plugin.issuer == \"edge\" && plugin.subject == \"default/buckle\"', spec: { api: 'http://nomad:4646' } }\n  issuers: { edge: { jwks: 'http://edge:4646/jwks' } }",
+        0,
+        0
+    )]
+    #[case::served_by_itself_and_a_host(
+        "{ driver: nomad, served_by: '(plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\") || plugin.host == \"b\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }",
+        0,
         0
     )]
     #[case::audience_of_a_cluster(

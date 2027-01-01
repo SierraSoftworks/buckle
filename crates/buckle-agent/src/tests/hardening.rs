@@ -1547,15 +1547,26 @@ async fn an_in_cluster_executor_presents_its_current_workload_identity() {
         ..Default::default()
     })
     .await;
-    let first = h.sessions.accept().await;
+    let mut first = h.sessions.accept().await;
     assert_eq!(first.hello.workload_token, "jwt-one");
+    let offered: Vec<_> = first.hello.drivers.iter().map(|d| &*d.name).collect();
+    assert!(
+        offered.contains(&"nomad") && !offered.contains(&"host"),
+        "the machine that it happens to be on is not its own: {offered:?}"
+    );
     assert_eq!(first.hello.host_id, "test-host");
     first.send(welcome(None, Some("session-token"))).await;
     let store = Store::new(h.state_dir());
     wait_until(|| store.read_token().ok().flatten().as_deref() == Some("session-token")).await;
 
-    // The scheduler rotated the token; the next session presents the new one.
+    // The scheduler renews the token: the agent presents it at once, and in
+    // the sessions that follow.
     std::fs::write(&token_file, "jwt-two").unwrap();
+    let fresh = first.expect(|m| match m {
+        pb::agent_message::Msg::Hello(h) => Some(h.workload_token.clone()),
+        _ => None,
+    });
+    assert_eq!(fresh.await, "jwt-two");
     drop(first);
     let second = h.sessions.accept().await;
     assert_eq!(second.hello.workload_token, "jwt-two");
