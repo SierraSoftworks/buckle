@@ -124,7 +124,7 @@ fn revision(tf: &str, vars: &str) -> (Revision, tempfile::TempDir) {
         ),
         ("terraform/site/main.tf", tf.to_owned()),
         (
-            "terraform/echo/main.tf",
+            "terraform/_shared/echo/main.tf",
             "variable \"x\" {}\nresource \"terraform_data\" \"echo\" {\n  input = var.x\n}\n".to_owned(),
         ),
     ];
@@ -168,7 +168,7 @@ const STACK: &str = r#"
 variable "names" { type = list(string) }
 variable "token" { sensitive = true }
 module "echo" {
-  source = "../../terraform/echo"
+  source = "../_shared/echo"
   x      = var.names
 }
 resource "terraform_data" "fixed" {

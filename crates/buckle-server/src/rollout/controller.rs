@@ -2346,9 +2346,9 @@ impl Controller {
                         let why = format!(
                             "deferred {} {} planned differently from the approved preview",
                             if result.stale_modules.len() == 1 {
-                                "module"
+                                "unit"
                             } else {
-                                "modules"
+                                "units"
                             },
                             result.stale_modules.join(", ")
                         );
