@@ -273,7 +273,7 @@ impl Stands for RolloutHost {
                     return say(w.reason.clone());
                 }
                 if self.kind != TargetKind::Host && self.executor.is_none() {
-                    return say(error.unwrap_or_else(|| "No agent can run it yet".into()));
+                    return say(error.unwrap_or_else(|| "No agent serves it yet".into()));
                 }
                 say(match (self.state, self.changes()) {
                     (S::Planned, None) => "Planned".into(),
@@ -507,7 +507,7 @@ impl Stands for HostSummary {
             return Status::new(State::Waiting, why);
         }
         if cluster.is_some_and(|c| c.workloads > 0 && c.executor.is_none()) {
-            return Status::new(State::NeedsYou, "No agent can run its workloads");
+            return Status::new(State::NeedsYou, "No agent serves it");
         }
         if let Some(failing) = failing("Health checks failing") {
             let also = match self.drifted {
@@ -729,7 +729,7 @@ mod tests {
     )]
     #[case::no_steward(
         json!({"kind": "workload", "workload": "loki"}),
-        State::Waiting, "No agent can run it yet"
+        State::Waiting, "No agent serves it yet"
     )]
     #[case::no_steward_since(
         json!({"kind": "workload", "workload": "loki", "error": "pi-1 went away"}),
@@ -818,7 +818,7 @@ mod tests {
     )]
     #[case::no_steward(
         json!({"kind": "cluster", "health": "unknown", "cluster_status": {"workloads": 3}}),
-        State::NeedsYou, "No agent can run its workloads"
+        State::NeedsYou, "No agent serves it"
     )]
     #[case::steward_too_old(
         json!({"kind": "cluster", "cluster_status":

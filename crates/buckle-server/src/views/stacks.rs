@@ -8,8 +8,7 @@ use crate::targets::{runner_hosts, runner_lacks, stack_name, without_runner};
 use buckle_api::Stands as _;
 use buckle_api::{
     Connection, HostRolloutState, RunnerHost, StackDetail, StackList, StackLock, StackOutputView,
-    StackReader, StackReaderKind, StackRollout, StackRunner, StackState, StackStateRef,
-    StackSummary, State, StateCount,
+    StackRollout, StackRunner, StackState, StackStateRef, StackSummary, State, StateCount,
 };
 use buckle_core::engine::Revision;
 use buckle_core::model::{Driver, Need};
@@ -277,32 +276,29 @@ pub fn detail(
     }))
 }
 
-/// What of `revision` reads each output of stack `name`, and what needs the
-/// stack at all.
-fn readers(
-    revision: &Revision,
-    name: &str,
-) -> (BTreeMap<String, Vec<StackReader>>, Vec<StackReader>) {
-    use StackReaderKind as K;
-    let stacks = revision
-        .stacks
-        .iter()
-        .map(|s| (K::Stack, &s.config.name, s.reads(), s.needs(revision)));
+/// The paths of what in `revision` reads each output of stack `name`, and of
+/// what needs the stack at all.
+fn readers(revision: &Revision, name: &str) -> (BTreeMap<String, Vec<String>>, Vec<String>) {
+    let stacks = revision.stacks.iter().map(|s| {
+        (
+            Driver::Terraform,
+            &s.config.name,
+            s.reads(),
+            s.needs(revision),
+        )
+    });
     let modules = revision
         .modules
         .iter()
-        .map(|m| (K::Module, &m.config.name, m.reads(), m.needs()));
+        .map(|m| (Driver::Host, &m.config.name, m.reads(), m.needs()));
     let workloads = revision
         .workloads
         .iter()
-        .map(|w| (K::Workload, &w.config.name, w.reads(), w.needs()));
-    let mut outputs: BTreeMap<String, Vec<StackReader>> = BTreeMap::new();
+        .map(|w| (w.config.kind.into(), &w.config.name, w.reads(), w.needs()));
+    let mut outputs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut needed_by = BTreeSet::new();
-    for (kind, reader, reads, needs) in stacks.chain(modules).chain(workloads) {
-        let reader = StackReader {
-            kind,
-            name: reader.clone(),
-        };
+    for (driver, reader, reads, needs) in stacks.chain(modules).chain(workloads) {
+        let reader = format!("{driver}/{reader}");
         for output in reads.into_iter().filter(|r| r.stack == name) {
             outputs
                 .entry(output.output)

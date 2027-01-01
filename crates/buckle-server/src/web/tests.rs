@@ -4162,11 +4162,7 @@ async fn stacks_are_listed_with_their_runners_and_what_reads_them() {
     let body = test::call_and_read_body(&app, get("/api/v1/stacks/dns")).await;
     assert!(!String::from_utf8_lossy(&body).contains("hunter22"));
     let detail: buckle_api::StackDetail = serde_json::from_slice(&body).unwrap();
-    let site = vec![buckle_api::StackReader {
-        kind: buckle_api::StackReaderKind::Stack,
-        name: "site".into(),
-    }];
-    assert_eq!(detail.needed_by, site);
+    assert_eq!(detail.needed_by, ["terraform/site"]);
     let outputs: Vec<_> = detail
         .outputs
         .iter()

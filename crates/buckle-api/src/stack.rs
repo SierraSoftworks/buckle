@@ -176,9 +176,10 @@ pub struct StackDetail {
     /// What must apply before it, as a `needs` entry says it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
-    /// What needs it, whether for an output or because it says so.
+    /// The units that need it, by path, whether for an output or because they
+    /// say so.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub needed_by: Vec<StackReader>,
+    pub needed_by: Vec<String>,
     /// The addresses of the resources it manages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<String>,
@@ -200,23 +201,9 @@ pub struct StackOutputView {
     /// Stands for the value of a sensitive one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+    /// The units that read it, by path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub readers: Vec<StackReader>,
-}
-
-/// What reads from a stack, or needs it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct StackReader {
-    pub kind: StackReaderKind,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StackReaderKind {
-    Stack,
-    Module,
-    Workload,
+    pub readers: Vec<String>,
 }
 
 /// The state a run left behind.

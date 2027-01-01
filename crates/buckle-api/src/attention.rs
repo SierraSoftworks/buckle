@@ -58,11 +58,10 @@ impl AttentionSubject {
     pub fn path(&self) -> Option<String> {
         let id = encode(&self.id);
         match self.kind {
-            SubjectKind::Host => Some(format!("/hosts/{id}")),
-            SubjectKind::Cluster => Some(format!("/clusters/{id}")),
+            SubjectKind::Host | SubjectKind::Cluster => Some(format!("/targets/{id}")),
             SubjectKind::Rollout => Some(format!("/rollouts/{id}")),
             SubjectKind::Schedule => Some(format!("/schedules/{id}")),
-            SubjectKind::Stack => Some(format!("/stacks/{id}")),
+            SubjectKind::Stack => Some(format!("/units/terraform/{id}")),
             SubjectKind::Webhook => None,
         }
     }
@@ -364,7 +363,7 @@ pub fn build(inputs: &AttentionInputs<'_>, now: DateTime<Utc>) -> Vec<AttentionI
                 "",
                 format!(
                     "{n} {} failing: {}",
-                    if n == 1 { "workload" } else { "workloads" },
+                    if n == 1 { "unit" } else { "units" },
                     failing.join(", ")
                 ),
             ));
@@ -699,6 +698,7 @@ mod tests {
 
     fn entry(name: &str, state: HostRolloutState, stale: bool) -> RolloutHost {
         RolloutHost {
+            unit: None,
             host: name.into(),
             phase: "home".into(),
             wave: None,
@@ -847,7 +847,7 @@ mod tests {
         );
         assert_eq!(list[1].summary, "agent 1.9.0, expected 2.0.0");
         assert_eq!(list[3].since, Some(now - Duration::minutes(25)));
-        assert_eq!(list[0].path().as_deref(), Some("/hosts/pi-5"));
+        assert_eq!(list[0].path().as_deref(), Some("/targets/pi-5"));
     }
 
     #[test]
@@ -896,7 +896,7 @@ mod tests {
             ]
         );
         let broken = list.iter().find(|i| i.subject.id == "broken").unwrap();
-        assert_eq!(broken.path().as_deref(), Some("/stacks/broken"));
+        assert_eq!(broken.path().as_deref(), Some("/units/terraform/broken"));
     }
 
     #[test]
@@ -1033,7 +1033,7 @@ mod tests {
             ]
         );
         assert!(list[0].summary.contains("api, web"));
-        assert_eq!(list[0].path().as_deref(), Some("/clusters/home-nomad"));
+        assert_eq!(list[0].path().as_deref(), Some("/targets/home-nomad"));
     }
 
     #[test]
@@ -1104,7 +1104,7 @@ mod tests {
             .iter()
             .find(|i| i.kind == AttentionKind::ReviewDue)
             .expect("a review date that passed is listed");
-        assert_eq!(due.path().as_deref(), Some("/hosts/pi-1"));
+        assert_eq!(due.path().as_deref(), Some("/targets/pi-1"));
         assert!(due.summary.contains("backup") && due.summary.contains("disk swap"));
         for want in [
             (AttentionKind::RolloutPaused, "42"),

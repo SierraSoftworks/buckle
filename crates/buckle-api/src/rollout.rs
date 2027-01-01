@@ -421,11 +421,14 @@ impl RepairScope {
     }
 }
 
-/// `app on pi-1`, `pi-1`, or `everything`.
+/// `app on pi-1`, `pi-1`, `host/app` wherever it is, or `everything`.
 impl std::fmt::Display for RepairScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Some(target) = &self.target else {
-            return f.write_str("everything");
+            return match self.units.as_slice() {
+                [] => f.write_str("everything"),
+                units => f.write_str(&units.join(", ")),
+            };
         };
         // A stack is a target of its own, with itself as its one unit.
         if let Some(stack) = target.strip_prefix("stack:") {

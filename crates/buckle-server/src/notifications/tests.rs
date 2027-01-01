@@ -117,7 +117,7 @@ async fn each_item_opens_once_and_resolves_once_per_webhook() {
         assert_eq!(queued.len(), 1, "{hook}");
         assert_eq!(queued[0]["event"], OPENED);
         assert_eq!(queued[0]["item"]["id"], "host/new-1/registration");
-        assert_eq!(queued[0]["url"], "https://buckle.example/hosts/new-1");
+        assert_eq!(queued[0]["url"], "https://buckle.example/targets/new-1");
     }
 
     f.store
