@@ -202,6 +202,9 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           release_tag: ${{ needs.version.outputs.tag }}
+          # The tag says which commit it is. GITHUB_TOKEN may not name the commit
+          # itself once main has other workflow files (v2.25.0 failed that way).
+          target: ${{ github.ref_name }}
           create: "true"
           publish: "true"
           overwrite: "true"
