@@ -6,13 +6,13 @@
 
 use super::rollouts::{self, Bodies};
 use super::{ApiError, AppState};
-use crate::store::PlacementQuery;
 use crate::store::kv::keys;
+use crate::store::{Db, PlacementQuery};
 use actix_web::http::header;
 use actix_web::web::Bytes;
 use actix_web::{HttpRequest, HttpResponse};
 use buckle_api::attention::OFFLINE_ATTENTION;
-use buckle_api::{AgentUpgrade, Connection, Overview};
+use buckle_api::{AgentUpgrade, Connection, Fleet, Overview, State, StateCount};
 use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -100,18 +100,48 @@ fn lapses(overview: &Overview, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         .min()
 }
 
+/// The units on any target, by state.
+pub(super) fn unit_counts(db: &Db<'_>) -> buckle_core::Result<Vec<StateCount>> {
+    let first = PlacementQuery {
+        limit: 1,
+        ..Default::default()
+    };
+    Ok(db.placements().units(&first)?.counts)
+}
+
+/// The targets of every driver, by state: those of `fleet`, and where
+/// Terraform units go, which are no record of their own.
+pub(super) async fn target_counts(
+    state: &AppState,
+    fleet: &Fleet,
+) -> Result<Vec<StateCount>, ApiError> {
+    let reference = crate::views::reference_revision_synced(&state.store, &state.revisions).await;
+    let runners = state
+        .store
+        .read(move |db| Ok(crate::views::stacks::list(db, reference.as_deref())?.runners))
+        .await?;
+    let standing = fleet.hosts.iter().chain(&fleet.clusters);
+    let states: Vec<State> = standing
+        .map(|t| t.standing.state)
+        .chain(runners.iter().map(|r| r.standing.state))
+        .collect();
+    let count = |state| StateCount {
+        state,
+        count: states.iter().filter(|s| **s == state).count() as u32,
+    };
+    let counts = State::ALL.into_iter().map(count);
+    Ok(counts.filter(|c| c.count > 0).collect())
+}
+
 async fn build(state: &AppState) -> Result<Overview, ApiError> {
     let fleet = super::routes::fleet_of(state).await?;
     let active = fleet.active_rollout.clone();
+    let targets = target_counts(state, &fleet).await?;
     let (latest, paused, units) = state
         .store
-        .read(|db| {
+        .read(move |db| {
             let newest = db.rollouts().list(1, 0)?.into_iter().next();
-            let units = db.placements().units(&PlacementQuery {
-                limit: 1,
-                ..Default::default()
-            })?;
-            Ok((newest.map(|r| r.id), db.paused().list()?, units.counts))
+            Ok((newest.map(|r| r.id), db.paused().list()?, unit_counts(db)?))
         })
         .await?;
     let rollout = match active.or(latest) {
@@ -147,6 +177,7 @@ async fn build(state: &AppState) -> Result<Overview, ApiError> {
         .await?;
     Ok(Overview {
         fleet,
+        targets,
         units,
         rollout,
         revisions,

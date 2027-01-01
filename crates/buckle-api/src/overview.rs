@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Overview {
     pub fleet: Fleet,
+    /// The targets of every driver, by state.
+    #[serde(default)]
+    pub targets: Vec<crate::StateCount>,
     /// The units on any target, by state.
     #[serde(default)]
     pub units: Vec<crate::StateCount>,

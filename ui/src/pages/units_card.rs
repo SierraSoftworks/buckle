@@ -5,7 +5,7 @@
 
 use buckle_api::{
     ActionInfo, DriftItem, HostCheck, HostDetail, ModuleReport, ModuleState, RemovalReport,
-    ResourceSummary, RunReport, RunSummary, State, Status, TargetKind,
+    RepairScope, ResourceSummary, RunReport, RunSummary, State, Status, TargetKind,
 };
 use yew::prelude::*;
 
@@ -15,6 +15,8 @@ use crate::app::Route;
 use crate::components::RouteLink;
 use crate::components::blueprint::resource_steps;
 use crate::components::changes::Took;
+use crate::components::drift::drift_items;
+use crate::components::revision::RevisionAsk;
 use crate::components::run_report::{health_bar, module_steps, removal_steps, run_summary};
 use crate::components::ui::StatusLine;
 use crate::components::{
@@ -46,6 +48,9 @@ pub(super) struct UnitsProps {
     /// Set where the operator may suspend a unit, and resume one.
     #[prop_or_default]
     pub on_pause: Option<Callback<PauseAsk>>,
+    /// Set where the operator may have a drifted unit repaired.
+    #[prop_or_default]
+    pub on_repair: Option<Callback<RevisionAsk>>,
     /// Whether the target can take a new pause: it is active and its agent
     /// (a cluster's steward) is connected.
     #[prop_or_default]
@@ -87,7 +92,14 @@ pub(super) fn units_panel(props: &UnitsProps) -> Html {
             || ()
         });
     }
-    let rows = unit_rows(d, run.filter(|_| !cluster).or(d.latest_run.as_ref()));
+    let mut rows = unit_rows(d, run.filter(|_| !cluster).or(d.latest_run.as_ref()));
+    // What wants a look first; the rest keep their order, also while a run
+    // goes through them.
+    rows.sort_by_key(|r| {
+        let state = standing_of(d, &r.name).map(|s| s.state);
+        state.filter(|s| *s <= State::NeedsYou).unwrap_or(State::Ok)
+    });
+    let total = rows.len().max(d.unit_count as usize);
     let failing = rows
         .iter()
         .filter(|r| r.state == WorkloadState::Failing)
@@ -104,7 +116,7 @@ pub(super) fn units_panel(props: &UnitsProps) -> Html {
         } else {
             "the latest run"
         },
-        count(rows.len(), "unit", "units")
+        count(total, "unit", "units")
     );
     if failing > 0 {
         subtitle.push_str(&format!(" · {failing} failing"));
@@ -136,7 +148,7 @@ pub(super) fn units_panel(props: &UnitsProps) -> Html {
         run.map(|r| r.removals.iter().collect()).unwrap_or_default();
     let body = if rows.is_empty() {
         let message = if cluster {
-            "The revision has none for it. Add one of its driver, such as nomad/NAME/unit.yaml, whose `when` matches this cluster."
+            "The newest revision has none for it. A unit of its driver, such as nomad/NAME/unit.yaml, comes here where its `when` matches this cluster."
         } else {
             "Units appear once a revision has been applied."
         };
@@ -187,11 +199,11 @@ pub(super) fn units_panel(props: &UnitsProps) -> Html {
                             html! { <>
                                 { unit_row(d, r, false, module, run, is_open, toggle, now, live,
                                     row_actions(d, r, props.on_action.as_ref(), props.on_check_drift.as_ref().map(|c| { let n = r.name.clone(); c.reform(move |_| n.clone()) }),
-                                        props.on_pause.as_ref().map(|p| (p, props.reachable)), format!("actions-{}", r.name))) }
+                                        props.on_pause.as_ref().map(|p| (p, props.reachable)), props.on_repair.as_ref(), format!("actions-{}", r.name))) }
                                 if is_open {
                                     <tr class="yi-table__detail" key={format!("{}-detail", r.name)} data-detail-of={r.name.clone()}>
                                         <td colspan="6">
-                                            { unit_detail(d, r, module, &gone, run, now, live) }
+                                            { unit_detail(d, r, false, module, &gone, run, now, live) }
                                         </td>
                                     </tr>
                                 }
@@ -201,11 +213,20 @@ pub(super) fn units_panel(props: &UnitsProps) -> Html {
             </yewi::SimpleTable>
         }
     };
+    let rest = (total > rows.len()).then(|| {
+        html! {
+            <p class="list-more" data-testid="all-units">
+                <span class="muted small">{ format!("The {} most pressing of {total}", rows.len()) }</span>
+                <RouteLink to={Route::Units} query={vec![("target".to_owned(), d.summary.id.clone())]}>{ "All of its units" }</RouteLink>
+            </p>
+        }
+    });
     html! {
         <Panel title="Units" id="units"
             {subtitle} actions={html! { <>{ back.unwrap_or_default() }{ picker }</> }}>
             { head }
             { body }
+            { rest.unwrap_or_default() }
         </Panel>
     }
 }
@@ -224,6 +245,9 @@ pub(super) struct PlacementProps {
     /// Set where the operator may suspend the placement, and resume it.
     #[prop_or_default]
     pub on_pause: Option<Callback<PauseAsk>>,
+    /// Set where the operator may have a drifted unit repaired.
+    #[prop_or_default]
+    pub on_repair: Option<Callback<RevisionAsk>>,
     /// Whether the target can take a new pause.
     #[prop_or_default]
     pub reachable: bool,
@@ -232,7 +256,7 @@ pub(super) struct PlacementProps {
     pub focus: bool,
 }
 
-/// A row's split button: its module's actions where the operator may run
+/// A row's split button: repairing it where it drifted, its module's actions where the operator may run
 /// them, then checking it for drift, then suspending or resuming it, each
 /// where offered; nothing when none is. A suspended unit keeps only Resume:
 /// everything else leaves it alone.
@@ -242,8 +266,17 @@ fn row_actions(
     on_action: Option<&Callback<ActionInfo>>,
     on_check_drift: Option<Callback<()>>,
     on_pause: Option<(&Callback<PauseAsk>, bool)>,
+    on_repair: Option<&Callback<RevisionAsk>>,
     testid: String,
 ) -> Option<Html> {
+    let drifted = r.paused.is_none() && d.drift.iter().any(|x| x.module == r.name);
+    let on_repair = on_repair.filter(|_| drifted).map(|ask| {
+        let scope = RepairScope {
+            target: Some(d.summary.id.clone()),
+            units: vec![path_on(&d.summary, &r.name)],
+        };
+        ask.reform(move |()| RevisionAsk::Repair(scope.clone()))
+    });
     let workload = of_cluster(d);
     let pause = on_pause.and_then(|(ask, reachable)| {
         let offer = offer(r.paused.is_some(), reachable)?;
@@ -259,7 +292,7 @@ fn row_actions(
         Some(_) => (None, None),
         None => (on_action, on_check_drift),
     };
-    if on_action.is_none() && on_check_drift.is_none() && pause.is_none() {
+    if on_action.is_none() && on_check_drift.is_none() && pause.is_none() && on_repair.is_none() {
         return None;
     }
     let actions = on_action
@@ -267,7 +300,7 @@ fn row_actions(
         .unwrap_or_default();
     let on_run = on_action.cloned().unwrap_or_default();
     Some(html! {
-        <ActionsButton {actions} {on_run} {on_check_drift} {pause} {testid} />
+        <ActionsButton {actions} {on_run} {on_repair} {on_check_drift} {pause} {testid} />
     })
 }
 
@@ -326,24 +359,27 @@ pub(super) fn placement_row(props: &PlacementProps) -> Html {
         props.on_action.as_ref(),
         props.on_check_drift.clone(),
         props.on_pause.as_ref().map(|p| (p, props.reachable)),
+        props.on_repair.as_ref(),
         format!("actions-{}-{}", d.summary.id, r.name),
     );
     html! { <>
         { unit_row(d, &r, true, module, run, is_open, toggle, now, live, actions) }
         if is_open {
             <tr class="yi-table__detail" key={format!("{}-detail", d.summary.id)} data-detail-of={r.name.clone()} data-host={d.summary.id.clone()}>
-                <td colspan="6">{ unit_detail(d, &r, module, &gone, run, now, live) }</td>
+                <td colspan="6">{ unit_detail(d, &r, true, module, &gone, run, now, live) }</td>
             </tr>
         }
     </> }
 }
 
-/// An opened unit: its checks with their history, what the run shown
+/// An opened unit: what differs there (a target's page has that in a panel
+/// of its own, so on a unit's page, `placement`, alone), its checks with their history, what the run shown
 /// did to it, and the resources Buckle manages for it.
 #[allow(clippy::too_many_arguments)]
 fn unit_detail(
     d: &HostDetail,
     r: &WorkloadRow,
+    placement: bool,
     module: Option<&ModuleReport>,
     removals: &[&RemovalReport],
     run: Option<&RunReport>,
@@ -369,6 +405,12 @@ fn unit_detail(
         .collect();
     html! {
         <div class="unit-detail" data-testid="unit-detail">
+            if placement && !drift.is_empty() {
+                <section aria-label={format!("Drift of {}", r.name)} data-testid="unit-drift">
+                    <h4 class="subhead">{ "Changed outside Buckle" }</h4>
+                    { drift_items(&drift, now) }
+                </section>
+            }
             <section aria-label={format!("Health of {}", r.name)}>
                 <h4 class="subhead">{ "Health" }</h4>
                 if checks.is_empty() {

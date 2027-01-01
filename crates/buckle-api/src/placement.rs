@@ -86,6 +86,9 @@ pub struct UnitDetail {
     /// How many of its resources changed outside Buckle.
     #[serde(default)]
     pub drifted: u32,
+    /// The rollout that is changing it, or the one in which it last failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<String>,
     /// What has to be done before it, as `needs` says it, outputs that it
     /// reads included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -125,6 +128,13 @@ pub struct Changes {
     pub rollouts: Vec<crate::RolloutSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gone: Vec<Gone>,
+    /// Every unit by state, as `GET /overview` has them, once any placement
+    /// changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_counts: Option<Vec<StateCount>>,
+    /// Every target by state, once any target changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_counts: Option<Vec<StateCount>>,
 }
 
 /// A record that is there no more.

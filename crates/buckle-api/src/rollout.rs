@@ -401,7 +401,8 @@ impl RolloutSummary {
 }
 
 /// What a repair puts back: the `units` of `target`, all of them when none
-/// is named, or everything there is without a target.
+/// is named. Without a target, the `units` (by path) wherever they are, or
+/// everything there is.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairScope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -415,9 +416,12 @@ impl RepairScope {
         self.target.as_deref().is_none_or(|t| t == target)
     }
 
-    pub fn covers(&self, target: &str, unit: &str) -> bool {
+    /// Whether the unit at `path` on `target` is among them, which may name it
+    /// with or without its driver.
+    pub fn covers(&self, target: &str, path: &str) -> bool {
+        let name = path.split_once('/').map_or(path, |(_, name)| name);
         self.covers_target(target)
-            && (self.units.is_empty() || self.units.iter().any(|u| u == unit))
+            && (self.units.is_empty() || self.units.iter().any(|u| u == path || u == name))
     }
 }
 

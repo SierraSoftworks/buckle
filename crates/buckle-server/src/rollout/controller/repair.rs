@@ -73,14 +73,34 @@ impl Controller {
         (record, facts): (&HostRecord, &Arc<serde_json::Value>),
         unit: Option<&str>,
     ) -> bool {
-        let covered = match unit {
-            Some(unit) => scope.covers(&record.id, unit),
-            None => scope.covers_target(&record.id),
-        };
         let path = unit
             .and_then(|unit| revision.workload(unit))
             .map_or_else(String::new, |w| w.config.path().to_string());
+        let covered = match unit {
+            Some(_) => scope.covers(&record.id, &path),
+            None => {
+                scope.covers_target(&record.id)
+                    && self
+                        .repaired_units(scope, &record.id)
+                        .is_none_or(|units| !units.is_empty())
+            }
+        };
         covered && self.on_stable(given, revision, record, facts, &path)
+    }
+
+    /// The names of the units that a repair of `scope` is of on host
+    /// `target`; `None` for all it has.
+    pub(super) fn repaired_units(&self, scope: &RepairScope, target: &str) -> Option<Vec<String>> {
+        if scope.units.is_empty() {
+            return None;
+        }
+        if scope.target.is_some() {
+            return Some(scope.units.clone());
+        }
+        let there = self.applied.units(target);
+        let there = there.filter(|path| scope.covers(target, path));
+        let names = there.filter_map(|path| Some(path.strip_prefix("host/")?.to_owned()));
+        Some(names.collect())
     }
 
     /// Starts a repair (see [`Command::Repair`]): refused while another
@@ -154,10 +174,7 @@ impl Controller {
         let Some(target) = &scope.target else {
             return match scope.units.is_empty() {
                 true => Ok(()),
-                false => Err(CommandError::invalid(
-                    "Say which target the units are on.",
-                    &["Name a target, or leave the units out to repair everything."],
-                )),
+                false => self.check_units(rev, scope).await,
             };
         };
         let targets = self
@@ -280,6 +297,60 @@ impl Controller {
             ));
         }
         Ok(())
+    }
+
+    /// Refuses the units of a `scope` without a target that are not in `rev`,
+    /// and one that no target has as `rev` does.
+    async fn check_units(
+        &mut self,
+        rev: &Arc<Revision>,
+        scope: &RepairScope,
+    ) -> Result<(), CommandError> {
+        for unit in &scope.units {
+            let path: UnitId = unit.parse().map_err(|_| {
+                CommandError::invalid(
+                    format!("'{unit}' is not the path of a unit."),
+                    &["Name the target it is on, or the unit by its path, such as host/web."],
+                )
+            })?;
+            if !rev.has(&path) {
+                return Err(CommandError::not_found(format!(
+                    "The stable revision has no unit '{unit}'."
+                )));
+            }
+        }
+        let targets = self
+            .load_targets(Some(rev.clone()))
+            .await
+            .map_err(CommandError::internal)?;
+        let given = self.given(rev).await;
+        let free = |target: &str, path: &str| {
+            let name = path.split_once('/').map_or(path, |(_, name)| name);
+            !self.paused.contains(&(target.to_owned(), name.to_owned()))
+        };
+        let stacks = self.stacks.keys().any(|target| {
+            let mut units = self.applied.units(target);
+            units.any(|path| scope.covers(target, path))
+        });
+        let found = stacks
+            || targets.iter().any(|(record, facts)| {
+                record.status == HostStatus::Active
+                    && (record.kind != TargetKind::Host || self.connected(&record.id))
+                    && self.applied.units(&record.id).any(|path| {
+                        scope.covers(&record.id, path)
+                            && free(&record.id, path)
+                            && self.on_stable(&given, rev, record, facts, path)
+                    })
+            });
+        match found {
+            true => Ok(()),
+            false => Err(CommandError::conflict(
+                format!("{scope} is on no target that could be repaired now.",),
+                &[
+                    "A target has to be connected, not paused, and on the stable revision, and the unit not suspended there.",
+                ],
+            )),
+        }
     }
 
     /// What a repair's row waits for: an operator, unless every unit that

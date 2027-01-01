@@ -421,6 +421,7 @@ mod tests {
             upgrade: None,
             cluster_status: None,
             failing: Vec::new(),
+            failed: Vec::new(),
         }
     }
 

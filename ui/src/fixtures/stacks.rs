@@ -232,6 +232,7 @@ fn info(description: &str) -> StackInfo {
 
 fn summary(name: &str, description: &str, serial: u64, applied: DateTime<Utc>) -> StackSummary {
     StackSummary {
+        listed: None,
         standing: Default::default(),
         name: name.into(),
         info: info(description),
@@ -458,6 +459,7 @@ pub fn record(stack: &StackDetail, like: &HostSummary, now: DateTime<Utc>) -> Ho
         notes: s.notes.clone(),
         cluster_status: None,
         failing: Vec::new(),
+        failed: Vec::new(),
         ..like.clone()
     };
     let checks: Vec<HealthResultDto> = (s.health != HealthSummary::Unknown)

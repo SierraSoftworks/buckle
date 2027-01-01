@@ -576,6 +576,17 @@ async fn unit(state: Data, _: Authenticated, path: web::Path<(String, String)>) 
         id: name.clone(),
     };
     let revision = crate::views::reference_revision_synced(&state.store, &state.revisions).await;
+    // One that a rollout is only bringing is in that one's revision alone.
+    let revision = match revision.filter(|revision| revision.has(&id)) {
+        Some(revision) => Some(revision),
+        None => {
+            let active = state.store.read(|db| db.rollouts().active()).await?;
+            match active {
+                Some(rollout) => state.revisions.load(&rollout.revision).await.ok(),
+                None => None,
+            }
+        }
+    };
     let found = state
         .store
         .read(move |db| crate::views::units::detail(db, revision.as_deref(), &id))
@@ -693,7 +704,7 @@ async fn stack_detail(state: &AppState, name: &str) -> Result<buckle_api::StackD
             crate::views::stacks::detail(db, &n, revision.as_deref(), outputs.as_ref(), kept_in)
         })
         .await?
-        .ok_or_else(|| ApiError::not_found(format!("No stack '{name}'.")))
+        .ok_or_else(|| ApiError::not_found(format!("No unit 'terraform/{name}'.")))
 }
 
 /// `POST /stacks/{name}/unlock`: takes a stack's lock away from a run that
@@ -1068,7 +1079,7 @@ async fn host_detail(
     let only = unit.clone();
     let summary = summary_or_404(&state, &id).await?;
     let lookup = id.clone();
-    let (paused_units, facts, units, runs, health, mut drift, latest, record, placed) = state
+    let (paused_units, facts, units, runs, health, mut drift, latest, record, placements) = state
         .store
         .read(move |db| {
             let only = only.as_deref();
@@ -1097,18 +1108,26 @@ async fn host_detail(
                 db.drift().for_host(&lookup)?,
                 db.runs().latest_for_host(&lookup)?,
                 db.hosts().target(&lookup)?,
-                db.placements()
-                    .list(&PlacementQuery {
-                        target: Some(lookup.clone()),
-                        limit: WHOLE_DETAIL,
-                        ..Default::default()
-                    })?
-                    .items,
+                match only {
+                    Some(unit) => {
+                        let found = db.placements().states_named(&lookup, unit)?;
+                        (found.len() as u32, found)
+                    }
+                    None => {
+                        let all = PlacementQuery {
+                            target: Some(lookup.clone()),
+                            limit: WHOLE_DETAIL,
+                            ..Default::default()
+                        };
+                        let page = db.placements().list(&all)?;
+                        (page.counts.iter().map(|c| c.count).sum(), page.items)
+                    }
+                },
             ))
         })
         .await?;
-    let mut placements = placed;
     let (partial, resources, health_checks) = units;
+    let (unit_count, placements) = placements;
     let (facts, facts_at) = facts.unzip();
     let facts = facts.unwrap_or_default();
     let mut actions = match record.as_ref().map(|r| (r, r.applied_revision.as_deref())) {
@@ -1131,7 +1150,6 @@ async fn host_detail(
         workloads.retain(|w| w.name == *unit);
         actions.retain(|a| a.module == *unit);
         drift.retain(|d| d.module == *unit);
-        placements.retain(|p| p.unit.split_once('/').is_some_and(|(_, name)| name == unit));
     }
     Ok(HttpResponse::Ok().json(HostDetail {
         summary,
@@ -1149,6 +1167,7 @@ async fn host_detail(
         actions,
         paused_units,
         placements,
+        unit_count,
     }))
 }
 

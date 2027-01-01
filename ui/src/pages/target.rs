@@ -11,15 +11,16 @@ use yew_router::prelude::*;
 
 use crate::api::{self, ApiError};
 use crate::app::{Route, use_auth};
-use crate::components::list::open_row;
+use crate::components::list::{open_row, stale};
 use crate::components::ui::{StatusLine, facts_list};
 use crate::components::{
     Empty, ErrorState, HostLink, Loading, PageHead, Panel, Refresh, RouteLink, StackButton,
     use_stack_actions, use_stack_changes,
 };
-use crate::hooks::{Fetch, use_fetch, use_live_value, use_now, use_placement_changes};
+use crate::hooks::{Fetch, use_changes, use_fetch, use_live_value, use_now};
 use crate::logic::format::{commit, count, relative, relative_opt, timestamp};
 use crate::logic::live::apply_fleet;
+use crate::logic::moves::Shows;
 use crate::logic::stacks::StackAction;
 use crate::logic::tone::slug;
 
@@ -28,23 +29,41 @@ pub struct Props {
     pub id: String,
 }
 
+#[derive(Clone, Default, serde::Deserialize)]
+struct Query {
+    #[serde(default)]
+    driver: String,
+}
+
+/// What a link to a Terraform target asks besides, since a host may have
+/// enrolled by the same name.
+pub fn of_terraform() -> Vec<(String, String)> {
+    vec![("driver".to_owned(), "terraform".to_owned())]
+}
+
 #[function_component(TargetPage)]
 pub fn target_page(props: &Props) -> Html {
-    html! { <ById key={props.id.clone()} id={props.id.clone()} /> }
+    let id = props.id.clone();
+    let query = use_location().and_then(|l| l.query::<Query>().ok());
+    match query.is_some_and(|q| q.driver == "terraform") {
+        true => html! { <Terraform key={format!("terraform/{id}")} id={id.clone()} /> },
+        false => html! { <ById key={id.clone()} id={id.clone()} /> },
+    }
 }
 
 #[function_component(ById)]
 fn by_id(props: &Props) -> Html {
     let detail = use_fetch(props.id.clone(), |id| async move { api::host(&id).await });
-    use_placement_changes(&detail);
+    use_changes(&detail, Shows::Target(props.id.clone()));
     let id = props.id.clone();
     match (detail.value(), &detail.error) {
+        // Only a host or a cluster has a record of its own. One that had is
+        // gone.
+        (_, Some(ApiError::NotFound(_))) => html! { <Terraform {id} /> },
         (Some(d), _) if d.summary.kind == TargetKind::Host => {
             html! { <super::host::HostPage {id} {detail} /> }
         }
         (Some(_), _) => html! { <super::cluster::ClusterPage {id} {detail} /> },
-        // Only a host or a cluster has a record of its own.
-        (None, Some(ApiError::NotFound(_))) => html! { <Terraform {id} /> },
         (None, error) => pending(&id, error.as_ref(), &detail),
     }
 }
@@ -91,11 +110,12 @@ fn terraform(props: &Props) -> Html {
         .flat_map(|f| &f.hosts)
         .map(|h| (h.id.as_str(), h))
         .collect();
-    let units: Vec<&StackSummary> = list
+    let mut units: Vec<&StackSummary> = list
         .stacks
         .iter()
         .filter(|s| s.info.runner == target.name)
         .collect();
+    units.sort_by_key(|s| (s.standing.state, &s.name));
     html! {
         <div class="page page--wide" data-testid="terraform-target">
             <PageHead title={target.name.clone()}
@@ -106,6 +126,7 @@ fn terraform(props: &Props) -> Html {
                     </div>
                 }}
                 actions={html! { <Refresh loading={data.loading} reload={data.reload.clone()} /> }} />
+            { stale(&data) }
             <div class="grid grid--host">
                 <Panel title="Details">{ details(target) }</Panel>
                 <Panel title="Agents" subtitle="Those that its served_by selects; any that can takes the next run">
@@ -184,7 +205,7 @@ fn row(
     let to = Route::path(&path);
     html! {
         <tr key={path.clone()} data-unit={path.clone()} data-state={slug(s.standing.state)}
-            class="yi-table__row yi-table__row--clickable" onclick={open_row(navigator, to.clone())}>
+            class="yi-table__row yi-table__row--clickable" onclick={open_row(navigator, to.clone(), Vec::new())}>
             <td>
                 <RouteLink {to} classes={classes!("mono", "strong")}>{ path }</RouteLink>
                 if !s.info.description.is_empty() { <span class="cell-sub">{ s.info.description.clone() }</span> }

@@ -25,9 +25,9 @@ describe("a host's latest run", () => {
     await report.locator(".run").waitFor();
     assert.equal(await report.locator(".run").getAttribute("data-state"), "failed");
 
-    // The run's modules first, in plan order, with their states.
+    // What failed first, then the run's modules in plan order, with their states.
     const modules = await report.locator("tr[data-unit]").evaluateAll((els) => els.map((e) => e.dataset.unit.split("/")[1]));
-    assert.deepEqual(modules.slice(0, 5), ["common", "tailscale", "docker", "nomad", "otel_ebpf_profiler"]);
+    assert.deepEqual(modules.slice(0, 5), ["nomad", "common", "tailscale", "docker", "otel_ebpf_profiler"]);
     const states = {};
     for (const m of modules.slice(0, 5)) states[m] = await ran(report, m).getAttribute("data-run-state");
     assert.deepEqual(states, {

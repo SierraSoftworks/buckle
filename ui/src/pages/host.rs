@@ -374,6 +374,7 @@ pub fn host_page(props: &Props) -> Html {
             }
             <UnitsPanel detail={d.clone()} on_action={unit_actions.clone()} {on_check_drift} newest={newest.clone()} picked={(*picked).clone()}
                 on_pause={admin.then(|| unit_pause.on_ask.clone())} reachable={can_act}
+                on_repair={admin.then(|| repairs.open.clone())}
                 on_pick={{ let picked = picked.clone(); Callback::from(move |run| picked.set(run)) }} />
             <Panel title="Recent runs">{ runs(&d, now, shown, &{
                 let picked = picked.clone();

@@ -539,7 +539,8 @@ notifications:
 
 **Items.** Registrations waiting, agents offline for 10 minutes, unexpected agent versions,
 failing health checks (informational ones included), held health, failing units on clusters, the
-live rollout's failed, held or stale-plan hosts, a paused rollout, a schedule whose latest run was
+live rollout's failed, held or stale-plan hosts, plans waiting for approval, a paused rollout,
+units that failed to apply and are not in it, clusters no connected agent serves, a schedule whose latest run was
 skipped, a refused identity (for a day, or until a grant), a suspended unit past
 its review date, and a webhook failing for 5 minutes.
 Each has a stable `id` (`host/pi-1/offline`), a `kind`, a `tone` (`danger`, `warn`, `info`), a
@@ -587,7 +588,7 @@ session cookie or behind the same ACLs. Useful endpoints:
 | `GET /api/v1/placements` | Each unit on each target with its state, the most pressing first, 100 at a time (`after` takes an answer's `next`). Narrow with `target`, `unit`, `driver`, `state` and `q`; `sort=unit` lists by name. |
 | `GET /api/v1/plugins` | The connected and known agents: which drivers each offers, what it serves, and the selector that names it. |
 | `GET /api/v1/units` | The same, one row for each unit with its placements counted by state. |
-| `GET /api/v1/changes?since=` | The placements, targets and rollouts that changed since an earlier answer's `next`, and what is gone. `reset` means too much did: load the page again. |
+| `GET /api/v1/changes?since=` | The placements, targets and rollouts that changed since an earlier answer's `next`, what is gone, and how many units and targets are in each state where those moved. `reset` means too much did: load the page again. |
 | `POST /api/v1/repairs` | Starts a [repair](../operations/rollouts.md#repair-what-drifted) of `{"target": …, "units": […]}`; without `units` the whole target, without `target` the fleet (admin, CSRF-protected, audited). |
 | `POST /api/v1/targets/{id}/drift` | Asks a host, or whoever serves a cluster or a `terraform` unit, to check for drift now; a body of `{"workload": …}` checks one placement (admin, CSRF-protected, audited). Needs agents that announce `check_drift`. |
 | `POST /api/v1/units/suspend`, `POST /api/v1/units/resume` | Suspends or resumes a unit on hosts or clusters, by `target` or `selector`, with a required `note` ([suspending](../operations/hosts.md#suspending-a-unit); admin, CSRF-protected, audited). Needs agents that announce `unit_pause`. |

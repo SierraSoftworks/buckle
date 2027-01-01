@@ -35,7 +35,8 @@ according to `rollout.supersede`.
 A rollout plans only the units its commit changed, and those that a new label has since given to a
 target, changed there or taken from it. What was changed outside Buckle elsewhere stays as it is. **Repair…** puts it back to the stable revision:
 
-- **Where.** On the **Drift** panel of a target or a `terraform` unit for one unit or the target, and on
+- **Where.** On the **Drift** panel of a target for one unit or all of it, on a unit's page for every
+  target it drifted on or on one of its rows for that target, and on
   the stable revision's row for everything. `POST /api/v1/repairs` takes the same scope:
   `{"target": "pi-1", "units": ["host/sysctl"]}`, without `units` all of the target, `{}` everything.
 - **What it asks.** Each target shows what would change and waits for approval, unless the unit's

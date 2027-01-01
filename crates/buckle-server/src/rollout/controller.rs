@@ -18,7 +18,9 @@ use crate::events::EventBus;
 use crate::secrets::ServerSecrets;
 use crate::source::cache::RevisionCache;
 use crate::store::{ApprovalRecord, NewAudit, Progress, Store, kv::keys};
-use buckle_api::{HostStatus, LiveEvent, PhaseState, RevisionStatus, RolloutState, TargetKind};
+use buckle_api::{
+    HostStatus, LiveEvent, PhaseState, RevisionStatus, RolloutState, TargetKind, count,
+};
 use buckle_core::engine::Revision;
 use buckle_core::model::{ApprovalPolicy, BaselinePolicy, FailurePolicy, SupersedePolicy};
 use buckle_proto::v1::{
@@ -686,6 +688,9 @@ struct Live {
     dirty_hosts: BTreeSet<usize>,
     /// How the rollout stood when its rows last told their placements.
     told: Option<Stands>,
+    /// It was laid out since the last checkpoint: what an earlier rollout was
+    /// still to bring somewhere is for this one to say.
+    fresh: bool,
 }
 
 /// What a row's own words depend on besides the row
@@ -1534,6 +1539,7 @@ impl Controller {
                 dirty: false,
                 dirty_hosts,
                 told: None,
+                fresh: false,
             });
         }
         if !unloadable.is_empty() {
@@ -3867,6 +3873,7 @@ impl Controller {
             dirty: true,
             dirty_hosts: BTreeSet::new(),
             told: None,
+            fresh: false,
         });
         self.live.len() - 1
     }
@@ -4415,8 +4422,8 @@ impl Controller {
                     "rollout.retry",
                     ri,
                     format!(
-                        "{actor} retried {} failed host(s): {}. {note}",
-                        names.len(),
+                        "{actor} retried {}: {}. {note}",
+                        count(names.len() as u32, "failed target", "failed targets"),
                         names.join(", ")
                     ),
                     serde_json::json!({"hosts": names, "note": note}),
@@ -4764,11 +4771,19 @@ impl Controller {
             ),
             (None, Some(p)) => (
                 "rollout.phase.expedite",
-                format!("{p}: {} host(s): {}", skipped.len(), skipped.join(", ")),
+                format!(
+                    "{p}: {}: {}",
+                    count(skipped.len() as u32, "target", "targets"),
+                    skipped.join(", ")
+                ),
             ),
             (None, None) => (
                 "rollout.expedite",
-                format!("{} host(s): {}", skipped.len(), skipped.join(", ")),
+                format!(
+                    "{}: {}",
+                    count(skipped.len() as u32, "target", "targets"),
+                    skipped.join(", ")
+                ),
             ),
         };
         let kept_note = if kept.is_empty() {
@@ -5278,7 +5293,7 @@ impl Controller {
                 if !self.repairs(&given, &revision, scope, (host, facts), None) {
                     continue;
                 }
-                units = (!scope.units.is_empty()).then(|| scope.units.clone());
+                units = self.repaired_units(scope, &host.id);
             } else if kind == TargetKind::Host && only.is_none() {
                 let (work, unchanged) = self.host_work(&given, &revision, host, facts, &going);
                 if let Some(pi) = phase {
@@ -5335,6 +5350,7 @@ impl Controller {
         live.record.runtime.untargeted = untargeted;
         live.dirty = true;
         live.dirty_hosts = (0..live.hosts.len()).collect();
+        live.fresh = only.is_none() && repair.is_none();
         let n = live.hosts.len();
         let count = format!("{n} targets frozen into {} phases", phases.len());
         let cycles = self.compute_stages(ri, None, &hosts);
@@ -6073,14 +6089,15 @@ impl Controller {
     /// Acts on a standing failure-budget breach per `on_failure`.
     fn on_breach(&mut self, ri: usize, p: usize, failures: u32, latest: Option<(String, String)>) {
         let phase = &self.live[ri].record.runtime.phases[p];
+        let failures = count(failures, "failed target", "failed targets");
         let reason = match &latest {
             Some((host, why)) => format!(
-                "phase '{}': {failures} failed host(s) exceed max_failures {} (latest: {host}: {why})",
+                "phase '{}' has {failures}, more than its max_failures of {} (latest: {host}: {why})",
                 phase.name,
                 view::parallel_str(phase.max_failures)
             ),
             None => format!(
-                "phase '{}': {failures} failed host(s) exceed max_failures {}",
+                "phase '{}' has {failures}, more than its max_failures of {}",
                 phase.name,
                 view::parallel_str(phase.max_failures)
             ),
@@ -9573,6 +9590,7 @@ impl Controller {
             .filter_map(|c| self.executors.get(c).map(|e| (c.clone(), e.clone())))
             .collect();
         let applied = self.applied.changes();
+        let fresh = self.live.iter().any(|l| l.fresh);
         let words = self.words(&applied);
         let stewards: Vec<(String, Option<String>)> = self
             .stewards_dirty
@@ -9621,6 +9639,9 @@ impl Controller {
                     for (cluster, executor) in &executors {
                         db.kv()
                             .set(&format!("{}{cluster}", keys::EXECUTOR_PREFIX), executor)?;
+                    }
+                    if fresh {
+                        db.placements().drop_unapplied()?;
                     }
                     for ((target, unit), record) in &applied {
                         match record {
@@ -9694,6 +9715,7 @@ impl Controller {
                         l.dirty = false;
                         l.dirty_hosts.clear();
                         l.told = Some(l.stands());
+                        l.fresh = false;
                     }
                     for r in &rollouts {
                         if let Some(l) = self.live.iter().find(|l| l.record.id == r.id) {

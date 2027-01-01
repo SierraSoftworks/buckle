@@ -33,18 +33,6 @@ pub fn recount(hosts: &[HostSummary]) -> FleetCounts {
     c
 }
 
-/// Whether an event can change how any unit stands.
-pub fn changes_placements(event: &LiveEvent) -> bool {
-    match event {
-        LiveEvent::HostChanged { .. }
-        | LiveEvent::StackChanged { .. }
-        | LiveEvent::RolloutChanged { .. }
-        | LiveEvent::RolloutHostChanged { .. } => true,
-        LiveEvent::RunProgress { progress } => progress.module_state.is_some(),
-        _ => super::pause::changes_units(event),
-    }
-}
-
 /// Replaces (or adds) a host in a list.
 pub fn apply_hosts(hosts: &mut Vec<HostSummary>, event: &LiveEvent) -> bool {
     let LiveEvent::HostChanged { host } = event else {
@@ -432,6 +420,7 @@ mod tests {
             health,
             health_at: None,
             drifted: false,
+            failed: vec![],
             drift_at: None,
             first_seen: Utc::now(),
             last_seen: None,
@@ -658,6 +647,7 @@ mod tests {
             };
             let mut overview = Overview {
                 units: vec![],
+                targets: vec![],
                 fleet: Fleet {
                     hosts: vec![],
                     clusters: vec![],
@@ -868,6 +858,7 @@ mod tests {
             actions: vec![],
             paused_units: vec![],
             placements: vec![],
+            unit_count: 0,
         };
         let event = LiveEvent::RunProgress {
             progress: RunProgress {

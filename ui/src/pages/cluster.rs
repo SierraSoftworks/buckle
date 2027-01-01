@@ -235,7 +235,7 @@ pub fn cluster_page(props: &Props) -> Html {
                     // Clusters have no registration or agent of their own.
                     TargetAction::ApproveRegistration | TargetAction::UpgradeAgent => Callback::noop(),
                 })
-            }} menu_label="More cluster actions" testid="cluster-actions" />
+            }} menu_label="More actions" testid="cluster-actions" />
         } else {
             { crate::components::actions::audit_link(&c.id) }
         }
@@ -433,6 +433,7 @@ pub fn cluster_page(props: &Props) -> Html {
             }
             <UnitsPanel detail={d.clone()} on_action={on_action.clone()} on_check_drift={on_check_drift.clone()} newest={newest.clone()} picked={(*picked).clone()}
                 on_pause={admin.then(|| unit_pause.on_ask.clone())} reachable={can_act}
+                on_repair={admin.then(|| repairs.open.clone())}
                 on_pick={{ let picked = picked.clone(); Callback::from(move |run| picked.set(run)) }} />
             <Panel title="Recent runs">{ runs(&d, now, shown, &show_run) }</Panel>
             { dialog.unwrap_or_default() }

@@ -376,6 +376,7 @@ pub fn hosts(now: DateTime<Utc>) -> Vec<HostSummary> {
                 upgrade: None,
                 cluster_status: None,
                 failing: Vec::new(),
+                failed: Vec::new(),
             }
         })
         .collect()
@@ -2480,6 +2481,7 @@ pub fn clusters(now: DateTime<Utc>) -> Vec<HostSummary> {
                 upgrade: None,
                 cluster_status: None,
                 failing: Vec::new(),
+                failed: Vec::new(),
             }
         };
     let nomad = |description: &str, api: &str, ui: Option<&str>, nodes: &str, executors: &str| {
@@ -2665,6 +2667,7 @@ fn cluster_detail(host: &HostSummary, now: DateTime<Utc>) -> HostDetail {
         actions: demo_actions(host, !home),
         paused_units: vec![],
         placements: vec![],
+        unit_count: 0,
     }
 }
 
@@ -2922,6 +2925,7 @@ pub fn host_detail(host: &HostSummary, now: DateTime<Utc>) -> HostDetail {
         actions: demo_actions(host, pending),
         paused_units,
         placements: vec![],
+        unit_count: 0,
     }
 }
 
@@ -2951,6 +2955,7 @@ pub(super) fn stack_record(
         actions: vec![],
         paused_units: vec![],
         placements: vec![],
+        unit_count: 0,
     }
 }
 

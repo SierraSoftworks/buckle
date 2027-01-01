@@ -5,10 +5,11 @@
 //! and keep what it has when a reload fails rather than emptying itself.
 //! Written once here, those are the same on every page.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::rc::Rc;
 
-use buckle_api::{LiveEvent, RolloutRuns, RunReport};
+use buckle_api::{Changes, LiveEvent, RolloutRuns, RunReport};
 use chrono::{DateTime, Utc};
 use gloo_timers::callback::{Interval, Timeout};
 use wasm_bindgen_futures::spawn_local;
@@ -16,7 +17,7 @@ use yew::prelude::*;
 
 use crate::api::{self, ApiError};
 use crate::logic::areas::Runs;
-use crate::logic::live::changes_placements;
+use crate::logic::moves::Shows;
 use crate::logic::run::{Applied, RefetchPolicy, Watch, follow, follow_runs, refetch_key};
 use crate::store::use_live;
 
@@ -25,6 +26,9 @@ pub struct Fetch<T> {
     /// What was fetched, once something has been, and the live store's
     /// sequence number when the fetch began.
     pub data: Option<Rc<(u64, T)>>,
+    /// The number of the last answer on what changed when the fetch of
+    /// `data` began, and when the last one that is over did.
+    pub moved: (u64, u64),
     pub error: Option<ApiError>,
     pub loading: bool,
     pub reload: Callback<()>,
@@ -36,6 +40,7 @@ impl<T> Clone for Fetch<T> {
     fn clone(&self) -> Self {
         Self {
             data: self.data.clone(),
+            moved: self.moved,
             error: self.error.clone(),
             loading: self.loading,
             reload: self.reload.clone(),
@@ -53,6 +58,7 @@ impl<T> PartialEq for Fetch<T> {
             _ => false,
         };
         same && self.error == other.error
+            && self.moved == other.moved
             && self.loading == other.loading
             && self.reload == other.reload
     }
@@ -83,10 +89,13 @@ where
     // must not overwrite the answer to the current one.
     let latest = use_mut_ref(|| 0u64);
     let seq = live.log.seq;
+    let moved = use_state_eq(|| (0u64, 0u64));
+    let moves = live.moves.seq;
 
     {
         let (data, error, loading, latest) =
             (data.clone(), error.clone(), loading.clone(), latest.clone());
+        let moved = moved.clone();
         use_effect_with((deps, live.epoch, *generation), move |(deps, _, _)| {
             let ticket = {
                 let mut l = latest.borrow_mut();
@@ -103,9 +112,13 @@ where
                 match result {
                     Ok(value) => {
                         data.set(Some(Rc::new((seq, value))));
+                        moved.set((moves, moves));
                         error.set(None);
                     }
-                    Err(e) => error.set(Some(e)),
+                    Err(e) => {
+                        moved.set((moved.0, moves));
+                        error.set(Some(e));
+                    }
                 }
                 loading.set(false);
             });
@@ -137,6 +150,7 @@ where
 
     Fetch {
         data: (*data).clone(),
+        moved: *moved,
         error: (*error).clone(),
         loading: *loading,
         reload,
@@ -161,22 +175,112 @@ where
     Some(value)
 }
 
-/// Fetches `fetch` again soon after anything happened that can change how a
-/// unit stands: once for all that happens within a moment, and not for each
-/// step of a run.
+/// Fetches again once the server said that something `shows` names changed.
 #[hook]
-pub fn use_placement_changes<T: 'static>(fetch: &Fetch<T>) {
+pub fn use_changes<T: 'static>(fetch: &Fetch<T>, shows: Shows) {
+    use_changes_that(fetch, |changes| shows.any_of(changes));
+}
+
+/// Fetches again once an answer on what changed that `wanted` takes came after
+/// the last fetch began. One that fails waits for the next change.
+#[hook]
+pub fn use_changes_that<T: 'static>(fetch: &Fetch<T>, wanted: impl Fn(&Changes) -> bool) {
     let live = use_live();
-    let changed = fetch.data.as_ref().is_some_and(|d| {
-        live.log
-            .since(d.0)
-            .is_some_and(|events| events.iter().any(|e| changes_placements(e)))
+    let newest = live.moves.newest(fetch.moved.1, wanted);
+    let reload = fetch.reload.clone();
+    use_effect_with((newest, fetch.loading), move |(newest, loading)| {
+        if newest.is_some() && !*loading {
+            reload.emit(());
+        }
+        || ()
     });
-    let (reload, loading) = (fetch.reload.clone(), fetch.loading);
-    use_effect_with((changed, loading), move |(changed, loading)| {
-        let timer = (*changed && !*loading).then(|| Timeout::new(1_500, move || reload.emit(())));
-        move || drop(timer)
+}
+
+/// A list that the server answers a page at a time.
+pub trait Listed: Clone + 'static {
+    /// What the next page begins after; none on the last.
+    fn next(&self) -> Option<&str>;
+    /// Adds the next page, without what is there already: a row can have
+    /// moved down the list in between.
+    fn extend(&mut self, page: Self);
+}
+
+/// The first `pages` pages of a list.
+pub async fn pages_of<L: Listed, Fut>(
+    pages: usize,
+    page: impl Fn(Option<String>) -> Fut,
+) -> Result<L, ApiError>
+where
+    Fut: Future<Output = Result<L, ApiError>>,
+{
+    let mut all = page(None).await?;
+    for _ in 1..pages {
+        let Some(after) = all.next().map(str::to_owned) else {
+            break;
+        };
+        all.extend(page(Some(after)).await?);
+    }
+    Ok(all)
+}
+
+/// The "Show more" of a list.
+pub struct More {
+    /// None where there is no more.
+    pub onclick: Option<Callback<MouseEvent>>,
+    pub loading: bool,
+    pub error: Option<ApiError>,
+}
+
+/// Adds a page to what `fetch` has of a list, and to `pages`, which is how
+/// many its next fetch is for.
+#[hook]
+pub fn use_more<L, Fut>(
+    fetch: &Fetch<L>,
+    pages: Rc<Cell<usize>>,
+    page: impl Fn(Option<String>) -> Fut + 'static,
+) -> More
+where
+    L: Listed,
+    Fut: Future<Output = Result<L, ApiError>> + 'static,
+{
+    let asked = use_state(|| None::<Result<(), ApiError>>);
+    let current = use_mut_ref(|| None::<Rc<(u64, L)>>);
+    current.borrow_mut().clone_from(&fetch.data);
+    let onclick = fetch.data.as_ref().and_then(|held| {
+        let after = held.1.next()?.to_owned();
+        let (held, current, reload) = (held.clone(), current.clone(), fetch.reload.clone());
+        let (asked, set, page) = (asked.clone(), fetch.set.clone(), Rc::new(page));
+        Some(Callback::from(move |_: MouseEvent| {
+            let (held, current, reload) = (held.clone(), current.clone(), reload.clone());
+            let (asked, set) = (asked.clone(), set.clone());
+            let (more, pages) = (page(Some(after.clone())), pages.clone());
+            asked.set(Some(Ok(())));
+            spawn_local(async move {
+                match more.await {
+                    Ok(more) => {
+                        pages.set(pages.get() + 1);
+                        let same =
+                            (current.borrow().as_ref()).is_some_and(|c| Rc::ptr_eq(c, &held));
+                        if same {
+                            let mut list = held.1.clone();
+                            list.extend(more);
+                            set.emit(list);
+                        } else {
+                            // The list was loaded again meanwhile.
+                            reload.emit(());
+                        }
+                        asked.set(None);
+                    }
+                    Err(e) => asked.set(Some(Err(e))),
+                }
+            });
+        }))
     });
+    More {
+        onclick,
+        loading: matches!(&*asked, Some(Ok(()))),
+        error: (*asked).clone().and_then(Result::err),
+    }
 }
 
 /// Where a run report comes from.

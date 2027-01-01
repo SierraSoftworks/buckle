@@ -198,6 +198,13 @@ pub async fn changes(
         let missing = targets.iter().filter(|id| !known.contains(id.as_str()));
         gone.extend(missing.map(|id| Gone::Target { id: id.clone() }));
     }
+    if !answer.targets.is_empty() || gone.iter().any(|g| matches!(g, Gone::Target { .. })) {
+        let fleet = super::routes::fleet_of(state).await?;
+        answer.target_counts = Some(super::overview::target_counts(state, &fleet).await?);
+    }
+    if !answer.placements.is_empty() || gone.iter().any(|g| matches!(g, Gone::Placement { .. })) {
+        answer.unit_counts = Some(state.store.read(super::overview::unit_counts).await?);
+    }
     answer.rollouts = super::rollouts::summaries(state, rollouts).await?;
     answer.gone = gone;
     Ok(HttpResponse::Ok().json(answer))

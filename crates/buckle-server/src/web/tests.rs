@@ -4407,6 +4407,12 @@ async fn an_open_page_receives_what_changed_since() {
     let targets: Vec<&str> = moved.targets.iter().map(|t| t.id.as_str()).collect();
     assert_eq!(targets, ["pi-1"]);
     assert_eq!(moved.gone.len(), 2, "{:?}", moved.gone);
+    // With the new totals, so that the Overview need not load again.
+    let total = |counts: Option<Vec<buckle_api::StateCount>>| {
+        counts.map(|c| c.iter().map(|c| c.count).sum::<u32>())
+    };
+    assert_eq!(total(moved.unit_counts), Some(3));
+    assert_eq!(total(moved.target_counts), Some(1));
 
     put(10, 1000).await;
     assert!(ask(&moved.next).await.reset);

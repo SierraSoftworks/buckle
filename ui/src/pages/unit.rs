@@ -5,11 +5,12 @@
 //! Terraform unit has state and outputs to show instead of targets
 //! ([`super::terraform`]).
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use buckle_api::{
     ActionInfo, HostDetail, HostStatus, HostSummary, PlacementList, PlacementState, RepairScope,
-    RolloutDetail, State, UnitDetail,
+    State, UnitDetail,
 };
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -18,18 +19,19 @@ use super::terraform::TerraformPage;
 use super::units_card::PlacementRow;
 use crate::api::{self, ApiError};
 use crate::app::{Route, use_auth};
+use crate::components::list::{show_more, stale};
 use crate::components::revision::RevisionAsk;
-use crate::components::ui::{Badge, StatusLine, facts_list};
+use crate::components::ui::{StatusLine, facts_list};
 use crate::components::{
-    Button, Empty, ErrorState, Loading, MenuItem, PageHead, Panel, Refresh, RouteLink, UnitActions,
-    need, use_actions, use_drift_check, use_revision_actions, use_unit_pause, use_unit_rollout,
+    Empty, ErrorState, Loading, MenuItem, PageHead, Panel, Refresh, RouteLink, UnitActions, need,
+    use_actions, use_drift_check, use_revision_actions, use_unit_pause, use_unit_rollout,
 };
-use crate::hooks::{use_fetch, use_live_value, use_placement_changes};
+use crate::hooks::{Listed, pages_of, use_changes, use_fetch, use_live_value, use_more};
 use crate::logic::format::{commit, count, rollout_label};
-use crate::logic::live::{apply_fleet, apply_rollout};
+use crate::logic::live::apply_fleet;
+use crate::logic::moves::Shows;
 use crate::logic::pause::PauseAsk;
-use crate::logic::tone::Tone;
-use crate::logic::units::{name_of, reachable, unchanged};
+use crate::logic::units::{name_of, reachable};
 
 /// How many targets a unit can be on for the page to ask each of them at
 /// once what the unit looks like there; more are asked as they are opened.
@@ -63,14 +65,39 @@ struct ViewProps {
     path: String,
 }
 
-/// The first `pages` pages of where a unit is.
-async fn placements(path: String, pages: usize) -> Result<PlacementList, ApiError> {
-    let mut all = api::placements(&path, None).await?;
-    for _ in 1..pages {
-        let Some(after) = all.next.take() else { break };
-        let more = api::placements(&path, Some(&after)).await?;
-        all.items.extend(more.items);
-        all.next = more.next;
+impl Listed for PlacementList {
+    fn next(&self) -> Option<&str> {
+        self.next.as_deref()
+    }
+
+    fn extend(&mut self, page: Self) {
+        let new = page.items.into_iter();
+        let new: Vec<_> = new
+            .filter(|p| !self.items.iter().any(|held| held.target == p.target))
+            .collect();
+        self.items.extend(new);
+        self.next = page.next;
+    }
+}
+
+/// The first `pages` pages of where the unit at `path` is, and the target
+/// that the page was opened for, however far down the list that is.
+async fn placements(
+    path: String,
+    focus: Option<String>,
+    pages: usize,
+) -> Result<PlacementList, ApiError> {
+    let page = |after: Option<String>| {
+        let path = path.clone();
+        async move { api::placements(&path, "", after.as_deref()).await }
+    };
+    let mut all: PlacementList = pages_of(pages, page).await?;
+    if let Some(target) = focus
+        && all.next.is_some()
+        && !all.items.iter().any(|p| p.target == target)
+    {
+        let found = api::placements(&path, &target, None).await?;
+        all.items.extend(found.items);
     }
     Ok(all)
 }
@@ -85,27 +112,26 @@ fn unit_view(props: &ViewProps) -> Html {
         let (driver, name) = path.split_once('/').unwrap_or((&path, ""));
         api::unit(driver, name).await
     });
-    use_placement_changes(&data);
-    let pages = use_state_eq(|| 1);
-    let on = use_fetch((props.path.clone(), *pages), |(path, pages)| {
-        placements(path, pages)
-    });
-    use_placement_changes(&on);
+    use_changes(&data, Shows::Unit(props.path.clone()));
+    let pages = use_memo((), |_| Rc::new(Cell::new(1)));
+    let on = {
+        let pages = pages.clone();
+        let asked = (props.path.clone(), focus.clone());
+        use_fetch(asked, move |(path, focus)| {
+            placements(path, focus, pages.get())
+        })
+    };
+    use_changes(&on, Shows::Unit(props.path.clone()));
+    let more = {
+        let path = props.path.clone();
+        use_more(&on, (*pages).clone(), move |after| {
+            let path = path.clone();
+            async move { api::placements(&path, "", after.as_deref()).await }
+        })
+    };
+    let navigator = use_navigator();
     let fleet = use_fetch((), |_| api::fleet());
     let fleet = use_live_value(&fleet, apply_fleet);
-    let active = fleet.as_ref().and_then(|f| f.active_rollout.clone());
-    let rollout = use_fetch(active, |id| async move {
-        match id {
-            Some(id) => api::rollout(&id).await.map(Some),
-            None => Ok(None),
-        }
-    });
-    let rollout = use_live_value(&rollout, |d: &mut Option<RolloutDetail>, e| {
-        if let Some(d) = d {
-            apply_rollout(d, e)
-        }
-    })
-    .flatten();
     let reload = {
         let (unit, on) = (data.reload.clone(), on.reload.clone());
         Callback::from(move |()| {
@@ -117,14 +143,15 @@ fn unit_view(props: &ViewProps) -> Html {
     let repairs = use_revision_actions();
     let check_drift = use_drift_check(reload.clone());
 
-    let Some(u) = data.value() else {
-        let missing = matches!(&data.error, Some(ApiError::NotFound(_)));
+    // Also once it is gone for good while the page is open.
+    let missing = matches!(&data.error, Some(ApiError::NotFound(_)));
+    let Some(u) = data.value().filter(|_| !missing) else {
         return html! {
             <div class="page">
                 <PageHead title={props.path.clone()} />
                 { match &data.error {
                     Some(_) if missing => html! {
-                        <Empty title="No such unit" message="The repository has no unit at this path, and no target has one." />
+                        <Empty title="No such unit" message="The repository has no unit at this path, and it is on no target." />
                     },
                     Some(e) => html! { <ErrorState error={e.clone()} retry={data.reload.clone()} /> },
                     None => html! { <Loading label="Loading the unit…" /> },
@@ -165,10 +192,19 @@ fn unit_view(props: &ViewProps) -> Html {
         MenuItem::new("Repair…", onclick)
             .title("Plan what puts it back to the revision that it runs, wherever it drifted")
     });
-    let more = {
-        let pages = pages.clone();
-        Callback::from(move |_: MouseEvent| pages.set(*pages + 1))
-    };
+    // It failed in a rollout: what can be done about that is there.
+    let failed = u
+        .rollout
+        .clone()
+        .filter(|_| u.standing.state == State::Failed);
+    let to_rollout = failed.map(|id| {
+        let onclick = Callback::from(move |_: MouseEvent| {
+            if let Some(n) = &navigator {
+                n.push(&Route::rollout(&id));
+            }
+        });
+        MenuItem::new("Open the rollout", onclick).title("See what failed there, and retry it")
+    });
 
     html! {
         <div class="page page--wide" data-testid="unit-page">
@@ -176,20 +212,26 @@ fn unit_view(props: &ViewProps) -> Html {
                 subtitle={html! {
                     <div class="rollout-meta">
                         <StatusLine of={u.standing.clone()} />
-                        <span class="muted">{ on_text(u) }</span>
+                        <span class="muted">
+                            { on_text(u) }
+                            if let Some(id) = &u.rollout {
+                                { ", in " }<RouteLink to={Route::rollout(id)}>{ format!("rollout {}", rollout_label(id)) }</RouteLink>
+                            }
+                        </span>
                     </div>
                 }}
                 actions={html! { <>
                     <Refresh loading={data.loading} reload={reload.clone()} />
                     if auth.is_admin() {
-                        <UnitActions unit={u.unit.clone()} actions={u.actions.clone()} {repair}
+                        <UnitActions unit={u.unit.clone()} actions={u.actions.clone()} first={to_rollout.into_iter().chain(repair).collect::<Vec<_>>()}
                             on_action={rollouts.on_action.clone()} {on_check_drift} testid="unit-actions" />
                     }
                 </> }} />
+            { stale(&data) }
             if !u.declared {
-                <p class="muted" data-testid="not-declared">{ "The newest revision no longer has it. It stays where it is until a rollout removes it." }</p>
+                <p class="muted page__note" data-testid="not-declared">{ "The newest revision no longer has it. It stays where it is until a rollout removes it." }</p>
             }
-            <Panel title="Details">{ details(u, rollout.as_ref()) }</Panel>
+            <Panel title="Details">{ details(u) }</Panel>
             { match (on.value(), &on.error) {
                 (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={on.reload.clone()} /> },
                 (None, None) => html! { <Loading label="Loading where it is…" /> },
@@ -201,7 +243,8 @@ fn unit_view(props: &ViewProps) -> Html {
                 (Some(l), _) => html! {
                     <Placements unit={u.unit.clone()} total={u.targets} items={l.items.clone()} {focus}
                         admin={auth.is_admin()} {hosts} {reload}
-                        more={l.next.is_some().then_some(more)} />
+                        on_repair={auth.is_admin().then(|| repairs.open.clone())}
+                        more={show_more(&more, l.items.len(), u.targets as usize)} stale={stale(&on)} />
                 },
             } }
             { rollouts.dialog }
@@ -226,7 +269,7 @@ fn chips(items: Vec<Html>, none: &str) -> Html {
     html! { <span class="chips">{ for items }</span> }
 }
 
-fn details(u: &UnitDetail, rollout: Option<&RolloutDetail>) -> Html {
+fn details(u: &UnitDetail) -> Html {
     let mut rows = Vec::new();
     if !u.description.is_empty() {
         rows.push(("About", html! { { u.description.clone() } }));
@@ -258,33 +301,6 @@ fn details(u: &UnitDetail, rollout: Option<&RolloutDetail>) -> Html {
     if let Some(removal) = &u.removal {
         rows.push(("If removed", html! { { removal.clone() } }));
     }
-    let now: Vec<_> = rollout
-        .iter()
-        .flat_map(|d| &d.phases)
-        .flat_map(|p| &p.hosts)
-        .filter(|h| h.unit.as_deref() == Some(u.unit.as_str()))
-        .collect();
-    if let (Some(d), false) = (rollout, now.is_empty()) {
-        let on = now.iter().map(|h| {
-            html! {
-                <span class="unit-rollout__row" data-host={h.host.clone()}>
-                    { format!("{}, in {}: ", h.host, h.phase) }
-                    if h.removal { <Badge tone={Tone::Warn}>{ "removing" }</Badge>{ " " } }
-                    if unchanged(h) && h.standing.state == State::Ok { <span class="muted">{ "nothing to change" }</span> }
-                    else { <StatusLine of={h.standing.clone()} /> }
-                </span>
-            }
-        });
-        rows.push((
-            "Rollout",
-            html! {
-                <div class="unit-rollout" data-testid="unit-rollout">
-                    <RouteLink to={Route::rollout(&d.summary.id)}>{ rollout_label(&d.summary.id) }</RouteLink>
-                    { for on }
-                </div>
-            },
-        ));
-    }
     facts_list(rows)
 }
 
@@ -298,7 +314,10 @@ struct PlacementsProps {
     admin: bool,
     hosts: Rc<Vec<HostSummary>>,
     reload: Callback<()>,
-    more: Option<Callback<MouseEvent>>,
+    on_repair: Option<Callback<RevisionAsk>>,
+    /// What to show under the list, and over it.
+    more: Html,
+    stale: Html,
 }
 
 /// A row for each target that the unit is on.
@@ -324,6 +343,7 @@ fn placements_card(props: &PlacementsProps) -> Html {
         <Panel title="Targets" id="placements"
             subtitle={format!("How it stands on {}{}", count(props.total as usize, "target", "targets"),
                 if eager { ", and what the latest run there did" } else { ": open one for its latest run and resources" })}>
+            { props.stale.clone() }
             <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true
                 class={classes!("table--units", (!eager).then_some("table--brief"))} attrs={yewi::attrs! { "data-testid" => "placements" }}>
                 <thead><tr>
@@ -341,13 +361,11 @@ fn placements_card(props: &PlacementsProps) -> Html {
                             scroll={props.focus.as_deref() == Some(p.target.as_str())}
                             asked={*asked} admin={props.admin} hosts={props.hosts.clone()}
                             on_action={actions.on_action.clone()} check_drift={check_drift.clone()}
-                            on_pause={unit_pause.on_ask.clone()} />
+                            on_pause={unit_pause.on_ask.clone()} on_repair={props.on_repair.clone()} />
                     }) }
                 </tbody>
             </yewi::SimpleTable>
-            if let Some(more) = &props.more {
-                <div class="list-more"><Button onclick={more.clone()}>{ "Show more" }</Button></div>
-            }
+            { props.more.clone() }
             { actions.dialog }
             { unit_pause.dialog }
         </Panel>
@@ -369,6 +387,7 @@ struct PlacementProps {
     on_action: Callback<(String, ActionInfo)>,
     check_drift: Callback<(Vec<String>, Option<String>)>,
     on_pause: Callback<PauseAsk>,
+    on_repair: Option<Callback<RevisionAsk>>,
 }
 
 /// One target's row: what the list says of it, until the target has said
@@ -451,6 +470,7 @@ fn loaded(props: &PlacementProps, d: &HostDetail, opened: bool) -> Html {
     html! {
         <PlacementRow detail={d.clone()} unit={name} {on_action} {on_check_drift}
             on_pause={props.admin.then(|| props.on_pause.clone())} reachable={can_act}
+            on_repair={props.on_repair.clone()}
             focus={props.focus || opened} />
     }
 }

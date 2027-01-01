@@ -128,6 +128,9 @@ pub fn audit_link(subject: &str) -> Html {
 pub struct ActionsButtonProps {
     pub actions: Vec<ActionInfo>,
     pub on_run: Callback<ActionInfo>,
+    /// Set where its unit drifted and the row may have it repaired: first.
+    #[prop_or_default]
+    pub on_repair: Option<Callback<()>>,
     /// Set where the row may check its module (a placement) for drift: a
     /// "Check drift" item after its actions.
     #[prop_or_default]
@@ -145,6 +148,11 @@ pub struct ActionsButtonProps {
 #[function_component(ActionsButton)]
 pub fn actions_button(props: &ActionsButtonProps) -> Html {
     let mut items = action_items(&props.actions, &props.on_run, None);
+    if let Some(repair) = &props.on_repair {
+        let item = MenuItem::new("Repair…", repair.reform(|_: MouseEvent| ()));
+        let title = "Plan what puts it back to the revision that it runs";
+        items.insert(0, item.title(title));
+    }
     if let Some(check) = &props.on_check_drift {
         items.push(drift_item(
             check,

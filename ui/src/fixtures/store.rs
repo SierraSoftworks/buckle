@@ -11,8 +11,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use buckle_api::{
-    AgentUpgrade, ApproveRequest, AuditEntry, Connection, ContinueRequest, Fleet, HostDetail,
-    HostPatch, HostPreview, HostRolloutState, HostStatus, HostSummary, LiveEvent, Me,
+    AgentUpgrade, ApproveRequest, AuditEntry, Changes, Connection, ContinueRequest, Fleet,
+    HostDetail, HostPatch, HostPreview, HostRolloutState, HostStatus, HostSummary, LiveEvent, Me,
     OfferedDriver, Page, PhaseState, PlacementList, PlacementState, Plugin, RevisionStatus,
     RevisionSummary, RolloutDetail, RolloutEvent, RolloutState, RolloutSummary, RunReport,
     RunSummary, Stands, State as Standing, StateCount, Status, UnitDetail, UnitList, UnitState,
@@ -433,8 +433,10 @@ fn placed(d: &HostDetail) -> HostDetail {
             applied_at: r.applied.map(|(at, _)| at),
         }
     });
+    let placements: Vec<PlacementState> = placements.collect();
     HostDetail {
-        placements: placements.collect(),
+        unit_count: placements.len() as u32,
+        placements,
         ..d.clone()
     }
 }
@@ -453,7 +455,61 @@ fn all_placements(s: &State) -> Vec<PlacementState> {
         rollout_id: None,
         applied_at: d.summary.applied_at,
     });
-    on_targets.chain(terraform).collect()
+    on_targets.chain(terraform).chain(many()).collect()
+}
+
+/// `?demo&many`: a cluster with more units than a page lists, and a unit on
+/// more targets than that.
+fn many() -> Vec<PlacementState> {
+    let all = flag("many").map_or(0, |_| 120);
+    let on = |target: String, unit: String| PlacementState {
+        target,
+        unit,
+        standing: Status::new(Standing::Ok, "In sync"),
+        revision: "stable".into(),
+        rollout_id: None,
+        applied_at: Some(Utc::now()),
+    };
+    let apps = (0..all).map(|n| on("home-nomad".into(), format!("nomad/app-{n:03}")));
+    let edges = (0..all).map(|n| on(format!("edge-{n:03}"), "nomad/everywhere".into()));
+    apps.chain(edges).collect()
+}
+
+/// The page of `all` after `after`, and what the one after that begins after.
+fn paged<T>(all: Vec<T>, after: Option<&str>) -> (Vec<T>, Option<String>) {
+    const PAGE: usize = 100;
+    let from: usize = after.and_then(|a| a.parse().ok()).unwrap_or(0);
+    let next = (all.len() > from + PAGE).then(|| (from + PAGE).to_string());
+    (all.into_iter().skip(from).take(PAGE).collect(), next)
+}
+
+/// What changed, for a page that is open: here, anything may have.
+pub fn changes() -> Result<Changes, ApiError> {
+    let fleet = fleet()?;
+    let targets = fleet.hosts.into_iter().chain(fleet.clusters);
+    with(|s| {
+        let placements = all_placements(s);
+        let units = unit_states(s);
+        Ok(Changes {
+            next: "demo".into(),
+            placements,
+            targets: targets.chain(fleet.stacks).collect(),
+            unit_counts: Some(counts(units.iter().map(|u| &u.standing))),
+            target_counts: Some(target_counts(s)),
+            ..Default::default()
+        })
+    })
+}
+
+fn target_counts(s: &State) -> Vec<StateCount> {
+    let all = s
+        .hosts
+        .iter()
+        .chain(&s.clusters)
+        .map(|t| t.standing.clone());
+    let runners = stacks::list(&stacks_of(s)).runners;
+    let all: Vec<Status> = all.chain(runners.into_iter().map(|r| r.standing)).collect();
+    counts(all.iter())
 }
 
 pub(super) fn counts<'a>(of: impl Iterator<Item = &'a Status> + Clone) -> Vec<StateCount> {
@@ -467,8 +523,12 @@ pub(super) fn counts<'a>(of: impl Iterator<Item = &'a Status> + Clone) -> Vec<St
 
 /// The units of the demo, each standing as the worst of where it is.
 fn unit_states(s: &State) -> Vec<UnitState> {
+    units_of(all_placements(s))
+}
+
+fn units_of(placed: Vec<PlacementState>) -> Vec<UnitState> {
     let mut by: BTreeMap<String, Vec<PlacementState>> = BTreeMap::new();
-    for p in all_placements(s) {
+    for p in placed {
         by.entry(p.unit.clone()).or_default().push(p);
     }
     by.into_iter()
@@ -485,9 +545,17 @@ fn unit_states(s: &State) -> Vec<UnitState> {
         .collect()
 }
 
-pub fn units(q: &str, driver: &str, state: Option<Standing>) -> Result<UnitList, ApiError> {
+pub fn units(
+    q: &str,
+    driver: &str,
+    target: &str,
+    state: Option<Standing>,
+    after: Option<&str>,
+) -> Result<UnitList, ApiError> {
     with(|s| {
-        let all = unit_states(s);
+        let mut placed = all_placements(s);
+        placed.retain(|p| target.is_empty() || p.target == target);
+        let all = units_of(placed);
         let driver_of = |u: &UnitState| u.unit.split('/').next().unwrap_or_default().to_owned();
         let mut drivers: Vec<String> = all.iter().map(driver_of).collect();
         drivers.dedup();
@@ -501,9 +569,10 @@ pub fn units(q: &str, driver: &str, state: Option<Standing>) -> Result<UnitList,
             .filter(|u| state.is_none_or(|s| u.standing.state == s))
             .collect();
         items.sort_by(|a, b| (a.standing.state, &a.unit).cmp(&(b.standing.state, &b.unit)));
+        let (items, next) = paged(items, after);
         Ok(UnitList {
             items,
-            next: None,
+            next,
             counts,
             drivers,
         })
@@ -554,6 +623,11 @@ pub fn unit(driver: &str, name: &str) -> Result<UnitDetail, ApiError> {
             targets: found.targets,
             counts: found.counts,
             drifted: details.iter().filter(differs).count() as u32,
+            rollout: s.rollouts.iter().take(1).find_map(|r| {
+                let mut rows = r.phases.iter().flat_map(|p| &p.hosts);
+                let has = rows.any(|h| h.unit.as_deref() == Some(path.as_str()));
+                has.then(|| r.summary.id.clone())
+            }),
             needs: view.map(|w| w.needs.clone()).unwrap_or_default(),
             needed_by: needed_by.collect(),
             needed_by_targets: vec![],
@@ -564,14 +638,22 @@ pub fn unit(driver: &str, name: &str) -> Result<UnitDetail, ApiError> {
     })
 }
 
-pub fn placements(path: &str) -> Result<PlacementList, ApiError> {
+pub fn placements(
+    path: &str,
+    target: &str,
+    after: Option<&str>,
+) -> Result<PlacementList, ApiError> {
     with(|s| {
-        let all = all_placements(s).into_iter();
-        let items: Vec<PlacementState> = all.filter(|p| p.unit == path).collect();
+        let all = all_placements(s).into_iter().filter(|p| p.unit == path);
+        let items: Vec<PlacementState> = all
+            .filter(|p| target.is_empty() || p.target == target)
+            .collect();
+        let counts = counts(items.iter().map(|p| &p.standing));
+        let (items, next) = paged(items, after);
         Ok(PlacementList {
-            counts: counts(items.iter().map(|p| &p.standing)),
             items,
-            next: None,
+            next,
+            counts,
         })
     })
 }
@@ -993,7 +1075,8 @@ pub fn overview() -> Result<buckle_api::Overview, ApiError> {
     let page = revisions(0)?;
     Ok(buckle_api::Overview {
         fleet,
-        units: units("", "", None)?.counts,
+        targets: with(|s| Ok(target_counts(s)))?,
+        units: units("", "", "", None, None)?.counts,
         rollout: shown.map(|id| rollout(&id)).transpose()?,
         revisions: page.items,
         rollouts: all,
@@ -1080,7 +1163,7 @@ fn stack_mut<'a>(
     s.stacks
         .iter_mut()
         .find(|d| d.summary.name == name)
-        .ok_or_else(|| ApiError::NotFound(format!("No stack '{name}'.")))
+        .ok_or_else(|| ApiError::NotFound(format!("No unit 'terraform/{name}'.")))
 }
 
 /// Brings the target's record in line with its stack, and says so.
@@ -1091,7 +1174,7 @@ fn stack_changed(s: &mut State, name: &str) -> Result<HostSummary, ApiError> {
         .details
         .iter_mut()
         .find(|d| d.summary.id == id)
-        .ok_or_else(|| ApiError::NotFound(format!("No stack '{name}'.")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("No unit 'terraform/{name}'.")))?;
     record.summary.notes = stack.notes;
     record.summary.drift_at = stack.drift_at;
     let target = record.summary.clone();
@@ -1109,7 +1192,7 @@ pub fn stack(name: &str) -> Result<buckle_api::StackDetail, ApiError> {
         stacks_of(s)
             .into_iter()
             .find(|d| d.summary.name == name)
-            .ok_or_else(|| ApiError::NotFound(format!("No stack '{name}'.")))
+            .ok_or_else(|| ApiError::NotFound(format!("No unit 'terraform/{name}'.")))
     })
 }
 
@@ -1478,8 +1561,31 @@ pub fn repair(scope: buckle_api::RepairScope, note: &str) -> Result<RolloutSumma
     let stable = with(|s| Ok(s.revisions.iter().find(|r| r.is_stable).cloned()))?
         .ok_or_else(|| ApiError::Conflict("There is no stable revision yet.".into()))?;
     let held = stable.rollout_id.clone();
+    // Only what differs is put back, as the server has it.
+    let drifted = |s: &State, target: &str| {
+        let mut details = s.details.iter();
+        details.find(|d| d.summary.id == target).is_some_and(|d| {
+            let mut units = d
+                .drift
+                .iter()
+                .map(|x| units::path_on(&d.summary, &x.module));
+            scope.units.is_empty() || units.any(|path| scope.covers(target, &path))
+        })
+    };
+    let any = with(|s| Ok(s.details.iter().any(|d| drifted(s, &d.summary.id))))?;
+    if !any {
+        return Err(ApiError::Conflict(format!(
+            "No target has {scope} drifted."
+        )));
+    }
     let started = start_rollout(&stable.id, note)?;
     with(|s| {
+        let here: Vec<String> = s
+            .details
+            .iter()
+            .map(|d| d.summary.id.clone())
+            .filter(|id| scope.covers_target(id) && drifted(s, id))
+            .collect();
         if let Some(r) = s.revisions.iter_mut().find(|r| r.id == stable.id) {
             r.rollout_id = held.clone();
         }
@@ -1491,7 +1597,9 @@ pub fn repair(scope: buckle_api::RepairScope, note: &str) -> Result<RolloutSumma
         detail.summary.revision_message = format!("Repair {scope}");
         detail.summary.state = RolloutState::Planning;
         for phase in &mut detail.phases {
-            phase.hosts.retain(|h| scope.covers_target(&h.host));
+            phase.hosts.retain(|h| {
+                here.contains(&h.host) && h.unit.as_ref().is_none_or(|u| scope.covers(&h.host, u))
+            });
         }
         let hosts = detail.phases.iter().map(|p| p.hosts.len() as u32);
         detail.summary.hosts_total = hosts.sum();

@@ -22,6 +22,7 @@ pub mod labels;
 pub mod limits;
 pub mod live;
 pub mod message;
+pub mod moves;
 pub mod pause;
 pub mod pipeline;
 pub mod plan;

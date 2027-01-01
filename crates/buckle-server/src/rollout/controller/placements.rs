@@ -526,8 +526,15 @@ impl Controller {
                         .as_ref()
                         .is_some_and(|m| *m != unit);
                 let left = planned.is_some_and(|planned| !planned.contains(&unit));
-                let word = (says && !other && !left).then(|| standing.clone());
-                ((target.clone(), self.unit_path(kind, &target, &unit)), word)
+                let path = self.unit_path(kind, &target, &unit);
+                // Nothing is to come of one that was never there and that
+                // this does not bring.
+                let there = self.applied.get(&target, &path).is_some()
+                    || !action
+                        && !row.runtime.removal
+                        && path.parse().is_ok_and(|p| live.revision.has(&p));
+                let word = (says && !other && !left && there).then(|| standing.clone());
+                ((target.clone(), path), word)
             })
             .collect()
     }
@@ -542,8 +549,9 @@ impl Controller {
         // Where the rollout itself moved on, each of its rows may say
         // something else.
         let mut moved: HashSet<(&str, &str)> = HashSet::new();
+        let fresh = self.live.iter().any(|live| live.fresh);
         for live in &self.live {
-            let all = live.told != Some(live.stands());
+            let all = fresh || live.told != Some(live.stands());
             let rows = live.hosts.iter().enumerate();
             moved.extend(
                 rows.filter(|(hi, _)| all || live.dirty_hosts.contains(hi))
@@ -573,7 +581,9 @@ impl Controller {
         words
             .into_iter()
             .map(|(key, (_, word))| (key, word))
-            .filter(|(key, word)| written.contains(key) || self.said.get(key) != Some(word))
+            .filter(|(key, word)| {
+                fresh || written.contains(key) || self.said.get(key) != Some(word)
+            })
             .collect()
     }
 

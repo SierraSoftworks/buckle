@@ -283,15 +283,15 @@ pub struct UnitActionsProps {
     /// Set where it can be checked for drift.
     #[prop_or_default]
     pub on_check_drift: Option<Callback<()>>,
-    /// Set where it drifted: what then comes first.
+    /// What comes before all else, where how it stands calls for it.
     #[prop_or_default]
-    pub repair: Option<MenuItem>,
+    pub first: Vec<MenuItem>,
     #[prop_or_default]
     pub testid: Option<AttrValue>,
 }
 
 /// What can be done about a unit wherever it is, as one split button: its
-/// repair where it drifted, its own actions, then a check for drift.
+/// repair where it drifted, or whatever else is called for, its own actions, then a check for drift.
 #[function_component(UnitActions)]
 pub fn unit_actions(props: &UnitActionsProps) -> Html {
     let own = props.actions.iter().map(|a| {
@@ -305,7 +305,7 @@ pub fn unit_actions(props: &UnitActionsProps) -> Html {
         .as_ref()
         .map(|check| super::drift_item(check, "Look for drift on every target that it is on"));
     let items: Vec<MenuItem> = props
-        .repair
+        .first
         .clone()
         .into_iter()
         .chain(own)

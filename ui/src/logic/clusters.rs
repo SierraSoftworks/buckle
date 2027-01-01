@@ -178,6 +178,13 @@ pub fn workload_rows(d: &HostDetail, run: Option<&RunReport>) -> Vec<WorkloadRow
         .iter()
         .map(|w| row_of(d, live, &w.name, &w.description, &w.needs))
         .collect();
+    // With too many to say what each declares, where they are is all there is.
+    if d.partial {
+        let placed = d.placements.iter();
+        return placed
+            .map(|p| row_of(d, live, name_of(&p.unit), "", &[]))
+            .collect();
+    }
     let mut leftover: Vec<&str> = d
         .resources
         .iter()
@@ -424,6 +431,7 @@ mod tests {
             ],
             paused_units: vec![],
             placements: vec![],
+            unit_count: 0,
         }
     }
 

@@ -9,6 +9,8 @@ use yewi::{NavTarget, Size, TabLink, TabNav, TabsVariant};
 
 use crate::app::Route;
 use crate::components::ui::state_icon;
+use crate::components::{Button, Kind};
+use crate::hooks::{Fetch, More};
 use crate::logic::tone::slug;
 
 /// The state a query names by its [`slug`].
@@ -49,15 +51,52 @@ pub fn state_tabs(
     }
 }
 
+/// What to say over a list whose last request failed: what it shows is from
+/// before.
+pub fn stale<T: 'static>(fetch: &Fetch<T>) -> Html {
+    let Some(e) = &fetch.error else {
+        return html! {};
+    };
+    let reload = fetch.reload.clone();
+    html! {
+        <p class="text-warn stale" role="alert" data-testid="stale">
+            { format!("This could not be brought up to date: {e}") }
+            <Button small=true kind={Kind::Subtle} onclick={Callback::from(move |_| reload.emit(()))}>{ "Try again" }</Button>
+        </p>
+    }
+}
+
+/// Under a list of which only the first are `shown`: a way to the next page.
+pub fn show_more(more: &More, shown: usize, total: usize) -> Html {
+    let Some(onclick) = &more.onclick else {
+        return html! {};
+    };
+    html! {
+        <div class="list-more">
+            <span class="muted small">{ format!("The first {shown} of {total}") }</span>
+            <Button onclick={onclick.clone()} disabled={more.loading}>{ "Show more" }</Button>
+            if let Some(e) = &more.error { <span class="text-warn small" role="alert">{ e.to_string() }</span> }
+        </div>
+    }
+}
+
 /// Opens `to` for a click on a row, but not on a control of its own.
-pub fn open_row(navigator: Option<Navigator>, to: Route) -> Callback<MouseEvent> {
+pub fn open_row(
+    navigator: Option<Navigator>,
+    to: Route,
+    query: Vec<(String, String)>,
+) -> Callback<MouseEvent> {
     Callback::from(move |e: MouseEvent| {
         let own = e
             .target_dyn_into::<web_sys::Element>()
             .and_then(|t| t.closest("a, button, input").ok().flatten())
             .is_some();
         if let (false, Some(n)) = (own, &navigator) {
-            n.push(&to);
+            if query.is_empty() {
+                n.push(&to);
+            } else {
+                let _ = n.push_with_query(&to, &query);
+            }
         }
     })
 }

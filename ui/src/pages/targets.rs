@@ -16,18 +16,20 @@ use yewi::{Banner, attrs};
 
 use crate::api;
 use crate::app::{Route, use_auth};
-use crate::components::list::{named_state, open_row, state_tabs};
+use crate::components::list::{named_state, open_row, show_more, stale, state_tabs};
 use crate::components::ui::{Badge, StatusLine};
 use crate::components::{
     Button, Confirm, Empty, ErrorState, HostLink, Kind, Loading, MenuItem, PageHead, Panel,
     Refresh, RouteLink, RunAction, Segmented, SplitButton, icons, use_host_approval,
     use_stack_changes, use_toast,
 };
-use crate::hooks::{use_fetch, use_live_value, use_now};
+use crate::hooks::{More, use_changes, use_fetch, use_live_value, use_now};
 use crate::logic::fleet::{agents_behind, expected_version, same_version};
 use crate::logic::format::{commit, count, relative, relative_opt, timestamp};
 use crate::logic::live::apply_fleet;
+use crate::logic::moves::Shows;
 use crate::logic::tone::slug;
+use crate::pages::target::of_terraform;
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Query {
@@ -45,6 +47,10 @@ struct Query {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     join: String,
 }
+
+/// How many rows are drawn at a time: the browser takes seconds for those of
+/// a thousand hosts.
+const PAGE: usize = 100;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Open {
@@ -166,6 +172,12 @@ pub fn targets() -> Html {
     use_stack_changes(&stacks);
     let approval = use_host_approval(fleet.reload.clone());
     let open = use_state_eq(|| None::<Open>);
+    // How many pages of rows are drawn, back to one with another question.
+    let pages = use_state_eq(|| 1usize);
+    {
+        let pages = pages.clone();
+        use_effect_with(query.clone(), move |_| pages.set(1));
+    }
     let busy = use_state(|| false);
     // Back from Tailscale with a ticket: the wizard stays open on it until closed.
     {
@@ -332,6 +344,7 @@ pub fn targets() -> Html {
                         </div>
                     </Banner>
                 }
+                { stale(&fleet) }
                 if let Some(e) = &stacks.error {
                     <p class="text-warn" role="alert">{ format!("The Terraform targets could not be loaded: {e}") }</p>
                 }
@@ -347,7 +360,7 @@ pub fn targets() -> Html {
                 if rows.is_empty() {
                     <Empty title="No targets match" message="Clear the search or choose another filter." />
                 } else {
-                    <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true attrs={yewi::attrs! { "data-testid" => "targets-table" }}>
+                    <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true class="table--stacks" attrs={yewi::attrs! { "data-testid" => "targets-table" }}>
                         <thead><tr>
                             <th scope="col">{ "Target" }</th>
                             <th scope="col">{ "Status" }</th>
@@ -355,8 +368,16 @@ pub fn targets() -> Html {
                             <th scope="col">{ "Revision" }</th>
                             <th scope="col">{ "Last seen" }</th>
                         </tr></thead>
-                        <tbody>{ for rows.into_iter().map(|t| row(t, &expect, navigator.clone(), now)) }</tbody>
+                        <tbody>{ for rows.iter().take(*pages * PAGE).map(|t| row(t, &expect, navigator.clone(), now)) }</tbody>
                     </yewi::SimpleTable>
+                    { show_more(&More {
+                        onclick: (rows.len() > *pages * PAGE).then(|| {
+                            let pages = pages.clone();
+                            Callback::from(move |_: MouseEvent| pages.set(*pages + 1))
+                        }),
+                        loading: false,
+                        error: None,
+                    }, *pages * PAGE, rows.len()) }
                 }
             </> }
         }
@@ -463,14 +484,18 @@ struct Expect<'a> {
 
 fn row(t: &Target, expect: &Expect<'_>, navigator: Option<Navigator>, now: DateTime<Utc>) -> Html {
     let to = Route::target(t.id);
+    let query = match t.driver {
+        "terraform" => of_terraform(),
+        _ => Vec::new(),
+    };
     html! {
-        <tr key={t.id.to_owned()} data-host={t.id.to_owned()} data-driver={t.driver.to_owned()} data-state={slug(t.standing.state)}
-            class="yi-table__row yi-table__row--clickable" onclick={open_row(navigator, to.clone())}>
-            <td>
+        <tr key={format!("{}/{}", t.driver, t.id)} data-host={t.id.to_owned()} data-driver={t.driver.to_owned()} data-state={slug(t.standing.state)}
+            class="yi-table__row yi-table__row--clickable" onclick={open_row(navigator, to.clone(), query.clone())}>
+            <td class="unit-name">
                 if let Some(h) = t.summary {
                     <HostLink id={h.id.clone()} host={h.clone()} {now} />
                 } else {
-                    <RouteLink {to} classes={classes!("mono", "strong")}>{ t.id.to_owned() }</RouteLink>
+                    <RouteLink {to} {query} classes={classes!("mono", "strong")}>{ t.id.to_owned() }</RouteLink>
                 }
                 <span class="cell-sub">{ format!("{}, {}", t.driver, t.served) }</span>
                 { for t.summary.and_then(|h| agent_note(h, expect.agent)) }
@@ -540,7 +565,7 @@ struct PluginsProps {
 fn plugins(props: &PluginsProps) -> Html {
     let now = use_now(15);
     let data = use_fetch((), |_| api::plugins());
-    crate::hooks::use_placement_changes(&data);
+    use_changes(&data, Shows::Everything);
     let q = props.q.trim().to_lowercase();
     let matches = |p: &&Plugin| {
         q.is_empty()

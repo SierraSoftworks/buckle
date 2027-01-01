@@ -7,8 +7,8 @@
 //! resolved.
 
 use crate::{
-    Connection, HealthSummary, HostCheck, HostRolloutState, HostStatus, HostSummary, RolloutDetail,
-    RolloutState, TargetKind,
+    Connection, HealthSummary, HostCheck, HostRolloutState, HostStatus, HostSummary, PhaseState,
+    RolloutDetail, RolloutState, Stands as _, TargetKind,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,8 @@ pub enum AttentionKind {
     StalePlan,
     /// Failed in the live rollout.
     Failed,
+    /// A unit's last apply on it failed, and no rollout is at it.
+    FailedUnits,
     /// Held at baseline in the live rollout.
     Held,
     /// A health check reads `fail` now (required or informational).
@@ -117,8 +119,13 @@ pub enum AttentionKind {
     /// What is on a target is not as configured, and stays so until someone
     /// repairs it.
     Drifted,
+    /// Nothing can be applied to a cluster: no agent serves it, or it cannot
+    /// be reached.
+    Unserved,
     /// A rollout is paused.
     RolloutPaused,
+    /// A rollout waits for someone to approve what it would change.
+    Approval,
     /// A schedule's latest occurrence started nothing.
     ScheduleSkipped,
     /// A host was refused a cluster identity and granted none since.
@@ -265,6 +272,46 @@ fn drifted(h: &HostSummary) -> AttentionItem {
     )
 }
 
+/// The units that failed to apply on a target the live rollout does not
+/// report as failed itself.
+fn failed_units(h: &HostSummary, rollout: Option<&RolloutDetail>) -> Option<AttentionItem> {
+    let mut rows = rollout
+        .filter(|r| !finished(r.summary.state))
+        .into_iter()
+        .flat_map(|r| r.phases.iter().flat_map(|p| &p.hosts));
+    let told = rows.any(|row| row.host == h.id && row.state == HostRolloutState::Failed);
+    (!told && !h.failed.is_empty()).then(|| {
+        AttentionItem::new(
+            AttentionKind::FailedUnits,
+            AttentionTone::Danger,
+            AttentionSubject::of(h),
+            "",
+            format!("{} failed to apply", h.failed.join(", ")),
+        )
+    })
+}
+
+/// A cluster that nothing can be applied to.
+fn unserved(c: &HostSummary) -> Option<AttentionItem> {
+    let status = c.cluster_status.as_ref()?;
+    let lost = status.reachable == Some(false)
+        || status.outdated_agent.is_some()
+        || status.waiting.is_none() && status.executor.is_none() && status.workloads > 0;
+    (lost && c.status == HostStatus::Active).then(|| {
+        let why = c.status();
+        AttentionItem::new(
+            AttentionKind::Unserved,
+            match why.state {
+                crate::State::Failed => AttentionTone::Danger,
+                _ => AttentionTone::Warn,
+            },
+            AttentionSubject::of(c),
+            "",
+            why.message,
+        )
+    })
+}
+
 /// The attention list as of `now`.
 pub fn build(inputs: &AttentionInputs<'_>, now: DateTime<Utc>) -> Vec<AttentionItem> {
     use AttentionKind as K;
@@ -330,6 +377,7 @@ pub fn build(inputs: &AttentionInputs<'_>, now: DateTime<Utc>) -> Vec<AttentionI
                 _ => {}
             }
             out.extend(h.drifted.then(|| drifted(h)));
+            out.extend(failed_units(h, inputs.rollout));
         }
         if let (Some(running), Some(expected)) =
             (h.agent_version.as_deref(), inputs.expected_version)
@@ -369,6 +417,8 @@ pub fn build(inputs: &AttentionInputs<'_>, now: DateTime<Utc>) -> Vec<AttentionI
             ));
         }
         out.extend(c.drifted.then(|| drifted(c)));
+        out.extend(failed_units(c, inputs.rollout));
+        out.extend(unserved(c));
     }
 
     for s in inputs.stacks {
@@ -416,6 +466,27 @@ pub fn build(inputs: &AttentionInputs<'_>, now: DateTime<Utc>) -> Vec<AttentionI
                 AttentionSubject::new(SubjectKind::Rollout, rid.clone()),
                 "",
                 summary,
+            ));
+        }
+        let waiting: Vec<&str> = r
+            .phases
+            .iter()
+            .filter(|phase| {
+                phase.state == PhaseState::AwaitingApproval
+                    || phase.approved_by.is_none() && phase.hosts.iter().any(|h| h.needs_approval)
+            })
+            .map(|phase| phase.name.as_str())
+            .collect();
+        if !waiting.is_empty() {
+            out.push(AttentionItem::new(
+                K::Approval,
+                T::Warn,
+                AttentionSubject::new(SubjectKind::Rollout, rid.clone()),
+                &waiting.join("+"),
+                format!(
+                    "rollout {name} waits for approval of {}",
+                    waiting.join(", ")
+                ),
             ));
         }
         for phase in &r.phases {
@@ -630,6 +701,7 @@ fn kind_str(k: AttentionKind) -> &'static str {
         AttentionKind::VersionSkew => "version_skew",
         AttentionKind::StalePlan => "stale_plan",
         AttentionKind::Failed => "failed",
+        AttentionKind::FailedUnits => "failed_units",
         AttentionKind::Held => "held",
         AttentionKind::CheckFailing => "check_failing",
         AttentionKind::Unhealthy => "unhealthy",
@@ -638,7 +710,9 @@ fn kind_str(k: AttentionKind) -> &'static str {
         AttentionKind::StackLocked => "stack_locked",
         AttentionKind::NoRunner => "no_runner",
         AttentionKind::Drifted => "drifted",
+        AttentionKind::Unserved => "unserved",
         AttentionKind::RolloutPaused => "rollout_paused",
+        AttentionKind::Approval => "approval",
         AttentionKind::ScheduleSkipped => "schedule_skipped",
         AttentionKind::IdentityRefused => "identity_refused",
         AttentionKind::WebhookFailing => "webhook_failing",
@@ -672,6 +746,7 @@ mod tests {
             cluster: None,
             cluster_status: None,
             failing: Vec::new(),
+            failed: Vec::new(),
             status: HostStatus::Active,
             standing: Default::default(),
             connection: Connection::Online,
@@ -1034,6 +1109,39 @@ mod tests {
         );
         assert!(list[0].summary.contains("api, web"));
         assert_eq!(list[0].path().as_deref(), Some("/targets/home-nomad"));
+    }
+
+    /// Whoever looks at the bell alone knows of an approval, a cluster
+    /// without an agent, and a unit that failed in a rollout since finished.
+    #[test]
+    fn what_waits_for_someone_is_listed_whatever_it_is() {
+        let mut r = rollout(RolloutState::AwaitingApproval, vec![]);
+        r.phases[0].state = PhaseState::AwaitingApproval;
+        let mut broken = host("pi-1");
+        broken.failed = vec!["host/web".into()];
+        let mut alone = host("home-nomad");
+        alone.kind = TargetKind::Cluster;
+        alone.cluster_status = Some(crate::ClusterStatus {
+            workloads: 2,
+            ..Default::default()
+        });
+        let list = build(
+            &AttentionInputs {
+                hosts: &[broken],
+                clusters: &[alone],
+                rollout: Some(&r),
+                ..Default::default()
+            },
+            Utc::now(),
+        );
+        assert_eq!(
+            ids(&list),
+            [
+                "host/pi-1/failed_units",
+                "cluster/home-nomad/unserved",
+                "rollout/42/approval/home",
+            ]
+        );
     }
 
     #[test]

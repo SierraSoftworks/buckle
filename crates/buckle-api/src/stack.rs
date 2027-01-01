@@ -56,6 +56,9 @@ pub struct StackSummary {
     /// How it stands, in one state and a sentence ([`crate::Status`]).
     #[serde(default)]
     pub standing: crate::Status,
+    /// How the lists of units have it, which is what its own page says too.
+    #[serde(skip)]
+    pub listed: Option<crate::Status>,
     pub health: HealthSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_at: Option<DateTime<Utc>>,

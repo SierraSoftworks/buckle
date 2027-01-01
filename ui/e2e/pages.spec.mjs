@@ -5,16 +5,18 @@ import { describe, test } from "node:test";
 import { act, assert, decide, decisions, eventually, heading, offered, open } from "./helpers.mjs";
 
 describe("every page renders in demo mode", () => {
-  test("overview shows the fleet in one bar and the latest rollout's card", async () => {
+  test("overview shows its targets and units in a bar each and the latest rollout's card", async () => {
     const { page, close } = await open("/");
     assert.equal(await heading(page), "Overview");
-    // Every host and unit by its state now, in one bar.
+    // Every target and every unit by its state now, each in a bar of its own
+    // that leads to the list it counts.
     const bar = page.getByTestId("fleet-bar");
-    await bar.waitFor();
-    const legend = await bar.locator(".fleet-bar__legend").textContent();
-    for (const want of [/\d+ ok/, /\d+ failed/, /\d+ needs you/, /\d+ waiting/]) assert.match(legend, want);
-    assert.match(await bar.textContent(), /\d+ hosts.*\d+ units/);
-    assert.match(await bar.getByRole("link", { name: /\d+ units/ }).getAttribute("href"), /\/units$/);
+    const counted = (of) => bar.locator(`[data-of="${of}"]`);
+    await counted("units").waitFor();
+    for (const [of, path] of [["targets", "/targets"], ["units", "/units"]]) {
+      assert.match(await counted(of).textContent(), /\d+ ok.*\d+ failed/s);
+      assert.ok((await counted(of).getByRole("link", { name: new RegExp(`\\d+ ${of}`) }).getAttribute("href")).endsWith(path));
+    }
     // The latest rollout: its name leads the subject, and the card carries
     // its state, what it changes and its progress. Its controls sit at the
     // top right of the card they act on.
@@ -27,12 +29,11 @@ describe("every page renders in demo mode", () => {
     assert.match(await line.getByTestId("tally").textContent(), /~\d+/);
     await page.locator('.overview__fleet .stage[data-stage="not in this rollout"] a.block').first().waitFor();
     const drawn = await page.locator(".overview__fleet a.block").count();
-    const hosts = Number((await bar.locator(".fleet-bar__total").first().textContent()).match(/\d+/)[0]);
     // Units of clusters are drawn beside the hosts but are not counted with them.
     const workloads = await page.locator(".overview__fleet [data-cluster] a.block").count();
     // So are Terraform's, those the rollout leaves out beside the rest.
     const stacks = page.locator(".overview__fleet [data-testid='stage-stacks'] a.block");
-    assert.equal(drawn - workloads - (await stacks.count()), hosts, "every host in the fleet is on the map");
+    assert.equal(drawn - workloads - (await stacks.count()), 27, "every host in the fleet is on the map");
     for (const [stage, name] of [["cloud", "dns"], ["home", "backups"], ["not in this rollout", "grey-site"]]) {
       await page.locator(`.overview__fleet .stage[data-stage="${stage}"] .block[data-host="stack:${name}"]`).waitFor();
     }
@@ -302,7 +303,40 @@ describe("every page renders in demo mode", () => {
     const wasOpen = await home.count();
     await placements.locator('tr[data-unit="nomad/paste"][data-host="home-nomad"]').click();
     await eventually(async () => assert.equal(await home.count(), 1 - wasOpen));
-    assert.match(await page.getByTestId("unit-rollout").textContent(), /home-nomad.*nothing to change/s);
+    // Its rollout is a link away.
+    await page.locator(".page-head").getByRole("link", { name: /^rollout / }).click();
+    assert.match(await heading(page), /^Rollout /);
+    await close();
+  });
+
+  test("long lists come a page at a time, and a link finds a target past the first", async () => {
+    const { page, close } = await open("/units?target=home-nomad", { flags: "many" });
+    const rows = page.getByTestId("units-table").locator("tbody tr");
+    await page.getByTestId("on-target").getByText("home-nomad").waitFor();
+    await eventually(async () => assert.equal(await rows.count(), 100));
+    await page.getByRole("button", { name: "Show more" }).click();
+    await eventually(async () => assert.ok((await rows.count()) > 120));
+    assert.equal(await page.getByRole("button", { name: "Show more" }).count(), 0);
+    await page.getByTestId("on-target").getByRole("button", { name: "Show all" }).click();
+    await page.getByRole("combobox", { name: "Search units" }).fill("everywhere");
+    await page.locator('tr[data-unit="nomad/everywhere"]').getByText("on 120 targets").waitFor();
+    await close();
+
+    const far = await open("/units/nomad/everywhere?target=edge-115", { flags: "many" });
+    const placements = far.page.getByTestId("placements");
+    await placements.locator('tr[data-unit="nomad/everywhere"][data-host="edge-115"]').waitFor();
+    await far.close();
+  });
+
+  test("a drifted unit shows what was changed and is repaired from its own page", async () => {
+    const { page, close } = await open("/units/host/common?target=hz-3");
+    const row = page.getByTestId("placements").locator('tr[data-detail-of="common"][data-host="hz-3"]');
+    await row.getByText("vm.swappiness = 60").waitFor();
+    await act(page.getByTestId("unit-actions"), "Repair…");
+    const dialog = page.getByRole("alertdialog", { name: /Repair host\/common/ });
+    await dialog.getByRole("button", { name: "Plan the repair" }).click();
+    await page.waitForURL(/\/rollouts\/43$/);
+    await page.getByTestId("rollout-repair").getByText("host/common").waitFor();
     await close();
   });
 

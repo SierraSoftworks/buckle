@@ -11,7 +11,7 @@ use buckle_api::{
     StackRollout, StackRunner, StackState, StackStateRef, StackSummary, State, StateCount,
 };
 use buckle_core::engine::Revision;
-use buckle_core::model::{Driver, Need};
+use buckle_core::model::{Driver, Need, UnitId};
 use buckle_core::stacks::{OutputRef, StackOutput};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -162,8 +162,11 @@ fn summary(
             .iter()
             .any(|(h, _)| h.id == id && h.connection == Connection::Online)
     };
+    let path = UnitId::new(Driver::Terraform, &name).to_string();
+    let listed = db.placements().state(&row.id, &path)?;
     let summary = StackSummary {
         standing: Default::default(),
+        listed: listed.map(|p| p.standing),
         declared: revision.is_some_and(|r| r.stack(&name).is_some()),
         health: row.health,
         health_at: row.health_at,

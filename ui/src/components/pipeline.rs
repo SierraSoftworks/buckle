@@ -521,13 +521,21 @@ fn outside_column(stage: &Stage, props: &PipelineProps) -> Html {
             { sections(stage, |h| {
                 let look = outside_block_look(h, target(props, h));
                 html! {
-                    <RouteLink to={Route::unit(h)}
+                    <RouteLink to={Route::unit(h)} query={on_target(h)}
                         classes={classes!(look.classes)}
                         label={format!("{}: {}", units::name(h), look.label)}
                         data_host={h.host.clone()} data_state="outside" />
                 }
             }) }
         </section>
+    }
+}
+
+/// What opens a unit's page at the row's own target.
+fn on_target(entry: &RolloutHost) -> Vec<(String, String)> {
+    match units::is_placement(entry) {
+        true => vec![("target".to_owned(), entry.host.clone())],
+        false => Vec::new(),
     }
 }
 
@@ -559,7 +567,7 @@ fn block(entry: &RolloutHost, props: &PipelineProps, on_pick: &Option<Callback<S
                 data-host={entry.host.clone()} data-unit={entry.unit.clone()} data-key={key.clone()} data-state={state} />
         },
         None => html! {
-            <RouteLink to={Route::unit(entry)} {classes} {label}
+            <RouteLink to={Route::unit(entry)} query={on_target(entry)} {classes} {label}
                 data_host={entry.host.clone()} data_unit={entry.unit.clone()} data_key={key.clone()} data_state={state} />
         },
     }

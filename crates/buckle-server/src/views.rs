@@ -146,6 +146,7 @@ pub fn host_summary(
         notes: host.notes.clone(),
         upgrade: None,
         failing: Vec::new(),
+        failed: Vec::new(),
         cluster_status: None,
     }
 }
@@ -185,6 +186,7 @@ pub fn detail_summary(
     summary: &mut HostSummary,
 ) -> buckle_core::Result<()> {
     summary.cluster_status = cluster_status(db, host, facts, fleet)?;
+    summary.failed = db.placements().failed(&host.id)?;
     if host.kind == buckle_api::TargetKind::Host
         && host.health == buckle_api::HealthSummary::Failing
     {

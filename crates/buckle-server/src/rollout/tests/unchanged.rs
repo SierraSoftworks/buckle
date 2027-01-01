@@ -206,6 +206,59 @@ async fn what_was_removed_is_forgotten() {
 }
 
 /// How each unit stands on `target`, by what its current record says.
+/// The units that the lists have, each with what it says.
+async fn listed(h: &Harness) -> BTreeMap<String, String> {
+    let all = crate::store::PlacementQuery {
+        limit: 100,
+        ..Default::default()
+    };
+    let found = h.store.read(move |db| db.placements().units(&all)).await;
+    let items = found.unwrap().items.into_iter();
+    items.map(|u| (u.unit, u.standing.message)).collect()
+}
+
+/// A unit shows from the rollout that is to bring it, and until a later
+/// commit takes it back, though it was never applied.
+#[tokio::test(start_paused = true)]
+async fn a_unit_is_listed_before_it_is_first_applied() {
+    let h = on_r1().await;
+    let with = [
+        (
+            "nomad/fresh/unit.yaml",
+            "spec:\n  resources: [fresh.nomad.hcl]\n",
+        ),
+        ("nomad/fresh/fresh.nomad.hcl", "job \"fresh\" {}\n"),
+        ("host/web/unit.yaml", CHANGED),
+    ];
+    revision(&h, "r2", &with).await;
+    let id = h.start("r2").await;
+    h.wait(&id, "an approval", |r, _| {
+        r.state == RolloutState::AwaitingApproval
+    })
+    .await;
+    h.idle(5).await;
+    assert!(listed(&h).await.contains_key("nomad/fresh"));
+    assert!(
+        placements(&h, CLUSTER)
+            .await
+            .iter()
+            .all(|(unit, _)| !unit.contains("fresh"))
+    );
+
+    h.command(Command::Abort {
+        rollout: id,
+        note: String::new(),
+    })
+    .await
+    .unwrap();
+    h.idle(5).await;
+    assert_eq!(listed(&h).await["nomad/fresh"], "Not applied yet");
+
+    revision(&h, "r3", &[("host/web/unit.yaml", CHANGED)]).await;
+    complete(&h, &h.start("r3").await).await;
+    assert!(!listed(&h).await.contains_key("nomad/fresh"));
+}
+
 async fn standing(h: &Harness, target: &str, unit: &str) -> buckle_api::State {
     let (target, unit) = (target.to_owned(), unit.to_owned());
     let found = h

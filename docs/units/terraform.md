@@ -166,7 +166,7 @@ plan is approved.
 to approve, who holds its lock, drift, or in sync. A `terraform` target's own page, under
 **Targets**, shows what keeps a host from serving it.
 
-<Screenshot name="units-terraform" alt="The Units page with the Terraform units: each with its state, target and last apply" />
+<Screenshot name="units-terraform" alt="The Units page with the Terraform units: each with its state and why" />
 
 A unit's own page shows its outputs with what reads each one, its resources by module, its state's
 versions and its runs. What drifted, and a rollout's plan for it, are told there too.

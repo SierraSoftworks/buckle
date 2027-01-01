@@ -100,9 +100,6 @@ pub fn actions(s: &StackSummary) -> Vec<StackAction> {
     if checkable {
         out.push(A::CheckDrift);
     }
-    if s.applied_revision.is_some() && s.rollout.is_none() && !out.contains(&A::Repair) {
-        out.push(A::Repair);
-    }
     // A lock is taken away only where nothing says its run is going on.
     if s.lock.as_ref().is_some_and(|l| l.finished) {
         out.push(A::Unlock);
@@ -297,6 +294,7 @@ mod tests {
 
     fn stack() -> StackSummary {
         StackSummary {
+            listed: None,
             standing: Default::default(),
             name: "dns".into(),
             info: StackInfo {
@@ -349,21 +347,26 @@ mod tests {
             drift: vec![drift],
             ..stack()
         };
-        let cases: [(StackSummary, Change, What, StackAction); 6] = [
-            (stack(), |_| {}, What::Settled, StackAction::CheckDrift),
+        let cases: [(StackSummary, Change, What, Option<StackAction>); 6] = [
+            (
+                stack(),
+                |_| {},
+                What::Settled,
+                Some(StackAction::CheckDrift),
+            ),
             (
                 stack(),
                 |s| s.lock = lock(true, false),
                 What::Settled,
-                StackAction::CheckDrift,
+                Some(StackAction::CheckDrift),
             ),
             (
                 drifted.clone(),
                 |s| s.lock = lock(false, false),
                 What::Stranded,
-                StackAction::Unlock,
+                Some(StackAction::Unlock),
             ),
-            (drifted, |_| {}, What::Drifted, StackAction::Repair),
+            (drifted, |_| {}, What::Drifted, Some(StackAction::Repair)),
             (
                 stack(),
                 |s| {
@@ -371,19 +374,19 @@ mod tests {
                     s.applied_revision = None;
                 },
                 What::Settled,
-                StackAction::PushState,
+                Some(StackAction::PushState),
             ),
             (
                 stack(),
                 |s| s.waiting = Some("pi-1 is offline".into()),
                 What::Settled,
-                StackAction::Repair,
+                None,
             ),
         ];
         for (mut s, change, what, first) in cases {
             change(&mut s);
             assert_eq!(super::what(&s), what);
-            assert_eq!(actions(&s).first(), Some(&first), "{what:?}");
+            assert_eq!(actions(&s).first().copied(), first, "{what:?}");
         }
     }
 

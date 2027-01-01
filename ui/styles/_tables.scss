@@ -65,3 +65,35 @@
   }
 }
 
+
+// A list on a phone: one column, each row's name over its state and whatever
+// else there is to say, in place of columns to scroll to.
+@media (max-width: $small) {
+  .table--stacks {
+    thead {
+      display: none;
+    }
+
+    tr,
+    td {
+      display: block;
+      width: auto;
+      max-width: none;
+    }
+
+    tr {
+      padding: 0.6rem 0;
+      border-bottom: 1px solid var(--yi-line);
+    }
+
+    td {
+      padding: 0.15rem 0.25rem;
+      border: 0;
+    }
+
+    // Revisions and times say nothing without the head over them.
+    td.nowrap {
+      display: none;
+    }
+  }
+}

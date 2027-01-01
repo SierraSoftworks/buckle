@@ -15,6 +15,7 @@ use yew::prelude::*;
 use super::host::{NotesEditor, check_row, runs};
 use crate::api::{self, ApiError};
 use crate::app::{Route, use_auth};
+use crate::components::list::stale;
 use crate::components::revision::RevisionAsk;
 use crate::components::ui::{Badge, HoverTip, Note, NoteKind, StatusLine, facts_list};
 use crate::components::{
@@ -28,6 +29,7 @@ use crate::logic::stacks::{
     ModuleResources, StackAction, What, by_module, drift_text, hcl, planned, published, what,
 };
 use crate::logic::units::stack_target;
+use crate::pages::target::of_terraform;
 
 #[derive(Properties, PartialEq)]
 pub struct Props {
@@ -45,9 +47,21 @@ pub fn terraform_page(props: &Props) -> Html {
         |name| async move { api::stack(&name).await },
     );
     use_stack_changes(&data);
-    let record = use_fetch(target.clone(), |id| async move { api::host(&id).await });
+    // The server has a record of it once an agent worked on it.
+    let worked = data.value().is_some_and(|d| d.summary.host.is_some());
+    let record = use_fetch(worked.then(|| target.clone()), |id| async move {
+        match id {
+            Some(id) => api::host(&id).await.map(Some),
+            None => Ok(None),
+        }
+    });
     use_stack_changes(&record);
-    let record = use_live_value(&record, apply_host_detail);
+    let record = use_live_value(&record, |d: &mut Option<HostDetail>, e| {
+        if let Some(d) = d {
+            apply_host_detail(d, e)
+        }
+    })
+    .flatten();
     let fleet = use_fetch((), |_| api::fleet());
     let fleet = use_live_value(&fleet, apply_fleet);
     // Its plan in the rollout in progress, fetched again with a new one.
@@ -69,11 +83,15 @@ pub fn terraform_page(props: &Props) -> Html {
         });
     }
 
-    let Some(d) = data.value() else {
+    let missing = matches!(&data.error, Some(ApiError::NotFound(_)));
+    let Some(d) = data.value().filter(|_| !missing) else {
         return html! {
             <div class="page">
                 <PageHead title={path.clone()} />
                 { match &data.error {
+                    Some(_) if missing => html! {
+                        <Empty title="No such unit" message="The repository has no unit at this path, and nothing of it is left." />
+                    },
                     Some(e) => html! { <ErrorState error={e.clone()} retry={data.reload.clone()} /> },
                     None => html! { <Loading label="Loading the unit…" /> },
                 } }
@@ -97,7 +115,7 @@ pub fn terraform_page(props: &Props) -> Html {
             <StatusLine of={s.standing.clone()} />
             <span class="muted">
                 if s.rollout.is_some() { { rollout_link(s) }{ " · " } }
-                { "on " }<RouteLink to={Route::target(&s.info.runner)} classes="mono">{ s.info.runner.clone() }</RouteLink>
+                { "on " }<RouteLink to={Route::target(&s.info.runner)} query={of_terraform()} classes="mono">{ s.info.runner.clone() }</RouteLink>
             </span>
         </div>
     };
@@ -117,6 +135,7 @@ pub fn terraform_page(props: &Props) -> Html {
     html! {
         <div class="page page--wide stack-page" data-testid="unit-page">
             <PageHead title={path} {subtitle} actions={page_actions} />
+            { stale(&data) }
             { banner(s, now) }
             if !s.drift.is_empty() { { drift(s, now, on_repair) } }
             <div class="grid grid--host">
@@ -211,7 +230,7 @@ fn summary(d: &StackDetail, host: Option<buckle_api::HostSummary>, now: DateTime
     let mut rows = vec![
         (
             "Target",
-            html! { <RouteLink to={Route::target(&s.info.runner)} classes="mono">{ s.info.runner.clone() }</RouteLink> },
+            html! { <RouteLink to={Route::target(&s.info.runner)} query={of_terraform()} classes="mono">{ s.info.runner.clone() }</RouteLink> },
         ),
         (
             "Served by",

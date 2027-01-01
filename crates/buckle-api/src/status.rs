@@ -121,7 +121,8 @@ fn sentence(text: String) -> String {
     }
 }
 
-fn count(n: u32, one: &str, many: &str) -> String {
+/// `1 target`, `3 targets`.
+pub fn count(n: u32, one: &str, many: &str) -> String {
     match n {
         1 => format!("1 {one}"),
         n => format!("{n} {many}"),
@@ -516,6 +517,13 @@ impl Stands for HostSummary {
             };
             return Status::new(State::Failed, format!("{failing}{also}"));
         }
+        if !self.failed.is_empty() {
+            let units = match self.failed.as_slice() {
+                few @ ([_] | [_, _]) => names(few),
+                many => format!("{} units", many.len()),
+            };
+            return Status::new(State::Failed, format!("{units} failed to apply"));
+        }
         if self.health == HealthSummary::Held {
             return Status::new(State::NeedsYou, "Health held");
         }
@@ -619,6 +627,9 @@ impl Stands for StackSummary {
                 format!("Locked: {} went offline while {doing}", lock.host),
             );
         }
+        if let Some(listed) = &self.listed {
+            return listed.clone();
+        }
         // A rollout that is done with it, or not at it yet, says no more
         // than what follows.
         if let Some(entry) = self.rollout.as_ref().map(|r| &r.entry)
@@ -631,7 +642,7 @@ impl Stands for StackSummary {
             return entry.standing.clone();
         }
         if let Some(why) = &self.waiting {
-            return Status::new(State::NeedsYou, format!("No runner: {why}"));
+            return Status::new(State::NeedsYou, format!("No agent can run it: {why}"));
         }
         if self.health == HealthSummary::Failing {
             return Status::new(State::Failed, "Health checks failing");
@@ -641,7 +652,11 @@ impl Stands for StackSummary {
         }
         if !self.drift.is_empty() {
             let n = count(self.drift.len() as u32, "resource", "resources");
-            return Status::new(State::NeedsYou, format!("{n} changed outside Buckle"));
+            let n = match self.drift.len() {
+                1 => "1 resource differs".to_owned(),
+                _ => format!("{n} differ"),
+            };
+            return Status::new(State::NeedsYou, format!("{n} from the configuration"));
         }
         if self.state.is_none() && self.applied_revision.is_none() {
             return Status::new(State::Waiting, "Nothing applied yet");
@@ -801,6 +816,10 @@ mod tests {
         json!({"health": "failing", "drifted": true}),
         State::Failed, "Health checks failing; differs from the configuration too"
     )]
+    #[case::a_unit_failed_to_apply(
+        json!({"failed": ["host/web"], "drifted": true}),
+        State::Failed, "host/web failed to apply"
+    )]
     #[case::drifted(json!({"drifted": true}), State::NeedsYou, "Differs from the configuration")]
     #[case::new(
         json!({"health": "unknown", "applied_revision": null}),
@@ -841,7 +860,7 @@ mod tests {
     #[case::in_sync(json!({}), State::Ok, "In sync")]
     #[case::drifted(
         json!({"drift": [{"module": "dns", "kind": "k", "key": "a", "summary": "s"}]}),
-        State::NeedsYou, "1 resource changed outside Buckle"
+        State::NeedsYou, "1 resource differs from the configuration"
     )]
     #[case::stranded(
         json!({"lock": {"host": "pi-1", "operation": "apply", "since": "2027-01-01T00:00:00Z"}}),

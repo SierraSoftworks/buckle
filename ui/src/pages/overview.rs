@@ -1,4 +1,4 @@
-//! Overview: one bar of every host and unit by its state
+//! Overview: a bar of every target and one of every unit by its state
 //! now, the latest rollout's card with its decisions while it is live, the
 //! whole fleet laid out on that rollout's stages, and the last five
 //! revisions with their rollouts. What needs attention is the app bar's
@@ -18,15 +18,15 @@ use crate::components::revision::RolloutProgress;
 use crate::components::ui::state_icon;
 use crate::components::{
     Commit, CommitCard, Empty, ErrorState, Loading, Meter, PageHead, Panel, Pill, Pipeline,
-    Refresh, RevisionLog, RouteLink, Segment, use_revision_actions, use_stack_changes,
+    Refresh, RevisionLog, RouteLink, Segment, use_revision_actions,
 };
 use crate::hooks::{
-    Fetch, use_debounced, use_fetch, use_live_value, use_now, use_placement_changes,
-    use_rollout_runs,
+    Fetch, use_changes_that, use_debounced, use_fetch, use_live_value, use_now, use_rollout_runs,
 };
 use crate::logic::format::{commit, count, relative, timestamp};
 use crate::logic::live::{apply_overview, overview_behind, rollout_refetch_at};
-use crate::logic::pause::{listed, review_due, review_text};
+use crate::logic::moves::{apply_moves, overview_reloads};
+use crate::logic::pause::{changes_units, listed, review_due, review_text};
 use crate::logic::pipeline::layout;
 use crate::logic::tone::{rollout_finished, slug};
 use crate::logic::units::path_on;
@@ -40,10 +40,13 @@ pub fn overview() -> Html {
     let now = use_now(15);
     let auth = use_auth();
     let page = use_fetch((), |_| api::overview());
-    let overview = use_live_value(&page, apply_overview);
-    // What no event carries: asked for again once one says it changed.
-    use_stack_changes(&page);
-    use_placement_changes(&page);
+    let mut overview = use_live_value(&page, apply_overview);
+    // What no event carries: the totals, which the server tells as they
+    // change, and the rest, asked for again once something says it changed.
+    for changes in use_live().moves.since(page.moved.0) {
+        overview.iter_mut().for_each(|o| apply_moves(o, changes));
+    }
+    use_changes_that(&page, overview_reloads);
     use_rollout_changes(&page);
 
     let rollout = overview.as_ref().and_then(|o| o.rollout.as_ref());
@@ -140,6 +143,15 @@ fn use_rollout_changes(page: &Fetch<Overview>) {
         let known = d.plans.iter().map(|g| g.digest.as_str());
         rollout_refetch_at(&live.log, &d.summary.id, *at, *at, known)
     });
+    // Something was suspended, or resumed.
+    let suspended = page.data.as_deref().and_then(|(at, _)| {
+        let after = live.log.numbered_since(*at)?;
+        after
+            .filter(|(_, e)| changes_units(e))
+            .map(|(s, _)| s)
+            .last()
+    });
+    let wanted = wanted.max(suspended);
     let settled = use_debounced(wanted, 1_500);
     let reload = page.reload.clone();
     use_effect_with(settled, move |at| {
@@ -267,48 +279,38 @@ const BAR: [State; 6] = [
     State::Off,
 ];
 
-/// The fleet at a glance: one bar of every host and unit by its state now.
-/// Each part links to the units in that state, or to the hosts where no unit
-/// is.
+/// The fleet at a glance: its targets and its units, a row each, by their
+/// state now. Each part links to the list of those in that state.
 fn fleet_bar(o: &Overview) -> Html {
-    let hosts = |state| {
-        let of = o.fleet.hosts.iter();
-        of.filter(|h| h.standing.state == state).count()
-    };
-    let units = |state| {
-        let of = o.units.iter().filter(|c| c.state == state);
-        of.map(|c| c.count as usize).sum::<usize>()
-    };
-    let (all_hosts, all_units) = (
-        o.fleet.hosts.len(),
-        o.units.iter().map(|c| c.count as usize).sum::<usize>(),
-    );
-    let parts: Vec<(usize, State)> = BAR.iter().map(|s| (hosts(*s) + units(*s), *s)).collect();
-    let segments: Vec<Segment> = parts
-        .iter()
-        .map(|(n, state)| Segment::new(*n, *state, state.label()))
-        .collect();
-    let of_driver = vec![("driver".to_owned(), "host".to_owned())];
+    let rows = [
+        (Route::Targets, &o.targets, "target", "targets"),
+        (Route::Units, &o.units, "unit", "units"),
+    ];
     html! {
         <section class="fleet-bar" aria-label="Fleet health" data-testid="fleet-bar">
-            <div class="fleet-bar__head">
-                <RouteLink to={Route::Targets} query={of_driver} classes="fleet-bar__total">{ count(all_hosts, "host", "hosts") }</RouteLink>
-                <RouteLink to={Route::Units} classes="fleet-bar__total">{ count(all_units, "unit", "units") }</RouteLink>
-                <span class="fleet-bar__legend">
-                    { for parts.iter().filter(|(n, _)| *n > 0).map(|(n, state)| {
-                        let to = if units(*state) > 0 { Route::Units } else { Route::Targets };
-                        let query = vec![("show".to_owned(), slug(*state).to_string())];
-                        // A list holds one of the two: what of each there is.
-                        let title = format!("{}, {}", count(hosts(*state), "host", "hosts"), count(units(*state), "unit", "units"));
-                        html! {
-                            <RouteLink {to} {query} {title} classes="fleet-bar__part" data_state={slug(*state)}>
-                                { state_icon(*state) }{ format!("{n} {}", state.label()) }
-                            </RouteLink>
-                        }
-                    }) }
-                </span>
-            </div>
-            <Meter {segments} total={all_hosts + all_units} rest="other" class="fleet-bar__meter" />
+            { for rows.into_iter().map(|(to, counts, one, many)| {
+                let of = |state| counts.iter().filter(|c| c.state == state).map(|c| c.count as usize).sum::<usize>();
+                let parts: Vec<(usize, State)> = BAR.iter().map(|s| (of(*s), *s)).filter(|(n, _)| *n > 0).collect();
+                let total = parts.iter().map(|(n, _)| n).sum::<usize>();
+                let segments: Vec<Segment> = parts.iter().map(|(n, state)| Segment::new(*n, *state, state.label())).collect();
+                html! {
+                    <div class="fleet-bar__row" data-of={many}>
+                        <div class="fleet-bar__head">
+                            <RouteLink to={to.clone()} classes="fleet-bar__total">{ count(total, one, many) }</RouteLink>
+                            <span class="fleet-bar__legend">
+                                { for parts.iter().map(|(n, state)| html! {
+                                    <RouteLink to={to.clone()} query={vec![("show".to_owned(), slug(*state).to_string())]}
+                                        title={format!("{}: {}", state.label(), count(*n, one, many))}
+                                        classes="fleet-bar__part" data_state={slug(*state)}>
+                                        { state_icon(*state) }{ format!("{n} {}", state.label()) }
+                                    </RouteLink>
+                                }) }
+                            </span>
+                        </div>
+                        <Meter {segments} {total} rest="other" class="fleet-bar__meter" />
+                    </div>
+                }
+            }) }
         </section>
     }
 }
