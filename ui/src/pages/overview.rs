@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use buckle_api::{
-    Fleet, HostSummary, Overview, PausedUnit, RevisionSummary, RolloutDetail, RolloutState,
+    Fleet, HostSummary, Overview, PausedUnit, RevisionSummary, RolloutDetail, RolloutState, State,
     TargetKind,
 };
 use yew::prelude::*;
@@ -27,7 +27,7 @@ use crate::logic::format::{commit, count, relative, timestamp};
 use crate::logic::live::{apply_overview, overview_behind, rollout_refetch_at};
 use crate::logic::pause::{listed, review_due, review_text};
 use crate::logic::pipeline::layout;
-use crate::logic::tone::{Tone, rollout_finished};
+use crate::logic::tone::{Tone, rollout_finished, tone_of};
 use crate::pages::rollout::{
     controls, next_approval, phase_approvable, use_rollout_actions, wanting_approval,
 };
@@ -205,7 +205,7 @@ fn suspended(
                                 </td>
                                 <td class="nowrap">
                                     { match review_text(&p, now) {
-                                        Some(text) if review_due(&p, now) => html! { <Pill tone={Tone::Warn} label={text} /> },
+                                        Some(text) if review_due(&p, now) => html! { <Pill state={State::NeedsYou} label={text} /> },
                                         Some(text) => html! { <span class="muted">{ text }</span> },
                                         None => html! { <span class="muted">{ "—" }</span> },
                                     } }
@@ -288,9 +288,9 @@ fn fleet_bar(f: &Fleet) -> Html {
                     <RouteLink to={Route::Workloads} classes="fleet-bar__total">{ count(s.workloads, "workload", "workloads") }</RouteLink>
                 }
                 <span class="fleet-bar__legend">
-                    { for parts.iter().filter(|(n, ..)| *n > 0).map(|(n, tone, label, show)| html! {
+                    { for parts.iter().filter(|(n, ..)| *n > 0).map(|(n, state, label, show)| html! {
                         <RouteLink to={to(show)} query={link(show)}
-                            classes={classes!("fleet-bar__part", tone.class())} data_state={*label}>
+                            classes={classes!("fleet-bar__part", tone_of(*state).class())} data_state={*label}>
                             { format!("{n} {label}") }
                         </RouteLink>
                     }) }
@@ -310,14 +310,14 @@ fn fleet_bar(f: &Fleet) -> Html {
 
 /// The bar's parts in order: each count, its tone, its name and the hosts
 /// filter it links to.
-fn parts(s: &FleetStates) -> [(usize, Tone, &'static str, &'static str); 7] {
+fn parts(s: &FleetStates) -> [(usize, State, &'static str, &'static str); 7] {
     [
-        (s.healthy, Tone::Ok, "healthy", "healthy"),
-        (s.deploying, Tone::Active, "deploying", ""),
-        (s.held, Tone::Warn, "held", "held"),
-        (s.failing, Tone::Danger, "failing", "failing"),
-        (s.offline, Tone::Neutral, "offline", "offline"),
-        (s.unknown, Tone::Neutral, "no reading", "unknown"),
-        (s.pending, Tone::Info, "awaiting approval", "pending"),
+        (s.healthy, State::Ok, "healthy", "healthy"),
+        (s.deploying, State::Working, "deploying", ""),
+        (s.held, State::NeedsYou, "held", "held"),
+        (s.failing, State::Failed, "failing", "failing"),
+        (s.offline, State::Waiting, "offline", "offline"),
+        (s.unknown, State::Waiting, "no reading", "unknown"),
+        (s.pending, State::NeedsYou, "awaiting approval", "pending"),
     ]
 }

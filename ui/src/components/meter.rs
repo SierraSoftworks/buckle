@@ -1,7 +1,7 @@
 //! A segmented bar: how a whole (a rollout's hosts, a stage, the fleet)
 //! splits into states, readable at a glance; hover it for the numbers.
 
-use buckle_api::RolloutSummary;
+use buckle_api::{RolloutSummary, State};
 use yew::prelude::*;
 
 use crate::logic::pipeline::StageCounts;
@@ -16,8 +16,12 @@ pub struct Segment {
 }
 
 impl Segment {
-    pub fn new(count: usize, tone: Tone, label: &'static str) -> Self {
-        Segment { count, tone, label }
+    pub fn new(count: usize, tone: impl Into<Tone>, label: &'static str) -> Self {
+        Segment {
+            count,
+            tone: tone.into(),
+            label,
+        }
     }
 }
 
@@ -59,19 +63,19 @@ pub fn meter(props: &MeterProps) -> Html {
 /// A rollout's hosts: done, failed and still to go.
 pub fn rollout_segments(s: &RolloutSummary) -> Vec<Segment> {
     vec![
-        Segment::new(s.hosts_done as usize, Tone::Ok, "done"),
-        Segment::new(s.hosts_failed as usize, Tone::Danger, "failed"),
+        Segment::new(s.hosts_done as usize, State::Ok, "done"),
+        Segment::new(s.hosts_failed as usize, State::Failed, "failed"),
     ]
 }
 
 /// A stage's hosts by where they stand in the rollout.
 pub fn stage_segments(c: &StageCounts) -> Vec<Segment> {
     vec![
-        Segment::new(c.healthy, Tone::Ok, "done"),
-        Segment::new(c.active, Tone::Active, "in flight"),
-        Segment::new(c.held, Tone::Warn, "held"),
-        Segment::new(c.failed, Tone::Danger, "failed"),
-        Segment::new(c.rolled_back, Tone::Mute, "rolled back"),
-        Segment::new(c.skipped, Tone::Neutral, "skipped"),
+        Segment::new(c.healthy, State::Ok, "done"),
+        Segment::new(c.active, State::Working, "in flight"),
+        Segment::new(c.held, State::NeedsYou, "held"),
+        Segment::new(c.failed, State::Failed, "failed"),
+        Segment::new(c.rolled_back, State::Failed, "rolled back"),
+        Segment::new(c.skipped, State::Off, "skipped"),
     ]
 }

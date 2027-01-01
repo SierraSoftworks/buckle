@@ -2,12 +2,12 @@
 //! it does, what to do about it, and how far it is through what it changes.
 
 use buckle_api::{
-    FleetPlan, HostRolloutState, ModuleReport, ModuleState, RolloutHost, StepReport, StepState,
-    TargetRun,
+    FleetPlan, HostRolloutState, ModuleReport, ModuleState, RolloutHost, State, StepReport,
+    StepState, TargetRun,
 };
 use chrono::{DateTime, Utc};
 
-use super::areas::{Mark, changed_on};
+use super::areas::changed_on;
 use super::clusters;
 use super::format::{count, millis};
 use super::run::{
@@ -20,7 +20,7 @@ use super::words::{column, summary};
 /// One module of a target, as its card lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
-    pub mark: Mark,
+    pub state: State,
     pub name: String,
     pub note: String,
     /// How long it took, or has been at it.
@@ -53,7 +53,7 @@ pub fn card(
     };
     let more = modules.len().saturating_sub(MAX_MODULES);
     if more > 0 {
-        let settled = |l: &Line| matches!(l.mark, Mark::Done | Mark::Wait);
+        let settled = |l: &Line| matches!(l.state, State::Ok | State::Waiting | State::Off);
         let mut order: Vec<usize> = (0..modules.len()).collect();
         order.sort_by_key(|i| settled(&modules[*i]));
         order.truncate(MAX_MODULES);
@@ -106,7 +106,7 @@ fn why(h: &RolloutHost) -> Vec<(Tone, String)> {
             | HostRolloutState::Held
     );
     if h.needs_approval && !started {
-        out.push((Tone::Info, format!("Waits for {} to be approved.", h.phase)));
+        out.push((Tone::Warn, format!("Waits for {} to be approved.", h.phase)));
     }
     if !h.baseline_failing.is_empty() && !started {
         out.push((
@@ -167,17 +167,7 @@ fn ran(run: &TargetRun, now: DateTime<Utc>) -> Vec<Line> {
                 || !matches!(m.state, ModuleState::Pending | ModuleState::Unchanged)
         })
         .map(|m| Line {
-            mark: match m.state {
-                ModuleState::Applied | ModuleState::Unchanged => Mark::Done,
-                ModuleState::Running => Mark::Running,
-                ModuleState::Failed | ModuleState::Unhealthy => Mark::Failed,
-                ModuleState::Blocked | ModuleState::Indeterminate => Mark::Blocked,
-                ModuleState::RolledBack => Mark::Back,
-                ModuleState::Pending
-                | ModuleState::Deferred
-                | ModuleState::NotStarted
-                | ModuleState::Skipped => Mark::Wait,
-            },
+            state: m.state.into(),
             name: m.name.clone(),
             note: said(m, run.earlier.get(&m.name).copied()),
             time: elapsed_ms(
@@ -207,7 +197,7 @@ fn ran(run: &TargetRun, now: DateTime<Utc>) -> Vec<Line> {
             .find(|s| states.contains(s))
             .unwrap_or(states[0]);
         out.push(Line {
-            mark: Mark::of(worst),
+            state: worst.into(),
             name: module.to_owned(),
             note: count(states.len(), "removal", "removals"),
             time: None,
@@ -246,6 +236,7 @@ fn said(m: &ModuleReport, attempt: Option<u32>) -> String {
         (_, Some(n)) => format!("applied by attempt {n}"),
         (ModuleState::Unhealthy, _) => "a health check failed".into(),
         (ModuleState::Blocked, _) => "blocked by what it needs".into(),
+        (ModuleState::RolledBack, _) => "rolled back".into(),
         (ModuleState::Skipped, _) => "skipped".into(),
         (ModuleState::NotStarted, _) => "not reached".into(),
         _ => changes(m.steps.len()),
@@ -263,7 +254,7 @@ fn changes(n: usize) -> String {
 fn planned(plan: &FleetPlan, target: &str) -> Vec<Line> {
     let on = |hosts: &[String]| hosts.iter().any(|h| h == target);
     let line = |name: &str, note: String| Line {
-        mark: Mark::Wait,
+        state: State::Waiting,
         name: name.to_owned(),
         note,
         time: None,
@@ -379,16 +370,16 @@ mod tests {
             ])),
             Utc::now(),
         );
-        let said: Vec<(Mark, &str)> = c
+        let said: Vec<(State, &str)> = c
             .modules
             .iter()
-            .map(|l| (l.mark, l.note.as_str()))
+            .map(|l| (l.state, l.note.as_str()))
             .collect();
         assert_eq!(
             said,
             [
-                (Mark::Done, "1 change"),
-                (Mark::Running, "step 2 of 2: nomad.hcl")
+                (State::Ok, "1 change"),
+                (State::Working, "step 2 of 2: nomad.hcl")
             ]
         );
     }

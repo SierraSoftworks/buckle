@@ -100,12 +100,12 @@ describe("the rollout pipeline", () => {
     // postgresql and paste change nothing, nor does the stack beside them:
     // drawn by their state, and counted.
     for (const w of ["postgresql", "paste"]) {
-      assert.match(await section.locator(`.block[data-workload="${w}"]`).getAttribute("class"), /block--healthy/);
+      assert.match(await section.locator(`.block[data-workload="${w}"]`).getAttribute("class"), /state--ok/);
     }
     assert.match(await home.locator(".stage__meta").first().textContent(), /3 unchanged/);
     // A workload that left the configuration is struck through.
     assert.match(await section.locator('.block[data-workload="grey"]').getAttribute("class"), /block--removal/);
-    assert.match(await page.locator('.block[data-workload="grafana"]').getAttribute("class"), /block--waiting/);
+    assert.match(await page.locator('.block[data-workload="grafana"]').getAttribute("class"), /state--waiting/);
     // Their cards: what applies one, where it waits (in the server's words),
     // and the way to the workload at its cluster.
     const says = async (name, want) => {
@@ -264,7 +264,7 @@ describe("approving a phase", () => {
       const gate = page.locator('.pipeline__step:has(.stage[data-stage="cloud"]) .gate');
       assert.doesNotMatch(await gate.getAttribute("class"), /gate--closed/);
     });
-    assert.equal(await page.locator('.stage[data-stage="cloud"] .block--needs-approval').count(), 0);
+    assert.equal(await page.locator('.stage[data-stage="cloud"] .state--needs-you').count(), 0);
     await close();
   });
 
@@ -294,7 +294,7 @@ describe("approving a phase", () => {
     assert.ok(await confirm.isDisabled());
     await dialog.getByRole("textbox", { name: /Type/ }).fill("#42");
     await confirm.click();
-    await page.locator(".page-head .pill", { hasText: "aborted" }).waitFor();
+    await page.locator('.page-head .standing[data-standing="off"]', { hasText: /aborted/i }).waitFor();
     assert.equal(await page.getByTestId("rollout-controls").count(), 0, "a finished rollout has no actions");
     await close();
   });
@@ -319,7 +319,7 @@ describe("approving a phase", () => {
 
   test("rejecting a rollout held at a gate needs a reason and ends it", async () => {
     const { page, close } = await open("/rollouts/42", { flags: "awaiting" });
-    await page.locator(".page-head .pill", { hasText: "awaiting approval" }).waitFor();
+    await page.locator(".page-head .standing", { hasText: "waits for approval" }).waitFor();
     await decide(page, "Reject…");
     const dialog = page.getByRole("alertdialog", { name: "Reject rollout #42" });
     const confirm = dialog.getByRole("button", { name: "Reject rollout" });
@@ -327,7 +327,7 @@ describe("approving a phase", () => {
     assert.ok(await confirm.isDisabled(), "a reason is required");
     await dialog.getByRole("textbox", { name: /Reason/ }).fill("grey's removal takes the agent token too early");
     await confirm.click();
-    await page.locator(".page-head .pill", { hasText: "aborted" }).waitFor();
+    await page.locator('.page-head .standing[data-standing="off"]', { hasText: /aborted/i }).waitFor();
     await page.locator(".timeline__kind", { hasText: "rollout.reject" }).first().waitFor();
     await close();
   });
@@ -382,7 +382,7 @@ describe("approving a phase", () => {
     const dialog = page.getByRole("alertdialog", { name: "Retry rollout #42" });
     assert.match(await dialog.textContent(), /pi-5/);
     await dialog.getByRole("button", { name: "Retry" }).click();
-    await page.locator(".page-head .pill", { hasText: "rolling" }).waitFor();
+    await page.locator(".page-head .standing", { hasText: "Rolling out" }).waitFor();
     await close();
   });
 

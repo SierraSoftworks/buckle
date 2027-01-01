@@ -64,13 +64,8 @@ pub fn apply_fleet(fleet: &mut Fleet, event: &LiveEvent) {
         }
         // What a cluster is deploying follows its run.
         LiveEvent::RunProgress { progress } => {
-            if let Some(status) = fleet
-                .clusters
-                .iter_mut()
-                .find(|c| c.id == progress.host)
-                .and_then(|c| c.cluster_status.as_mut())
-            {
-                super::clusters::track_deploying(status, progress);
+            if let Some(c) = fleet.clusters.iter_mut().find(|c| c.id == progress.host) {
+                super::clusters::track_deploying(c, progress);
             }
         }
         LiveEvent::RolloutChanged { rollout } => {
@@ -102,10 +97,8 @@ pub fn apply_host_detail(detail: &mut HostDetail, event: &LiveEvent) {
             if let Some(run) = &mut detail.latest_run {
                 super::run::apply_progress(run, progress);
             }
-            if progress.host == detail.summary.id
-                && let Some(status) = &mut detail.summary.cluster_status
-            {
-                super::clusters::track_deploying(status, progress);
+            if progress.host == detail.summary.id {
+                super::clusters::track_deploying(&mut detail.summary, progress);
             }
         }
         _ => {}
@@ -408,6 +401,7 @@ mod tests {
 
     fn host(id: &str, health: HealthSummary) -> HostSummary {
         HostSummary {
+            standing: Default::default(),
             id: id.into(),
             kind: Default::default(),
             cluster: None,
@@ -437,6 +431,7 @@ mod tests {
 
     fn summary(id: &str, state: RolloutState) -> RolloutSummary {
         RolloutSummary {
+            standing: Default::default(),
             id: id.into(),
             name: None,
             revision: "rev".into(),
@@ -462,6 +457,7 @@ mod tests {
 
     fn entry(host: &str, phase: &str, state: HostRolloutState) -> RolloutHost {
         RolloutHost {
+            standing: Default::default(),
             host: host.into(),
             phase: phase.into(),
             wave: None,
@@ -498,6 +494,7 @@ mod tests {
 
     fn phase(name: &str, hosts: Vec<RolloutHost>) -> RolloutPhase {
         RolloutPhase {
+            standing: Default::default(),
             name: name.into(),
             state: PhaseState::Running,
             parallel: "1".into(),

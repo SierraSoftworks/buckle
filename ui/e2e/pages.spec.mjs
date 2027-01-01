@@ -485,9 +485,9 @@ describe("every page renders in demo mode", () => {
     const dialog = page.getByRole("alertdialog", { name: /Re-apply/ });
     await dialog.getByRole("button", { name: "Re-apply", exact: true }).click();
     await page.waitForURL(/\/rollouts\/43$/);
-    await page.locator(".page-head .pill", { hasText: "re-apply" }).waitFor();
+    await page.locator(".page-head .badge", { hasText: "re-apply" }).waitFor();
     // Queued behind the running rollout, it offers no re-apply of its own.
-    await page.locator(".page-head .pill", { hasText: "detected" }).waitFor();
+    await page.locator(".page-head .standing", { hasText: "Queued" }).waitFor();
     assert.equal(await page.getByRole("button", { name: "Re-apply…" }).count(), 0);
     await close();
   });
@@ -499,7 +499,7 @@ describe("every page renders in demo mode", () => {
     const typed = (await dialog.getByRole("button", { name: /Roll back to/ }).textContent()).replace("Roll back to", "").trim();
     await dialog.getByRole("textbox", { name: /Type/ }).fill(typed);
     await dialog.getByRole("button", { name: /Roll back to/ }).click();
-    await page.locator(".page-head .pill", { hasText: "detected" }).waitFor();
+    await page.locator(".page-head .standing", { hasText: "Queued" }).waitFor();
     await page.getByRole("link", { name: "Overview" }).first().click();
     const card = page.locator(".overview__rollout");
     await eventually(async () => assert.equal((await card.locator(".commit__rollout").textContent()).trim(), "#42"));

@@ -11,9 +11,6 @@
   --bk-caution: light-dark(#bf5a14, #ee8a3c);
   --bk-caution-strong: light-dark(#9c4509, #d4701f);
   --bk-on-caution: light-dark(#fff, #1a0f05);
-  // Undone on purpose: rolled back.
-  --bk-mute: light-dark(#6b4fc4, #a98bf0);
-  --bk-mute-soft: color-mix(in srgb, var(--bk-mute) 14%, transparent);
   // An operator's action on the Rollouts timeline.
   --bk-action: light-dark(#a8358b, #e27bc6);
   // An action a schedule started: a teal between the ok green and the info

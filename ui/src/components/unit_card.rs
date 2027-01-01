@@ -10,38 +10,17 @@ use yew::prelude::*;
 
 use super::countdown::Countdown;
 use super::diff::secret_text;
-use super::icons;
 use super::link::RouteLink;
 use super::split_button::{MenuItem, SplitButton};
-use super::ui::Pill;
+use super::ui::{Pill, StatusLine, state_icon};
 use crate::app::Route;
-use crate::logic::areas::Mark;
 use crate::logic::card::card;
 use crate::logic::clusters::tally;
 use crate::logic::format::{relative, since};
 use crate::logic::pipeline::OUTSIDE_STAGE;
 use crate::logic::ticker::{Ticker, of_target};
-use crate::logic::tone::{
-    Tone, awaited_reboot, health_label, health_tone, host_state_label, host_state_tone,
-};
+use crate::logic::tone::{Tone, awaited_reboot, host_state_label, tone_of};
 use crate::logic::units;
-
-/// Where a step or module stands, as an icon.
-pub fn mark(m: Mark) -> Html {
-    let (tone, icon) = match m {
-        Mark::Done => ("ok", icons::check()),
-        Mark::Running => ("active", icons::refresh()),
-        Mark::Failed => ("danger", icons::close()),
-        Mark::Blocked => ("warn", icons::pause()),
-        Mark::Back => ("mute", icons::back()),
-        Mark::Wait => ("neutral", icons::dash()),
-    };
-    html! {
-        <span class={classes!("standing", format!("tone-{tone}"))} title={m.label()}>
-            { icon }<span class="visually-hidden">{ m.label() }</span>
-        </span>
-    }
-}
 
 /// A placement's link opens its workload at the cluster it runs on.
 pub fn unit_query(entry: &RolloutHost) -> Vec<(String, String)> {
@@ -70,9 +49,9 @@ pub fn unit_head(h: &RolloutHost, target: Option<&HostSummary>, now: DateTime<Ut
                 if let Some(c) = units::cluster(h) { <span class="muted">{ format!(" on {c}") }</span> }
             </span>
             if outside {
-                if let Some(t) = target { <Pill tone={health_tone(t.health)} label={health_label(t.health)} /> }
+                if let Some(t) = target { <StatusLine of={t.standing.clone()} /> }
             } else {
-                <Pill tone={host_state_tone(h.state)} label={host_state_label(h.state)} />
+                <Pill state={h.standing.state} label={host_state_label(h.state)} />
             }
             <span class="muted">
                 if let Some(until) = baking {
@@ -149,7 +128,7 @@ pub fn unit_card(
                 <ul class="unit-card__modules">
                     { for c.modules.iter().map(|l| html! {
                         <li data-module={l.name.clone()}>
-                            { mark(l.mark) }
+                            { state_icon(l.state) }<span class="visually-hidden">{ l.state.label() }</span>
                             <span>{ l.name.clone() }</span>
                             <span class="muted">{ l.note.clone() }</span>
                             <span class="unit-card__time">{ l.time.clone() }</span>
@@ -193,7 +172,7 @@ fn life_bar(t: &Ticker<'_>, h: &RolloutHost, t0: DateTime<Utc>) -> Html {
                     let label = host_state_label(s.state);
                     let until = if s.ongoing { "now".to_owned() } else { since(s.until, t0) };
                     html! {
-                        <span class={classes!("life__seg", host_state_tone(s.state).class())}
+                        <span class={classes!("life__seg", tone_of(s.state).class())}
                             style={format!("flex-grow: {}", seconds(s.from, s.until))}
                             title={format!("{label}: {} to {until}", since(s.from, t0))}>
                             if fits(label, s.from, s.until) { { label } }
@@ -201,7 +180,7 @@ fn life_bar(t: &Ticker<'_>, h: &RolloutHost, t0: DateTime<Utc>) -> Html {
                     }
                 }) }
                 if let Some(state) = end {
-                    <span class={classes!("life__seg", "life__seg--end", host_state_tone(state).class())} title={host_state_label(state)} />
+                    <span class={classes!("life__seg", "life__seg--end", tone_of(state).class())} title={host_state_label(state)} />
                 }
                 if let Some((_, until)) = t.planned {
                     <span class="life__seg life__seg--left"

@@ -13,7 +13,7 @@ use buckle_api::{
     AgentUpgrade, ApproveRequest, AuditEntry, Connection, ContinueRequest, Fleet, HostDetail,
     HostPatch, HostPreview, HostRolloutState, HostStatus, HostSummary, LiveEvent, Me, Page,
     PhaseState, RevisionStatus, RevisionSummary, RolloutDetail, RolloutEvent, RolloutState,
-    RolloutSummary, RunReport, RunSummary, UpgradeState,
+    RolloutSummary, RunReport, RunSummary, Stands, UpgradeState,
 };
 use buckle_api::{
     JoinMethod, JoinOptions, JoinPlatform, JoinRequest, JoinState, JoinTicket, TailscaleJoinOptions,
@@ -118,8 +118,19 @@ impl State {
         self.audit.insert(0, entry);
     }
 
+    /// Brings how everything stands in line with what changed since.
+    fn restand(&mut self) {
+        self.hosts.iter_mut().for_each(Stands::restand);
+        self.clusters.iter_mut().for_each(Stands::restand);
+        for d in &mut self.details {
+            d.summary.restand();
+            d.latest_run.iter_mut().for_each(Stands::restand);
+        }
+        self.rollouts.iter_mut().for_each(restand_rollout);
+    }
+
     fn host_changed(&mut self, id: &str) -> Option<HostSummary> {
-        let host = self.hosts.iter().find(|h| h.id == id)?.clone();
+        let host = self.hosts.iter().find(|h| h.id == id)?.clone().stand();
         if let Some(d) = self.details.iter_mut().find(|d| d.summary.id == id) {
             d.summary = host.clone();
         }
@@ -144,7 +155,25 @@ thread_local! {
 }
 
 pub(super) fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
-    STATE.with(|s| f(&mut s.borrow_mut()))
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.restand();
+        f(&mut s)
+    })
+}
+
+fn restand_rollout(r: &mut RolloutDetail) {
+    r.summary.restand();
+    for p in &mut r.phases {
+        p.restand();
+        p.hosts.iter_mut().for_each(Stands::restand);
+    }
+}
+
+/// A rollout with how it and all in it stand, as the server sends it.
+fn stood(mut r: RolloutDetail) -> RolloutDetail {
+    restand_rollout(&mut r);
+    r
 }
 
 /// The events produced since the last call, and the attention list when
@@ -152,6 +181,14 @@ pub(super) fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
 pub fn drain() -> Vec<LiveEvent> {
     with(|s| {
         let mut out = std::mem::take(&mut s.outbox);
+        for event in &mut out {
+            match event {
+                LiveEvent::HostChanged { host } => host.restand(),
+                LiveEvent::RolloutChanged { rollout } => rollout.restand(),
+                LiveEvent::RolloutHostChanged { host, .. } => host.restand(),
+                _ => {}
+            }
+        }
         let list = attention_of(s);
         if list.items != s.attention {
             s.attention.clone_from(&list.items);
@@ -746,6 +783,10 @@ fn stacks_of(s: &State) -> Vec<buckle_api::StackDetail> {
     s.stacks
         .iter()
         .map(|d| stacks::in_rollout(d.clone(), active))
+        .map(|mut d| {
+            d.summary.restand();
+            d
+        })
         .collect()
 }
 
@@ -1326,7 +1367,7 @@ pub fn approve(id: &str, request: &ApproveRequest) -> Result<RolloutDetail, ApiE
                 request.note
             ),
         );
-        Ok(snapshot)
+        Ok(stood(snapshot))
     })
 }
 
@@ -1436,7 +1477,7 @@ pub fn rollout_action(id: &str, action: &str, note: &str) -> Result<RolloutDetai
             id,
             format!("{} {action} rollout {id}. {note}", actor()),
         );
-        Ok(snapshot)
+        Ok(stood(snapshot))
     })
 }
 
@@ -1482,7 +1523,7 @@ pub fn reject(id: &str, reason: &str) -> Result<RolloutDetail, ApiError> {
             id,
             format!("{} rejected the rollout: {reason}", actor()),
         );
-        Ok(snapshot)
+        Ok(stood(snapshot))
     })
 }
 
@@ -1516,7 +1557,7 @@ fn host_entry(
     });
     s.outbox.extend(timeline(&snapshot, before));
     s.record(&actor(), "rollout.host", host, message);
-    Ok(snapshot)
+    Ok(stood(snapshot))
 }
 
 /// A host re-planned (retried): its plan and error are gone until it answers.
@@ -1585,7 +1626,7 @@ pub fn rollout_phase_action(
         );
         s.outbox.extend(timeline(&snapshot, before));
         s.record(&actor(), "rollout.phase", phase, message);
-        Ok(snapshot)
+        Ok(stood(snapshot))
     })
 }
 

@@ -3,7 +3,7 @@
 //! always, and when suspending a day to look at it again), and how a
 //! suspended unit is marked.
 
-use buckle_api::PausedUnit;
+use buckle_api::{PausedUnit, State};
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 
@@ -16,7 +16,6 @@ use crate::logic::format::timestamp;
 use crate::logic::pause::{
     Offer, PauseAsk, attribution, changes_units, review_at, review_due, review_text,
 };
-use crate::logic::tone::Tone;
 use crate::store::use_live;
 
 /// A row's Suspend… or Resume… item, set apart from its actions.
@@ -43,12 +42,12 @@ pub fn suspended_pill(p: &PausedUnit, now: DateTime<Utc>) -> Html {
     if let Some(review) = review_text(p, now) {
         title.push_str(&format!(" · {review}"));
     }
-    let tone = if review_due(p, now) {
-        Tone::Warn
+    let state = if review_due(p, now) {
+        State::NeedsYou
     } else {
-        Tone::Mute
+        State::Off
     };
-    html! { <Pill {tone} label="suspended" {title} /> }
+    html! { <Pill {state} label="suspended" {title} /> }
 }
 
 /// Fetches `fetch` again once a unit was suspended or resumed anywhere

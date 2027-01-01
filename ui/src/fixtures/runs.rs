@@ -220,6 +220,7 @@ fn report(
     let seed = host.bytes().map(u64::from).sum::<u64>() * 31 + revision.as_bytes()[0] as u64;
     let trace = fake_trace(seed);
     let mut r = RunReport {
+        standing: Default::default(),
         id: run_id(host, revision),
         host: host.into(),
         revision: revision.into(),

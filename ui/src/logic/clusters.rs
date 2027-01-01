@@ -5,8 +5,9 @@
 //! run updates.
 
 use buckle_api::{
-    ClusterSpec, ClusterStatus, Deploying, HostCheck, HostDetail, HostRolloutState, ModuleState,
-    PausedUnit, RolloutHost, RunProgress, RunReport, StepState, TargetKind,
+    ClusterSpec, ClusterStatus, Deploying, HostCheck, HostDetail, HostRolloutState, HostSummary,
+    ModuleState, PausedUnit, RolloutHost, RunProgress, RunReport, Stands, State, StepState,
+    TargetKind,
 };
 use chrono::{DateTime, Utc};
 
@@ -36,6 +37,18 @@ impl WorkloadState {
             WorkloadState::Suspended => "suspended",
             WorkloadState::Running => "running",
             WorkloadState::NotApplied => "not applied yet",
+        }
+    }
+}
+
+impl From<WorkloadState> for State {
+    fn from(state: WorkloadState) -> Self {
+        match state {
+            WorkloadState::Failing => State::Failed,
+            WorkloadState::Deploying => State::Working,
+            WorkloadState::Suspended => State::Off,
+            WorkloadState::Running => State::Ok,
+            WorkloadState::NotApplied => State::Waiting,
         }
     }
 }
@@ -215,7 +228,14 @@ pub fn deploying_text(list: &[Deploying]) -> String {
 /// update: a workload starts deploying when its module runs, says how far
 /// it got with each step's progress, and stops when its module or the run
 /// ends.
-pub fn track_deploying(status: &mut ClusterStatus, p: &RunProgress) {
+pub fn track_deploying(cluster: &mut HostSummary, p: &RunProgress) {
+    if let Some(status) = &mut cluster.cluster_status {
+        deploying(status, p);
+        cluster.restand();
+    }
+}
+
+fn deploying(status: &mut ClusterStatus, p: &RunProgress) {
     if run_finished(p.run_state) {
         status.deploying.clear();
         return;
@@ -529,8 +549,8 @@ mod tests {
             workloads: 3,
             ..Default::default()
         };
-        track_deploying(&mut s, &progress(Some(ModuleState::Running), false, None));
-        track_deploying(
+        deploying(&mut s, &progress(Some(ModuleState::Running), false, None));
+        deploying(
             &mut s,
             &progress(None, true, Some("deploying: server 1/2 healthy")),
         );
@@ -538,12 +558,12 @@ mod tests {
             tally(&s),
             vec!["3 workloads", "deploying atuin (server 1/2 healthy)"]
         );
-        track_deploying(&mut s, &progress(Some(ModuleState::Applied), false, None));
+        deploying(&mut s, &progress(Some(ModuleState::Applied), false, None));
         assert!(s.deploying.is_empty());
-        track_deploying(&mut s, &progress(Some(ModuleState::Running), false, None));
+        deploying(&mut s, &progress(Some(ModuleState::Running), false, None));
         let mut done = progress(None, false, None);
         done.run_state = RunState::Succeeded;
-        track_deploying(&mut s, &done);
+        deploying(&mut s, &done);
         assert!(s.deploying.is_empty(), "a finished run deploys nothing");
     }
 

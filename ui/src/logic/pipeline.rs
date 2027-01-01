@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::units;
 use buckle_api::{
     Fleet, HostRolloutState, HostSummary, PhaseState, PlanGroup, RolloutDetail, RolloutHost,
-    RolloutPhase, TargetKind,
+    RolloutPhase, State, TargetKind,
 };
 
 /// The fewest blocks a row holds: a stage column is never narrower than its
@@ -339,6 +339,7 @@ pub fn fleet_map(detail: &RolloutDetail, fleet: &Fleet) -> RolloutDetail {
         .iter()
         .filter(|h| !placed.contains(h.id.as_str()))
         .map(|h| RolloutHost {
+            standing: Default::default(),
             host: h.id.clone(),
             phase: OUTSIDE_STAGE.into(),
             wave: None,
@@ -374,6 +375,7 @@ pub fn fleet_map(detail: &RolloutDetail, fleet: &Fleet) -> RolloutDetail {
         .collect();
     if !outside.is_empty() {
         map.phases.push(RolloutPhase {
+            standing: Default::default(),
             name: OUTSIDE_STAGE.into(),
             state: PhaseState::Pending,
             parallel: String::new(),
@@ -413,13 +415,12 @@ impl CheckStanding {
         }
     }
 
-    pub fn tone(self) -> super::tone::Tone {
-        use super::tone::Tone;
+    pub fn state(self) -> State {
         match self {
-            Self::Failing => Tone::Danger,
-            Self::Waived => Tone::Mute,
-            Self::Passing => Tone::Ok,
-            Self::Pending => Tone::Neutral,
+            Self::Failing => State::Failed,
+            Self::Waived => State::Off,
+            Self::Passing => State::Ok,
+            Self::Pending => State::Waiting,
         }
     }
 }
@@ -462,6 +463,7 @@ mod tests {
 
     fn host(name: &str, phase: &str, state: HostRolloutState, age_secs: i64) -> RolloutHost {
         RolloutHost {
+            standing: Default::default(),
             host: name.into(),
             phase: phase.into(),
             wave: Some(1),
@@ -503,6 +505,7 @@ mod tests {
         hosts: Vec<RolloutHost>,
     ) -> RolloutPhase {
         RolloutPhase {
+            standing: Default::default(),
             name: name.into(),
             state,
             parallel: "1".into(),
@@ -523,6 +526,7 @@ mod tests {
     fn detail(phases: Vec<RolloutPhase>, plans: Vec<PlanGroup>) -> RolloutDetail {
         RolloutDetail {
             summary: RolloutSummary {
+                standing: Default::default(),
                 id: "42".into(),
                 name: None,
                 revision: "7c2e1f0".into(),

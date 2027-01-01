@@ -5,8 +5,8 @@
 //! (`--ok`, `--danger`, …) and the stylesheet maps it onto the active theme.
 
 use buckle_api::{
-    Connection, ErrorKind, HealthSummary, HostReboot, HostRolloutState, HostStatus, HostSummary,
-    PhaseState, RevisionStatus, RolloutHost, RolloutState,
+    Connection, ErrorKind, HealthSummary, HostReboot, HostRolloutState, HostSummary, PhaseState,
+    RevisionStatus, RolloutHost, RolloutState, State,
 };
 use chrono::{DateTime, Utc};
 
@@ -18,11 +18,9 @@ pub enum Tone {
     Danger,
     /// In motion: applying, planning, rolling.
     Active,
-    /// Informational: planned, ready.
+    /// Worth knowing, and no state at all: a kind, a hint.
     Info,
-    /// Undone on purpose: rolled back.
-    Mute,
-    /// Neither good nor bad: pending, skipped, unknown.
+    /// Neither good nor bad: waiting, or left alone.
     Neutral,
 }
 
@@ -35,9 +33,38 @@ impl Tone {
             Tone::Danger => "tone-danger",
             Tone::Active => "tone-active",
             Tone::Info => "tone-info",
-            Tone::Mute => "tone-mute",
             Tone::Neutral => "tone-neutral",
         }
+    }
+}
+
+impl From<State> for Tone {
+    fn from(state: State) -> Self {
+        match state {
+            State::Ok => Tone::Ok,
+            State::Working => Tone::Active,
+            State::NeedsYou => Tone::Warn,
+            State::Failed => Tone::Danger,
+            State::Waiting | State::Off => Tone::Neutral,
+        }
+    }
+}
+
+/// The colour of whatever has one of the six states.
+pub fn tone_of(state: impl Into<State>) -> Tone {
+    Tone::from(state.into())
+}
+
+/// The class that gives an icon, a block or a pill the colour and the mark
+/// of its state.
+pub fn state_class(state: State) -> &'static str {
+    match state {
+        State::Waiting => "state--waiting",
+        State::Working => "state--working",
+        State::NeedsYou => "state--needs-you",
+        State::Ok => "state--ok",
+        State::Failed => "state--failed",
+        State::Off => "state--off",
     }
 }
 
@@ -56,56 +83,6 @@ pub fn host_state_label(state: HostRolloutState) -> &'static str {
         HostRolloutState::Skipped => "skipped",
     }
 }
-
-pub fn host_state_tone(state: HostRolloutState) -> Tone {
-    match state {
-        HostRolloutState::Pending | HostRolloutState::PlanPending | HostRolloutState::Skipped => {
-            Tone::Neutral
-        }
-        HostRolloutState::Planned => Tone::Info,
-        HostRolloutState::Held => Tone::Warn,
-        HostRolloutState::Applying | HostRolloutState::Rebooting | HostRolloutState::Baking => {
-            Tone::Active
-        }
-        HostRolloutState::Healthy => Tone::Ok,
-        HostRolloutState::Failed => Tone::Danger,
-        HostRolloutState::RolledBack => Tone::Mute,
-    }
-}
-
-/// The block modifier for a rollout state (`block--baking`). Kept apart from
-/// the tone because two states share a tone but not a look: baking is the
-/// active colour with a slow pulse, applying the same colour solid.
-pub fn host_state_class(state: HostRolloutState) -> &'static str {
-    match state {
-        HostRolloutState::Pending => "block--pending",
-        HostRolloutState::PlanPending => "block--plan-pending",
-        HostRolloutState::Planned => "block--planned",
-        HostRolloutState::Held => "block--held",
-        HostRolloutState::Applying => "block--applying",
-        HostRolloutState::Rebooting => "block--rebooting",
-        HostRolloutState::Baking => "block--baking",
-        HostRolloutState::Healthy => "block--healthy",
-        HostRolloutState::Failed => "block--failed",
-        HostRolloutState::RolledBack => "block--rolled-back",
-        HostRolloutState::Skipped => "block--skipped",
-    }
-}
-
-/// Every state in the order the legend lists them.
-pub const LEGEND: &[HostRolloutState] = &[
-    HostRolloutState::Pending,
-    HostRolloutState::PlanPending,
-    HostRolloutState::Planned,
-    HostRolloutState::Held,
-    HostRolloutState::Applying,
-    HostRolloutState::Rebooting,
-    HostRolloutState::Baking,
-    HostRolloutState::Healthy,
-    HostRolloutState::Failed,
-    HostRolloutState::RolledBack,
-    HostRolloutState::Skipped,
-];
 
 /// What a host block looks like: its rollout state, plus what the fleet's
 /// latest reading says about the host itself. The two disagree on purpose
@@ -150,7 +127,7 @@ fn shape(entry: &RolloutHost) -> Option<(&'static str, &'static str)> {
 }
 
 pub fn block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook {
-    let mut classes = vec!["block", host_state_class(entry.state)];
+    let mut classes = vec!["block", state_class(entry.standing.state)];
     let mut label = host_state_label(entry.state).to_string();
     if let Some((class, kind)) = shape(entry) {
         classes.push(class);
@@ -172,7 +149,6 @@ pub fn block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook 
             HostRolloutState::Healthy | HostRolloutState::Skipped | HostRolloutState::RolledBack
         )
     {
-        classes.push("block--needs-approval");
         label.push_str(", needs approval");
     }
 
@@ -209,13 +185,7 @@ pub fn block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook 
 /// own health, since the rollout has no state for it.
 pub fn outside_block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook {
     let health = host.map(|h| h.health).unwrap_or(HealthSummary::Unknown);
-    let class = match health {
-        HealthSummary::Healthy => "block--healthy",
-        HealthSummary::Failing => "block--failed",
-        HealthSummary::Held => "block--held",
-        HealthSummary::Unknown => "block--pending",
-    };
-    let mut classes = vec!["block", class];
+    let mut classes = vec!["block", state_class(health.into())];
     let mut label = format!("not in this rollout, {}", health_label(health));
     if let Some((class, kind)) = shape(entry) {
         classes.push(class);
@@ -244,18 +214,6 @@ pub fn rollout_state_label(state: RolloutState) -> &'static str {
         RolloutState::Completed => "completed",
         RolloutState::Aborted => "aborted",
         RolloutState::Skipped => "skipped",
-    }
-}
-
-pub fn rollout_state_tone(state: RolloutState) -> Tone {
-    match state {
-        RolloutState::Detected => Tone::Neutral,
-        RolloutState::Planning | RolloutState::Rolling | RolloutState::Baking => Tone::Active,
-        RolloutState::AwaitingApproval => Tone::Info,
-        RolloutState::Paused => Tone::Warn,
-        RolloutState::RollingBack | RolloutState::RolledBack | RolloutState::Skipped => Tone::Mute,
-        RolloutState::Completed => Tone::Ok,
-        RolloutState::Aborted => Tone::Danger,
     }
 }
 
@@ -290,47 +248,12 @@ pub fn phase_state_label(state: PhaseState) -> &'static str {
     }
 }
 
-pub fn phase_state_tone(state: PhaseState) -> Tone {
-    match state {
-        PhaseState::Pending | PhaseState::Skipped => Tone::Neutral,
-        PhaseState::AwaitingApproval => Tone::Info,
-        PhaseState::Running | PhaseState::Baking | PhaseState::Open => Tone::Active,
-        PhaseState::Done => Tone::Ok,
-        PhaseState::Paused => Tone::Warn,
-    }
-}
-
 pub fn health_label(health: HealthSummary) -> &'static str {
     match health {
         HealthSummary::Healthy => "healthy",
         HealthSummary::Failing => "failing",
         HealthSummary::Held => "held",
         HealthSummary::Unknown => "unknown",
-    }
-}
-
-pub fn health_tone(health: HealthSummary) -> Tone {
-    match health {
-        HealthSummary::Healthy => Tone::Ok,
-        HealthSummary::Failing => Tone::Danger,
-        HealthSummary::Held => Tone::Warn,
-        HealthSummary::Unknown => Tone::Neutral,
-    }
-}
-
-pub fn host_status_label(status: HostStatus) -> &'static str {
-    match status {
-        HostStatus::Pending => "pending approval",
-        HostStatus::Active => "active",
-        HostStatus::Paused => "paused",
-    }
-}
-
-pub fn host_status_tone(status: HostStatus) -> Tone {
-    match status {
-        HostStatus::Pending => Tone::Info,
-        HostStatus::Active => Tone::Ok,
-        HostStatus::Paused => Tone::Warn,
     }
 }
 
@@ -342,33 +265,28 @@ pub fn revision_status_tone(status: RevisionStatus) -> Tone {
 }
 
 /// A health check result (`pass`, `fail`, `unknown`, `flap`). The wire value
-/// is a string so the server can add kinds; anything unrecognised is neutral.
-pub fn check_status_tone(status: &str) -> Tone {
+/// is a string so the server can add kinds; anything unrecognised waits to
+/// be told.
+pub fn check_state(status: &str) -> State {
     match status.to_ascii_lowercase().as_str() {
-        "pass" | "passed" | "ok" | "healthy" => Tone::Ok,
-        "fail" | "failed" | "failing" | "error" => Tone::Danger,
-        "flap" | "flapping" | "warn" | "warning" => Tone::Warn,
-        "waived" | "paused" => Tone::Mute,
-        _ => Tone::Neutral,
+        "pass" | "passed" | "ok" | "healthy" => State::Ok,
+        "fail" | "failed" | "failing" | "error" => State::Failed,
+        "flap" | "flapping" | "warn" | "warning" => State::NeedsYou,
+        "waived" | "paused" => State::Off,
+        _ => State::Waiting,
     }
 }
 
 /// A run or audit outcome (`success`, `failed`, `rolled_back`, `denied`, …).
-pub fn outcome_tone(outcome: &str) -> Tone {
+pub fn outcome_state(outcome: &str) -> State {
     let outcome = outcome.to_ascii_lowercase();
-    if outcome.contains("roll") {
-        Tone::Mute
-    } else if outcome.contains("fail") || outcome.contains("error") {
-        Tone::Danger
-    } else if outcome.contains("denied") || outcome.contains("refused") {
-        Tone::Warn
-    } else if matches!(
-        outcome.as_str(),
-        "success" | "succeeded" | "ok" | "applied" | "no_change" | "noop"
-    ) {
-        Tone::Ok
+    let says = |words: &[&str]| words.iter().any(|w| outcome.contains(w));
+    if says(&["fail", "error", "roll", "denied", "refused"]) {
+        State::Failed
+    } else if says(&["success", "succeeded", "ok", "applied", "no_change", "noop"]) {
+        State::Ok
     } else {
-        Tone::Neutral
+        State::Off
     }
 }
 
@@ -402,9 +320,8 @@ pub fn host_error_tone(entry: &RolloutHost) -> Tone {
         return Tone::Danger;
     }
     match entry.state {
-        HostRolloutState::Failed => Tone::Danger,
+        HostRolloutState::Failed | HostRolloutState::RolledBack => Tone::Danger,
         HostRolloutState::Held => Tone::Warn,
-        HostRolloutState::RolledBack => Tone::Mute,
         _ => Tone::Neutral,
     }
 }
@@ -433,10 +350,12 @@ pub fn awaited_reboot(entry: &RolloutHost, now: DateTime<Utc>) -> Option<&HostRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use buckle_api::{HostStatus, Stands};
     use std::collections::BTreeMap;
 
     fn entry(state: HostRolloutState) -> RolloutHost {
         RolloutHost {
+            standing: Default::default(),
             host: "pi-1".into(),
             phase: "canary".into(),
             wave: Some(1),
@@ -469,10 +388,12 @@ mod tests {
             error_detail: None,
             run_id: None,
         }
+        .stand()
     }
 
     fn host(health: HealthSummary, connection: Connection) -> HostSummary {
         HostSummary {
+            standing: Default::default(),
             id: "pi-1".into(),
             kind: Default::default(),
             cluster: None,
@@ -501,41 +422,33 @@ mod tests {
     }
 
     #[test]
-    fn every_rollout_state_has_its_own_block_class_and_a_label() {
-        let mut classes: Vec<_> = LEGEND.iter().map(|s| host_state_class(*s)).collect();
+    fn every_state_has_its_own_mark() {
+        let mut classes = State::ALL.map(state_class).to_vec();
         classes.sort();
         classes.dedup();
-        assert_eq!(
-            classes.len(),
-            LEGEND.len(),
-            "two states would look the same"
-        );
-        for state in LEGEND {
-            assert!(!host_state_label(*state).is_empty());
-        }
+        assert_eq!(classes.len(), State::ALL.len(), "two would look the same");
     }
 
     #[test]
-    fn failure_is_danger_and_success_is_ok_everywhere() {
-        assert_eq!(host_state_tone(HostRolloutState::Failed), Tone::Danger);
-        assert_eq!(host_state_tone(HostRolloutState::Healthy), Tone::Ok);
-        assert_eq!(host_state_tone(HostRolloutState::Held), Tone::Warn);
-        assert_eq!(rollout_state_tone(RolloutState::Aborted), Tone::Danger);
-        assert_eq!(rollout_state_tone(RolloutState::Completed), Tone::Ok);
-        assert_eq!(rollout_state_tone(RolloutState::Paused), Tone::Warn);
-        assert_eq!(
-            rollout_state_tone(RolloutState::Skipped),
-            Tone::Mute,
-            "a superseded rollout did not fail"
-        );
-        assert_eq!(health_tone(HealthSummary::Failing), Tone::Danger);
-        assert_eq!(check_status_tone("FAIL"), Tone::Danger);
-        assert_eq!(check_status_tone("pass"), Tone::Ok);
-        assert_eq!(check_status_tone("something-new"), Tone::Neutral);
-        assert_eq!(outcome_tone("success"), Tone::Ok);
-        assert_eq!(outcome_tone("apply_failed"), Tone::Danger);
-        assert_eq!(outcome_tone("rolled_back"), Tone::Mute);
-        assert_eq!(outcome_tone("denied"), Tone::Warn);
+    fn what_a_server_says_in_words_has_a_state_too() {
+        for (said, state) in [
+            ("FAIL", State::Failed),
+            ("pass", State::Ok),
+            ("paused", State::Off),
+            ("something-new", State::Waiting),
+        ] {
+            assert_eq!(check_state(said), state, "{said}");
+        }
+        for (said, state) in [
+            ("success", State::Ok),
+            ("no_change", State::Ok),
+            ("apply_failed", State::Failed),
+            ("rolled_back", State::Failed),
+            ("denied", State::Failed),
+            ("superseded", State::Off),
+        ] {
+            assert_eq!(outcome_state(said), state, "{said}");
+        }
     }
 
     #[test]
@@ -545,7 +458,7 @@ mod tests {
             &healthy,
             Some(&host(HealthSummary::Healthy, Connection::Online)),
         );
-        assert_eq!(plain.classes, vec!["block", "block--healthy"]);
+        assert_eq!(plain.classes, vec!["block", "state--ok"]);
         assert_eq!(plain.label, "healthy");
 
         let regressed = block_look(
@@ -569,7 +482,7 @@ mod tests {
             &entry(HostRolloutState::Rebooting),
             Some(&host(HealthSummary::Healthy, Connection::Offline)),
         );
-        assert_eq!(rebooting.classes, vec!["block", "block--rebooting"]);
+        assert_eq!(rebooting.classes, vec!["block", "state--working"]);
     }
 
     #[test]
@@ -577,16 +490,16 @@ mod tests {
         let mut planned = entry(HostRolloutState::Planned);
         planned.needs_approval = true;
         assert!(
-            block_look(&planned, None)
+            block_look(&planned.stand(), None)
                 .classes
-                .contains(&"block--needs-approval")
+                .contains(&"state--needs-you")
         );
         let mut done = entry(HostRolloutState::Healthy);
         done.needs_approval = true;
         assert!(
-            !block_look(&done, None)
+            !block_look(&done.stand(), None)
                 .classes
-                .contains(&"block--needs-approval")
+                .contains(&"state--needs-you")
         );
         let mut waived = entry(HostRolloutState::Baking);
         waived.waived_checks = vec!["nomad/api".into()];

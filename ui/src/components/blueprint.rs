@@ -2,7 +2,7 @@
 //! module's resources drawn like the run report's steps, each with its
 //! state against drift and the latest run, and whether removal cleans it up.
 
-use crate::components::ui::Badge;
+use crate::components::ui::{Badge, state_icon};
 use crate::logic::tone::Tone;
 use buckle_api::{ClusterSpec, DriftItem, ResourceSummary, RunReport};
 use chrono::{DateTime, Utc};
@@ -38,7 +38,7 @@ fn resource_row(r: &Resource, spec: Option<&ClusterSpec>, now: DateTime<Utc>) ->
     html! {
         <li class={classes!("run-step", format!("run-step--{slug}"))}
             data-resource={format!("{}[{}]", r.kind, r.key)} data-state={slug}>
-            <span class={classes!("run-step__glyph", r.state.tone().class())} aria-hidden="true">{ r.state.glyph() }</span>
+            { state_icon(r.state.state()) }
             <div class="run-step__main">
                 <div class="run-step__head">
                     <Badge class="run-step__kind">{ r.kind.clone() }</Badge>

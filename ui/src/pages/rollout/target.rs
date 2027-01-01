@@ -21,9 +21,7 @@ use crate::logic::format::{count, relative, short, since, timestamp};
 use crate::logic::pipeline::{CheckStanding, host_checks};
 use crate::logic::plan::{attempt_options, host_tally};
 use crate::logic::ticker::{Ticker, of_target};
-use crate::logic::tone::{
-    Tone, host_error_headline, host_error_tone, host_state_label, host_state_tone,
-};
+use crate::logic::tone::{Tone, host_error_headline, host_error_tone, host_state_label, tone_of};
 use crate::logic::units;
 
 /// Whether an operator can force apply a host in this state: it is not
@@ -297,7 +295,7 @@ fn checks(phase: &RolloutPhase, h: &RolloutHost) -> Html {
         <ul class="tip-checks target-pane__checks" data-testid="target-checks" aria-label={format!("Health gate of {}", phase.name)}>
             { for checks.into_iter().filter(|(_, s)| *s != CheckStanding::Pending).map(|(check, standing)| html! {
                 <li data-check={check.clone()}>
-                    <Pill tone={standing.tone()} label={standing.label()} />
+                    <Pill state={standing.state()} label={standing.label()} />
                     <span class="mono">{ check }</span>
                 </li>
             }) }
@@ -334,7 +332,7 @@ fn ticker_view(t: &Ticker<'_>, t0: DateTime<Utc>, now: DateTime<Utc>) -> Html {
         let label = host_state_label(seg.state);
         let span = format!("{label}: {} to {}", since(seg.from, t0), if seg.ongoing { "now".to_string() } else { since(seg.until, t0) });
         html! {
-            <span class={classes!("ticker__seg", host_state_tone(seg.state).class(), seg.ongoing.then_some("ticker__seg--ongoing"))}
+            <span class={classes!("ticker__seg", tone_of(seg.state).class(), seg.ongoing.then_some("ticker__seg--ongoing"))}
                 style={format!("left: {left:.2}%; width: {:.2}%", (right - left).max(0.4))}
                 data-state={label.replace(' ', "-")} title={span}>
                 <span class="ticker__label">{ label }</span>
@@ -348,7 +346,7 @@ fn ticker_view(t: &Ticker<'_>, t0: DateTime<Utc>, now: DateTime<Utc>) -> Html {
             _ => format!("bake ends at {}", since(until, t0)),
         };
         html! {
-            <span class={classes!("ticker__seg", "ticker__seg--planned", host_state_tone(state).class())}
+            <span class={classes!("ticker__seg", "ticker__seg--planned", tone_of(state).class())}
                 style={format!("left: {left:.2}%; width: {:.2}%", right - left)}
                 {title} />
         }

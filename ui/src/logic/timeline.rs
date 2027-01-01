@@ -174,6 +174,7 @@ mod tests {
 
     fn rollout(id: &str, at: i64, action: bool) -> RolloutSummary {
         RolloutSummary {
+            standing: Default::default(),
             id: id.into(),
             name: None,
             revision: "r".into(),

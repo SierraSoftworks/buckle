@@ -222,17 +222,14 @@
   }
 
   &--failed,
-  &--unhealthy {
+  &--unhealthy,
+  &--rolled-back {
     border-left-color: var(--yi-danger);
   }
 
   &--blocked,
   &--indeterminate {
     border-left-color: var(--yi-warn);
-  }
-
-  &--rolled-back {
-    border-left-color: var(--bk-mute);
   }
 
   &--running {
@@ -369,11 +366,9 @@
     border-bottom: none;
   }
 
-  &__glyph {
-    color: var(--tone);
-    font-family: var(--yi-font-mono);
-    font-weight: 700;
-    text-align: center;
+  > .state-icon {
+    align-self: start;
+    margin-top: calc((1lh - 14px) / 2);
   }
 
   &__main {
@@ -466,7 +461,7 @@
   &--running {
     background: var(--yi-active-soft);
 
-    .run-step__glyph {
+    > .state-icon {
       animation: pulse 1.2s ease-in-out infinite;
     }
 
@@ -491,7 +486,7 @@
   }
 
   &--rolled-back .run-step__state {
-    color: var(--bk-mute);
+    color: var(--yi-danger);
   }
 
   &--pending .run-step__key,

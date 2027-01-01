@@ -14,9 +14,10 @@ use yewi::{Banner, NavTarget, Size, TabLink, TabNav, TabsVariant, Tone, attrs};
 
 use crate::api;
 use crate::app::{Route, use_auth};
+use crate::components::ui::StatusLine;
 use crate::components::{
     Button, Confirm, Empty, ErrorState, HostLink, Kind, Loading, MenuItem, PageHead, Refresh,
-    RouteLink, RunAction, SplitButton, host_state_pills, icons, use_host_approval, use_toast,
+    RouteLink, RunAction, SplitButton, icons, use_host_approval, use_toast,
 };
 use crate::hooks::{use_fetch, use_live_value, use_now};
 use crate::logic::fleet::{agents_behind, expected_version, matches_filter, same_version};
@@ -221,7 +222,7 @@ pub fn hosts() -> Html {
             });
             html! { <>
                 if !pending.is_empty() {
-                    <Banner tone={Tone::Info} class="pending" attrs={attrs! { "data-testid" => "pending-registrations" }}>
+                    <Banner tone={Tone::Warn} class="pending" attrs={attrs! { "data-testid" => "pending-registrations" }}>
                         <div class="pending__body">
                         <strong>{ format!("{} awaiting registration approval: ", pending.len()) }</strong>
                         { for pending.iter().map(|h| {
@@ -360,7 +361,7 @@ fn row(
         <tr data-host={h.id.clone()} class="yi-table__row yi-table__row--clickable" {onclick}>
             <td class="nowrap"><HostLink id={h.id.clone()} host={h.clone()} {now} /></td>
             <td class="cell-state nowrap" title={h.health_at.map(|at| format!("health read {} ago ({})", age(Some(at), now), timestamp(at)))}>
-                { host_state_pills(h) }
+                <StatusLine of={h.standing.clone()} />
                 // A reading is only worth a line of its own once it is old.
                 if let Some(at) = h.health_at.filter(|at| !offline && now - *at > chrono::Duration::hours(1)) {
                     <span class="cell-sub text-warn" title={timestamp(at)}>{ format!("read {} ago", age(Some(at), now)) }</span>

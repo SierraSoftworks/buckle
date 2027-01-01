@@ -18,7 +18,7 @@ use super::ui::{Copyable, HoverTip};
 use crate::app::Route;
 use crate::logic::format::{commit, count, relative, rollout_label, timestamp};
 use crate::logic::message::{Block, Message, is_claude};
-use crate::logic::tone::{revision_status_tone, rollout_state_label, rollout_state_tone};
+use crate::logic::tone::{revision_status_tone, rollout_state_label, tone_of};
 
 /// What a card shows of a commit: a revision where one is known, else what a
 /// rollout carries of its own.
@@ -117,7 +117,7 @@ pub fn commit_card(props: &CommitCardProps) -> Html {
     });
     // The rollout's name leads the subject, in the rollout's colour.
     let name = props.rollout.as_ref().map(|r| html! {
-        <span class={classes!("commit__rollout", rollout_state_tone(r.state).class())}
+        <span class={classes!("commit__rollout", tone_of(r.state).class())}
             title={format!("Rollout {} {}", rollout_label(&r.id), rollout_state_label(r.state))}>
             { rollout_label(&r.id) }
         </span>

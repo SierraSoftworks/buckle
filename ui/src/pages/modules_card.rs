@@ -5,7 +5,7 @@
 
 use buckle_api::{
     ActionInfo, DriftItem, HostCheck, HostDetail, ModuleReport, ModuleState, RemovalReport,
-    ResourceSummary, RunReport, RunSummary,
+    ResourceSummary, RunReport, RunSummary, State,
 };
 use yew::prelude::*;
 
@@ -16,6 +16,7 @@ use crate::components::RouteLink;
 use crate::components::blueprint::resource_steps;
 use crate::components::changes::Took;
 use crate::components::run_report::{health_bar, module_steps, removal_steps, run_summary};
+use crate::components::ui::state_icon;
 use crate::components::{
     ActionsButton, Button, Changes, Empty, ErrorBlock, ErrorState, Kind, Loading, Panel, Pill,
     suspended_pill,
@@ -28,9 +29,8 @@ use crate::logic::format::{commit, count, millis, relative, timestamp};
 use crate::logic::pause::{PauseAsk, attribution, offer, review_text};
 use crate::logic::run::{
     elapsed_ms, expanded_by_default, follow_run_list, module_label, module_slug, module_tally,
-    module_tone, resource_module, run_finished, run_label,
+    resource_module, run_finished, run_label,
 };
-use crate::logic::tone::Tone;
 use crate::store::use_live;
 
 #[derive(Properties, PartialEq)]
@@ -401,7 +401,7 @@ fn workload_detail(
                 <h4 class="subhead">
                     { "In the run" }
                     if let Some(m) = module {
-                        { " " }<Pill tone={module_tone(m.state)} label={module_label(m.state)} />
+                        { " " }<Pill state={State::from(m.state)} label={module_label(m.state)} />
                     }
                 </h4>
                 { match (module, removals.is_empty()) {
@@ -433,21 +433,23 @@ pub(super) fn state_pill(
 ) -> Html {
     match r.state {
         WorkloadState::Failing => {
-            html! { <Pill tone={Tone::Danger} label="failing" title={r.reason.clone()} /> }
+            html! { <Pill state={State::Failed} label="failing" title={r.reason.clone()} /> }
         }
         WorkloadState::Deploying => {
-            html! { <Pill tone={Tone::Active} label={if cluster { "deploying" } else { "applying" }} /> }
+            html! { <Pill state={State::Working} label={if cluster { "deploying" } else { "applying" }} /> }
         }
         WorkloadState::Suspended => match &r.paused {
             Some(p) => suspended_pill(p, now),
-            None => html! { <Pill tone={Tone::Mute} label="suspended" /> },
+            None => html! { <Pill state={State::Off} label="suspended" /> },
         },
         // The norm, said quietly.
-        WorkloadState::Running if r.checks.1 > 0 => {
-            html! { <span class="muted">{ "healthy" }</span> }
+        WorkloadState::Running | WorkloadState::NotApplied => {
+            let label = match r.state {
+                WorkloadState::Running if r.checks.1 > 0 => "healthy",
+                state => state.label(),
+            };
+            html! { <span class="standing muted">{ state_icon(r.state.into()) }{ label }</span> }
         }
-        WorkloadState::Running => html! { <span class="muted">{ "running" }</span> },
-        WorkloadState::NotApplied => html! { <span class="muted">{ "not applied yet" }</span> },
     }
 }
 
@@ -510,7 +512,7 @@ fn workload_row(
                             let running = live && m.state == ModuleState::Running;
                             html! { <>
                                 <div class="run-cell__line">
-                                    <Pill tone={module_tone(m.state)} label={module_label(m.state)} />
+                                    <Pill state={State::from(m.state)} label={module_label(m.state)} />
                                     if let Some(took) = elapsed_ms(m.duration_ms, m.started_at, m.finished_at, now, running).map(millis) {
                                         <Took label={took} {running} />
                                     }
@@ -576,7 +578,7 @@ fn resources_cell(d: &HostDetail, module: &str, run: Option<&RunReport>) -> Html
     html! { <>
         { count(m.resources.len(), "resource", "resources") }
         if state.is_problem() {
-            { " " }<Pill tone={state.tone()} label={state.label()} />
+            { " " }<Pill state={state.state()} label={state.label()} />
         }
         <span class="cell-sub muted" title="Deleted from the host if the revision drops them">{ format!("{} tagged for cleanup", m.cleanup()) }</span>
     </> }

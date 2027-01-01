@@ -5,25 +5,14 @@ use std::collections::BTreeMap;
 
 use buckle_api::{
     HealthSummary, HostRolloutState, LiveEvent, PlanGroup, StackOutputView, StackReader,
-    StackReaderKind, StackSummary, TargetKind,
+    StackReaderKind, StackSummary, State, TargetKind,
 };
 use serde_json::Value;
 
 use super::format::count;
-use super::tone::{Tone, host_state_label, host_state_tone};
 use super::units;
 
-/// The one thing to know about a stack. In sync has no tone: a list shows
-/// only the unusual as a pill.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Standing {
-    pub what: What,
-    pub tone: Option<Tone>,
-    pub label: String,
-    /// What the label leaves out.
-    pub detail: Option<String>,
-}
-
+/// What there is to do about a stack; how it stands is its `standing`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum What {
     /// The run that holds its lock lost its host.
@@ -31,29 +20,14 @@ pub enum What {
     NeedsApproval,
     /// A rollout is on it, or stopped at it.
     InRollout,
-    NoRunner,
-    Failing,
-    /// It left the repository, and no rollout has let go of it yet.
-    Leaving,
     Drifted,
-    NoState,
-    InSync,
+    /// Nothing of its own.
+    Settled,
 }
 
-impl Standing {
-    fn new(what: What, tone: Tone, label: &str, detail: Option<String>) -> Self {
-        Self {
-            what,
-            tone: Some(tone),
-            label: label.to_owned(),
-            detail,
-        }
-    }
-
-    pub fn attention(&self) -> bool {
-        !matches!(self.what, What::InSync | What::NoState)
-            && !matches!(self.tone, Some(Tone::Active | Tone::Neutral))
-    }
+/// Whether a person is asked for something, or something went wrong.
+pub fn attention(s: &StackSummary) -> bool {
+    s.standing.state <= State::NeedsYou
 }
 
 /// `4 resources changed outside Buckle`.
@@ -64,64 +38,26 @@ pub fn drift_text(n: usize) -> String {
     )
 }
 
-/// The worst of what there is to say about `s`.
-pub fn standing(s: &StackSummary) -> Standing {
+/// The most pressing thing about `s`, as the server orders them.
+pub fn what(s: &StackSummary) -> What {
     use HostRolloutState as S;
-    if let Some(lock) = &s.lock
-        && !lock.online
-        && !lock.finished
-    {
-        let doing = match lock.operation.as_str() {
-            "import" => "importing its state",
-            _ => "applying it",
-        };
-        let detail = format!("{} went offline while {doing}", lock.host);
-        return Standing::new(What::Stranded, Tone::Danger, "locked", Some(detail));
-    }
     let entry = s.rollout.as_ref().map(|r| &r.entry);
-    if entry.is_some_and(|e| e.needs_approval) {
-        return Standing::new(What::NeedsApproval, Tone::Info, "needs approval", None);
-    }
-    if let Some(e) = entry
-        && !matches!(e.state, S::Pending | S::Planned | S::Healthy | S::Skipped)
+    if s.lock.as_ref().is_some_and(|l| !l.online && !l.finished) {
+        What::Stranded
+    } else if entry.is_some_and(|e| e.needs_approval) {
+        What::NeedsApproval
+    } else if entry
+        .is_some_and(|e| !matches!(e.state, S::Pending | S::Planned | S::Healthy | S::Skipped))
     {
-        return Standing::new(
-            What::InRollout,
-            host_state_tone(e.state),
-            host_state_label(e.state),
-            e.error.clone(),
-        );
-    }
-    if let Some(why) = &s.waiting {
-        return Standing::new(What::NoRunner, Tone::Warn, "no runner", Some(why.clone()));
-    }
-    if s.health == HealthSummary::Failing {
-        return Standing::new(What::Failing, Tone::Danger, "failing", None);
-    }
-    if !s.declared {
-        return Standing::new(
-            What::Leaving,
-            Tone::Neutral,
-            "removed",
-            Some("no longer in the repository".into()),
-        );
-    }
-    if !s.drift.is_empty() {
-        return Standing::new(
-            What::Drifted,
-            Tone::Warn,
-            "drifted",
-            Some(drift_text(s.drift.len())),
-        );
-    }
-    if s.state.is_none() && s.applied_revision.is_none() {
-        return Standing::new(What::NoState, Tone::Neutral, "no state", None);
-    }
-    Standing {
-        what: What::InSync,
-        tone: None,
-        label: "in sync".into(),
-        detail: None,
+        What::InRollout
+    } else if !s.drift.is_empty()
+        && s.waiting.is_none()
+        && s.health != HealthSummary::Failing
+        && s.declared
+    {
+        What::Drifted
+    } else {
+        What::Settled
     }
 }
 
@@ -152,10 +88,9 @@ impl StackAction {
 /// The actions that fit where `s` stands, the likeliest first.
 pub fn actions(s: &StackSummary) -> Vec<StackAction> {
     use StackAction as A;
-    let what = standing(s).what;
     let checkable = s.applied_revision.is_some() && s.host.is_some() && s.waiting.is_none();
     let mut out = Vec::new();
-    match what {
+    match what(s) {
         What::NeedsApproval => out.push(A::Approve),
         What::Stranded => out.push(A::Unlock),
         What::Drifted => out.push(A::Reapply),
@@ -389,6 +324,7 @@ mod tests {
 
     fn stack() -> StackSummary {
         StackSummary {
+            standing: Default::default(),
             name: "dns".into(),
             info: StackInfo {
                 runner: "home".into(),
@@ -425,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stack_shows_the_worst_first() {
+    fn a_stack_offers_what_its_worst_calls_for_first() {
         type Change = fn(&mut StackSummary);
         let drift = DriftItem {
             module: "dns".into(),
@@ -440,11 +376,11 @@ mod tests {
             ..stack()
         };
         let cases: [(StackSummary, Change, What, StackAction); 6] = [
-            (stack(), |_| {}, What::InSync, StackAction::CheckDrift),
+            (stack(), |_| {}, What::Settled, StackAction::CheckDrift),
             (
                 stack(),
                 |s| s.lock = lock(true, false),
-                What::InSync,
+                What::Settled,
                 StackAction::CheckDrift,
             ),
             (
@@ -460,19 +396,19 @@ mod tests {
                     s.state = None;
                     s.applied_revision = None;
                 },
-                What::NoState,
+                What::Settled,
                 StackAction::PushState,
             ),
             (
                 stack(),
                 |s| s.waiting = Some("pi-1 is offline".into()),
-                What::NoRunner,
+                What::Settled,
                 StackAction::Reapply,
             ),
         ];
         for (mut s, change, what, first) in cases {
             change(&mut s);
-            assert_eq!(standing(&s).what, what);
+            assert_eq!(super::what(&s), what);
             assert_eq!(actions(&s).first(), Some(&first), "{what:?}");
         }
     }

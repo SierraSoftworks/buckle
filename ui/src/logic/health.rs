@@ -2,11 +2,9 @@
 //! readings folded into equal time buckets, each taking the worst state of
 //! its checks, for the run report's health bar.
 
-use buckle_api::HealthResultDto;
+use buckle_api::{HealthResultDto, State};
 use chrono::{DateTime, Duration, Utc};
 use std::collections::BTreeMap;
-
-use super::tone::Tone;
 
 /// A reading's state, least to most severe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -33,12 +31,12 @@ impl CheckState {
         }
     }
 
-    pub fn tone(self) -> Tone {
+    pub fn state(self) -> State {
         match self {
-            Self::Pass => Tone::Ok,
-            Self::Paused | Self::Informational => Tone::Mute,
-            Self::Unknown => Tone::Warn,
-            Self::Fail => Tone::Danger,
+            Self::Pass => State::Ok,
+            Self::Paused | Self::Informational => State::Off,
+            Self::Unknown => State::Waiting,
+            Self::Fail => State::Failed,
         }
     }
 

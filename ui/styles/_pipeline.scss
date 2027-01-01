@@ -1,5 +1,6 @@
 // The rollout pipeline (design §10, §12): stages as columns, hosts as
-// rounded blocks, gates as barriers between them.
+// rounded blocks (their marks are in _states), gates as barriers between
+// them.
 @use 'tokens' as *;
 
 .pipeline {
@@ -192,16 +193,16 @@
   }
 
   &--awaiting {
-    color: var(--yi-info);
+    color: var(--yi-warn);
 
     .gate__bar {
-      border-color: var(--yi-info);
+      border-color: var(--yi-warn);
     }
 
     // The tint over an opaque surface, so the bar does not show through.
     .gate__icon {
-      border-color: var(--yi-info);
-      background: linear-gradient(var(--yi-info-soft), var(--yi-info-soft)), var(--yi-surface);
+      border-color: var(--yi-warn);
+      background: linear-gradient(var(--yi-warn-soft), var(--yi-warn-soft)), var(--yi-surface);
     }
   }
 
@@ -220,12 +221,9 @@
 
 .block {
   position: relative;
-  display: block;
   width: var(--bk-block);
   height: var(--bk-block);
-  border: 1px solid transparent;
-  border-radius: 4px;
-  background: var(--yi-neutral-soft);
+  border-radius: 5px;
   text-decoration: none;
   transition:
     transform var(--yi-duration-fast) var(--yi-ease),
@@ -240,74 +238,6 @@
   &:focus-visible {
     transform: scale(1.18);
     z-index: 5;
-  }
-
-  &--pending {
-    background: transparent;
-    border-color: var(--yi-line-strong);
-  }
-
-  &--plan-pending {
-    background: transparent;
-    border: 1px dashed var(--yi-neutral);
-  }
-
-  &--planned {
-    background: var(--yi-info-soft);
-    border-color: color-mix(in srgb, var(--yi-info) 70%, transparent);
-  }
-
-  &--held {
-    background: var(--yi-warn);
-  }
-
-  &--applying {
-    background: var(--yi-active);
-  }
-
-  // Gone for a reboot on purpose: in flight, but hollow until it is back.
-  &--rebooting {
-    background: var(--yi-active-soft);
-    border: 1px dashed var(--yi-active);
-  }
-
-  &--baking {
-    background: var(--yi-active);
-    animation: bake 1.8s ease-in-out infinite;
-  }
-
-  &--healthy {
-    background: var(--yi-ok);
-  }
-
-  &--failed {
-    background: var(--yi-danger);
-  }
-
-  &--rolled-back {
-    background: var(--bk-mute);
-  }
-
-  &--skipped {
-    background: repeating-linear-gradient(
-      135deg,
-      var(--yi-neutral-soft) 0 3px,
-      transparent 3px 6px
-    );
-    border-color: var(--yi-line-strong);
-  }
-
-  // A plan waiting for its approval: a dot in the block, so a stage full
-  // of them still reads as a grid rather than a tangle of outlines.
-  &--needs-approval::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    margin: auto;
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--yi-info);
   }
 
   &--regressed {
@@ -338,6 +268,14 @@
     border-radius: 3px;
     transform: rotate(var(--turn)) scale(var(--size));
 
+    &::before {
+      transform: rotate(calc(-1 * var(--turn)));
+    }
+
+    &.state--working {
+      --state-half: 45deg;
+    }
+
     &:hover,
     &:focus-visible,
     &.block--selected {
@@ -345,15 +283,12 @@
     }
   }
 
-  // Held for an earlier stage or an executor: hollow, whatever it planned.
-  &--waiting {
-    background: transparent;
-    border: 1px dashed var(--yi-info);
-  }
-
   // A workload leaving the cluster: struck through, whatever its state.
-  &--removal {
-    background-image: linear-gradient(
+  &--removal::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
       135deg,
       transparent calc(50% - 1px),
       var(--yi-fg-muted) calc(50% - 1px),
@@ -386,38 +321,13 @@
   }
 
   &--legend {
-    --bk-block: 12px;
+    --bk-block: 14px;
     cursor: default;
-    display: inline-block;
-    animation: none;
+    display: inline-grid;
 
     &:hover {
       transform: none;
     }
-  }
-}
-
-// The block's fill pulses, not its opacity, which says whether it is picked
-// out.
-@keyframes bake {
-  50% {
-    background-color: color-mix(in srgb, var(--yi-active) 55%, transparent);
-  }
-}
-
-// Where a step or module stands, as an icon in its tone.
-.standing {
-  display: inline-flex;
-  align-self: center;
-  color: var(--tone);
-
-  &.tone-neutral {
-    color: var(--yi-fg-subtle);
-  }
-
-  .icon {
-    width: 14px;
-    height: 14px;
   }
 }
 
@@ -476,9 +386,8 @@
       align-items: baseline;
     }
 
-    .standing {
-      align-self: start;
-      margin-top: 0.15rem;
+    .state-icon {
+      --state-size: 12px;
     }
 
     li.small {

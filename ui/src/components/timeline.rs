@@ -6,7 +6,7 @@
 //! A schedule's rollouts carry an alarm clock and the scheduled colour, with
 //! its next occurrence (faded, striped) above everything that happened.
 
-use buckle_api::{ActionRun, RevisionSummary, RolloutState, RolloutSummary, ScheduleInfo};
+use buckle_api::{ActionRun, RevisionSummary, RolloutState, RolloutSummary, ScheduleInfo, State};
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 
@@ -17,7 +17,7 @@ use super::revision::{RevisionAsk, RolloutProgress, revision_item};
 use super::{Pill, RouteLink};
 use crate::app::Route;
 use crate::logic::format::{count, relative, rollout_label, short_duration, timestamp};
-use crate::logic::run::{run_label, run_tone};
+use crate::logic::run::run_label;
 use crate::logic::timeline::{Entry, Show, entries};
 use crate::logic::tone::rollout_state_label;
 
@@ -182,7 +182,7 @@ fn action_run(r: &ActionRun, now: DateTime<Utc>) -> Html {
         { operator(r.actor.as_deref()) }
         { when(r.started_at, now) }
         <span>{ "on " }<span class="action-entry__target">{ r.target.clone() }</span></span>
-        <Pill tone={run_tone(r.state)} label={run_label(r.state)} title={r.error.clone().map(AttrValue::from)} />
+        <Pill state={State::from(r.state)} label={run_label(r.state)} title={r.error.clone().map(AttrValue::from)} />
         if let Some(t) = took { <Took label={t} /> }
         if let Some(e) = &r.error { <span class="action-entry__error text-danger" title={e.clone()}>{ e.clone() }</span> }
     </> };
@@ -260,7 +260,7 @@ fn upcoming(s: &ScheduleInfo, at: DateTime<Utc>, now: DateTime<Utc>) -> Html {
         title,
         meta,
         html! {},
-        html! { <>{ action_key(&s.module, &s.action) }<Pill tone={crate::logic::tone::Tone::Neutral} label="Next" /></> },
+        html! { <>{ action_key(&s.module, &s.action) }<Pill state={State::Waiting} label="next" /></> },
     )
 }
 
@@ -275,7 +275,7 @@ fn skipped(s: &ScheduleInfo, at: DateTime<Utc>, now: DateTime<Utc>) -> Html {
     let meta = html! { <>
         { schedule_name(&s.name, Some((&s.cron, &s.timezone))) }
         { when(at, now) }
-        <Pill tone={crate::logic::tone::Tone::Neutral} label="Skipped" title={Some(AttrValue::from(why.clone()))} />
+        <Pill state={State::Off} label="skipped" title={Some(AttrValue::from(why.clone()))} />
         <span class="action-entry__error" title={why.clone()}>{ why }</span>
     </> };
     entry(

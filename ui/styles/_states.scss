@@ -1,0 +1,120 @@
+// The six states. Each has a colour and a mark, the same on a pipeline
+// block, in a pill and in a line of text, so that they differ by shape as
+// well as colour.
+@use 'tokens' as *;
+
+.state--waiting {
+  --state: var(--yi-fg-muted);
+}
+
+.state--working {
+  --state: var(--yi-active);
+}
+
+.state--needs-you {
+  --state: var(--yi-warn);
+}
+
+.state--ok {
+  --state: var(--yi-ok);
+}
+
+.state--failed {
+  --state: var(--yi-danger);
+}
+
+.state--off {
+  --state: var(--yi-fg-subtle);
+}
+
+.state-icon {
+  flex: none;
+  width: var(--state-size, 14px);
+  height: var(--state-size, 14px);
+  border-radius: 4px;
+  vertical-align: middle;
+}
+
+.state-icon,
+.block {
+  display: inline-grid;
+  place-items: center;
+  box-sizing: border-box;
+  border: 1.5px solid var(--state);
+  background: transparent;
+
+  &::before {
+    color: var(--yi-bg);
+    font: 800 calc(var(--state-size, 14px) * 0.72) / 1 var(--yi-font-sans, sans-serif);
+  }
+
+  &.state--working {
+    background: linear-gradient(var(--state-half, 90deg), var(--state) 50%, transparent 50%);
+  }
+
+  &.state--needs-you,
+  &.state--ok,
+  &.state--failed {
+    background: var(--state);
+  }
+
+  &.state--needs-you::before {
+    content: "!";
+  }
+
+  &.state--ok::before {
+    content: "✓";
+  }
+
+  &.state--failed::before {
+    content: "×";
+    font-size: calc(var(--state-size, 14px) * 0.95);
+  }
+
+  &.state--off {
+    border-color: var(--yi-line-strong);
+    background: repeating-linear-gradient(135deg, var(--yi-line-strong) 0 1.5px, transparent 1.5px 4px);
+  }
+}
+
+.block {
+  --state-size: var(--bk-block);
+}
+
+// How something stands: its mark, the name of its state, then the message.
+.standing {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 0.4rem;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+
+  .state-icon {
+    margin-top: calc((1lh - var(--state-size, 14px)) / 2);
+  }
+
+  &__text {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow-wrap: anywhere;
+  }
+
+  b {
+    color: var(--state);
+    display: inline-block;
+    font-weight: 600;
+
+    &::first-letter {
+      text-transform: uppercase;
+    }
+  }
+}
+
+.pill .state-icon {
+  --state-size: 11px;
+
+  border-radius: 3px;
+}

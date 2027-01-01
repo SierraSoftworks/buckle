@@ -68,7 +68,7 @@ describe("hosts table", () => {
     await row.getByRole("link", { name: "hz-3", exact: true }).hover();
     const card = page.getByTestId("host-card");
     await card.waitFor();
-    for (const want of [/healthy/, /drifted/, /debian\/bookworm/]) assert.match(await card.textContent(), want);
+    for (const want of [/needs you/, /changed outside buckle/i, /debian\/bookworm/]) assert.match(await card.textContent(), want);
     await row.locator("td").nth(3).click();
     assert.equal(await heading(page), "hz-3");
     await close();
@@ -129,7 +129,7 @@ describe("registration and forgetting", () => {
     assert.equal(await dialog.getByRole("textbox", { name: "Version" }).inputValue(), "2.0.0-dev.5");
     await dialog.getByRole("button", { name: "Upgrade agent", exact: true }).click();
     await page.getByRole("status").filter({ hasText: "lab-3 will upgrade its agent to 2.0.0-dev.5" }).waitFor();
-    await page.getByText("upgrading to 2.0.0-dev.5").waitFor();
+    await page.locator('.page-head .standing[data-standing="working"]', { hasText: "Upgrading to 2.0.0-dev.5" }).waitFor();
     await close();
   });
 
@@ -140,7 +140,7 @@ describe("registration and forgetting", () => {
     assert.match(await dialog.getByTestId("upgrade-all-hosts").textContent(), /lab-3 from 2\.0\.0-dev\.3/);
     await dialog.getByRole("button", { name: "Upgrade 1 agent", exact: true }).click();
     await page.getByRole("status").filter({ hasText: "1 agent will upgrade to 2.0.0-dev.5" }).waitFor();
-    await page.locator('tr[data-host="lab-3"]').getByText("upgrading to 2.0.0-dev.5").waitFor();
+    await page.locator('tr[data-host="lab-3"] .standing', { hasText: "Upgrading to 2.0.0-dev.5" }).waitFor();
     // Nothing is left behind, so the action goes away.
     await eventually(async () => assert.equal(await page.getByRole("button", { name: "Upgrade all agents…" }).count(), 0));
     await close();

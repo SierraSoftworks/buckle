@@ -1,12 +1,10 @@
 //! The rollout pipeline (design §10, §12): stages as columns, every host a
-//! rounded block coloured by its rollout state and health, the gate before
+//! rounded block with the mark of its state, the gate before
 //! each stage drawn as a barrier, and the bake countdown on the stage header.
 //! Hover or focus a block for its target's card; press it to open the target
 //! (its page, or wherever `on_pick` shows it). A stage's hosts come first,
 //! as squares; its Terraform stacks follow as round blocks, then each
 //! cluster's workloads in a section under the cluster's name, as diamonds.
-//! A block is hollow while it waits for an earlier step, a need, its runner
-//! or its cluster's steward.
 //!
 //! The rollout page and the Overview draw the same pipeline: what either
 //! needs of the fleet and of the targets' runs, it hands over whole, and
@@ -14,7 +12,9 @@
 
 use std::rc::Rc;
 
-use buckle_api::{Fleet, HostRolloutState, HostSummary, RolloutDetail, RolloutHost, TargetKind};
+use buckle_api::{
+    Fleet, HostRolloutState, HostSummary, RolloutDetail, RolloutHost, State, TargetKind,
+};
 use chrono::{DateTime, Utc};
 use gloo_timers::callback::Timeout;
 use wasm_bindgen::JsCast;
@@ -39,8 +39,7 @@ use crate::logic::live::apply_fleet;
 use crate::logic::pipeline::{Gate, GateKind, GateState, OUTSIDE_STAGE, Stage, fleet_map, layout};
 use crate::logic::run::doing;
 use crate::logic::tone::{
-    LEGEND, block_look, host_state_class, host_state_label, outside_block_look, phase_state_label,
-    phase_state_tone,
+    block_look, host_state_label, outside_block_look, phase_state_label, state_class,
 };
 use crate::logic::units;
 
@@ -67,7 +66,7 @@ pub struct PipelineProps {
     /// not what has left the fleet since.
     #[prop_or_default]
     pub whole_fleet: bool,
-    /// A key to the block colours below the stages.
+    /// A key to the blocks' marks below the stages.
     #[prop_or_default]
     pub legend: bool,
     /// The targets to pick out, by key: the others are dimmed.
@@ -317,18 +316,14 @@ fn legend(has_cluster: bool, has_stack: bool, has_removal: bool) -> Html {
         }
     };
     html! {
-        <ul class="legend" aria-label="Block colours">
-            { for LEGEND.iter().map(|s| item(classes!(host_state_class(*s)), host_state_label(*s))) }
-            { item(classes!("block--healthy", "block--regressed"), "health failing") }
-            { item(classes!("block--planned", "block--needs-approval"), "needs approval") }
-            { item(classes!("block--failed", "block--attention"), "needs attention") }
-            if has_stack { { item(classes!("block--healthy", "block--stack"), "stack") } }
-            if has_cluster { { item(classes!("block--healthy", "block--cluster"), "workload") } }
-            if has_cluster || has_stack {
-                { item(classes!("block--planned", "block--cluster", "block--waiting"), "waiting (need, limit, steward, runner)") }
-            }
+        <ul class="legend" aria-label="Block marks">
+            { for State::ALL.iter().map(|s| item(classes!(state_class(*s)), s.label())) }
+            { item(classes!("state--ok", "block--regressed"), "health failing") }
+            { item(classes!("state--failed", "block--attention"), "rollback failed") }
+            if has_stack { { item(classes!("state--ok", "block--stack"), "stack") } }
+            if has_cluster { { item(classes!("state--ok", "block--cluster"), "workload") } }
             if has_removal {
-                { item(classes!("block--planned", "block--cluster", "block--removal"), "removing") }
+                { item(classes!("state--waiting", "block--cluster", "block--removal"), "removing") }
             }
         </ul>
     }
@@ -425,7 +420,7 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
             <header class="stage__head">
                 <div class="stage__title">
                     <h3 class="stage__name">{ phase.name.clone() }</h3>
-                    <Pill tone={phase_state_tone(phase.state)} label={phase_state_label(phase.state)} />
+                    <Pill state={State::from(phase.state)} label={phase_state_label(phase.state)} title={phase.standing.message.clone()} />
                 </div>
                 <div class="stage__meta">
                     <span>{ tally.join(" · ") }</span>
@@ -507,7 +502,6 @@ fn block(entry: &RolloutHost, props: &PipelineProps, on_pick: &Option<Callback<S
     let key = units::key(entry);
     let mut look = block_look(entry, target(props, entry));
     if let Some(w) = waiting(entry) {
-        look.classes.push("block--waiting");
         look.label.push_str(&format!(", {}", w.describe()));
     }
     let selected = props.selected.as_deref() == Some(key.as_str());

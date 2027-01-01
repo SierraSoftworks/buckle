@@ -43,7 +43,7 @@ pub use commit::{Commit, CommitCard};
 pub use countdown::Countdown;
 pub use diff::{DiffView, secret_text};
 pub use error_block::ErrorBlock;
-pub use host_card::{HostLink, host_state_pills};
+pub use host_card::HostLink;
 pub use json_tree::JsonTree;
 pub use link::RouteLink;
 pub use meter::{Meter, Segment};

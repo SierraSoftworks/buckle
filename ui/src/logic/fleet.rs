@@ -193,6 +193,7 @@ mod tests {
 
     fn host(id: &str) -> HostSummary {
         HostSummary {
+            standing: Default::default(),
             id: id.into(),
             kind: Default::default(),
             cluster: None,
