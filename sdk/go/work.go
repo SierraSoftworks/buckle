@@ -72,6 +72,8 @@ type planned struct {
 	unit   *Unit
 	steps  []Step
 	digest string
+	// What an approval is for, where it is for less than all of it.
+	approval string
 }
 
 func (p *plugin) unitOn(ctx context.Context, scope *pluginpb.Scope, path, revision string, removed bool) (*Unit, error) {
@@ -137,7 +139,15 @@ func (p *plugin) planUnit(ctx context.Context, scope *pluginpb.Scope, work *plug
 		return nil, fmt.Errorf("the plan of %s has %d MB of text, and the server takes %d", unit.Path, size>>20, longest>>20)
 	}
 	_, key := p.lane(scope.Target).last()
-	return &planned{unit, steps, digest(unit, steps, key)}, nil
+	plan := &planned{unit: unit, steps: steps, digest: digest(unit, steps, key)}
+	if d.LooseApproval {
+		var same []Step
+		for _, step := range steps {
+			same = append(same, Step{ID: step.ID, Kind: step.Kind})
+		}
+		plan.approval = digest(unit, same, key)
+	}
+	return plan, nil
 }
 
 // digest is the same for the same plan alone. What a plan says may hold secrets
@@ -170,11 +180,13 @@ func (s *session) plan(ctx context.Context, m *pluginpb.Plan) {
 			return
 		}
 		said := &pluginpb.Planned{Scope: m.Scope, Revision: m.Work.Revision}
-		if plan, err := s.planUnit(ctx, m.Scope, m.Work); err != nil {
+		if plan, err := s.planUnit(ctx, m.Scope, m.Work); s.ctx.Err() != nil {
+			return
+		} else if err != nil {
 			s.failed("no plan", m.Scope, err)
 			said.Error = inOneLine(err)
 		} else {
-			said.Digest, said.Steps = plan.digest, plan.changes()
+			said.Digest, said.ApprovalDigest, said.Steps = plan.digest, plan.approval, plan.changes()
 		}
 		s.tellPlanned(said)
 	})
@@ -226,7 +238,7 @@ func (p *plugin) apply(m *pluginpb.Apply) {
 	unit := strings.Join(m.Scope.GetUnits(), " ")
 	ctx, stop := context.WithCancelCause(p.life)
 	l.mu.Lock()
-	l.stop[unit] = stop
+	l.runs[m.Run] = running{unit, stop}
 	l.mu.Unlock()
 	go func() {
 		defer stop(nil)
@@ -235,7 +247,7 @@ func (p *plugin) apply(m *pluginpb.Apply) {
 		began := time.Now()
 		done := p.carryOut(ctx, m)
 		l.mu.Lock()
-		delete(l.stop, unit)
+		delete(l.runs, m.Run)
 		l.mu.Unlock()
 		if done == nil {
 			return
@@ -258,12 +270,14 @@ func (p *plugin) carryOut(ctx context.Context, m *pluginpb.Apply) *pluginpb.Fini
 	if ctx.Err() != nil {
 		err = context.Cause(ctx)
 	}
-	if err != nil || plan.digest != m.Digest && !m.AnyPlan && m.Back == nil {
+	approved := err == nil && (plan.digest == m.Digest || m.AnyPlan || m.Back != nil ||
+		plan.approval != "" && plan.approval == m.ApprovalDigest)
+	if !approved {
 		said := &pluginpb.Planned{Scope: m.Scope, Run: m.Run, Revision: revision}
 		if err != nil {
 			said.Error = inOneLine(err)
 		} else {
-			said.Digest, said.Steps = plan.digest, plan.changes()
+			said.Digest, said.ApprovalDigest, said.Steps = plan.digest, plan.approval, plan.changes()
 		}
 		p.Log.Info("not applied: the server shows why", "units", m.Scope.GetUnits())
 		p.reports.drop(m.Run)

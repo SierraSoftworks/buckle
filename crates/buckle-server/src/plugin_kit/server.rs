@@ -42,6 +42,8 @@ pub struct State {
     pub states: BTreeMap<(String, String), Vec<Vec<u8>>>,
     /// Takes no state, as if another run had kept a newer one.
     pub outdated: bool,
+    /// What was not taken while `outdated`.
+    pub refused: Option<Vec<u8>>,
     /// How often a state was offered.
     pub offered: u32,
 }
@@ -253,8 +255,14 @@ impl plugins_server::Plugins for Served {
             return Err(Status::data_loss("the state does not match its digest"));
         }
         let outdated = state.outdated;
+        if outdated {
+            state.refused = Some(data);
+            return Err(Status::failed_precondition(
+                "Another run has kept a newer state (this is part of the test).",
+            ));
+        }
         let kept = state.states.entry((target, unit)).or_default();
-        if outdated || replaces != kept.len() as u64 {
+        if replaces != kept.len() as u64 {
             return Err(Status::failed_precondition(format!(
                 "The state offered would replace version {replaces}, and the newest is another."
             )));

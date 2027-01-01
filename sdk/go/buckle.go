@@ -209,7 +209,7 @@ type Step struct {
 	// Diff is what would be different. See Diff. People approve what they read
 	// here and in Summary, so all that Do changes has to be in one of them. Secret
 	// values may be: the server takes them out before anybody sees them. What a
-	// Run does has to be in Summary: nobody is shown its diff. What is known only
+	// Run or a Delete does has to be in Summary: nobody is shown its diff. What is known only
 	// once an earlier step is done, such as an id, is best said in words.
 	Diff string
 	// Do does it. An error stops the run. No step begins once ctx has ended.

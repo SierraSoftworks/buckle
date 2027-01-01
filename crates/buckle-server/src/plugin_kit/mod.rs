@@ -70,6 +70,9 @@ pub struct Outcome {
     pub findings: Vec<Finding>,
     /// Units that were made and could not be removed again.
     pub left: Vec<String>,
+    /// Units that the plugin was killed over before it had kept a state of what it
+    /// made.
+    pub unsure: Vec<String>,
     /// Somebody stopped it before everything was tried.
     pub stopped: bool,
 }
@@ -167,6 +170,7 @@ struct Kit<'a> {
     levels: Vec<Vec<Spot>>,
     /// What the plugin may have made and not removed.
     there: BTreeSet<Spot>,
+    unsure: Vec<String>,
     runs: u32,
     findings: Vec<Finding>,
     told: &'a (dyn Fn(&Finding) + Sync),
@@ -227,6 +231,7 @@ impl Suite {
             hello: v3::Register::default(),
             levels: Vec::new(),
             there: BTreeSet::new(),
+            unsure: Vec::new(),
             runs: 0,
             findings: Vec::new(),
             told,
@@ -243,6 +248,7 @@ impl Suite {
         drop(kit.running.take());
         serving.abort();
         Ok(Outcome {
+            unsure: kit.unsure,
             left: kit.there.iter().map(Spot::to_string).collect(),
             findings: kit.findings,
             stopped,
@@ -364,11 +370,7 @@ impl Kit<'_> {
             "Killed during an apply, it comes back and finishes the work",
             came,
         )?;
-        let first = self.levels[0][0].driver.clone();
-        let drivers = self.hello.drivers.iter();
-        let keeps = drivers
-            .filter(|d| d.name == first)
-            .any(|d| d.traits.is_some_and(|t| t.state));
+        let keeps = self.spots().iter().any(|s| self.keeps(&s.driver));
         let what = "A run whose state the server did not take has failed";
         if keeps {
             let came = self.keeps_state().await;
@@ -813,6 +815,18 @@ impl Kit<'_> {
                     "{spot} is not there, and its plan has nothing to do."
                 ));
             }
+            use v3::change::Kind;
+            let changes = plan.steps.iter().filter(|s| {
+                let kind = s.kind();
+                matches!(kind, Kind::Update | Kind::Replace | Kind::Delete)
+            });
+            let changes: Vec<&str> = changes.map(|s| s.summary.as_str()).collect();
+            if !changes.is_empty() && !self.suite.remove_existing {
+                return Err(format!(
+                    "{spot} would change what is there already, and nothing was: {}.\nName a system that is not in use, or pass `--remove-existing`, after which it is changed and removed.",
+                    changes.join(", ")
+                ));
+            }
             let second = self.plan(spot, false).await?;
             if !same(&plan, &second) {
                 return Err(format!(
@@ -1033,6 +1047,24 @@ impl Kit<'_> {
 
     async fn checks(&mut self) -> Tried {
         for spot in self.spots() {
+            // What was just made may take its time to work.
+            let until = Instant::now() + self.suite.patience;
+            while let Some(wrong) = self.check(&spot).await? {
+                if Instant::now() >= until {
+                    return Err(format!(
+                        "{wrong}. It was asked again for {} seconds. `--timeout` gives it longer.",
+                        self.suite.patience.as_secs()
+                    ));
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The check that did not pass, if one did not.
+    async fn check(&mut self, spot: &Spot) -> Tried<Option<String>> {
+        {
             self.runs += 1;
             let run = format!("check-{}", self.runs);
             self.server.tell(To::Check(v3::Check {
@@ -1052,16 +1084,27 @@ impl Kit<'_> {
                 )
                 .await?;
             let bad = health.readings.iter().find(|r| r.required && !r.passed);
-            if let Some(r) = bad {
-                return Err(format!("{spot}: {} did not pass: {}", r.check, r.reason));
-            }
+            Ok(bad.map(|r| format!("{spot}: {} did not pass: {}", r.check, r.reason)))
         }
-        Ok(())
+    }
+
+    /// What a look for drift finds, asked for until it is `something` or not: an
+    /// answer to an earlier look may still be on its way, and a system may take
+    /// its time.
+    async fn drift(&mut self, spot: &Spot, something: bool) -> Tried<v3::Planned> {
+        let until = Instant::now() + self.suite.patience.min(SETTLES);
+        loop {
+            let found = self.planned(spot, None).await?;
+            if found.steps.is_empty() != something || Instant::now() >= until {
+                return Ok(found);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     async fn watches(&mut self) -> Tried {
         for spot in self.spots() {
-            let found = self.planned(&spot, None).await?;
+            let found = self.drift(&spot, false).await?;
             if !found.steps.is_empty() {
                 return Err(format!(
                     "{spot} is as it was applied, and is said to have drifted: {}",
@@ -1098,8 +1141,8 @@ impl Kit<'_> {
             {
                 continue;
             }
-            let found = self.planned(&spot, None).await?;
             let plan = self.plan(&spot, false).await?;
+            let found = self.drift(&spot, !plan.steps.is_empty()).await?;
             if found.steps.is_empty() != plan.steps.is_empty() {
                 return Err(format!(
                     "The plan that changes {spot} has {}, and a look for drift from the same spec has {}.",
@@ -1112,7 +1155,7 @@ impl Kit<'_> {
         }
         if !changed {
             return Err(
-                "No unit's plan has anything to do for what `--then` has. Change a `spec` there."
+                "No unit's plan has anything to do for what `--then` has. Either it changes nothing that the plugin knows of, or the plugin misses the change."
                     .into(),
             );
         }
@@ -1128,7 +1171,7 @@ impl Kit<'_> {
         let spots = self.spots();
         let spot = &spots[spots.len() - 1];
         self.converge(spot, true).await?;
-        let found = self.planned(spot, None).await?;
+        let found = self.drift(spot, true).await?;
         self.converge(spot, false).await?;
         match found.steps.is_empty() {
             true => Err(format!(
@@ -1138,11 +1181,18 @@ impl Kit<'_> {
         }
     }
 
+    /// Every version of the state of `spot`, by number.
+    fn states(&self, spot: &Spot) -> usize {
+        let of = (spot.target.clone(), spot.unit.clone());
+        self.server.state().states.get(&of).map_or(0, Vec::len)
+    }
+
     async fn survives(&mut self) -> Tried {
-        let spot = self.levels[0][0].clone();
+        let spot = self.last(|_| true);
         self.converge(&spot, true).await?;
         let plan = self.plan(&spot, false).await?;
         let run = format!("run-{}", self.runs + 1);
+        let before = self.states(&spot);
         self.lock(&spot, &run);
         self.send(&spot, &plan.digest, false);
         self.expect(&format!("begin to apply {spot}"), |m| match m {
@@ -1176,21 +1226,48 @@ impl Kit<'_> {
                 self.acknowledge(&done);
             }
         }
-        self.converge(&spot, false).await
+        // It may have made something and not lived to say so.
+        let keeps = self.keeps(&spot.driver);
+        let silent = keeps && self.states(&spot) == before;
+        let lost = silent && same(&self.plan(&spot, false).await?, &plan);
+        self.converge(&spot, false).await?;
+        // Or it found it again, and the server still has no state to remove it by.
+        if lost || keeps && self.states(&spot) == before {
+            self.unsure.push(spot.to_string());
+        }
+        Ok(())
+    }
+
+    fn keeps(&self, driver: &str) -> bool {
+        let mut drivers = self.hello.drivers.iter().filter(|d| d.name == driver);
+        drivers.any(|d| d.traits.is_some_and(|t| t.state))
+    }
+
+    /// The last unit whose driver `is` so, which no other needs: one can be
+    /// removed alone.
+    fn last(&self, is: impl Fn(&str) -> bool) -> Spot {
+        let spots = self.levels.iter().flatten().rev();
+        let mut fits = spots.filter(|s| is(&s.driver));
+        fits.next().unwrap_or(&self.levels[0][0]).clone()
     }
 
     async fn keeps_state(&mut self) -> Tried {
-        let spot = self.levels[0][0].clone();
+        let spot = self.last(|driver| self.keeps(driver));
         self.converge(&spot, true).await?;
         let plan = self.plan(&spot, false).await?;
         {
             let mut state = self.server.state();
-            (state.outdated, state.offered) = (true, 0);
+            (state.outdated, state.offered, state.refused) = (true, 0, None);
         }
         let done = self.apply(&spot, &plan, false).await;
         let offered = {
             let mut state = self.server.state();
             state.outdated = false;
+            // As whoever looks would: what was made is in it, and has to go.
+            if let Some(refused) = state.refused.take() {
+                let of = (spot.target.clone(), spot.unit.clone());
+                state.states.entry(of).or_default().push(refused);
+            }
             state.offered
         };
         let done = done?;

@@ -67,6 +67,9 @@ task "sprinklers" {
 }
 ```
 
+Two plugins that run beside each other need two names: `BUCKLE_NAME` sets one. Drift is looked for every 10
+minutes, or as often as a unit's [`drift.every`](./README.md) says, from one minute up.
+
 A plugin without such an identity is started once with a host's enrolment token in `BUCKLE_TOKEN`. The
 server gives it one of its own in exchange, which it keeps in `BUCKLE_STATE_DIR`.
 
@@ -102,13 +105,16 @@ func main() {
   set `LooseApproval`, with which the same steps are enough.
 - **Secrets** may be in a plan. The server takes out the values that it knows, also those from before
   a change. What only the system knows, such as a password that it made up, the driver has to leave out.
+- **Clients**: `Plan`, `Check` and `Ready` are called for each unit of each target, and often. Keep one client per
+  target, behind a lock, where the system limits how often one can sign in.
 - **A run that was cut short** is started again, so a step has to be safe to repeat. Where it can't be,
   set `NotTwice`: the unit then stays locked until somebody has looked and presses **Unlock…** on its
   page.
 - **State**: a driver that has to remember what it made sets `KeepsState` and calls
   `Unit.SaveState`. The server encrypts the state, keeps it where its
   [`stacks.state`](../agent/server.md#stacks) says, and locks the unit as with `NotTwice`. The state
-  goes once the unit is removed.
+  goes once the unit is removed. Save an id as soon as the system has given it, and look for what is
+  there by name where no state is: a run can end between the two.
 
 [`examples/folder`](https://github.com/SierraSoftworks/buckle/tree/main/sdk/go/examples/folder) is a
 whole plugin in one file. For another language, generate a client from

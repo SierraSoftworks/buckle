@@ -40,7 +40,8 @@ struct TestArgs {
     #[arg(long, value_name = "DIR")]
     then: Option<PathBuf>,
     /// Remove units of the test repository that are on the system before it
-    /// starts. Without this, nothing is done where there are any.
+    /// starts, or take them over. Without this, nothing is done where there are
+    /// any.
     #[arg(long)]
     remove_existing: bool,
     /// How many seconds the plugin may take for one answer.
@@ -119,12 +120,21 @@ impl Program for Started {
     }
 }
 
+/// Prints a line where anybody still reads: what comes after it, such as removing
+/// what was made, has to be done all the same.
+macro_rules! out {
+    ($($what:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($what)*);
+    }};
+}
+
 fn say(finding: &Finding) {
     let what = finding.what;
     match (&finding.problem, &finding.skipped) {
-        (Some(problem), _) => println!("✗ {what}\n    {}", problem.replace('\n', "\n    ")),
-        (_, Some(why)) => println!("- {what}: not tried, since {why}"),
-        _ => println!("✓ {what}"),
+        (Some(problem), _) => out!("✗ {what}\n    {}", problem.replace('\n', "\n    ")),
+        (_, Some(why)) => out!("- {what}: not tried, since {why}"),
+        _ => out!("✓ {what}"),
     }
 }
 
@@ -167,23 +177,45 @@ async fn test(args: TestArgs) -> buckle_core::Result<i32> {
             true => 0,
             false => lines.len().saturating_sub(40),
         };
-        println!("\nWhat the plugin logged:\n{}", lines[from..].join("\n"));
+        out!("\nWhat the plugin logged:\n{}", lines[from..].join("\n"));
     }
     if !outcome.left.is_empty() {
-        println!(
+        out!(
             "\nStill on the system, for you to remove: {}.",
             outcome.left.join(", ")
         );
     }
+    if !outcome.unsure.is_empty() {
+        out!(
+            "\nLook whether anything of {} is still on the system. The plugin was killed while it made it, before it had saved a state of it. A driver that then looks for it by name, and saves what it finds, leaves nothing behind.",
+            outcome.unsure.join(", ")
+        );
+    }
     match wrong {
-        _ if outcome.stopped => println!("\nStopped before everything was tried."),
-        0 => println!(
+        _ if outcome.stopped => out!("\nStopped before everything was tried."),
+        0 => out!(
             "\nThe plugin keeps its promises. What no server can see was not tried: whether the system is as the plans said, and how the plugin signs in."
         ),
-        _ => println!("\nNot all is well yet: see what is marked with ✗."),
+        _ => out!("\nNot all is well yet: see what is marked with ✗."),
     }
     let well = wrong == 0 && !outcome.stopped && outcome.left.is_empty();
     Ok(i32::from(!well))
+}
+
+/// Waits for a signal to end, also that the terminal was closed.
+async fn requested() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut gone) = signal(SignalKind::hangup()) {
+            tokio::select! {
+                _ = super::shutdown_requested() => {}
+                _ = gone.recv() => {}
+            }
+            return;
+        }
+    }
+    super::shutdown_requested().await;
 }
 
 /// Something for each time that somebody wants it to end.
@@ -191,12 +223,12 @@ fn signals() -> tokio::sync::mpsc::UnboundedReceiver<()> {
     let (tell, told) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         for again in [false, true] {
-            super::shutdown_requested().await;
+            requested().await;
             match again {
-                false => eprintln!(
+                false => out!(
                     "\nStopping. What was made is removed first; stop it again to leave it there."
                 ),
-                true => eprintln!("\nStopping at once."),
+                true => out!("\nStopping at once."),
             }
             let _ = tell.send(());
         }
