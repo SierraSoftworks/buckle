@@ -3,6 +3,7 @@
 //! agents' own state. One binary, so the expensive link happens once.
 
 mod auto_trigger;
+mod cluster;
 mod common;
 mod drift;
 mod durability;

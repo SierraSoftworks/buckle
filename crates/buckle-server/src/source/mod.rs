@@ -210,7 +210,8 @@ impl RevisionBuilder {
                     if !tar.is_file() {
                         return Ok(None);
                     }
-                    tarball::extract(&tar, &dir)?;
+                    let _ = std::fs::remove_dir_all(&dir);
+                    tarball::extract(&tar, &scratch_dir(&cache, &i), &dir)?;
                 }
                 let r = buckle_core::engine::loader::load_dir(&dir, RevisionId::new(i))?;
                 Ok(Some(r.workloads.len() as u32))

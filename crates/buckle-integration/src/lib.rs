@@ -21,6 +21,7 @@ pub mod agent;
 pub mod api;
 pub mod fleet;
 pub mod logs;
+pub mod nomad;
 pub mod proxy;
 pub mod server;
 pub mod world;

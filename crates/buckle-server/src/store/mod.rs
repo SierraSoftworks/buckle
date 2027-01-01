@@ -541,7 +541,7 @@ INSERT INTO placements (target, unit, inputs, revision, rollout, applied_at)
 SELECT r.host, json_extract(h.cluster, '$.kind') || '/' || r.workload, '', COALESCE(h.applied_revision, ''), r.rollout, r.updated_at
 FROM rollout_hosts r JOIN hosts h ON h.host_id = r.host AND h.kind = 'cluster'
 WHERE r.workload != '' AND json_valid(r.detail) AND NOT COALESCE(json_extract(r.detail, '$.removal'), 0)
-AND r.rowid = (SELECT n.rowid FROM rollout_hosts n WHERE n.host = r.host AND n.workload = r.workload AND n.state IN ('baking', 'healthy') ORDER BY n.created_at DESC, n.rowid DESC LIMIT 1);
+AND r.rowid = (SELECT n.rowid FROM rollout_hosts n WHERE n.host = r.host AND n.workload = r.workload AND (n.state IN ('baking', 'healthy') OR (json_valid(n.detail) AND json_extract(n.detail, '$.applied_at') IS NOT NULL)) ORDER BY n.created_at DESC, n.rowid DESC LIMIT 1);
 UPDATE rollouts SET detail = json_remove(json_set(detail, '$.repair', json('{}')), '$.reapply')
 WHERE json_valid(detail) AND json_extract(detail, '$.reapply');
 

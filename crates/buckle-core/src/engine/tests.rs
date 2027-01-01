@@ -799,6 +799,7 @@ fn revision_with_vars(
         workloads: Vec::new(),
         stacks: Vec::new(),
         schedules: Default::default(),
+        index: Default::default(),
     })
 }
 
@@ -2369,6 +2370,54 @@ async fn explicit_ids_distinguish_otherwise_identical_tasks() {
     assert_eq!(keys, vec!["first", "second"]);
 }
 
+/// A plan of one unit removes nothing of another that no longer selects the
+/// host or has left the repository.
+#[rstest::rstest]
+#[case::another_unit("kept", &[])]
+#[case::the_deselected_unit("moved", &["/gone/moved"])]
+#[case::the_unit_that_left("left", &["/gone/left"])]
+#[tokio::test]
+async fn select_of_one_unit_removes_nothing_of_another(
+    #[case] unit: &str,
+    #[case] removes: &[&str],
+) {
+    let rev = revision(
+        "r1",
+        FLEET,
+        vec![
+            module(
+                "kept",
+                "spec:\n  tasks:\n    - test.file: { path: /gone/kept, run: gone }\n",
+            ),
+            module(
+                "moved",
+                "when: 'target.labels.role == \"nope\"'\nspec:\n  tasks:\n    - test.file: { path: /gone/moved, run: gone }\n",
+            ),
+        ],
+    );
+    let mut state = State::default();
+    for id in ["moved", "left"] {
+        let path = format!("/gone/{id}");
+        state.record(record_for(
+            id,
+            "test.file",
+            &path,
+            RemovalPolicy::Cleanup,
+            "r0",
+        ));
+    }
+    let store = Arc::new(MemoryStateStore::with(state));
+    let select = Filter::new(format!("unit.id == \"{unit}\"")).unwrap();
+    let inputs = inputs_with_store(rev, &FakeSystem::new(), store).with_select(Some(select));
+    let plan = plan(&inputs).await;
+    let removed: Vec<&str> = plan
+        .removals
+        .iter()
+        .map(|r| r.resource.key.as_str())
+        .collect();
+    assert_eq!(removed, removes);
+}
+
 #[tokio::test]
 async fn task_level_when_omits_tasks_and_select_narrows_without_orphaning() {
     let rev = revision(
@@ -3762,12 +3811,13 @@ async fn units_left_alone_move_to_the_revision_with_their_drift() {
     modules[0] = drift_modules("r2", "dr-carried").remove(0);
     modules.pop();
     let r2 = revision("r2", FLEET, modules);
-    let select = Filter::new("unit.id == \"a\"").unwrap();
+    let select = Filter::new("unit.id == \"a\" || unit.id == \"c\"").unwrap();
     let inputs = inputs_with_store(r2.clone(), &sys, store.clone())
         .with_select(Some(select))
         .with_carried(vec!["b".into()]);
     let (outcome, _) = apply(&inputs).await;
     assert!(outcome.succeeded, "{outcome:#?}");
+    assert_eq!(outcome.units(), ["a".into(), "c".into()].into());
     assert_eq!(sys.file_string("/dr/a").as_deref(), Some("two"));
     assert_eq!(sys.file_string("/dr/b").as_deref(), Some("hand edit"));
     assert!(!sys.exists("/dr/c"), "the removed unit's resources go");

@@ -546,49 +546,30 @@ impl<'c> Rollouts<'c> {
 }
 
 impl Rollouts<'_> {
-    /// The revisions rollouts currently ask `host` to fetch: the target of
-    /// every rollout that is not rolled back or aborted and has a row for the
-    /// host (the rollout's revision, the host row's own target, which is the
-    /// stable revision in the stragglers stage, and the previous stable
-    /// revision a rollback sends it to). Rows that cannot be read are skipped.
+    /// The revisions live rollouts ask `host` to fetch, for itself or for a
+    /// cluster or a stack that it serves: what each moves its rows to (the
+    /// stable revision in the stragglers stage), and the previous stable
+    /// revision that a rollback sends them to.
     pub fn revisions_for_host(&self, host: &str) -> Result<std::collections::BTreeSet<String>> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT r.id, r.revision, r.state, r.policy, r.started_at, r.finished_at, r.triggered_by, r.detail, h.detail \
-                 FROM rollout_hosts h JOIN rollouts r ON r.id = h.rollout \
-                 WHERE h.host = ?1 AND r.state NOT IN ('rolled_back', 'aborted', 'skipped')",
+                "SELECT DISTINCT r.revision, CASE WHEN json_valid(r.detail) THEN json_extract(r.detail, '$.previous_stable') END,
+                    CASE WHEN json_valid(h.detail) THEN json_extract(h.detail, '$.revision') END
+                 FROM rollouts r JOIN rollout_hosts h ON h.rollout = r.id
+                 WHERE r.live = 1 AND (h.host = ?1
+                    OR h.host IN (SELECT host_id FROM hosts WHERE steward = ?1)
+                    OR (json_valid(h.detail) AND json_extract(h.detail, '$.executor') = ?1))",
             )
             .map_err(db_error)?;
-        let rows = stmt
-            .query_map(params![host], |r| Ok((r_row(r)?, r.get::<_, String>(8)?)))
-            .map_err(db_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
+        let rows = stmt.query_map(params![host], |r| {
+            Ok([Some(r.get::<_, String>(0)?), r.get(1)?, r.get(2)?])
+        });
+        let rows = rows
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(db_error)?;
-        let mut out = std::collections::BTreeSet::new();
-        for (raw, host_detail) in rows {
-            let id = raw.0.clone();
-            let record = match r_record(raw) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(rollout = %id, error = %e, "skipping a rollout row that cannot be read");
-                    continue;
-                }
-            };
-            if record.is_terminal() && !record.runtime.stragglers_open {
-                continue;
-            }
-            out.insert(record.revision.clone());
-            if let Some(prev) = &record.runtime.previous_stable {
-                out.insert(prev.clone());
-            }
-            if let Ok(rt) = from_json::<crate::rollout::model::HostRuntime>(&host_detail)
-                && !rt.revision.is_empty()
-            {
-                out.insert(rt.revision);
-            }
-        }
-        Ok(out)
+        let revisions = rows.into_iter().flatten().flatten();
+        Ok(revisions.filter(|id| !id.is_empty()).collect())
     }
 
     /// The most recent healthy row for a host (what it last converged to).
@@ -750,13 +731,33 @@ pub(crate) mod tests {
                 db.rollouts()
                     .save(&rollout("r3", "other", RolloutState::Rolling))?;
                 db.rollouts().save_host(&host_row("r3", "pi-2", "other"))?;
+                // What moves a cluster's units is fetched by who serves it,
+                // or still runs them after the lease moved.
+                db.hosts().create_cluster(&crate::store::NewCluster {
+                    id: "nomad".into(),
+                    cluster: serde_json::from_value(serde_json::json!({"kind": "nomad"})).unwrap(),
+                    agent_labels: Default::default(),
+                    labels: Default::default(),
+                    notes: String::new(),
+                    status: buckle_api::HostStatus::Active,
+                    at: chrono::Utc::now(),
+                })?;
+                db.hosts().set_steward("nomad", Some("pi-1"))?;
+                db.rollouts()
+                    .save(&rollout("r4", "units", RolloutState::Rolling))?;
+                db.rollouts().save_host(&host_row("r4", "nomad", "units"))?;
+                db.rollouts()
+                    .save(&rollout("r5", "begun", RolloutState::Rolling))?;
+                let mut begun = host_row("r5", "k8s", "begun");
+                begun.runtime.executor = Some("pi-1".into());
+                db.rollouts().save_host(&begun)?;
                 db.rollouts().revisions_for_host("pi-1")
             })
             .await
             .unwrap();
         assert_eq!(
             revisions.into_iter().collect::<Vec<_>>(),
-            vec!["new".to_string(), "old".to_string()]
+            ["begun", "new", "old", "units"]
         );
     }
 

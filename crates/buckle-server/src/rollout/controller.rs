@@ -1197,7 +1197,10 @@ fn is_failure(r: &pb::HealthResult, waived: &[String]) -> bool {
 /// stack: undoing it may delete what it made, which is for a plan of its own
 /// to show and an operator to approve.
 fn rollback_target(h: &RolloutHostRecord) -> bool {
-    h.runtime.applied && h.state != HostPhase::Skipped && h.runtime.kind != TargetKind::Stack
+    h.runtime.applied
+        && !h.runtime.former
+        && h.state != HostPhase::Skipped
+        && h.runtime.kind != TargetKind::Stack
 }
 
 /// Host states that wait on the agent: the disconnect clock starts for them
@@ -8316,7 +8319,7 @@ impl Controller {
                 self.settle_cluster(ri, host).await;
                 continue;
             }
-            if self.live[ri].find(&host.id).is_some() {
+            if self.live[ri].takes_part(&host.id) {
                 continue;
             }
             let work = match host.kind {
@@ -8466,6 +8469,14 @@ impl Controller {
         let now = self.now();
         let revision = self.live[ri].record.revision.clone();
         let id = self.live[ri].record.id.clone();
+        let mut runtime = HostRuntime {
+            revision,
+            phase_index: Some(si),
+            kind,
+            units: work.units(),
+            ..Default::default()
+        };
+        runtime.set_steps(vec![runtime.covered()]);
         self.add_straggler_row(
             ri,
             RolloutHostRecord {
@@ -8481,13 +8492,7 @@ impl Controller {
                 health: None,
                 created_at: now,
                 updated_at: now,
-                runtime: HostRuntime {
-                    revision,
-                    phase_index: Some(si),
-                    kind,
-                    units: work.units(),
-                    ..Default::default()
-                },
+                runtime,
             },
         );
     }
@@ -8522,7 +8527,11 @@ impl Controller {
         if self.excluded.contains(host) {
             return;
         }
-        if applied == Some(self.live[ri].record.revision.as_str()) {
+        // What is on the revision but not known to be (a removed host whose
+        // agent came back) is configured as a new one.
+        if applied == Some(self.live[ri].record.revision.as_str())
+            && self.applied.units(host).next().is_some()
+        {
             return;
         }
         // A host a running rollout admitted to one of its phases converges
@@ -10244,7 +10253,9 @@ impl Controller {
                 None => applied.clear(),
             }
         }
+        // A cluster that nothing was applied to has nothing to watch.
         if applied.is_empty()
+            && self.applied.units(target).next().is_some()
             && let Some(stable) = self.stable.clone()
             && let Some(assign) = self.assign_message(session, target, &stable, true).await
         {

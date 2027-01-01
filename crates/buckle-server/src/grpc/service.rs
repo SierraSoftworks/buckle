@@ -1019,18 +1019,18 @@ impl FleetService {
     /// The revisions `host` may fetch content and secrets for: only an
     /// active host, and only the stable revision and the revisions its
     /// rollouts assign it (design §06: content and secrets are scoped to what
-    /// the host is meant to run). A host that runs stacks fetches the
-    /// revisions they are on and move to as well.
+    /// the host is meant to run). A host that serves clusters or stacks
+    /// fetches the revisions they are on and move to as well.
     async fn entitled(&self, host: &str) -> Result<BTreeSet<String>, Status> {
         let h = host.to_owned();
         let (record, mut revisions, stable) = self
             .store
             .call(move |db| {
                 let mut revisions = db.rollouts().revisions_for_host(&h)?;
-                for stack in db.hosts().stacks()? {
-                    if stack.steward.as_deref() == Some(h.as_str()) {
-                        revisions.extend(db.rollouts().revisions_for_host(&stack.id)?);
-                        revisions.extend(stack.applied_revision);
+                let (clusters, stacks) = (db.hosts().clusters()?, db.hosts().stacks()?);
+                for served in clusters.into_iter().chain(stacks) {
+                    if served.steward.as_deref() == Some(h.as_str()) {
+                        revisions.extend(served.applied_revision);
                     }
                 }
                 Ok((

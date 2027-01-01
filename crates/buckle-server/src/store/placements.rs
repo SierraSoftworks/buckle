@@ -691,6 +691,8 @@ INSERT INTO rollout_hosts (rollout, host, workload, phase, state, created_at, up
     ('one', 'home', 'web', 'p', 'healthy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{}'),
     ('one', 'home', 'old', 'p', 'healthy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{}'),
     ('two', 'home', 'web', 'p', 'failed', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', '{}'),
+    ('two', 'home', 'new', 'p', 'failed', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', '{}'),
+    ('two', 'home', 'held', 'p', 'planned', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', '{"applied_at":"2026-01-02T00:00:00Z"}'),
     ('two', 'home', 'old', 'p', 'healthy', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', '{"removal":true}'),
     ('two', 'pi-1', '', 'p', 'healthy', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', '{}');
 UPDATE rollouts SET live = 0;
@@ -721,6 +723,7 @@ INSERT INTO kv (key, value) VALUES
         assert_eq!(
             found,
             [
+                ("home", "nomad/held", ""),
                 ("home", "nomad/web", ""),
                 ("stack:dns", "terraform/dns", "abc")
             ]

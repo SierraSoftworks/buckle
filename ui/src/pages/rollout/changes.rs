@@ -699,6 +699,18 @@ fn foot(props: &ChangesProps) -> Html {
         .map(|n| n.value.module.clone())
         .collect();
     let is = |n: usize| if n == 1 { "is" } else { "are" };
+    // A repair of some units did not look at the others.
+    let asked = |name: &String| match &d.summary.repair {
+        Some(r) => r.units.is_empty() || r.units.contains(name),
+        None => true,
+    };
+    let (found, others): (Vec<String>, Vec<String>) =
+        areas.unchanged.iter().cloned().partition(asked);
+    let why = match d.summary.of_commit() {
+        true => "not changed by this commit and left alone",
+        false => "as configured",
+    };
+    let alone = [(found, why), (others, "not part of this repair")];
     // What a commit leaves alone stays as someone changed it.
     let mut drifted: Vec<&str> = Vec::new();
     if d.summary.of_commit() && !rollout_finished(d.summary.state) {
@@ -713,15 +725,12 @@ fn foot(props: &ChangesProps) -> Html {
     }
     html! {
         <div class="areas__foot" data-testid="areas-foot">
-            if !areas.unchanged.is_empty() {
-                <p title={areas.unchanged.join(", ")}>{ match d.summary.of_commit() {
-                    true => format!("{} {} not changed by this commit and left alone.", listed(&areas.unchanged), is(areas.unchanged.len())),
-                    false => format!("{} {} as configured.", listed(&areas.unchanged), is(areas.unchanged.len())),
-                } }</p>
-            }
+            { for alone.iter().filter(|(names, _)| !names.is_empty()).map(|(names, why)| html! {
+                <p title={names.join(", ")}>{ format!("{} {} {why}.", listed(names), is(names.len())) }</p>
+            }) }
             if !drifted.is_empty() {
-                <p title={drifted.join(", ")} data-testid="areas-drift">{ format!("{} {} from the configuration where this commit changes nothing. A repair puts that back.",
-                    listed(&drifted), if drifted.len() == 1 { "differs" } else { "differ" }) }</p>
+                <p title={drifted.join(", ")} data-testid="areas-drift">{ format!("{} {} drifted. What this commit does not change there stays as it is until a repair.",
+                    listed(&drifted), if drifted.len() == 1 { "has" } else { "have" }) }</p>
             }
             if !held.is_empty() {
                 <p title={held.join(", ")}>{ format!("{} {} left alone: not applied at this revision.", listed(&held), is(held.len())) }</p>

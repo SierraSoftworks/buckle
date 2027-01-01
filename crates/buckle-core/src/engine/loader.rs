@@ -292,6 +292,7 @@ pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
         var_files,
         stacks,
         schedules,
+        index: Default::default(),
     };
     super::stacks::place(&mut revision);
     Ok(revision)

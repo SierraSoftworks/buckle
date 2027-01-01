@@ -397,6 +397,24 @@ impl Harness {
         );
     }
 
+    /// An operator removes `host` and its history.
+    async fn remove(&mut self, host: &str) {
+        let name = host.to_owned();
+        self.store
+            .call(move |db| db.hosts().remove(&name, chrono::Utc::now()).map(|_| ()))
+            .await
+            .unwrap();
+        self.disconnect(host);
+        self.handle.host_removed(host);
+    }
+
+    /// The agent of a removed `host` registers it again.
+    async fn come_back(&mut self, host: &str, tier: &str, on: Option<&str>) {
+        self.enrol(host, tier).await;
+        self.handle.host_changed(host);
+        self.connect(host, on);
+    }
+
     /// An in-cluster executor of `cluster`, enrolled by workload identity.
     async fn enrol_executor(&mut self, host: &str, cluster: &str) {
         let now = self.clock.now();
@@ -3660,27 +3678,67 @@ async fn a_host_removed_mid_rollout_is_skipped_and_can_register_again() {
 }
 
 /// A host removed after its rollout and enrolled again is a new host to it:
-/// what the former one did does not count as its configuration.
+/// what the former one did does not count as its configuration, whatever its
+/// agent says it is on.
+#[rstest::rstest]
+#[case::with_no_revision(None)]
+#[case::on_the_stable_revision(Some("r2"))]
 #[tokio::test(start_paused = true)]
-async fn a_host_that_comes_back_after_its_removal_is_configured_again() {
+async fn a_host_that_comes_back_after_its_removal_is_configured_again(#[case] on: Option<&str>) {
     let mut h = on_stable_r1("").await;
     let id = h.start("r2").await;
     h.wait_state(&id, RolloutState::Completed).await;
-    h.store
-        .call(|db| db.hosts().remove("w1", chrono::Utc::now()).map(|_| ()))
-        .await
-        .unwrap();
-    h.disconnect("w1");
-    h.handle.host_removed("w1");
-
-    h.enrol("w1", "web").await;
-    h.handle.host_changed("w1");
-    h.connect("w1", None);
+    h.remove("w1").await;
+    h.come_back("w1", "web", on).await;
     h.wait(&id, "w1 configured again", |_, hosts| {
         let w1 = host(hosts, "w1");
         w1.phase == STRAGGLERS && w1.state == HostPhase::Healthy
     })
     .await;
+}
+
+/// The same while the rollout that configured the former one goes on.
+#[tokio::test(start_paused = true)]
+async fn a_host_removed_and_back_in_one_rollout_is_configured_by_it() {
+    let mut h = on_stable_r1("").await;
+    h.script("w1", |s| s.silent_apply = true);
+    let id = h.start("r2").await;
+    h.wait(&id, "w1 applying", |_, hs| {
+        host(hs, "w1").state == HostPhase::Applying
+    })
+    .await;
+    h.remove("c1").await;
+    h.come_back("c1", "canary", None).await;
+    h.script("w1", |s| s.silent_apply = false);
+    h.disconnect("w1");
+    h.connect("w1", Some("r1"));
+    let before = h.applies().iter().filter(|a| a.1 == "c1").count();
+    h.wait(&id, "c1 configured again", |r, _| {
+        r.state == RolloutState::Completed
+            && h.applies().iter().filter(|a| a.1 == "c1").count() > before
+    })
+    .await;
+}
+
+/// A removed host has nothing to roll back, and holds no rollback up.
+#[tokio::test(start_paused = true)]
+async fn a_rollback_leaves_a_removed_host_out() {
+    let mut h = on_stable_r1("").await;
+    h.script("d1", |s| s.apply_fail = Some(vec![]));
+    let id = h.start("r2").await;
+    h.wait_state(&id, RolloutState::Paused).await;
+    h.remove("c1").await;
+    h.command(Command::Rollback {
+        rollout: id.clone(),
+        note: String::new(),
+    })
+    .await
+    .unwrap();
+    h.wait_state(&id, RolloutState::RolledBack).await;
+    let asked = h.sent(|_, m| matches!(m, SMsg::Rollback(_)));
+    let asked: std::collections::BTreeSet<String> =
+        asked.into_iter().map(|(_, host, _)| host).collect();
+    assert_eq!(asked, ["d1".to_owned(), "w1".to_owned()].into());
 }
 
 const THREE_PHASES: &str = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.groups contains \"canary\"' }\n    - { name: web, select: 'target.groups contains \"web\"' }\n    - { name: db, select: 'target.groups contains \"db\"' }\n";

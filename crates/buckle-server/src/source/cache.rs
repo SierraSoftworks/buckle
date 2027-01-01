@@ -72,6 +72,19 @@ impl RevisionCache {
         gone
     }
 
+    /// Deletes what an export or an extraction that was cut short left.
+    pub fn sweep(&self) {
+        for entry in std::fs::read_dir(&self.root)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if entry.file_name().to_string_lossy().starts_with(".tmp-") {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
     /// Remembers an already-loaded revision.
     pub fn insert(&self, id: &str, revision: Arc<Revision>) {
         self.loaded
@@ -101,8 +114,8 @@ impl RevisionCache {
         {
             return Ok(r);
         }
-        let dir = self.dir(id);
-        let tarball = self.tarball(id);
+        let (dir, tarball) = (self.dir(id), self.tarball(id));
+        let scratch = super::scratch_dir(self, id);
         let rev_id = key.clone();
         let revision = tokio::task::spawn_blocking(move || -> Result<Revision> {
             if !dir.exists() {
@@ -112,7 +125,7 @@ impl RevisionCache {
                         &["To go back to it, commit what it had again (`git revert`)."],
                     ));
                 }
-                super::tarball::extract(&tarball, &dir)?;
+                super::tarball::extract(&tarball, &scratch, &dir)?;
             }
             buckle_core::engine::loader::load_dir(&dir, RevisionId::new(rev_id))
         })
@@ -157,5 +170,25 @@ mod tests {
             cache.load("../..").await.is_err(),
             "nothing names the root itself"
         );
+    }
+
+    /// A tree that was being unpacked when the server stopped is not taken
+    /// for the revision, and goes at the next start.
+    #[tokio::test]
+    async fn what_an_interrupted_extraction_left_is_swept() {
+        let data = tempfile::tempdir().unwrap();
+        let cache = RevisionCache::new(data.path());
+        let tree = cache.dir("abc");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("buckle.yaml"), "version: 3\n").unwrap();
+        crate::source::tarball::create(&tree, &cache.tarball("abc")).unwrap();
+        std::fs::remove_dir_all(&tree).unwrap();
+        let cut_short = crate::source::scratch_dir(&cache, "abc");
+        std::fs::create_dir_all(&cut_short).unwrap();
+
+        cache.load("abc").await.expect("unpacked from its tarball");
+        cache.sweep();
+        assert!(!cut_short.exists());
+        assert!(tree.join("buckle.yaml").is_file());
     }
 }

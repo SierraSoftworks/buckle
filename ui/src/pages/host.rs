@@ -321,10 +321,11 @@ pub fn host_page(props: &Props) -> Html {
                 </> }, None)
             }
             Ask::Remove => (format!("Remove {}", h.id), format!("Remove {}", h.id), true, html! { <>
-                <p>{ "Removes the host and everything recorded about it: its state, changes, plans, runs and health. This cannot be undone. Nothing on the host itself changes." }</p>
+                <p>{ "Removes the host and everything recorded about it: its state, changes, plans, runs and health. This cannot be undone. Removing it changes nothing on the host itself." }</p>
                 <p>{ match h.connection {
-                    Connection::Online => format!("The agent is connected and registers again as a new host within seconds. Stop it first (`sudo systemctl disable --now buckle-agent` on {}).", h.id),
-                    _ => "If its agent connects again, it registers as a new host.".to_owned(),
+                    Connection::Online => format!("The agent is connected: within seconds it registers again as a new host and is configured again. To prevent that, stop the agent on {} first{}.", h.id,
+                        if on_systemd(h) { " (`sudo systemctl disable --now buckle-agent`)" } else { "" }),
+                    _ => "If its agent connects again, it registers as a new host and is configured again.".to_owned(),
                 } }</p>
             </> }, Some(AttrValue::from(h.id.clone()))),
         };
@@ -406,6 +407,12 @@ pub fn host_page(props: &Props) -> Html {
             { repairs.dialog(&[]) }
         </div>
     }
+}
+
+/// Whether the installer set the agent up as a systemd service.
+fn on_systemd(h: &buckle_api::HostSummary) -> bool {
+    let platform = h.platform.as_deref().unwrap_or_default();
+    !["macos", "windows"].iter().any(|p| platform.starts_with(p))
 }
 
 /// The agent's version, with the upgrade it was asked for (or that one is

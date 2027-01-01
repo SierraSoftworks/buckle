@@ -148,7 +148,9 @@ impl GitWatcher {
         if last.as_deref() == Some(head.as_str()) {
             return Ok(None);
         }
-        if self.builder.exists(&head).await? {
+        let cache = self.builder.cache();
+        let kept = cache.dir(&head).exists() || cache.tarball(&head).is_file();
+        if kept && self.builder.exists(&head).await? {
             // The branch moved back to a commit already built: announce it
             // again so a rollout brings the fleet back to the branch tip.
             tracing::info!(revision = %head, "the branch points at an earlier revision again");
@@ -597,6 +599,29 @@ mod tests {
         assert_eq!(back.id, good);
         assert_eq!(*r.announced.lock().unwrap(), vec!["good", "bad", "good"]);
         assert!(r.watcher.poll_once().await.unwrap().is_none(), "only once");
+    }
+
+    /// The files of a revision are disposed of once nothing needs them.
+    #[tokio::test]
+    async fn a_branch_moved_back_to_a_disposed_commit_builds_it_again() {
+        let r = repo().await;
+        commit(&r.work, &[("buckle.yaml", "version: 3\n")], "one");
+        let one = r.watcher.poll_once().await.unwrap().expect("first").id;
+        commit(&r.work, &[("host/a/unit.yaml", "")], "two");
+        r.watcher.poll_once().await.unwrap().expect("second");
+
+        let data = r.watcher.builder.cache().root().parent().unwrap();
+        let cache = RevisionCache::new(data);
+        std::fs::remove_dir_all(cache.dir(&one)).unwrap();
+        std::fs::remove_file(cache.tarball(&one)).unwrap();
+        git(
+            &r.work,
+            &["push", "-q", "-f", "origin", &format!("{one}:main")],
+        );
+        let back = r.watcher.poll_once().await.unwrap().expect("moved back");
+        assert_eq!(back.id, one);
+        assert_eq!(r.announced.lock().unwrap().last().unwrap(), "one");
+        cache.load(&one).await.expect("its files are there again");
     }
 
     #[tokio::test]

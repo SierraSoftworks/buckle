@@ -699,6 +699,7 @@ dependencies = [
  "buckle-agent",
  "buckle-api",
  "buckle-core",
+ "buckle-nomad",
  "buckle-server",
  "buckle-std",
  "chrono",

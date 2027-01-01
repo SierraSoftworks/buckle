@@ -60,6 +60,7 @@ use crate::system::System;
 use crate::task::Source;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -84,12 +85,33 @@ pub struct Revision {
     pub stacks: Vec<LoadedStack>,
     /// `schedules/<name>.yaml`: actions rolled out on a schedule, by name.
     pub schedules: indexmap::IndexMap<String, crate::model::ScheduleDecl>,
+    /// Where each of `modules` and `workloads` is, by name.
+    pub index: UnitIndex,
+}
+
+/// The units of a [`Revision`] by name, built when one is first looked up: a
+/// rollout looks up every unit it has many times over.
+#[derive(Debug, Default)]
+pub struct UnitIndex {
+    modules: std::sync::OnceLock<HashMap<String, usize>>,
+    workloads: std::sync::OnceLock<HashMap<String, usize>>,
+}
+
+fn index_of<'a>(
+    names: impl DoubleEndedIterator<Item = &'a String> + ExactSizeIterator,
+) -> HashMap<String, usize> {
+    let of = |(i, name): (usize, &String)| (name.clone(), i);
+    names.enumerate().rev().map(of).collect()
 }
 
 impl Revision {
     /// The module with this name, if the revision has one.
     pub fn module(&self, name: &str) -> Option<&LoadedModule> {
-        self.modules.iter().find(|m| m.config.name == name)
+        let index = self
+            .index
+            .modules
+            .get_or_init(|| index_of(self.modules.iter().map(|m| &m.config.name)));
+        self.modules.get(*index.get(name)?)
     }
 
     /// The unit of a host that a command names, by its path (`host/web`) or
@@ -135,7 +157,11 @@ impl Revision {
 
     /// The workload with this name, if the revision has one.
     pub fn workload(&self, name: &str) -> Option<&LoadedWorkload> {
-        self.workloads.iter().find(|w| w.config.name == name)
+        let index = self
+            .index
+            .workloads
+            .get_or_init(|| index_of(self.workloads.iter().map(|w| &w.config.name)));
+        self.workloads.get(*index.get(name)?)
     }
 
     /// The stack with this name, if the revision has one.
@@ -511,7 +537,9 @@ impl ApplyOutcome {
     pub fn units(&self) -> std::collections::BTreeSet<String> {
         let removed = self.removals_run.iter();
         let removed = removed.filter_map(|r| r.resource.split_once('/').map(|(unit, _)| unit));
-        let units = self.module_results.iter().map(|m| m.module.as_str());
+        // A unit the run left alone is there without its steps.
+        let ran = self.module_results.iter().filter(|m| !m.steps.is_empty());
+        let units = ran.map(|m| m.module.as_str());
         units.chain(removed).map(str::to_owned).collect()
     }
 }

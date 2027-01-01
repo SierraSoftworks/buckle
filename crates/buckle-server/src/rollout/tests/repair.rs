@@ -1,7 +1,7 @@
 //! Repairs: what drifted is put back when someone asks, or where its unit
 //! says that nobody need be asked.
 
-use super::unchanged::{self, CHANGED, complete, placements, revision, rows_of};
+use super::unchanged::{self, CHANGED, ON_CANARY, complete, placements, revision, rows_of};
 use super::*;
 use buckle_api::RepairScope;
 use rstest::rstest;
@@ -45,6 +45,7 @@ fn rows_with_units(rows: &[RolloutHostRecord]) -> Vec<(String, Option<Vec<String
 #[rstest]
 #[case::one_unit(scope(Some("pi-1"), &["web"]), &[("pi-1", Some("web"))])]
 #[case::one_unit_by_its_path(scope(Some("pi-1"), &["host/web"]), &[("pi-1", Some("web"))])]
+#[case::one_unit_twice(scope(Some("pi-1"), &["web", "host/web"]), &[("pi-1", Some("web"))])]
 #[case::one_host(scope(Some("pi-1"), &[]), &[("pi-1", None)])]
 #[case::one_workload(scope(Some(CLUSTER), &["app"]), &[("home-nomad/app", None)])]
 #[case::one_workload_by_its_path(scope(Some(CLUSTER), &["nomad/app"]), &[("home-nomad/app", None)])]
@@ -121,6 +122,28 @@ async fn a_repair_after_a_small_rollout_plans_everything() {
     assert!(
         !asked.is_empty() && asked.iter().all(String::is_empty),
         "{asked:?}"
+    );
+}
+
+/// A unit that a label took away since is on the host still, and reported as
+/// drift.
+#[tokio::test(start_paused = true)]
+async fn a_unit_that_was_taken_away_can_be_repaired() {
+    let h = on_r1().await;
+    revision(&h, "r2", &[("host/web/unit.yaml", ON_CANARY)]).await;
+    complete(&h, &h.start("r2").await).await;
+    h.applied("pi-1", "r2").await;
+    let other = [("tier".to_owned(), "other".to_owned())].into();
+    h.store
+        .call(move |db| db.hosts().set_labels("pi-1", &other).map(|_| ()))
+        .await
+        .unwrap();
+    h.handle.host_changed("pi-1");
+    let id = repair(&h, scope(Some("pi-1"), &["web"])).await.unwrap();
+    let (_, rows) = complete(&h, &id).await;
+    assert_eq!(
+        rows_with_units(&rows),
+        [("pi-1".into(), Some(vec!["web".into()]))]
     );
 }
 

@@ -486,3 +486,55 @@ async fn a_cluster_is_watched_at_the_stable_revision_after_an_upgrade() {
     };
     assert_eq!(lease.applied_revision, "r1");
 }
+
+/// A cluster that nothing was ever applied to has nothing to watch.
+#[tokio::test(start_paused = true)]
+async fn a_cluster_that_was_never_deployed_is_not_watched() {
+    let mut h = Harness::new().await;
+    let asks = "  health: { bake: 30s }\n  phases:\n    - { name: all, select: 'true', approval: required }\n";
+    let mut files = vec![("host/web/unit.yaml", CHANGED)];
+    h.revision_with("r1", asks, "", &files).await;
+    host_with_units(&mut h, "n1", "nomad").await;
+    complete(&h, &h.start("r1").await).await;
+    // The cluster joins with its first workload, whose plan nobody approves.
+    files.extend(TWO_WORKLOADS);
+    h.revision_with("r2", asks, NOMAD_CLUSTER, &files).await;
+    h.start("r2").await;
+    h.idle(60).await;
+    h.disconnect("n1");
+    h.connect("n1", Some("r1"));
+    h.idle(60).await;
+    let watched = h.sent(|_, m| matches!(m, SMsg::Lease(l) if !l.applied_revision.is_empty()));
+    assert!(watched.is_empty(), "{watched:?}");
+}
+
+/// A host that was paused during a rollout catches up on what its commit
+/// changed, and on nothing else.
+#[tokio::test(start_paused = true)]
+async fn a_host_resumed_after_a_rollout_gets_what_the_commit_changed() {
+    let h = on_r1().await;
+    let status = |status| {
+        h.store
+            .call(move |db| db.hosts().set_status("pi-1", status))
+    };
+    status(HostStatus::Paused).await.unwrap();
+    h.handle.host_changed("pi-1");
+    revision(&h, "r2", &[("host/web/unit.yaml", CHANGED)]).await;
+    let id = h.start("r2").await;
+    complete(&h, &id).await;
+    status(HostStatus::Active).await.unwrap();
+    h.handle.host_changed("pi-1");
+    h.wait(&id, "pi-1 caught up", |_, rows| {
+        let row = rows.iter().find(|r| r.host == "pi-1");
+        row.is_some_and(|r| r.state == HostPhase::Healthy)
+    })
+    .await;
+    let asked: Vec<String> = h
+        .applies()
+        .into_iter()
+        .filter(|(_, host, _)| host == "pi-1")
+        .map(|(.., apply)| apply.select)
+        .collect();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains("web"), "{asked:?}");
+}

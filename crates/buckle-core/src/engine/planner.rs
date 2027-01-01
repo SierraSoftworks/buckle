@@ -1762,6 +1762,29 @@ pub(super) async fn plan_with(
                 .map(|r| r.key.clone()),
         );
     }
+    // A unit that `--select` leaves out altogether keeps what it has.
+    if let Some(select) = planner.select {
+        let left_out = |id: &str| {
+            let scope = match revision.module(id) {
+                Some(module) => module.config.scope(),
+                None => UnitScope {
+                    path: UnitId::new(Driver::Host, id),
+                    labels: Default::default(),
+                },
+            };
+            let planned = planned.iter().filter(|m| m.plan.module == id);
+            !contexts.base.in_unit(scope).matches(select)
+                && planned.flat_map(|m| &m.plan.steps).next().is_none()
+        };
+        let keys = || state.resources.values().map(|r| &r.key);
+        let mut owners: BTreeSet<&str> = keys().map(|k| k.module.as_str()).collect();
+        owners.retain(|id| left_out(id));
+        rehomed_from.extend(
+            keys()
+                .filter(|k| owners.contains(k.module.as_str()))
+                .cloned(),
+        );
+    }
     let (removals, rich_removals): (Vec<Removal>, Vec<RichRemoval>) = planner
         .removals(state, &desired, &exclude, &rehomed_from)
         .into_iter()
@@ -1845,7 +1868,7 @@ pub(super) fn warnings(plan: &Plan) -> Vec<String> {
     for step in plan.steps() {
         if step.always_runs {
             out.push(format!(
-                "{} always runs: it has no idempotency guard (creates, unless, only_if or changed_when)",
+                "{} always runs: it has no idempotency guard (creates, unless or only_if)",
                 step.resource
             ));
         }

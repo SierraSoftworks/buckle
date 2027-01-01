@@ -86,12 +86,23 @@ fn file_mode(_path: &Path) -> u32 {
     0o644
 }
 
-/// Extracts a tarball written by [`create`] into `dest`.
-pub fn extract(tarball: &Path, dest: &Path) -> Result<()> {
-    let file = std::fs::File::open(tarball).to_human_error()?;
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
-    std::fs::create_dir_all(dest).to_human_error()?;
-    archive.unpack(dest).map_err(tar_error)
+/// Extracts a tarball written by [`create`] into `dest`, through `scratch`
+/// beside it: `dest` is whole once it is there.
+pub fn extract(tarball: &Path, scratch: &Path, dest: &Path) -> Result<()> {
+    let unpack = || {
+        let file = std::fs::File::open(tarball).to_human_error()?;
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        std::fs::create_dir_all(scratch).to_human_error()?;
+        archive.unpack(scratch).map_err(tar_error)?;
+        match std::fs::rename(scratch, dest) {
+            // Another request unpacked it meanwhile.
+            Err(_) if dest.exists() => Ok(()),
+            renamed => renamed.to_human_error(),
+        }
+    };
+    let unpacked = unpack();
+    let _ = std::fs::remove_dir_all(scratch);
+    unpacked
 }
 
 fn tar_error(e: std::io::Error) -> buckle_core::Error {
@@ -127,7 +138,7 @@ mod tests {
         let digest = create(dir.path(), &path).unwrap();
         assert_eq!(digest, Digest::of(&a));
         let target = out.path().join("tree");
-        extract(&path, &target).unwrap();
+        extract(&path, &out.path().join("scratch"), &target).unwrap();
         assert_eq!(
             std::fs::read_to_string(target.join("host/a/x.j2")).unwrap(),
             "hi"

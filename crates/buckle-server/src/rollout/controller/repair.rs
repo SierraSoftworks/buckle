@@ -198,7 +198,7 @@ impl Controller {
                 .map(|name| (UnitId::new(driver, &name).to_string(), name))
                 .collect::<Vec<_>>()
         };
-        let there: Vec<(String, String)> = match (record.kind, stack) {
+        let mut there: Vec<(String, String)> = match (record.kind, stack) {
             (_, Some(name)) => of_driver(
                 Driver::Terraform,
                 rev.stack(name)
@@ -215,11 +215,23 @@ impl Controller {
                 .map(|w| (w.config.path().to_string(), w.config.name.clone()))
                 .collect(),
         };
+        if record.kind == TargetKind::Host && stack.is_none() {
+            // What a label took away since is still there, and drift.
+            let left: Vec<_> = self
+                .applied
+                .units(target)
+                .filter(|path| there.iter().all(|(known, _)| known != path))
+                .filter_map(|path| Some((path.to_owned(), path.split_once('/')?.1.to_owned())))
+                .collect();
+            there.extend(left);
+        }
         for unit in &mut scope.units {
             if let Some((_, name)) = there.iter().find(|(path, _)| path == unit) {
                 *unit = name.clone();
             }
         }
+        let mut seen = BTreeSet::new();
+        scope.units.retain(|unit| seen.insert(unit.clone()));
         let scope = &*scope;
         let there: Vec<String> = there.into_iter().map(|(_, name)| name).collect();
         if let Some(unit) = scope.units.iter().find(|u| !there.contains(u)) {
