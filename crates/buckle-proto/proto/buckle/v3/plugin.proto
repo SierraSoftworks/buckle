@@ -1,0 +1,688 @@
+// How a plugin talks to the Buckle server.
+//
+// A plugin is a process that offers drivers: the code that knows one kind of
+// system. It opens the connection, says who it is and what it offers, and is
+// given the targets that the repository lets it serve. The Buckle agent is
+// one: it offers the host driver for its own machine, and the cluster and
+// Terraform drivers for the targets whose `served_by` selects it.
+//
+// Three names say what a message is about, and they are the repository's:
+// * a driver, such as `nomad`;
+// * a target, one system that a driver reaches, such as `home`. A host is a
+//   target named after itself;
+// * a unit, by its path: `nomad/grafana`.
+//
+// The server orders all work. A plugin has to keep four promises:
+// * Plan changes nothing.
+// * Apply does what was approved: it plans again and refuses another digest.
+// * Finished is repeated, also after a reconnect or a restart, until an Ack
+//   names its report.
+// * One thing at a time changes a target.
+//
+// A driver that keeps state has one more: every version is written before
+// Finished is sent. The server takes the unit's lock before it sends Apply, and
+// gives it back with Finished, or with the Planned that refuses the Apply.
+//
+// Beside that:
+// * The calls beside the session carry the metadata `x-buckle-token`: the token
+//   that the plugin has, or else the one in its Welcome, which a plugin with an
+//   identity gets anew in every session. A host that the server knows by its
+//   address needs none.
+// * The digest of data is its SHA-256 in lower-case hex. That of a plan is the
+//   driver's to choose, and the same only for the same plan.
+// * What a message or a value means that is not known here can be ignored: a
+//   newer server may send it.
+
+syntax = "proto3";
+
+package buckle.v3;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+service Plugins {
+  // The session. The plugin sends Register first, and again with a fresh
+  // `identity` before the one it presented expires: the session ends with it.
+  // The server answers with Welcome, or with a status: UNAVAILABLE to try again
+  // soon, any other when trying again changes nothing. A session that the
+  // server ends later has such a status too, which says why.
+  rpc Connect(stream FromPlugin) returns (stream ToPlugin);
+
+  // What a plugin may read: the files of a revision, secrets, and the state of
+  // a unit.
+  rpc Read(Ref) returns (stream Chunk);
+
+  // What a run keeps with the server: the state of its unit, and what the unit
+  // gives others to read. Only the run that holds the unit's lock may.
+  rpc Write(stream Part) returns (Kept);
+
+  // A short-lived token for one target.
+  rpc Credential(Claim) returns (Token);
+}
+
+message FromPlugin {
+  oneof message {
+    Register register = 1;
+    Planned planned = 2;
+    Status status = 3;
+    Finished finished = 4;
+    Observed observed = 5;
+    Ask ask = 6;
+  }
+}
+
+message ToPlugin {
+  oneof message {
+    Welcome welcome = 1;
+    Lease lease = 2;
+    Plan plan = 3;
+    Apply apply = 4;
+    Check check = 5;
+    Act act = 6;
+    Cancel cancel = 7;
+    Ack ack = 8;
+    Answer answer = 9;
+  }
+}
+
+// What a message is about.
+message Scope {
+  // A report repeated after a restart may leave it out, and then names its
+  // unit without it, too.
+  string driver = 1;
+  string target = 2;
+  // None means everything on the target.
+  repeated string units = 3;
+}
+
+// What work runs on: the revision to take the units from and all that they
+// need.
+message Work {
+  string revision = 1;
+  // Of the revision's files, as Read sends them.
+  string digest = 2;
+  // Whether the fleet has settled on this revision.
+  bool stable = 3;
+  // The secrets that the units of this target use, and no others.
+  Secrets secrets = 4;
+  // How the target is reached. None for a host.
+  Target target = 5;
+  // The units go away with this work, and what they made with them.
+  bool remove = 6;
+}
+
+message Target {
+  // As JSON, what its driver has to know of the target's `spec`: `api`,
+  // `identity`, `namespaces` and `excluded_namespaces`, where they are set.
+  string spec = 1;
+  map<string, string> labels = 2;
+  // Keys the fingerprints of secret values, which plans show in their place.
+  bytes fingerprint_key = 3;
+  // Units left as they are, by path.
+  repeated string paused = 4;
+}
+
+message Secret {
+  string name = 1;
+  bytes value = 2;
+  // 8 characters of lower-case hex, which change with the value and give
+  // nothing of it away.
+  string fingerprint = 3;
+}
+
+message Secrets {
+  repeated Secret secrets = 1;
+}
+
+// ---------------------------------------------------------------------------
+// From a plugin
+
+message Register {
+  // For an agent, its host. No two plugins share one: who registers with a name
+  // ends the session that had it.
+  string name = 1;
+  string version = 2;
+  // The token that Buckle gave it: the host's own, or one to enrol with.
+  string token = 3;
+  // A token from where it runs: a Nomad workload identity or a Kubernetes
+  // service account. Within a session, a Register is read for this alone.
+  string identity = 4;
+  // The keys that `identity` is signed with (JWKS), where the server cannot
+  // fetch them.
+  string identity_keys = 5;
+  repeated Driver drivers = 6;
+  // The machine it manages, which is a target of its own.
+  Machine machine = 7;
+  // Runs whose Finished was not acknowledged: the revisions of its machine's,
+  // and the ids of all others. The server sends an Apply that is missing here
+  // again, or gives the lock back that it took for it.
+  repeated string unreported_revisions = 8;
+  repeated string unreported_runs = 9;
+}
+
+message Driver {
+  string name = 1;
+  string version = 2;
+  Traits traits = 3;
+}
+
+// What the server does differently for a driver. Everything else is the
+// driver's own business. It knows this of the drivers that come with Buckle;
+// what another driver says here is shown, and not acted on yet.
+message Traits {
+  // One run covers everything on the target. Otherwise each unit has its own.
+  bool whole_target = 1;
+  // A unit is on one target, which it names.
+  bool one_target = 2;
+  // Keeps state with the server, and so locks.
+  bool state = 3;
+  // Locks a unit while it applies, without keeping state.
+  bool lock = 4;
+  // Its units publish values that others read.
+  bool outputs = 5;
+  // Lists the machines that a target runs on.
+  bool machines = 6;
+  // Takes a machine out of use, and back, when its host asks.
+  bool drains = 7;
+  // Renders the templates of its units, as every driver has to so far.
+  bool renders = 8;
+  // An approval holds for the very plan that was shown, and not for another
+  // that means to do the same.
+  bool exact_approval = 9;
+}
+
+message Machine {
+  string platform = 1;
+  string arch = 2;
+  string boot_id = 3;
+  map<string, string> labels = 4;
+  string revision = 5;
+  string plan_digest = 6;
+  // Whether it enrols with this session.
+  bool enrolling = 7;
+}
+
+message Planned {
+  Scope scope = 1;
+  string revision = 2;
+  string digest = 3;
+  // Of what the plan means to do, which an approval holds on to when only
+  // incidental details change.
+  string approval_digest = 4;
+  uint32 changes = 5;
+  uint32 removals = 6;
+  bool destructive = 7;
+  // The plan as JSON.
+  bytes detail = 8;
+  // Units that can only be planned once others were applied.
+  repeated string deferred = 9;
+  // Units that could not be planned, each with why.
+  repeated UnitError unit_errors = 10;
+  // Why there is no plan, or why an Apply was refused.
+  string error = 11;
+  // Set when this compares the target with what was applied last, so that
+  // any change in it is drift. Without a digest the target counts as matching;
+  // a comparison that failed is not sent.
+  bool drift = 12;
+  // Units that matched again without a rollout's doing.
+  repeated string repaired = 13;
+  // The Apply that this refuses, and nothing was changed. With a digest, this is
+  // what the target plans now, and the server has it approved. Without one, the
+  // target could not be planned, and the Apply has failed.
+  string run = 14;
+}
+
+message UnitError {
+  string unit = 1;
+  string error = 2;
+}
+
+enum State {
+  STATE_UNSPECIFIED = 0;
+  STATE_OK = 1;
+  STATE_WORKING = 2;
+  STATE_NEEDS_YOU = 3;
+  STATE_FAILED = 4;
+  STATE_UNKNOWN = 5;
+  // A target that answers, and cannot take work yet.
+  STATE_WAITING = 6;
+}
+
+// How a target, or a run on it, is doing now.
+message Status {
+  Scope scope = 1;
+  google.protobuf.Timestamp at = 2;
+  // Of a target: OK when it takes work, UNKNOWN when it does not answer, and
+  // WAITING, NEEDS_YOU or FAILED when it answers and cannot take any.
+  State state = 3;
+  // One sentence.
+  string message = 4;
+  // The run's progress, one step at a time.
+  Step step = 5;
+  // Of a target: what it runs on now. Absent: as it was said before.
+  TargetMachines machines = 6;
+}
+
+// The machines that a target runs on, as its driver lists them. The server
+// matches them to its hosts by name.
+message TargetMachines {
+  repeated TargetMachine machines = 1;
+}
+
+message TargetMachine {
+  string name = 1;
+  // Whether the target can place work on it now.
+  bool available = 2;
+}
+
+// What the server makes of a step is in `detail`; it shows the others as they
+// are. An Apply of a unit with a state counts as begun with its first step or
+// saved state: if the plugin loses it after that, it is not sent again.
+message Step {
+  // The Act it belongs to. A step of an Apply names its revision and digest.
+  string run = 1;
+  string revision = 2;
+  string plan_digest = 3;
+  string id = 4;
+  string state = 5;
+  Error error = 6;
+  // The event as JSON.
+  bytes detail = 7;
+  Origin origin = 8;
+}
+
+// Who started a run at the machine's own command line.
+message Origin {
+  string run = 1;
+  uint32 uid = 2;
+  string user = 3;
+  int32 pid = 4;
+}
+
+message Error {
+  // `user` when someone has to change something, else `system`.
+  string kind = 1;
+  string message = 2;
+  repeated string causes = 3;
+  repeated string advice = 4;
+}
+
+// How a run ended.
+message Finished {
+  // The plugin's number for it, which an Ack names. Zero when it is not
+  // repeated. The server takes it once for each number and `run`.
+  uint64 report = 1;
+  Scope scope = 2;
+  // The Apply or Act it answers.
+  string run = 3;
+  // This and the digest as in the Apply.
+  string revision = 4;
+  string plan_digest = 5;
+  bool succeeded = 6;
+  string error = 7;
+  Error error_detail = 8;
+  google.protobuf.Duration duration = 9;
+  uint32 changes = 10;
+  uint32 removals = 11;
+  // The outcome as JSON.
+  bytes detail = 12;
+  // Units that did not simply end up as planned.
+  repeated UnitResult units = 13;
+  // Nothing failed, but a unit waits for someone.
+  bool needs_you = 14;
+  Reboot reboot = 15;
+  Origin origin = 16;
+
+  // None means that the target is on `revision` now, if it succeeded. What
+  // answers an Act needs `acted`.
+  oneof what {
+    Applied applied = 17;
+    Acted acted = 18;
+    Reverted reverted = 19;
+  }
+
+  // The plugin ended before the run did and is back, so it cannot say what the
+  // run did last. If that had begun, its unit's lock stays until somebody has
+  // looked and unlocks it.
+  bool cut = 20;
+}
+
+message UnitResult {
+  string unit = 1;
+  bool failed = 2;
+  bool rolled_back = 3;
+  bool not_started = 4;
+  // It could only be planned once others were applied, and then planned something
+  // else than was approved: it was left alone, and waits for approval.
+  bool stale = 5;
+  repeated string failed_checks = 6;
+}
+
+message Applied {
+  // What the target is on now.
+  string revision = 1;
+}
+
+message Acted {
+  string action = 1;
+  // One line on what it did.
+  string summary = 2;
+  Node node = 3;
+}
+
+// The plugin went back to an older revision by itself, as an agent does that
+// lost the server during an apply. Finished.revision is the older one.
+message Reverted {
+  string from = 1;
+  string reason = 2;
+  google.protobuf.Timestamp at = 3;
+  repeated Reading evidence = 4;
+}
+
+message Reboot {
+  google.protobuf.Duration delay = 1;
+  google.protobuf.Duration timeout = 2;
+  string boot_id = 3;
+  repeated string requested_by = 4;
+}
+
+// What a plugin sees on a target. Without health or facts, it says only that
+// the plugin is there and which revision its machine is on.
+message Observed {
+  Scope scope = 1;
+  google.protobuf.Timestamp at = 2;
+  string revision = 3;
+  bool busy = 4;
+  Health health = 5;
+  // JSON.
+  bytes facts = 6;
+}
+
+enum Occasion {
+  OCCASION_UNSPECIFIED = 0;
+  // Before a change, so that what failed already isn't blamed on it.
+  OCCASION_BASELINE = 1;
+  // After a change, for as long as it bakes.
+  OCCASION_BAKE = 2;
+  // Before the next phase.
+  OCCASION_ROLLOUT = 3;
+  // Between rollouts.
+  OCCASION_WATCH = 4;
+  // Somebody asked.
+  OCCASION_MANUAL = 5;
+}
+
+message Health {
+  // The Check it answers.
+  string run = 1;
+  Occasion occasion = 2;
+  repeated Reading readings = 3;
+  Origin origin = 4;
+}
+
+message Reading {
+  string unit = 1;
+  string check = 2;
+  string kind = 3;
+  bool required = 4;
+  bool passed = 5;
+  // It could not be told, so it neither passed nor failed.
+  bool unknown = 6;
+  bool paused = 7;
+  string reason = 8;
+  google.protobuf.Timestamp at = 9;
+  uint32 duration_ms = 10;
+}
+
+// Asks the server for what no message of its own offers:
+// * an action on a target that another plugin serves, such as `node.drain`.
+//   The server decides whether this one may, and passes it on;
+// * `lock`, for a run that no Apply asked for, such as the import of a state,
+//   and `unlock` once all it wrote is kept.
+message Ask {
+  // Names it in the Answer.
+  string id = 1;
+  Scope scope = 2;
+  string action = 3;
+  string revision = 4;
+  google.protobuf.Duration deadline = 5;
+  // The run that the lock is for.
+  string run = 6;
+  // Who started it at the machine's own command line.
+  string user = 7;
+}
+
+// ---------------------------------------------------------------------------
+// To a plugin
+
+// What holds for the whole session. It is sent again, without a session,
+// when any of it changes.
+message Welcome {
+  string session = 1;
+  string server_version = 2;
+  // For a plugin that enrolled: the token to use from now on.
+  string token = 3;
+  // `active`, or why there is no work yet.
+  string standing = 4;
+  // For its machine.
+  map<string, string> labels = 5;
+  Work stable = 6;
+  repeated string paused = 7;
+  // Nobody may apply at the machine's own command line.
+  bool local_apply_off = 8;
+}
+
+// The plugin serves a target from now on: it watches it, and is the only one
+// that is sent work for it.
+message Lease {
+  Scope scope = 1;
+  // With the revision that the target is on, if any.
+  Work work = 2;
+  google.protobuf.Duration health_every = 3;
+  google.protobuf.Duration drift_every = 4;
+  // When to look for drift first, where that is not one interval from now.
+  google.protobuf.Duration drift_in = 5;
+  // Another plugin serves the target now, or none. A lease also ends with the
+  // session, after which the server gives it again, or to another plugin.
+  bool ended = 6;
+  string reason = 7;
+}
+
+// Answered with Planned.
+message Plan {
+  Scope scope = 1;
+  // None to compare the target with what was applied to it last.
+  Work work = 2;
+}
+
+// Answered with Status as it goes and then Finished, or with Planned when the
+// target has changed since.
+message Apply {
+  Scope scope = 1;
+  Work work = 2;
+  // What was approved.
+  string digest = 3;
+  string approval_digest = 4;
+  // Someone said to apply whatever the plan is now.
+  bool any_plan = 5;
+  // Go ahead although checks fail.
+  bool force = 6;
+  repeated string waived_checks = 7;
+  // Units that the revision did not change. They are left out of the run, and
+  // count as being on the revision once it has succeeded.
+  repeated string unchanged = 8;
+  string rollout = 9;
+  string phase = 10;
+  // Set to go back to `work.revision` whatever the plan is now.
+  Back back = 11;
+  string traceparent = 12;
+  // Names the run. It is the same when the server sends the Apply again, and it
+  // holds the unit's lock where the driver has one.
+  string run = 13;
+}
+
+message Back {
+  string reason = 1;
+}
+
+// Answered with Observed: once, or again and again until a time.
+message Check {
+  string run = 1;
+  Scope scope = 2;
+  Work work = 3;
+  Occasion occasion = 4;
+  google.protobuf.Timestamp until = 5;
+  string traceparent = 6;
+}
+
+// Answered with Finished. An agent's own machine takes `upgrade`; a cluster
+// takes `node.status`, `node.drain`, `node.undrain` and `node.join`.
+message Act {
+  string run = 1;
+  Scope scope = 2;
+  Work work = 3;
+  string action = 4;
+  map<string, string> arguments = 5;
+  google.protobuf.Duration deadline = 6;
+  string traceparent = 7;
+}
+
+// Stop what runs on a target.
+message Cancel {
+  Scope scope = 1;
+  string reason = 2;
+}
+
+message Ack {
+  repeated uint64 reports = 1;
+}
+
+message Answer {
+  string id = 1;
+  Node node = 2;
+  // A gRPC status code and message, when it did not work.
+  int32 code = 3;
+  string error = 4;
+  Held held = 5;
+}
+
+// The lock that was asked for, or that was given back.
+message Held {
+  // The newest version of the unit's state, 0 for none. It is known even where
+  // the state itself has gone missing.
+  uint64 version = 1;
+}
+
+// A machine of a cluster, after an action on it.
+message Node {
+  bool registered = 1;
+  bool eligible = 2;
+  bool draining = 3;
+  bool changed = 4;
+  string summary = 5;
+  string pool = 6;
+  // For one that is to join.
+  string token = 7;
+}
+
+// ---------------------------------------------------------------------------
+// Beside the session
+
+message Ref {
+  // None means the one the fleet has settled on. Until it has, which is before
+  // the first rollout is done, name the one in hand.
+  string revision = 1;
+  oneof what {
+    Files files = 2;
+    SecretNames secrets = 3;
+    Newest state = 4;
+  }
+  // For a unit's state or secrets.
+  string target = 5;
+  string unit = 6;
+}
+
+// The revision's files, as a tar.gz.
+message Files {}
+
+// These secrets, or all that `unit` uses, as an encoded Secrets message.
+message SecretNames {
+  repeated string names = 1;
+}
+
+// The newest version of the unit's state, as the driver wrote it. No data means
+// that there is none.
+message Newest {}
+
+message Chunk {
+  bytes data = 1;
+  // On the first chunk.
+  uint64 total = 2;
+  // On the last one, of all the data.
+  string digest = 3;
+  // Of a state, on the first one.
+  uint64 version = 4;
+}
+
+message Part {
+  // On the first part. The run holds the unit's lock.
+  string run = 1;
+  string target = 2;
+  string unit = 3;
+  oneof what {
+    Version state = 4;
+    Outputs outputs = 5;
+    Resources resources = 6;
+  }
+}
+
+// A version of a unit's state: what its driver has to know and the system cannot
+// tell. Buckle never looks inside. Sent in several parts when it is large.
+message Version {
+  // The version this replaces, 0 for none: on the first part. The server refuses
+  // any other than its newest, unless it has this very state already.
+  uint64 replaces = 1;
+  bytes data = 2;
+  // On the last one, of all the data.
+  string digest = 3;
+  // The driver has encrypted it with the state key, so the server does not: on
+  // the first part.
+  bool encrypted = 4;
+}
+
+// What the unit gives others to read, in place of what it gave before.
+message Outputs {
+  repeated Secret outputs = 1;
+}
+
+// What the unit manages now, for people to see.
+message Resources {
+  repeated string addresses = 1;
+}
+
+message Kept {
+  // Of the state.
+  uint64 version = 1;
+}
+
+message Claim {
+  string target = 1;
+  // What it is for: `read`, `deploy`, `acl`, `node` or `drain` on a cluster;
+  // `plan` or `apply` for the identity that a stack declares.
+  string purpose = 2;
+  string revision = 3;
+  string rollout = 4;
+  // Instead of a target: an identity from `fleet.identities`.
+  string audience = 5;
+  // The stack, and for `apply` the run that holds its lock.
+  string unit = 6;
+  string run = 7;
+}
+
+message Token {
+  string token = 1;
+  google.protobuf.Timestamp expires_at = 2;
+  string issuer = 3;
+  string audience = 4;
+  string id = 5;
+}

@@ -438,10 +438,20 @@ impl Driver for KubernetesDriver {
 
 #[async_trait]
 impl ClusterDriver for KubernetesDriver {
-    async fn probe(&self, target: &str, spec: &TargetSpec) -> buckle_core::Result<()> {
-        let kube = self.clusters.connect.kubernetes(target, spec)?;
+    /// Kubernetes takes work once its API answers, unless it has nodes and
+    /// none of them does: one without any may add them as pods come in.
+    async fn standing(&self, access: Access<'_>) -> buckle_core::Result<Standing> {
+        let clusters = &self.clusters;
+        let kube = clusters.connect.kubernetes(access.target, access.spec)?;
         let resp = kube.send("GET", "/version", None, None).await?;
-        kube.ok("GET", "/version", resp).map(|_| ())
+        kube.ok("GET", "/version", resp)?;
+        let nodes = async {
+            let (kube, _) = clusters.kube_as(access, Purpose::Read, None).await?;
+            buckle_kube::nodes::list(&kube).await
+        };
+        // An answering API takes work whatever its nodes do: what makes them
+        // ready may be a unit on the cluster, as its network is.
+        Ok(Standing::of(nodes.await))
     }
 
     /// Streams watch events for every kind the cluster's index lists for the

@@ -1,10 +1,13 @@
-//! An in-process `Fleet` server implemented with tonic. Tests accept sessions
+//! An in-process server of the plugin protocol. Tests accept sessions
 //! one at a time, script ServerMessages into them and read the AgentMessages
 //! the agent sends back.
 
+use buckle_proto::bridge::{AgentStream, Backend, Bridge};
 use buckle_proto::v1 as pb;
 use buckle_proto::v1::fleet_server::{Fleet, FleetServer};
-use futures::Stream;
+use buckle_proto::v3;
+use buckle_proto::v3::plugins_server::PluginsServer;
+use futures::{Stream, StreamExt};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,9 +97,11 @@ struct Inner {
 /// What the server keeps of a stack.
 #[derive(Clone, Default)]
 pub struct FakeStack {
-    pub locked: bool,
-    pub state: Vec<u8>,
-    pub outputs: Vec<pb::SecretValue>,
+    /// The run it has locked the stack for.
+    pub held: Option<String>,
+    /// Oldest first.
+    pub states: Vec<Vec<u8>>,
+    pub outputs: Vec<v3::Secret>,
 }
 
 /// The fake server.
@@ -147,10 +152,14 @@ impl FakeFleet {
         *self.inner.secrets.lock().expect("lock") = secrets;
     }
 
-    /// The one stack it knows, whose secrets are those of
-    /// [`FakeFleet::set_secrets`].
+    /// The one stack it knows.
     pub fn stack(&self) -> FakeStack {
         self.inner.stack.lock().expect("lock").clone()
+    }
+
+    /// Locks the stack for `run`, as before an Apply.
+    pub fn hold_stack(&self, run: &str) {
+        self.inner.stack.lock().expect("lock").held = Some(run.to_owned());
     }
 
     /// How many revisions were fetched.
@@ -173,19 +182,19 @@ impl FakeFleet {
         self.inner.attempts.lock().expect("lock").clone()
     }
 
-    /// The tonic service.
-    pub fn service(&self) -> FleetServer<FakeFleet> {
-        FleetServer::new(self.clone())
+    fn router(&self) -> tonic::transport::server::Router {
+        tonic::transport::Server::builder()
+            .add_service(PluginsServer::new(Bridge(self.clone())))
+            .add_service(FleetServer::new(self.clone()))
     }
 
     /// Serves over in-memory pipes; the returned channel connects to it.
     pub fn in_memory_channel(&self) -> tonic::transport::Channel {
         let (conn_tx, conn_rx) =
             mpsc::unbounded_channel::<Result<tokio::io::DuplexStream, std::io::Error>>();
-        let service = self.service();
+        let router = self.router();
         tokio::spawn(async move {
-            let _ = tonic::transport::Server::builder()
-                .add_service(service)
+            let _ = router
                 .serve_with_incoming(UnboundedReceiverStream::new(conn_rx))
                 .await;
         });
@@ -209,10 +218,9 @@ impl FakeFleet {
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let service = self.service();
+        let router = self.router();
         tokio::spawn(async move {
-            let _ = tonic::transport::Server::builder()
-                .add_service(service)
+            let _ = router
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await;
         });
@@ -223,15 +231,11 @@ impl FakeFleet {
 type ServerStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 #[tonic::async_trait]
-impl Fleet for FakeFleet {
-    type SessionStream = ServerStream<pb::ServerMessage>;
-    type FetchRevisionStream = ServerStream<pb::Chunk>;
-    type ReadStackStateStream = ServerStream<pb::Chunk>;
-
+impl Backend for FakeFleet {
     async fn session(
         &self,
-        request: Request<Streaming<pb::AgentMessage>>,
-    ) -> Result<Response<Self::SessionStream>, Status> {
+        request: Request<AgentStream>,
+    ) -> Result<Response<ServerStream<pb::ServerMessage>>, Status> {
         self.inner
             .attempts
             .lock()
@@ -246,7 +250,7 @@ impl Fleet for FakeFleet {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         let mut inbound = request.into_inner();
-        let hello = match inbound.message().await? {
+        let hello = match inbound.next().await.transpose()? {
             Some(pb::AgentMessage {
                 msg: Some(pb::agent_message::Msg::Hello(hello)),
             }) => hello,
@@ -258,7 +262,7 @@ impl Fleet for FakeFleet {
         };
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            while let Ok(Some(message)) = inbound.message().await {
+            while let Some(Ok(message)) = inbound.next().await {
                 if in_tx.send((Instant::now(), message)).is_err() {
                     break;
                 }
@@ -277,10 +281,10 @@ impl Fleet for FakeFleet {
         Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
     }
 
-    async fn fetch_revision(
+    async fn revision(
         &self,
         request: Request<pb::FetchRevisionRequest>,
-    ) -> Result<Response<Self::FetchRevisionStream>, Status> {
+    ) -> Result<Response<ServerStream<pb::Chunk>>, Status> {
         let id = request.into_inner().revision;
         self.inner.fetches.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -318,7 +322,7 @@ impl Fleet for FakeFleet {
         Ok(Response::new(Box::pin(futures::stream::iter(chunks))))
     }
 
-    async fn fetch_secrets(
+    async fn secrets(
         &self,
         request: Request<pb::FetchSecretsRequest>,
     ) -> Result<Response<pb::SecretBundle>, Status> {
@@ -336,7 +340,7 @@ impl Fleet for FakeFleet {
     }
 
     /// Echoes the request in the token; refuses the target `denied`.
-    async fn issue_identity(
+    async fn identity(
         &self,
         request: Request<pb::IssueIdentityRequest>,
     ) -> Result<Response<pb::IssuedIdentity>, Status> {
@@ -366,7 +370,7 @@ impl Fleet for FakeFleet {
 
     /// Answers as a steward that did what was asked; refuses the cluster
     /// `denied`.
-    async fn node_operation(
+    async fn node(
         &self,
         request: Request<pb::NodeOperationRequest>,
     ) -> Result<Response<pb::NodeOperationResult>, Status> {
@@ -389,65 +393,81 @@ impl Fleet for FakeFleet {
         }))
     }
 
-    async fn open_stack(
+    async fn state(
         &self,
-        request: Request<pb::OpenStackRequest>,
-    ) -> Result<Response<pb::OpenedStack>, Status> {
-        let request = request.into_inner();
-        let mut stack = self.inner.stack.lock().expect("lock");
-        if request.operation() != pb::StackOperation::Plan {
-            if stack.locked {
-                return Err(Status::failed_precondition("locked"));
+        _: Request<v3::Ref>,
+    ) -> Result<Response<ServerStream<v3::Chunk>>, Status> {
+        let states = self.stack().states;
+        let newest = states.last().map(|state| {
+            Ok(v3::Chunk {
+                total: state.len() as u64,
+                data: state.clone(),
+                digest: buckle_core::Digest::of(state).to_string(),
+                version: states.len() as u64,
+            })
+        });
+        let newest: Vec<_> = newest.into_iter().collect();
+        Ok(Response::new(Box::pin(futures::stream::iter(newest))))
+    }
+
+    async fn write(
+        &self,
+        request: Request<Streaming<v3::Part>>,
+    ) -> Result<Response<v3::Kept>, Status> {
+        use v3::part::What;
+        let mut parts = request.into_inner();
+        let first = parts.message().await?.expect("something to keep");
+        assert_eq!(
+            Some(first.run),
+            self.stack().held,
+            "a run wrote without the lock"
+        );
+        let mut kept = None;
+        let mut next = first.what;
+        while let Some(what) = next {
+            match what {
+                What::State(part) => {
+                    let (_, state) = kept.get_or_insert_with(|| (part.replaces, Vec::<u8>::new()));
+                    state.extend(part.data);
+                }
+                What::Outputs(outputs) => {
+                    self.inner.stack.lock().expect("lock").outputs = outputs.outputs;
+                }
+                What::Resources(_) => {}
             }
-            stack.locked = true;
+            next = parts.message().await?.and_then(|p| p.what);
         }
-        let secrets = self.inner.secrets.lock().expect("lock").clone();
-        Ok(Response::new(pb::OpenedStack {
-            secrets: Some(pb::SecretBundle { secrets }),
+        let mut stack = self.inner.stack.lock().expect("lock");
+        if let Some((replaces, state)) = kept {
+            assert_eq!(replaces, stack.states.len() as u64, "an outdated copy");
+            stack.states.push(state);
+        }
+        Ok(Response::new(v3::Kept {
+            version: stack.states.len() as u64,
         }))
     }
 
-    async fn read_stack_state(
+    async fn hold(
         &self,
-        _: Request<pb::StackRun>,
-    ) -> Result<Response<Self::ReadStackStateStream>, Status> {
-        let state = self.inner.stack.lock().expect("lock").state.clone();
-        let digest = match state.is_empty() {
-            true => String::new(),
-            false => buckle_core::Digest::of(&state).to_string(),
-        };
-        let whole = pb::Chunk {
-            total: state.len() as u64,
-            data: state,
-            digest,
-        };
-        Ok(Response::new(Box::pin(futures::stream::iter([Ok(whole)]))))
-    }
-
-    async fn write_stack_state(
-        &self,
-        request: Request<tonic::Streaming<pb::StackStatePart>>,
-    ) -> Result<Response<pb::StackStateKept>, Status> {
-        let mut parts = request.into_inner();
-        let mut state = Vec::new();
-        while let Some(part) = parts.message().await? {
-            state.extend(part.data);
-        }
+        request: Request<v3::Ask>,
+        release: bool,
+    ) -> Result<Response<v3::Held>, Status> {
         let mut stack = self.inner.stack.lock().expect("lock");
-        assert!(stack.locked, "a state was saved without the lock");
-        stack.state = state;
-        Ok(Response::new(pb::StackStateKept { stored: true }))
+        stack.held = (!release).then(|| request.into_inner().run);
+        Ok(Response::new(v3::Held {
+            version: stack.states.len() as u64,
+        }))
     }
+}
 
-    async fn close_stack(
+#[tonic::async_trait]
+impl Fleet for FakeFleet {
+    type SessionStream = ServerStream<pb::ServerMessage>;
+
+    async fn session(
         &self,
-        request: Request<pb::CloseStackRequest>,
-    ) -> Result<Response<pb::ClosedStack>, Status> {
-        let mut stack = self.inner.stack.lock().expect("lock");
-        stack.locked = false;
-        if let Some(outputs) = request.into_inner().outputs {
-            stack.outputs = outputs.secrets;
-        }
-        Ok(Response::new(pb::ClosedStack { stored: true }))
+        _: Request<Streaming<pb::AgentMessage>>,
+    ) -> Result<Response<Self::SessionStream>, Status> {
+        Err(Status::unimplemented("for Buckle 2"))
     }
 }

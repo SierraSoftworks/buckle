@@ -12,14 +12,20 @@ use crate::secrets::ServerSecrets;
 use crate::source::cache::RevisionCache;
 use crate::store::{HealthEventRecord, NewAudit, NewHost, RunRecord, Store};
 use buckle_api::Stands as _;
-use buckle_api::{Connection as LinkState, HealthSummary, HostStatus, LiveEvent, RevisionStatus};
+use buckle_api::{
+    Connection as LinkState, HealthSummary, HostStatus, LiveEvent, Machine, OfferedDriver,
+    RevisionStatus,
+};
+use buckle_core::engine::Revision;
+use buckle_proto::bridge::{AgentStream, Backend, Bridge, ServerStream};
 use buckle_proto::v1::fleet_server::{Fleet, FleetServer};
 use buckle_proto::v1::{
-    Ack, AgentMessage, Chunk, CloseStackRequest, ClosedStack, FetchRevisionRequest,
-    FetchSecretsRequest, Hello, IssueIdentityRequest, IssuedIdentity, OpenStackRequest,
-    OpenedStack, Rejected, SecretBundle, ServerMessage, StackRun, StackStateKept, StackStatePart,
-    Welcome, agent_message, server_message,
+    Ack, AgentMessage, Chunk, FetchRevisionRequest, FetchSecretsRequest, Hello,
+    IssueIdentityRequest, IssuedIdentity, Rejected, SecretBundle, ServerMessage, Welcome,
+    agent_message, server_message,
 };
+use buckle_proto::v3::plugins_server::PluginsServer;
+use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -31,7 +37,6 @@ use tonic::{Request, Response, Status, Streaming};
 
 const CHUNK: usize = 1024 * 1024;
 
-type ServerStream = Pin<Box<dyn Stream<Item = Result<ServerMessage, Status>> + Send>>;
 pub(super) type ChunkStream = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
 
 /// Shared state of the gRPC front.
@@ -66,6 +71,15 @@ pub struct FleetService {
     /// server.yaml does not say where clouds read its keys.
     pub stack_identity: Option<Arc<crate::stacks::StackIssuer>>,
 }
+
+/// How a plugin that no target takes stands.
+const IDLE: &str = "idle";
+
+/// How often the server looks whether a target takes an idle plugin now.
+const SELECTED_AGAIN: std::time::Duration = std::time::Duration::from_millis(match cfg!(test) {
+    true => 100,
+    false => 15_000,
+});
 
 /// How long a host's node operation waits for the steward's answer.
 const NODE_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
@@ -106,7 +120,13 @@ pub async fn serve(
     builder
         // An ApplyResult carries the whole outcome (every module and step) and
         // is the authoritative record of a run: never refuse one for its size.
-        .add_service(FleetServer::new(service).max_decoding_message_size(MAX_AGENT_MESSAGE_BYTES))
+        .add_service(
+            PluginsServer::new(Bridge(service.clone()))
+                .max_decoding_message_size(MAX_AGENT_MESSAGE_BYTES),
+        )
+        .add_service(
+            FleetServer::new(Agents2(service)).max_decoding_message_size(MAX_AGENT_MESSAGE_BYTES),
+        )
         .serve_with_incoming_shutdown(incoming, cancel.cancelled_owned())
         .await
         .map_err(|e| {
@@ -126,6 +146,68 @@ struct Authenticated {
     status: HostStatus,
     /// The ACL tags whois reported, when the tailnet authenticated the host.
     tags: Option<Vec<String>>,
+    /// When the token that it goes by stops counting, and the session ends.
+    until: Option<DateTime<Utc>>,
+}
+
+/// What becomes of a plugin whose token is good.
+enum Admitted {
+    /// It has a record here: it serves something, or did.
+    Enrolled(Authenticated),
+    /// No target takes it. Nothing is stored of it.
+    Idle(crate::workload::Verified),
+}
+
+impl Admitted {
+    fn refused(reason: impl Into<String>) -> Result<Self, (String, bool)> {
+        Err((reason.into(), false))
+    }
+}
+
+/// The drivers that `hello` offers, or `None` when it names none.
+fn offered(hello: &Hello) -> Option<Vec<OfferedDriver>> {
+    let traits = |t: &buckle_proto::v3::Traits| {
+        let all = [
+            ("whole_target", t.whole_target),
+            ("one_target", t.one_target),
+            ("state", t.state),
+            ("lock", t.lock),
+            ("outputs", t.outputs),
+            ("machines", t.machines),
+            ("drains", t.drains),
+            ("renders", t.renders),
+            ("exact_approval", t.exact_approval),
+        ];
+        let set = all.into_iter().filter(|(_, set)| *set);
+        set.map(|(name, _)| name.to_owned()).collect()
+    };
+    let named = hello
+        .drivers
+        .iter()
+        .filter(|d| auth::valid_host_id(&d.name));
+    let drivers: Vec<_> = named
+        .take(MOST_DRIVERS)
+        .map(|d| OfferedDriver {
+            name: d.name.clone(),
+            version: d.version.chars().take(64).collect(),
+            traits: d.traits.as_ref().map(traits).unwrap_or_default(),
+        })
+        .collect();
+    (!drivers.is_empty()).then_some(drivers)
+}
+
+/// More than this, and a plugin is not telling the truth.
+const MOST_DRIVERS: usize = 32;
+
+/// Why a session ended whose plugin did not renew its identity.
+const EXPIRED: &str = "The identity that opened the session has expired. Within a session, send Register with a fresh one before it does.";
+
+/// Waits until `until`, or for ever.
+async fn expiry(until: Option<DateTime<Utc>>, now: DateTime<Utc>) {
+    match until {
+        Some(until) => tokio::time::sleep((until - now).to_std().unwrap_or_default()).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// What a token says the server knows about `record`'s host: its verified
@@ -437,15 +519,7 @@ impl FleetService {
                 "name a cluster target or an audience, not both",
             ));
         }
-        let revision = if req.revision.is_empty() {
-            self.store
-                .call(|db| db.kv().get(crate::store::kv::keys::STABLE_REVISION))
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| Status::failed_precondition("the fleet has no stable revision"))?
-        } else {
-            req.revision.clone()
-        };
+        let revision = self.or_stable(req.revision.clone()).await?;
         self.entitled_to(&host, &revision).await?;
         let h = host.clone();
         let (record, clusters) = self
@@ -486,7 +560,16 @@ impl FleetService {
             return Err(Status::permission_denied(reason));
         }
         let trusted = crate::fleet::trust_context(&record, &loaded.fleet);
-        if !trusted.matches(&decl.allow) {
+        // An older commit that the host is still on grants nothing by itself.
+        let in_force = crate::views::revisions_in_force(&self.store, &self.revisions).await;
+        let allows = |r: &std::sync::Arc<Revision>| {
+            let decl = r.fleet.fleet.identities.get(&name);
+            decl.is_some_and(|decl| {
+                decl.audience(&name) == audience
+                    && crate::fleet::trust_context(&record, &r.fleet).matches(&decl.allow)
+            })
+        };
+        if !trusted.matches(&decl.allow) || !in_force.iter().any(allows) {
             let reason = format!("{host} is not one of those the identity {name} allows");
             self.audit_entry(denied(reason.clone())).await;
             return Err(Status::permission_denied(reason));
@@ -549,9 +632,6 @@ impl FleetService {
         // not ask (tailscaled restarted, its socket went stale). Whatever the
         // token path then says, the agent is told to retry on its normal
         // backoff rather than the slow one for refused hosts.
-        if !hello.workload_token.is_empty() {
-            return self.authenticate_workload(hello).await;
-        }
         let peer = conn.addr;
         let mut whois_error = None;
         if self.uses(AgentAuth::Tailscale)
@@ -667,6 +747,7 @@ impl FleetService {
                         issued_token: None,
                         status: created.0,
                         tags: Some(identity.tags),
+                        until: None,
                     });
                 }
                 Ok(None) => {}
@@ -690,116 +771,324 @@ impl FleetService {
         }
     }
 
-    /// An executor inside a cluster, by its workload identity: the cluster
-    /// that accepts the token speaks for the host, which is enrolled
-    /// (active) on first contact and bound to that cluster. Each session
-    /// issues a fresh per-host token for the agent's other calls.
-    async fn authenticate_workload(&self, hello: &Hello) -> Result<Authenticated, (String, bool)> {
+    /// Whose token a plugin presented: see [`crate::workload`].
+    async fn verify_workload(
+        &self,
+        hello: &Hello,
+        revision: Option<&Revision>,
+        clusters: &[crate::store::HostRecord],
+    ) -> Result<crate::workload::Verified, (String, bool)> {
+        let mut issuers = crate::workload::issuers(revision, clusters);
+        if let Some(subject) = crate::workload::claimed_subject(&hello.workload_token) {
+            let learned = |i: &crate::workload::Issuer| crate::workload::learned_key(i, &subject);
+            let keys: Vec<String> = issuers.iter().map(learned).collect();
+            let found = self.store.read(move |db| {
+                let sets = keys.iter().map(|key| db.kv().get(key));
+                sets.collect::<buckle_core::Result<Vec<_>>>()
+            });
+            let found = found
+                .await
+                .map_err(|e| (e.description().to_string(), true))?;
+            for (issuer, learned) in issuers.iter_mut().zip(found) {
+                issuer.learned = learned;
+            }
+        }
+        let jwks = (!hello.workload_jwks.is_empty()).then_some(hello.workload_jwks.as_str());
+        let verified = self.workload.verify(&issuers, &hello.workload_token, jwks);
+        verified.await.map_err(|reason| (reason, false))
+    }
+
+    /// Whose the token of `hello` is, and the targets that take its plugin:
+    /// by the reference revision, or else by one that a running rollout brings
+    /// and that a target needs the plugin for.
+    async fn identified(
+        &self,
+        hello: &Hello,
+    ) -> Result<(crate::workload::Verified, Vec<String>), (String, bool)> {
+        let clusters = self.store.read(|db| db.hosts().clusters()).await;
+        let clusters = clusters.map_err(|e| (e.description().to_string(), true))?;
+        let specs = crate::workload::specs(&clusters);
+        let all = crate::views::revisions_in_force(&self.store, &self.revisions).await;
+        let all: Vec<Option<&Revision>> = match all.is_empty() {
+            true => vec![None],
+            false => all.iter().map(|r| Some(&**r)).collect(),
+        };
+        let mut best = None;
+        for revision in all {
+            let verified = self.verify_workload(hello, revision, &clusters).await;
+            let said = verified.map(|verified| {
+                let who = (verified.issuer.as_str(), verified.subject.as_str());
+                let drivers = offered(hello);
+                let plugin =
+                    crate::store::HostRecord::unknown(&hello.host_id, who, drivers, self.now());
+                let fleet = crate::workload::fleet_of(revision);
+                let served = fleet.map(|f| crate::workload::served(&plugin, f, &specs));
+                (verified, served.unwrap_or_default())
+            });
+            if said.as_ref().is_ok_and(|(_, served)| !served.is_empty()) {
+                return said;
+            }
+            if best.as_ref().is_none_or(Result::is_err) && (best.is_none() || said.is_ok()) {
+                best = Some(said);
+            }
+        }
+        best.unwrap_or_else(|| Err(("The server has no configuration yet.".into(), true)))
+    }
+
+    /// A plugin that runs in a cluster, by the token it has from there. It is
+    /// enrolled, as active, once a target takes it: the repository's
+    /// `served_by` is the operator's approval. Each session issues a token for
+    /// the plugin's other calls.
+    async fn authenticate_workload(&self, hello: &Hello) -> Result<Admitted, (String, bool)> {
+        let failed = |e: buckle_core::Error| (e.description().to_string(), true);
         if !self.uses(AgentAuth::WorkloadIdentity) {
-            return Err((
-                "This server does not accept workload identities; add `workload_identity` to agents.auth.".into(),
-                false,
-            ));
+            return Admitted::refused(
+                "This server does not accept workload identities; add `workload_identity` to agents.auth.",
+            );
         }
         if !auth::valid_host_id(&hello.host_id) {
-            return Err((
-                "An in-cluster executor needs a host_id of letters, digits, '.', '_' or '-'."
-                    .into(),
-                false,
+            return Admitted::refused(
+                "A plugin needs a name (host_id) of letters, digits, '.', '_' or '-'.",
+            );
+        }
+        let id = hello.host_id.clone();
+        let known = self.store.read(move |db| db.hosts().target(&id));
+        let known = known.await.map_err(failed)?;
+        let (verified, served) = self.identified(hello).await?;
+        let who = (verified.issuer.as_str(), verified.subject.as_str());
+        let ours = known.as_ref().is_none_or(|h| match h.workload() {
+            Some(before) => before == who,
+            // Buckle 2 only noted which cluster it was for.
+            None => {
+                let cluster = h.issuer.as_deref().and_then(|i| i.strip_prefix("target:"));
+                cluster.is_some_and(|c| served.iter().any(|t| t == c))
+            }
+        });
+        if !ours {
+            return Admitted::refused(format!(
+                "'{}' is already the name of something else; give this plugin its own host_id, or forget the other first.",
+                hello.host_id
             ));
         }
-        let revision = crate::views::reference_revision(&self.store, &self.revisions).await;
-        let candidates = self
-            .store
-            .call(move |db| {
-                let clusters = db.hosts().clusters()?;
-                let mut out = crate::workload::candidates(revision.as_deref(), &clusters);
-                for c in &mut out {
-                    c.learned = db.kv().get(&crate::workload::learned_key(c))?;
-                }
-                Ok(out)
-            })
-            .await
-            .map_err(|e| (e.description().to_string(), true))?;
-        let jwks = (!hello.workload_jwks.is_empty()).then_some(hello.workload_jwks.as_str());
-        let verified = self
-            .workload
-            .verify(&candidates, &hello.workload_token, jwks)
-            .await
-            .map_err(|reason| (reason, false))?;
-        let id = hello.host_id.clone();
-        let method = format!(
-            "{}{}|{}|{}",
-            crate::store::WORKLOAD_AUTH_PREFIX,
-            verified.cluster,
-            verified.issuer,
-            verified.subject
-        );
-        let issued = auth::new_token();
-        let issued_hash = auth::hash_token(&issued);
-        let now = self.now();
-        let learn = verified.learn.clone();
-        let cluster = verified.cluster.clone();
-        let outcome = self
-            .store
-            .transaction(move |db| {
-                if let Some((key, keys)) = &learn {
-                    db.kv().set(key, keys)?;
-                }
-                match db.hosts().target(&id)? {
-                    Some(h) if h.executor_of() != Some(cluster.as_str()) => Ok(Err(h.id)),
-                    Some(h) => {
-                        if h.auth_method.as_deref() != Some(method.as_str()) {
-                            db.hosts().set_auth_method(&h.id, &method)?;
-                        }
-                        db.hosts().set_token_hash(&h.id, &issued_hash)?;
-                        Ok(Ok((h.status, false)))
-                    }
-                    None => {
-                        db.hosts().create(&NewHost {
-                            id: id.clone(),
-                            status: HostStatus::Active,
-                            token_hash: Some(issued_hash),
-                            auth_method: method,
-                            at: now,
-                        })?;
-                        Ok(Ok((HostStatus::Active, true)))
-                    }
-                }
-            })
-            .await
-            .map_err(|e| (e.description().to_string(), true))?;
-        let (status, created) = outcome.map_err(|id| {
-            (
-                format!(
-                    "'{id}' is already registered and is not {}'s executor; give the in-cluster executor its own host_id.",
-                    verified.cluster
-                ),
-                false,
-            )
-        })?;
-        if verified.learn.is_some() {
-            tracing::info!(buckle.target = %verified.cluster, "learned the cluster's signing keys from its executor");
+        if known.is_none() && served.is_empty() {
+            return Ok(Admitted::Idle(verified));
         }
-        if created {
+        let issued = auth::new_token();
+        let (id, hash) = (hello.host_id.clone(), auth::hash_token(&issued));
+        let (v, now) = (verified.clone(), self.now());
+        let new = known.is_none();
+        let status = self.store.transaction(move |db| {
+            if let Some((key, keys)) = &v.learn {
+                db.kv().set(key, keys)?;
+            }
+            if new {
+                db.hosts().create(&NewHost {
+                    id: id.clone(),
+                    status: HostStatus::Active,
+                    token_hash: None,
+                    auth_method: crate::store::WORKLOAD_IDENTITY.into(),
+                    at: now,
+                })?;
+            }
+            db.hosts()
+                .set_workload(&id, (&v.issuer, &v.subject), v.until)?;
+            db.hosts().set_token_hash(&id, &hash)?;
+            Ok(db.hosts().get(&id)?.map(|h| h.status))
+        });
+        let status = status.await.map_err(failed)?.unwrap_or(HostStatus::Active);
+        self.audit_learned(&hello.host_id, &verified).await;
+        if new {
             self.controller.host_registered(&hello.host_id);
             self.audit(
                 "controller",
                 "host.enrolled",
                 &hello.host_id,
                 format!(
-                    "{} enrolled as an executor of {} with its workload identity ({})",
-                    hello.host_id, verified.cluster, verified.subject
+                    "{} enrolled as '{}' of the issuer {}, which {} {}",
+                    hello.host_id,
+                    verified.subject,
+                    verified.issuer,
+                    match served.len() {
+                        1 => "may serve",
+                        _ => "may serve the targets",
+                    },
+                    served.join(", "),
                 ),
             )
             .await;
         }
-        Ok(Authenticated {
+        Ok(Admitted::Enrolled(Authenticated {
             host: hello.host_id.clone(),
             issued_token: Some(issued),
             status,
             tags: None,
+            until: Some(verified.until),
+        }))
+    }
+
+    /// Notes the signing keys that a plugin brought, which count for it from
+    /// now on.
+    async fn audit_learned(&self, host: &str, verified: &crate::workload::Verified) {
+        let Some((_, keys)) = &verified.learn else {
+            return;
+        };
+        self.audit(
+            host,
+            "issuer.keys",
+            host,
+            format!(
+                "{host} brought the signing keys {} of the issuer {}; they count for {} alone",
+                crate::workload::key_ids(keys).join(", "),
+                verified.issuer,
+                verified.subject
+            ),
+        )
+        .await;
+    }
+
+    /// The plugin of `host` presents a fresh token within its session. Returns
+    /// until when that holds, or `None` for one that goes by no such token.
+    async fn presented_again(
+        &self,
+        host: &str,
+        hello: &Hello,
+    ) -> Result<Option<DateTime<Utc>>, String> {
+        if hello.workload_token.is_empty() {
+            return Ok(None);
+        }
+        let id = host.to_owned();
+        let record = self.store.read(move |db| db.hosts().get(&id));
+        let record = record.await.map_err(|e| e.description().to_string())?;
+        let (verified, _) = self.identified(hello).await.map_err(|(reason, _)| reason)?;
+        let who = (verified.issuer.as_str(), verified.subject.as_str());
+        if record.as_ref().and_then(|r| r.workload()) != Some(who) {
+            return Err("It names somebody else than the session's first token.".into());
+        }
+        let (id, v) = (host.to_owned(), verified.clone());
+        let stored = self.store.call(move |db| {
+            if let Some((key, keys)) = &v.learn {
+                db.kv().set(key, keys)?;
+            }
+            db.hosts()
+                .set_workload(&id, (&v.issuer, &v.subject), v.until)
+        });
+        stored.await.map_err(|e| e.description().to_string())?;
+        self.audit_learned(host, &verified).await;
+        Ok(Some(verified.until))
+    }
+
+    /// The session of a plugin that no target takes. It is listed while it
+    /// lasts, and ends as soon as a target does take it, so that it enrols.
+    async fn idle_session(
+        &self,
+        hello: Hello,
+        verified: crate::workload::Verified,
+        mut inbound: AgentStream,
+    ) -> ServerStream {
+        let plugin = crate::store::HostRecord {
+            agent_version: Some(hello.agent_version.clone()),
+            ..crate::store::HostRecord::unknown(
+                &hello.host_id,
+                (&verified.issuer, &verified.subject),
+                offered(&hello),
+                self.now(),
+            )
+        };
+        let Some(listed) = self.guard.idle.add(plugin.clone()) else {
+            return rejected(
+                "Too many plugins that no target takes are connected already.",
+                true,
+            );
+        };
+        tracing::info!(plugin = %plugin.id, issuer = %verified.issuer, subject = %verified.subject, "a plugin that no target takes connected");
+        let welcome = Welcome {
+            server_version: self.server_version.clone(),
+            session_id: format!("idle-{}", listed.number()),
+            status: IDLE.into(),
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<ServerMessage, Status>>(1);
+        let svc = self.clone();
+        tokio::spawn(async move {
+            let _listed = listed;
+            let mut until = verified.until;
+            let mut again = tokio::time::interval(SELECTED_AGAIN);
+            const CHANGED: &str =
+                "Who the plugin is, or what takes it, has changed: connect again.";
+            let why = loop {
+                tokio::select! {
+                    message = inbound.next() => match message {
+                        Some(Ok(AgentMessage { msg: Some(agent_message::Msg::Hello(h)) })) => {
+                            match svc.still_idle(&plugin, Some(&h)).await {
+                                Some(fresh) => until = fresh.unwrap_or(until),
+                                None => break CHANGED,
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) | None => return,
+                    },
+                    _ = expiry(Some(until), svc.now()) => break EXPIRED,
+                    _ = again.tick() => if svc.still_idle(&plugin, None).await.is_none() {
+                        break CHANGED;
+                    },
+                }
+            };
+            let _ = tx.send(Err(Status::unavailable(why))).await;
+            tracing::info!(plugin = %plugin.id, "the session of a plugin that no target took is over");
+        });
+        let first = ServerMessage {
+            msg: Some(server_message::Msg::Welcome(welcome)),
+        };
+        let rest = tokio_stream::wrappers::ReceiverStream::new(rx);
+        Box::pin(futures::stream::once(async move { Ok(first) }).chain(rest))
+    }
+
+    /// Whether `plugin` is still whom it was and no target takes it. With the
+    /// `fresh` Hello that it sent, also until when its new token holds.
+    async fn still_idle(
+        &self,
+        plugin: &crate::store::HostRecord,
+        fresh: Option<&Hello>,
+    ) -> Option<Option<DateTime<Utc>>> {
+        let clusters = self.store.read(|db| db.hosts().clusters()).await.ok()?;
+        let specs = crate::workload::specs(&clusters);
+        let all = crate::views::revisions_in_force(&self.store, &self.revisions).await;
+        if !crate::workload::served_in_any(plugin, &all, &specs).is_empty() {
+            return None;
+        }
+        let Some(hello) = fresh.filter(|h| !h.workload_token.is_empty()) else {
+            return Some(None);
+        };
+        let (verified, _) = self.identified(hello).await.ok()?;
+        let same = plugin.workload() == Some((&verified.issuer, &verified.subject));
+        same.then_some(Some(verified.until))
+    }
+
+    /// Notes that a plugin was refused for good. One that keeps trying is
+    /// noted once for each reason, and a few times an hour at most.
+    async fn refused(&self, peer: Option<SocketAddr>, name: &str, reason: &str) {
+        let from = peer.map(|p| p.ip());
+        let key = format!(
+            "refused {}",
+            from.map(|ip| ip.to_string()).unwrap_or_default()
+        );
+        let name: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
+        if !self.guard.disagrees(&key, format!("{name}: {reason}"))
+            || !self.guard.refusals.allow(from)
+        {
+            return;
+        }
+        self.audit_entry(NewAudit {
+            at: self.now(),
+            actor: "controller".into(),
+            action: "plugin.refused".into(),
+            outcome: "denied".into(),
+            subject: Some(name.clone()).filter(|n| !n.is_empty()),
+            message: format!("A plugin that calls itself '{name}' was refused: {reason}"),
+            detail: from.map(|ip| serde_json::json!({ "address": ip.to_string() })),
+            trace_id: None,
         })
+        .await;
     }
 
     /// Token authentication and bootstrap enrolment.
@@ -830,6 +1119,14 @@ impl FleetService {
             .call(move |db| db.hosts().by_token_hash(&h2))
             .await
             .map_err(|e| (e.description().to_string(), true))?;
+        // The token of a plugin in a cluster is for its session's calls: a new
+        // session takes the cluster's word again.
+        if existing.as_ref().is_some_and(|host| !host.has_machine()) {
+            return Err((
+                "A plugin that proves itself by its cluster's token needs that to connect.".into(),
+                false,
+            ));
+        }
         if let Some(host) = existing {
             if !hello.host_id.is_empty() && hello.host_id != host.id {
                 return Err((
@@ -845,6 +1142,7 @@ impl FleetService {
                 issued_token: None,
                 status: host.status,
                 tags: None,
+                until: None,
             });
         }
         // Anything that is not a per-host token is an enrolment attempt;
@@ -940,6 +1238,7 @@ impl FleetService {
                     issued_token: Some(issued),
                     status,
                     tags: None,
+                    until: None,
                 })
             }
         }
@@ -969,11 +1268,20 @@ impl FleetService {
     }
 
     pub(super) async fn caller<T>(&self, request: &Request<T>) -> Result<String, Status> {
-        if self.uses(AgentAuth::Tailscale)
-            && let (Some(peer), Some(whois)) = (Peer::of(request).addr, &self.whois)
-            && whois.covers(&peer)
-            && let Ok(Some(identity)) = whois.whois(&peer).await
-        {
+        let mut unknown = Status::unauthenticated("present the per-host token");
+        let identity = match (Peer::of(request).addr, &self.whois) {
+            (Some(peer), Some(whois))
+                if self.uses(AgentAuth::Tailscale) && whois.covers(&peer) =>
+            {
+                whois.whois(&peer).await.unwrap_or_else(|e| {
+                    tracing::warn!(%peer, error = %e, "the tailnet could not be asked who a caller is");
+                    unknown = Status::unavailable("the tailnet could not be asked who you are");
+                    None
+                })
+            }
+            _ => None,
+        };
+        if let Some(identity) = identity {
             let trust = &self.agents.tailscale;
             if trust.is_configured() && !trust.admits(&identity.tags, identity.user.as_deref()) {
                 return Err(Status::permission_denied(
@@ -1006,14 +1314,18 @@ impl FleetService {
             .get(buckle_proto::TOKEN_METADATA_KEY)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
-            .ok_or_else(|| Status::unauthenticated("present the per-host token"))?;
+            .ok_or_else(|| unknown.clone())?;
         let hash = auth::hash_token(&token);
         self.store
             .call(move |db| db.hosts().by_token_hash(&hash))
             .await
             .map_err(internal)?
+            .filter(|h| h.token_until.is_none_or(|until| until > self.now()))
             .map(|h| h.id)
-            .ok_or_else(|| Status::unauthenticated("the token is not recognised"))
+            .ok_or(match unknown.code() {
+                tonic::Code::Unavailable => unknown,
+                _ => Status::unauthenticated("the token is not recognised"),
+            })
     }
 
     /// The revisions `host` may fetch content and secrets for: only an
@@ -1050,6 +1362,31 @@ impl FleetService {
         Ok(revisions)
     }
 
+    /// `revision`, or the one that the fleet has settled on.
+    pub(super) async fn or_stable(&self, revision: String) -> Result<String, Status> {
+        if !revision.is_empty() {
+            return Ok(revision);
+        }
+        self.store
+            .call(|db| db.kv().get(crate::store::kv::keys::STABLE_REVISION))
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| Status::failed_precondition("the fleet has no stable revision"))
+    }
+
+    /// Whether `host` was ever asked to bring `target` to `revision`.
+    async fn was_given(&self, host: &str, target: &str, revision: &str) -> bool {
+        let given = self.entitled(host).await;
+        if given.is_ok_and(|given| given.contains(revision)) {
+            return true;
+        }
+        let (target, revision) = (target.to_owned(), revision.to_owned());
+        let rows = self
+            .store
+            .read(move |db| db.rollouts().brought(&target, &revision));
+        rows.await.unwrap_or(false)
+    }
+
     /// Checks that `host` may fetch `revision` and that it is valid.
     pub(super) async fn entitled_to(&self, host: &str, revision: &str) -> Result<(), Status> {
         if !self.entitled(host).await?.contains(revision) {
@@ -1060,7 +1397,13 @@ impl FleetService {
         Ok(())
     }
 
-    async fn welcome(&self, host: &str, authed: &Authenticated, session_id: u64) -> Welcome {
+    async fn welcome(
+        &self,
+        host: &str,
+        authed: &Authenticated,
+        session_id: u64,
+        protocol: Protocol,
+    ) -> Welcome {
         let h = host.to_owned();
         let record = self
             .store
@@ -1072,6 +1415,18 @@ impl FleetService {
             })
             .await;
         let (record, facts, paused_modules) = match record {
+            // Nothing that an agent of Buckle 2 could work with.
+            Ok((Some(r), ..)) if protocol == Protocol::V1 => {
+                return Welcome {
+                    server_version: self.server_version.clone(),
+                    session_id: session_id.to_string(),
+                    status: status_str(authed.status).into(),
+                    issued_token: authed.issued_token.clone().unwrap_or_default(),
+                    labels: r.labels.into_iter().collect(),
+                    local_runs: Some(buckle_proto::v1::LocalRuns { apply_off: true }),
+                    ..Default::default()
+                };
+            }
             Ok((Some(r), f, p)) => (r, f, p),
             _ => {
                 return Welcome {
@@ -1087,7 +1442,7 @@ impl FleetService {
         let stable = crate::views::stable_revision(&self.store, &self.revisions).await;
         let secrets = match (&stable, record.status) {
             // An in-cluster executor runs no modules, so it holds no host secrets.
-            (Some(rev), HostStatus::Active) if record.executor_of().is_none() => {
+            (Some(rev), HostStatus::Active) if record.has_machine() => {
                 let ctx = crate::fleet::record_context(&record, &facts, &rev.fleet);
                 let trusted = crate::fleet::trust_context(&record, &rev.fleet);
                 Some(self.secrets.for_host(rev, &ctx, &trusted).await)
@@ -1126,8 +1481,9 @@ impl FleetService {
     /// crash in between leaves the pending copy, replayed at start-up, and
     /// the agent re-sends the unacknowledged report.
     async fn durable(&self, host: &str, id: u64, first: bool, msg: agent_message::Msg) {
+        let run = crate::rollout::reported_run(&msg);
         let forward = first || {
-            let key = crate::rollout::pending_report_key(host, id);
+            let key = crate::rollout::pending_report_key(host, id, &run);
             self.store
                 .call(move |db| db.kv().get(&key))
                 .await
@@ -1286,9 +1642,13 @@ impl FleetService {
             .store
             .transaction(move |db| {
                 if report_id != 0
-                    && !db
-                        .reports()
-                        .first_arrival(&agent, report_id, "local_apply_result", now)?
+                    && !db.reports().first_arrival(
+                        &agent,
+                        report_id,
+                        &result.id,
+                        "local_apply_result",
+                        now,
+                    )?
                 {
                     return Ok(None);
                 }
@@ -1348,6 +1708,50 @@ impl FleetService {
         }
     }
 
+    /// Whether what `host` says of `target` (empty: of its own machine) counts:
+    /// it was given the target or a run there, or may be.
+    async fn may_speak_for(&self, host: &str, target: &str) -> buckle_core::Result<bool> {
+        if target.is_empty() {
+            return Ok(true);
+        }
+        let (h, t) = (host.to_owned(), target.to_owned());
+        let asked = self.store.read(move |db| {
+            let of = db.hosts().target(&t)?;
+            if of
+                .as_ref()
+                .is_some_and(|t| t.kind == buckle_api::TargetKind::Host)
+            {
+                return Ok((Some(false), None, Vec::new()));
+            }
+            let steward = of.and_then(|t| t.steward);
+            let given = steward.as_deref() == Some(h.as_str())
+                || db.rollouts().speaks_for(&h, &t)?
+                || db.hosts().leased(&t)?.as_deref() == Some(h.as_str());
+            let clusters = db.hosts().clusters()?;
+            Ok((given.then_some(true), db.hosts().get(&h)?, clusters))
+        });
+        let (given, record, clusters) = asked.await?;
+        if let Some(given) = given {
+            return Ok(given);
+        }
+        if let (Some(stack), Some(states)) = (buckle_core::stacks::of_target(target), &self.stacks)
+            && let Ok(Some(lock)) = states.locked(stack).await
+            && lock.holder.host == host
+        {
+            return Ok(true);
+        }
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        let specs = crate::workload::specs(&clusters);
+        let all = crate::views::revisions_in_force(&self.store, &self.revisions).await;
+        Ok(all.iter().any(|revision| {
+            let unit = buckle_core::stacks::of_target(target).and_then(|s| revision.stack(s));
+            let on = unit.map_or(target, |unit| &unit.config.runner);
+            crate::workload::serves(&record, on, &revision.fleet, |id| specs.get(id).cloned())
+        }))
+    }
+
     async fn route(&self, host: &str, msg: agent_message::Msg) {
         // A steward's answer to a node operation goes to the call waiting
         // for it and nowhere else: it may carry a join token.
@@ -1380,7 +1784,6 @@ impl FleetService {
             }
             other => other,
         };
-        let now = self.now();
         // A report naming a cluster target is about that target, not the
         // executor that sent it: its facts, plan, run, health and drift are
         // stored under the cluster's row. Report ids stay the agent's.
@@ -1395,6 +1798,56 @@ impl FleetService {
             agent_message::Msg::TargetStatus(s) => s.target.clone(),
             _ => String::new(),
         };
+        // Agent ids survive a restart of the plugin, so a report nobody takes
+        // is acknowledged, or it would come back for good.
+        let durable_id = match &msg {
+            agent_message::Msg::Result(r) if r.report_id != 0 => Some(r.report_id),
+            agent_message::Msg::Rollback(lr) if lr.report_id != 0 => Some(lr.report_id),
+            agent_message::Msg::Action(a) if a.report_id != 0 => Some(a.report_id),
+            _ => None,
+        };
+        let mut msg = msg;
+        if let agent_message::Msg::Result(r) = &mut msg
+            && !r.target.is_empty()
+            && !r.applied_revision.is_empty()
+            && !self.was_given(host, &r.target, &r.applied_revision).await
+        {
+            tracing::warn!(buckle.host = %host, target = %r.target, revision = %r.applied_revision, "a plugin says that a target is on a revision that it was never given; that is not recorded");
+            r.applied_revision.clear();
+        }
+        let about = crate::rollout::reported_run(&msg);
+        match self.may_speak_for(host, &target).await {
+            Ok(true) => {}
+            Ok(false) => {
+                if self
+                    .guard
+                    .disagrees(&format!("speaks {host}"), target.clone())
+                {
+                    tracing::warn!(buckle.host = %host, %target, "a plugin reported on a target that it does not serve; the report is dropped");
+                }
+                if let Some(id) = durable_id {
+                    self.ack(host, vec![id]);
+                }
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(buckle.host = %host, %target, %error, "a report could not be taken: whether the plugin serves its target is not known");
+                return;
+            }
+        }
+        match &msg {
+            agent_message::Msg::Result(r) if r.cut && !r.run_id.is_empty() => {
+                self.run_cut(host, &target, &r.run_id).await
+            }
+            agent_message::Msg::Plan(buckle_proto::v1::PlanResult { run_id, .. })
+            | agent_message::Msg::Result(buckle_proto::v1::ApplyResult { run_id, .. })
+                if !run_id.is_empty() =>
+            {
+                self.run_over(host, &target, run_id).await
+            }
+            _ => {}
+        }
+        let now = self.now();
         let subject: &str = if target.is_empty() { host } else { &target };
         // What a cluster's steward reports from its watch (facts, idle
         // health, drift, reachability) counts only from the steward: a lane
@@ -1410,10 +1863,7 @@ impl FleetService {
             let t = target.clone();
             let steward = self
                 .store
-                .call(move |db| {
-                    db.kv()
-                        .get(&format!("{}{t}", crate::store::kv::keys::EXECUTOR_PREFIX))
-                })
+                .call(move |db| db.hosts().leased(&t))
                 .await
                 .ok()
                 .flatten();
@@ -1429,12 +1879,6 @@ impl FleetService {
         // agent keeps until acknowledged; it re-sends them after every
         // Welcome, so only their first arrival has effects. `first` is
         // `Ok(true)` for every first arrival (and every other message).
-        let durable_id = match &msg {
-            agent_message::Msg::Result(r) if r.report_id != 0 => Some(r.report_id),
-            agent_message::Msg::Rollback(lr) if lr.report_id != 0 => Some(lr.report_id),
-            agent_message::Msg::Action(a) if a.report_id != 0 => Some(a.report_id),
-            _ => None,
-        };
         let stored: buckle_core::Result<bool> = match &msg {
             agent_message::Msg::Facts(f) => {
                 let facts: serde_json::Value =
@@ -1551,7 +1995,7 @@ impl FleetService {
                 };
                 let pending = durable_id.map(|id| {
                     (
-                        crate::rollout::pending_report_key(host, id),
+                        crate::rollout::pending_report_key(host, id, &about),
                         crate::rollout::encode_pending_report(host, id, &msg),
                     )
                 });
@@ -1559,9 +2003,13 @@ impl FleetService {
                     .store
                     .transaction(move |db| {
                         if let Some(id) = durable_id
-                            && !db
-                                .reports()
-                                .first_arrival(&agent, id, "action_result", now)?
+                            && !db.reports().first_arrival(
+                                &agent,
+                                id,
+                                &result.id,
+                                "action_result",
+                                now,
+                            )?
                         {
                             return Ok(None);
                         }
@@ -1640,17 +2088,22 @@ impl FleetService {
                         .then(|| r.applied_revision.clone());
                 let pending = durable_id.map(|id| {
                     (
-                        crate::rollout::pending_report_key(host, id),
+                        crate::rollout::pending_report_key(host, id, &about),
                         crate::rollout::encode_pending_report(host, id, &msg),
                     )
                 });
+                let about = about.clone();
                 let stored = self
                     .store
                     .transaction(move |db| {
                         if let Some(id) = durable_id
-                            && !db
-                                .reports()
-                                .first_arrival(&agent, id, "apply_result", now)?
+                            && !db.reports().first_arrival(
+                                &agent,
+                                id,
+                                &about,
+                                "apply_result",
+                                now,
+                            )?
                         {
                             return Ok(None);
                         }
@@ -1809,15 +2262,16 @@ impl FleetService {
                 };
                 let pending = durable_id.map(|id| {
                     (
-                        crate::rollout::pending_report_key(host, id),
+                        crate::rollout::pending_report_key(host, id, &about),
                         crate::rollout::encode_pending_report(host, id, &msg),
                     )
                 });
+                let about = about.clone();
                 let first = self
                     .store
                     .transaction(move |db| {
                         if let Some(id) = durable_id
-                            && !db.reports().first_arrival(&h, id, kind, now)?
+                            && !db.reports().first_arrival(&h, id, &about, kind, now)?
                         {
                             return Ok(false);
                         }
@@ -1865,14 +2319,22 @@ impl FleetService {
                 Ok(true)
             }
             agent_message::Msg::TargetStatus(s) => {
-                let (reachable, error) = (s.reachable, s.error.clone());
+                let s = s.clone();
                 self.store
                     .call(move |db| {
-                        db.hosts().set_reachable(
-                            &h,
-                            reachable,
-                            Some(error.as_str()).filter(|e| !e.is_empty()),
-                        )
+                        let said = Some(s.error.as_str()).filter(|e| !e.is_empty());
+                        let waiting = said.filter(|_| s.waiting);
+                        let machines = s.machines.map(|m| {
+                            let named = m.machines.into_iter().filter(|m| !m.name.is_empty());
+                            let machine = |m: buckle_proto::v3::TargetMachine| Machine {
+                                name: m.name,
+                                available: m.available,
+                                ..Default::default()
+                            };
+                            named.map(machine).collect::<Vec<_>>()
+                        });
+                        let hosts = db.hosts();
+                        hosts.set_reachable(&h, s.reachable, said, waiting, machines.as_deref())
                     })
                     .await
                     .map(|()| true)
@@ -1916,6 +2378,8 @@ impl FleetService {
                 | agent_message::Msg::Health(_)
                 | agent_message::Msg::Rollback(_)
                 | agent_message::Msg::RebootFailed(_)
+                // Units may be waiting for the cluster.
+                | agent_message::Msg::TargetStatus(_)
         ) && !local_health
         {
             self.controller.agent_message(host, msg);
@@ -2134,44 +2598,49 @@ pub(super) fn chunks(bytes: &[u8], digest: String) -> ChunkStream {
     Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)))
 }
 
+/// Which protocol an agent speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    /// That of Buckle 2.
+    V1,
+    /// The plugin protocol.
+    V3,
+}
+
+/// Whether the server wants to hear `message` from an agent that gets no work:
+/// that it is there, and how what it did before ended.
+fn still_counts(message: &agent_message::Msg) -> bool {
+    use agent_message::Msg;
+    matches!(
+        message,
+        Msg::Heartbeat(_) | Msg::Upgrade(_) | Msg::Result(_) | Msg::Rollback(_) | Msg::Action(_)
+    )
+}
+
+/// Serves agents of Buckle 2, which can only be upgraded.
+struct Agents2(FleetService);
+
 #[tonic::async_trait]
-impl Fleet for FleetService {
+impl Fleet for Agents2 {
     type SessionStream = ServerStream;
-    type FetchRevisionStream = ChunkStream;
-    type ReadStackStateStream = ChunkStream;
-
-    async fn open_stack(
-        &self,
-        request: Request<OpenStackRequest>,
-    ) -> Result<Response<OpenedStack>, Status> {
-        self.open_stack_run(request).await
-    }
-
-    async fn read_stack_state(
-        &self,
-        request: Request<StackRun>,
-    ) -> Result<Response<Self::ReadStackStateStream>, Status> {
-        self.read_state(request).await
-    }
-
-    async fn write_stack_state(
-        &self,
-        request: Request<Streaming<StackStatePart>>,
-    ) -> Result<Response<StackStateKept>, Status> {
-        self.write_state(request).await
-    }
-
-    async fn close_stack(
-        &self,
-        request: Request<CloseStackRequest>,
-    ) -> Result<Response<ClosedStack>, Status> {
-        self.close_stack_run(request).await
-    }
 
     async fn session(
         &self,
         request: Request<Streaming<AgentMessage>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
+        let request = request.map(|messages| Box::pin(messages) as AgentStream);
+        self.0.open_session(request, Protocol::V1).await
+    }
+}
+
+impl FleetService {
+    /// Opens a session, which starts with Hello. An agent of `Protocol::V1`
+    /// is only there to be upgraded.
+    async fn open_session(
+        &self,
+        request: Request<AgentStream>,
+        protocol: Protocol,
+    ) -> Result<Response<ServerStream>, Status> {
         let conn = Peer::of(&request);
         let peer = conn.addr;
         let metadata_token = request
@@ -2180,8 +2649,8 @@ impl Fleet for FleetService {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         let mut inbound = request.into_inner();
-        let first = match tokio::time::timeout(self.guard.hello_timeout, inbound.message()).await {
-            Ok(m) => m?,
+        let first = match tokio::time::timeout(self.guard.hello_timeout, inbound.next()).await {
+            Ok(m) => m.transpose()?,
             Err(_) => {
                 tracing::debug!(peer = ?peer, "a session sent no Hello in time");
                 return Ok(Response::new(rejected(
@@ -2215,9 +2684,30 @@ impl Fleet for FleetService {
             )));
         }
         let proxy = conn.proxy.as_ref().map(ProxyHop::to_string);
-        let authed = match self.authenticate(&conn, &hello, metadata_token).await {
-            Ok(a) => a,
+        let admitted = match hello.workload_token.is_empty() {
+            true => {
+                let known = self.authenticate(&conn, &hello, metadata_token).await;
+                known.map(Admitted::Enrolled)
+            }
+            false => self.authenticate_workload(&hello).await,
+        };
+        let authed = match admitted {
+            Ok(Admitted::Enrolled(a)) => a,
+            Ok(Admitted::Idle(verified)) if protocol == Protocol::V1 => {
+                let reason = format!(
+                    "No target's `served_by` selects '{}' of the issuer {}.",
+                    verified.subject, verified.issuer
+                );
+                return Ok(Response::new(rejected(reason, false)));
+            }
+            Ok(Admitted::Idle(verified)) => {
+                let session = self.idle_session(hello, verified, inbound);
+                return Ok(Response::new(session.await));
+            }
             Err((reason, retry)) => {
+                if !retry {
+                    self.refused(peer, &hello.host_id, &reason).await;
+                }
                 tracing::warn!(peer = ?peer, proxy = ?proxy, host = %hello.host_id, reason = %reason, "agent rejected");
                 return Ok(Response::new(rejected(reason, retry)));
             }
@@ -2228,8 +2718,10 @@ impl Fleet for FleetService {
             let (h, hello2) = (host.clone(), hello.clone());
             let labels: BTreeMap<String, String> = hello.labels.clone().into_iter().collect();
             let tags = authed.tags.clone();
+            let drivers = offered(&hello);
             self.store
                 .call(move |db| {
+                    db.hosts().set_drivers(&h, drivers.as_deref())?;
                     db.hosts().set_verified_tags(&h, tags.as_deref())?;
                     let known = db.hosts().target(&h)?.and_then(|r| r.applied_revision);
                     db.hosts().record_hello(
@@ -2242,6 +2734,9 @@ impl Fleet for FleetService {
                         Some(hello2.last_plan_digest.as_str()),
                         now,
                     )?;
+                    if protocol == Protocol::V1 {
+                        db.hosts().set_connection(&h, LinkState::Outdated, now)?;
+                    }
                     // A run the new session does not say is still running
                     // (or reporting) will get no more events or result; nor
                     // will an action (the agent re-sends a finished one's
@@ -2269,46 +2764,90 @@ impl Fleet for FleetService {
             });
         }
         self.audit_label_claims(&host).await;
-        let (session_id, rx) = self.sessions.attach(&host);
-        let closed = self.guard.sessions.register(&host, session_id);
-        let welcome = self.welcome(&host, &authed, session_id).await;
+        let outdated = protocol == Protocol::V1;
+        let (session_id, rx) = match outdated {
+            true => self.sessions.attach_outdated(&host),
+            false => self.sessions.attach(&host),
+        };
+        let sessions = &self.guard.sessions;
+        if sessions.contested(&host, std::time::Instant::now()) {
+            let message = format!(
+                "Two plugins seem to run as {host}: each ends the other's session. Stop one, or give it a name of its own."
+            );
+            tracing::warn!(buckle.host = %host, peer = ?peer, "{message}");
+            self.audit_entry(NewAudit {
+                at: now,
+                actor: host.clone(),
+                action: "plugin.contested".into(),
+                outcome: "failed".into(),
+                subject: Some(host.clone()),
+                message,
+                detail: peer.map(|peer| serde_json::json!({ "peer": peer.to_string() })),
+                trace_id: None,
+            })
+            .await;
+        }
+        let ending = self.guard.sessions.register(&host, session_id);
+        let welcome = self.welcome(&host, &authed, session_id, protocol).await;
         // Queued behind the Welcome: a re-sent Upgrade reaches the new session.
         if let Some(settled) = self.upgrades.connected(&host, &hello.agent_version) {
             self.settled(&host, settled).await;
         }
         tracing::info!(buckle.host = %host, session = session_id, status = %welcome.status, version = %hello.agent_version, proxy = ?proxy, "agent connected");
-        self.controller.connected(Connected {
-            host: host.clone(),
-            applied_revision: (!hello.applied_revision.is_empty())
-                .then(|| hello.applied_revision.clone()),
-            known_revision: known,
-            last_plan_digest: (!hello.last_plan_digest.is_empty())
-                .then(|| hello.last_plan_digest.clone()),
-            unreported_apply_revisions: hello.unreported_apply_revisions.clone(),
-            new_session: true,
-            capabilities: hello.capabilities.clone(),
-            boot_id: (!hello.boot_id.is_empty()).then(|| hello.boot_id.clone()),
-            dns_name: self.tailnet_name_at(&conn, &host).await,
-        });
+        if outdated {
+            tracing::warn!(buckle.host = %host, version = %hello.agent_version, "this agent predates Buckle 3: it gets no work until it is upgraded");
+        } else {
+            self.controller.connected(Connected {
+                host: host.clone(),
+                applied_revision: (!hello.applied_revision.is_empty())
+                    .then(|| hello.applied_revision.clone()),
+                known_revision: known,
+                last_plan_digest: (!hello.last_plan_digest.is_empty())
+                    .then(|| hello.last_plan_digest.clone()),
+                unreported_apply_revisions: hello.unreported_apply_revisions.clone(),
+                unreported_runs: Some(hello.unreported_local_runs.iter().cloned().collect()),
+                new_session: true,
+                boot_id: (!hello.boot_id.is_empty()).then(|| hello.boot_id.clone()),
+                dns_name: self.tailnet_name_at(&conn, &host).await,
+            });
+        }
         self.publish_host(&host).await;
 
         let svc = self.clone();
         let reader_host = host.clone();
-        let reader_closed = closed.clone();
+        let reader_ending = ending.clone();
+        let mut until = authed.until;
         tokio::spawn(async move {
             loop {
                 let next = tokio::select! {
-                    _ = reader_closed.cancelled() => {
+                    _ = expiry(until, svc.now()) => {
+                        tracing::info!(buckle.host = %reader_host, session = session_id, "the session ends with the token that it was opened with");
+                        reader_ending.end(EXPIRED);
+                        break;
+                    }
+                    _ = reader_ending.ended() => {
                         tracing::info!(buckle.host = %reader_host, session = session_id, "session closed by the server");
                         break;
                     }
-                    m = inbound.message() => m,
+                    m = inbound.next() => m,
                 };
                 match next {
-                    Ok(Some(AgentMessage { msg: Some(m) })) => svc.route(&reader_host, m).await,
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(e) => {
+                    Some(Ok(AgentMessage {
+                        msg: Some(agent_message::Msg::Hello(hello)),
+                    })) => match svc.presented_again(&reader_host, &hello).await {
+                        Ok(fresh) => until = fresh.or(until),
+                        Err(reason) => {
+                            tracing::warn!(buckle.host = %reader_host, session = session_id, %reason, "a fresh token was refused; the one before still counts");
+                        }
+                    },
+                    Some(Ok(AgentMessage { msg: Some(m) })) => {
+                        if !outdated || still_counts(&m) {
+                            svc.route(&reader_host, m).await;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    None => break,
+                    Some(Err(e)) => {
                         tracing::debug!(buckle.host = %reader_host, error = %e, "session stream ended with an error");
                         break;
                     }
@@ -2322,7 +2861,9 @@ impl Fleet for FleetService {
                     .store
                     .call(move |db| db.hosts().set_connection(&h, LinkState::Offline, now))
                     .await;
-                svc.controller.disconnected(&reader_host);
+                if !outdated {
+                    svc.controller.disconnected(&reader_host);
+                }
                 svc.publish_host(&reader_host).await;
                 tracing::info!(buckle.host = %reader_host, session = session_id, "agent disconnected");
             }
@@ -2333,16 +2874,32 @@ impl Fleet for FleetService {
         };
         let stream = futures::stream::once(async move { Ok(first) })
             .chain(UnboundedReceiverStream::new(rx).map(Ok))
-            .take_until(closed.cancelled_owned());
-        Ok(Response::new(Box::pin(stream)))
+            .take_until(ending.ended());
+        let why = futures::stream::iter([()])
+            .filter_map(move |()| futures::future::ready(ending.status().map(Err)));
+        Ok(Response::new(Box::pin(stream.chain(why))))
+    }
+}
+
+#[tonic::async_trait]
+impl Backend for FleetService {
+    fn patience(&self) -> std::time::Duration {
+        self.guard.hello_timeout
     }
 
-    async fn fetch_revision(
+    async fn session(
+        &self,
+        request: Request<AgentStream>,
+    ) -> Result<Response<ServerStream>, Status> {
+        self.open_session(request, Protocol::V3).await
+    }
+
+    async fn revision(
         &self,
         request: Request<FetchRevisionRequest>,
-    ) -> Result<Response<Self::FetchRevisionStream>, Status> {
+    ) -> Result<Response<ChunkStream>, Status> {
         let host = self.caller(&request).await?;
-        let id = request.into_inner().revision;
+        let id = self.or_stable(request.into_inner().revision).await?;
         self.entitled_to(&host, &id).await?;
         let id2 = id.clone();
         let record = self
@@ -2361,12 +2918,16 @@ impl Fleet for FleetService {
         ))
     }
 
-    async fn fetch_secrets(
+    async fn secrets(
         &self,
         request: Request<FetchSecretsRequest>,
     ) -> Result<Response<SecretBundle>, Status> {
         let host = self.caller(&request).await?;
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        req.revision = self.or_stable(req.revision).await?;
+        if !req.unit.is_empty() {
+            return self.unit_secrets(host, req).await;
+        }
         self.entitled_to(&host, &req.revision).await?;
         let (h, r) = (host.clone(), req.revision.clone());
         let (record, facts, revision_record) = self
@@ -2400,7 +2961,29 @@ impl Fleet for FleetService {
         Ok(Response::new(bundle))
     }
 
-    async fn node_operation(
+    async fn state(
+        &self,
+        request: Request<buckle_proto::v3::Ref>,
+    ) -> Result<Response<super::stacks::StateStream>, Status> {
+        self.read_state(request).await
+    }
+
+    async fn write(
+        &self,
+        request: Request<Streaming<buckle_proto::v3::Part>>,
+    ) -> Result<Response<buckle_proto::v3::Kept>, Status> {
+        self.keep(request).await
+    }
+
+    async fn hold(
+        &self,
+        request: Request<buckle_proto::v3::Ask>,
+        release: bool,
+    ) -> Result<Response<buckle_proto::v3::Held>, Status> {
+        self.hold_unit(request, release).await
+    }
+
+    async fn node(
         &self,
         request: Request<buckle_proto::v1::NodeOperationRequest>,
     ) -> Result<Response<buckle_proto::v1::NodeOperationResult>, Status> {
@@ -2417,15 +3000,7 @@ impl Fleet for FleetService {
             NodeOp::Drain => "drain",
             NodeOp::Join => "join",
         };
-        let revision = if req.revision.is_empty() {
-            self.store
-                .call(|db| db.kv().get(crate::store::kv::keys::STABLE_REVISION))
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| Status::failed_precondition("the fleet has no stable revision"))?
-        } else {
-            req.revision.clone()
-        };
+        let revision = self.or_stable(req.revision.clone()).await?;
         self.entitled_to(&host, &revision).await?;
         let (h, t) = (host.clone(), req.cluster.clone());
         let (record, facts, stored) = self
@@ -2566,7 +3141,7 @@ impl Fleet for FleetService {
         outcome.map(Response::new)
     }
 
-    async fn issue_identity(
+    async fn identity(
         &self,
         request: Request<IssueIdentityRequest>,
     ) -> Result<Response<IssuedIdentity>, Status> {
@@ -2583,22 +3158,17 @@ impl Fleet for FleetService {
             IdentityPurpose::Drain => Purpose::Drain,
             IdentityPurpose::Acl => Purpose::Acl,
             IdentityPurpose::Node => Purpose::Node,
+            IdentityPurpose::Plan | IdentityPurpose::Apply => {
+                return self.stack_token(host, req).await;
+            }
             IdentityPurpose::Unspecified => {
                 return Err(Status::invalid_argument("name the identity's purpose"));
             }
         };
-        let revision = if req.revision.is_empty() {
-            self.store
-                .call(|db| db.kv().get(crate::store::kv::keys::STABLE_REVISION))
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| Status::failed_precondition("the fleet has no stable revision"))?
-        } else {
-            req.revision.clone()
-        };
+        let revision = self.or_stable(req.revision.clone()).await?;
         self.entitled_to(&host, &revision).await?;
         let (h, rollout, t) = (host.clone(), req.rollout_id.clone(), req.target.clone());
-        let (record, facts, rollout_known, stored) = self
+        let (record, facts, rollout_known, stored, clusters) = self
             .store
             .call(move |db| {
                 Ok((
@@ -2606,6 +3176,7 @@ impl Fleet for FleetService {
                     db.hosts().facts_or_null(&h)?,
                     rollout.is_empty() || db.rollouts().get(&rollout)?.is_some(),
                     db.hosts().target(&t)?,
+                    crate::workload::specs(&db.hosts().clusters()?),
                 ))
             })
             .await
@@ -2640,16 +3211,30 @@ impl Fleet for FleetService {
             self.audit_entry(denied(reason.clone())).await;
             return Err(Status::not_found(reason));
         };
-        // One inside a cluster speaks for that cluster and its parts only.
-        let elsewhere = record
-            .executor_of()
-            .filter(|own| *own != trust.target && *own != trust.cluster)
-            .map(|own| format!("{host} is the executor inside {own}"));
-        let refused = match elsewhere {
-            Some(reason) => Err(reason),
-            None => trust.authorise(&ctx, &trusted, purpose),
+        // One that is known by a token has to be named for the target.
+        let named = |fleet: &buckle_core::model::FleetConfig| {
+            let specs = |id: &str| clusters.get(id).cloned();
+            record.has_machine() || crate::workload::serves(&record, &req.target, fleet, specs)
         };
-        if let Err(reason) = refused {
+        let mut granted = match named(&loaded.fleet) {
+            false => Err(format!("its `served_by` does not name {host}")),
+            true => trust.authorise(&ctx, &trusted, purpose),
+        };
+        // An older commit that the cluster is still on grants nothing by itself.
+        let in_force = crate::views::revisions_in_force(&self.store, &self.revisions).await;
+        let grants = |r: &std::sync::Arc<Revision>| {
+            let now = crate::fleet::cluster_trust(&r.fleet, stored.as_ref(), &req.target);
+            let ctx = crate::fleet::record_context(&record, &facts, &r.fleet);
+            let trusted = crate::fleet::trust_context(&record, &r.fleet);
+            named(&r.fleet)
+                && now.is_some_and(|now| {
+                    now.cluster == trust.cluster && now.authorise(&ctx, &trusted, purpose).is_ok()
+                })
+        };
+        if granted.is_ok() && !in_force.iter().any(grants) {
+            granted = Err(format!("only the older revision {revision} lets {host}"));
+        }
+        if let Err(reason) = granted {
             self.audit_entry(denied(reason.clone())).await;
             return Err(Status::permission_denied(reason));
         }

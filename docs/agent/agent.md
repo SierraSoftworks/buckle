@@ -125,7 +125,7 @@ local:
 | `telemetry.otlp_headers` | `{}` | Extra OTLP headers, such as an API key. |
 | `local.socket` | `/run/buckle/agent.sock` | The Unix socket [`buckle plan`, `apply`, `health` and `status`](./local.md#on-a-host-with-an-agent) reach the agent on (`/var/run/buckle/agent.sock` on macOS; not served on Windows yet). Created with mode 0600, owned by root. |
 | `local.group` | | A group whose members may use the socket too (mode 0660). When the group does not exist the agent logs a warning and does not serve the socket. |
-| `workload_identity.token_file` | | For an [agent inside a cluster](./server.md#in-cluster-executors): the workload identity token file, read on every connect (Nomad: `secrets/nomad_buckle.jwt` from `identity { name = "buckle", aud = ["buckle"], file = true }`). Needs `host_id`. |
+| `workload_identity.token_file` | | For an [agent inside a cluster](./server.md#in-cluster-executors): the workload identity token file, read on every connect and again on every heartbeat (Nomad: `secrets/nomad_buckle.jwt` from `identity { name = "buckle", aud = ["buckle"], file = true }`). Needs `host_id`. |
 | `workload_identity.jwks_url` | | The cluster's key set as the executor reaches it (Nomad: `/.well-known/jwks.json`), relayed to a server that cannot reach the cluster. |
 
 Unknown keys are rejected, so a misspelt key fails at start-up instead of being ignored.

@@ -1,30 +1,42 @@
-//! What a runner asks for around a run of a stack: its secrets and lock,
-//! and its state read and kept.
+//! What the plugin that serves a unit asks for around a run of it: its secrets
+//! and the identity its stack declares, its state read and kept, and its lock
+//! where no Apply brought one.
+//!
+//! The server takes the lock of a run itself, before it sends the Apply, and
+//! ends it here once the run is over. Terraform is the one driver that needs
+//! any of this so far.
 
-use super::service::{ChunkStream, FleetService, chunks, internal};
+use super::service::{FleetService, internal};
 use crate::identity::Issued;
-use crate::stacks::{Fault, Holder, StackGrant, StackIssuer, StateError, States};
+use crate::stacks::{
+    Fault, Holder, Lock, Seal, Sealed, StackGrant, StackIssuer, StateError, States, key,
+};
 use crate::store::NewAudit;
+use crate::workload::takes;
+use buckle_core::engine::{LoadedStack, Revision};
 use buckle_core::error::ErrorReport;
+use buckle_core::model::Driver;
 use buckle_core::secrets::{Fingerprint, SecretStore};
 use buckle_core::selectors::PluginIdentity;
-use buckle_core::stacks::IDENTITY_TOKEN;
-use buckle_core::{Digest, engine::Revision};
+use buckle_core::{Digest, stacks::of_target};
 use buckle_proto::v1::{
-    CloseStackRequest, ClosedStack, OpenStackRequest, OpenedStack, SecretBundle, StackOperation,
-    StackRun, StackStateKept, StackStatePart,
+    FetchSecretsRequest, IdentityPurpose, IssueIdentityRequest, IssuedIdentity, SecretBundle,
 };
+use buckle_proto::v3;
+use futures::Stream;
+use std::pin::Pin;
 use std::sync::Arc;
 use tonic::{Request, Response, Status, Streaming};
 
-/// The largest state taken from a runner.
+pub(super) type StateStream = Pin<Box<dyn Stream<Item = Result<v3::Chunk, Status>> + Send>>;
+
+/// The largest state taken from a plugin.
 const MAX_STATE: usize = 256 * 1024 * 1024;
 
-/// How the lock's operations read to operators.
-const APPLY: &str = "apply";
+/// How an import reads to operators, as what holds the lock.
 const IMPORT: &str = "import";
 
-/// An error with its causes and advice in one text: the runner shows it as
+/// An error with its causes and advice in one text: the plugin shows it as
 /// its own.
 fn refused(error: StateError) -> Status {
     let code = match error.fault {
@@ -44,28 +56,85 @@ fn refused(error: StateError) -> Status {
     Status::new(code, text)
 }
 
-fn holder(host: String, run: &StackRun) -> Holder {
-    Holder {
-        host,
-        run: run.run_id.clone(),
+/// A plugin's unit at a revision that lets it work on it.
+struct Served {
+    revision: Arc<Revision>,
+    plugin: PluginIdentity,
+    stack: String,
+}
+
+impl Served {
+    fn stack(&self) -> Option<&LoadedStack> {
+        self.revision.stack(&self.stack)
     }
 }
 
-/// What a runner sent of a stack's outputs.
-fn published(bundle: SecretBundle) -> buckle_core::Result<SecretStore> {
-    let values = bundle
-        .secrets
+/// The stack that `unit` is: only Terraform's units have a state.
+fn stack_of(unit: &str) -> Result<&str, Status> {
+    unit.strip_prefix("terraform/")
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            Status::failed_precondition(format!("The driver of '{unit}' keeps no state."))
+        })
+}
+
+/// What a plugin sent of a unit's outputs.
+fn published(outputs: Vec<v3::Secret>) -> buckle_core::Result<SecretStore> {
+    let values = outputs
         .into_iter()
         .map(|s| Ok((s.name, Fingerprint::parse(&s.fingerprint)?, s.value)))
         .collect::<buckle_core::Result<Vec<_>>>()?;
     SecretStore::import_fingerprinted(values)
 }
 
+/// All of a state that comes in parts, from its first on.
+async fn whole(
+    mut version: v3::Version,
+    parts: &mut Streaming<v3::Part>,
+) -> Result<v3::Version, Status> {
+    while let Some(part) = parts.message().await? {
+        let Some(v3::part::What::State(next)) = part.what else {
+            return Err(Status::invalid_argument("A state comes alone."));
+        };
+        if version.data.len() + next.data.len() > MAX_STATE {
+            return Err(Status::resource_exhausted("The state is too large."));
+        }
+        version.data.extend_from_slice(&next.data);
+        if !next.digest.is_empty() {
+            version.digest = next.digest;
+        }
+    }
+    if version.digest.is_empty() {
+        return Err(Status::invalid_argument(
+            "The last part of a state says the digest of all its data.",
+        ));
+    }
+    match Digest::of(&version.data).as_str() == version.digest {
+        true => Ok(version),
+        false => Err(Status::data_loss("The state did not arrive whole.")),
+    }
+}
+
+/// A state as it is read: in parts, the first of which says which version it is.
+fn in_parts(version: u64, state: &[u8]) -> StateStream {
+    use futures::StreamExt;
+    let digest = Digest::of(state).to_string();
+    let chunks = super::service::chunks(state, digest).enumerate();
+    Box::pin(chunks.map(move |(i, chunk)| {
+        chunk.map(|c| v3::Chunk {
+            data: c.data,
+            total: c.total,
+            digest: c.digest,
+            version: if i == 0 { version } else { 0 },
+        })
+    }))
+}
+
 impl FleetService {
     fn states(&self) -> Result<&States, Status> {
         self.stacks.as_ref().ok_or_else(|| {
             refused(StateError::blocked(
-                "The Buckle server has nowhere to keep the state of stacks.",
+                "The Buckle server has nowhere to keep the state of units.",
                 &["Set `stacks.state` in server.yaml: a bucket, or `store: disk`."],
             ))
         })
@@ -109,18 +178,20 @@ impl FleetService {
         .await;
     }
 
-    /// The revision a run is of, once `host` may work on its stack: the
-    /// runner's selector takes the host's trust context, so nothing an agent
-    /// says about itself makes it a runner. Refusals are audited.
-    async fn runner(
+    /// What `host` may work on: its unit at `revision` (empty: the stable
+    /// one), as long as the `served_by` of the unit's target selects the host,
+    /// both there and in a revision that is in force.
+    /// That takes the host's trust context, so nothing a plugin says about
+    /// itself lets it in. Refusals are audited.
+    async fn served(
         &self,
         host: &str,
-        run: &StackRun,
-    ) -> Result<(Arc<Revision>, PluginIdentity), Status> {
-        if run.run_id.is_empty() {
-            return Err(Status::invalid_argument("name the run"));
-        }
-        let (h, asked) = (host.to_owned(), run.revision.clone());
+        unit: &str,
+        target: &str,
+        revision: &str,
+    ) -> Result<Served, Status> {
+        let stack = stack_of(unit)?;
+        let (h, asked) = (host.to_owned(), revision.to_owned());
         let (record, stable) = self
             .store
             .call(move |db| {
@@ -142,31 +213,39 @@ impl FleetService {
             .load(&revision)
             .await
             .map_err(|_| Status::not_found("no such revision"))?;
-        let trusted = crate::fleet::trust_context(&record, &loaded.fleet);
-        let reason = match loaded.stack(&run.stack) {
-            None => format!("revision {revision} has no stack {}", run.stack),
-            Some(stack) => {
-                let runner = &stack.config.runner;
-                match loaded.fleet.fleet.runners.get(runner) {
-                    // Only an enrolled host runs stacks, as when one is chosen.
-                    Some(decl)
-                        if record.executor_of().is_none()
-                            && decl.served_by.as_ref().is_some_and(|f| trusted.matches(f)) =>
-                    {
-                        return Ok((loaded, trusted));
-                    }
-                    _ => format!("the `served_by` of the target {runner} does not select the host"),
-                }
-            }
+        let plugin = crate::fleet::trust_context(&record, &loaded.fleet);
+        let selects = |r: &Revision| {
+            r.fleet.fleet.runners.get(target).is_some_and(|decl| {
+                let by = decl.served_by.as_ref();
+                takes(by, Driver::Terraform, &record, &r.fleet)
+            })
         };
-        tracing::warn!(buckle.host = %host, buckle.stack = %run.stack, reason, "a stack was refused");
+        let in_force = crate::views::revisions_in_force(&self.store, &self.revisions).await;
+        let reason = match loaded.stack(stack) {
+            None => format!("revision {revision} has no {unit}"),
+            Some(s) if s.config.runner != target => {
+                format!(
+                    "{unit} is on the target {}, not on '{target}'",
+                    s.config.runner
+                )
+            }
+            Some(_) if selects(&loaded) && in_force.iter().any(|r| selects(r)) => {
+                return Ok(Served {
+                    stack: stack.to_owned(),
+                    revision: loaded,
+                    plugin,
+                });
+            }
+            Some(_) => format!("the `served_by` of the target {target} does not select {host}"),
+        };
+        tracing::warn!(buckle.host = %host, buckle.unit = %unit, reason, "a unit was refused");
         self.audit_entry(NewAudit {
             at: self.now(),
             actor: host.to_owned(),
             action: "stack.denied".into(),
             outcome: "denied".into(),
-            subject: Some(run.stack.clone()),
-            message: format!("{host} was refused the stack {}: {reason}", run.stack),
+            subject: Some(stack.to_owned()),
+            message: format!("{host} was refused {unit}: {reason}"),
             detail: Some(serde_json::json!({ "revision": revision })),
             trace_id: None,
         })
@@ -174,171 +253,295 @@ impl FleetService {
         Err(Status::permission_denied(reason))
     }
 
-    pub(super) async fn open_stack_run(
+    /// All the secrets that the unit of `asked` uses.
+    pub(super) async fn unit_secrets(
         &self,
-        request: Request<OpenStackRequest>,
-    ) -> Result<Response<OpenedStack>, Status> {
-        let host = self.caller(&request).await?;
-        let request = request.into_inner();
-        let operation = request.operation();
-        let (run, user) = (request.run.unwrap_or_default(), request.user);
-        let states = self.states()?;
-        let (revision, trusted) = self.runner(&host, &run).await?;
-        let lock = match operation {
-            StackOperation::Unspecified => {
-                return Err(Status::invalid_argument("name the operation"));
-            }
-            StackOperation::Plan => None,
-            StackOperation::Apply => Some(APPLY),
-            StackOperation::Import => Some(IMPORT),
+        host: String,
+        asked: FetchSecretsRequest,
+    ) -> Result<Response<SecretBundle>, Status> {
+        let served = self
+            .served(&host, &asked.unit, &asked.target, &asked.revision)
+            .await?;
+        let Some(stack) = served.stack() else {
+            return Err(Status::not_found("no such unit"));
         };
-        let stack = revision.stack(&run.stack);
-        // An import moves state only. What can fail here does so before the
-        // lock is taken.
-        let token = match stack.and_then(|s| Some((s, s.config.identity.as_ref()?))) {
-            Some((stack, identity)) if lock != Some(IMPORT) => {
-                let grant = StackGrant {
-                    stack: &run.stack,
-                    host: &host,
-                    revision: &revision.id.0,
-                    audience: &identity.audience,
-                    apply: lock == Some(APPLY),
-                    timeouts: &stack.config.timeouts,
-                };
-                let issued = self
-                    .stack_issuer()?
-                    .issue(&grant, self.now())
-                    .map_err(|e| refused(StateError::from(e)))?;
-                Some((grant, issued))
-            }
-            _ => None,
+        let bundle = self
+            .secrets
+            .for_stack(&served.revision, stack, &served.plugin)
+            .await;
+        tracing::info!(buckle.host = %host, buckle.unit = %asked.unit, granted = bundle.secrets.len(), "a unit's secrets fetched");
+        Ok(Response::new(bundle))
+    }
+
+    /// The identity that a stack declares. Only a run that holds the stack's
+    /// lock gets the one that may change things.
+    pub(super) async fn stack_token(
+        &self,
+        host: String,
+        asked: IssueIdentityRequest,
+    ) -> Result<Response<IssuedIdentity>, Status> {
+        let apply = asked.purpose() == IdentityPurpose::Apply;
+        let served = self
+            .served(&host, &asked.unit, &asked.target, &asked.revision)
+            .await?;
+        if apply {
+            let by = Holder {
+                host: host.clone(),
+                run: asked.run_id,
+            };
+            let states = self.states()?;
+            let key = key(&asked.unit, &asked.target);
+            states.held_by(&key, &by).await.map_err(refused)?;
+        }
+        let declared = served
+            .stack()
+            .and_then(|s| Some((s, s.config.identity.as_ref()?)));
+        let Some((stack, identity)) = declared else {
+            return Err(Status::failed_precondition(format!(
+                "{} declares no `identity`.",
+                asked.unit
+            )));
         };
-        if let Some(operation) = lock {
-            // The state is written to the same place at the end, so a store
-            // that cannot be read now is no place to begin. An import may
-            // be there to mend a state that cannot be read.
-            if operation == APPLY {
-                states.read(&run.stack).await.map_err(refused)?;
-            }
-            let by = holder(host.clone(), &run);
-            states
-                .lock(&run.stack, &by, operation, self.now())
-                .await
-                .map_err(refused)?;
-            self.events.stack_changed(&run.stack);
-            if operation == IMPORT {
-                self.audit_entry(NewAudit {
-                    at: self.now(),
-                    actor: host.clone(),
-                    action: "stack.import".into(),
-                    outcome: "ok".into(),
-                    subject: Some(run.stack.clone()),
-                    message: format!(
-                        "{} on {host} began to import a state into {}",
-                        if user.is_empty() { "somebody" } else { &user },
-                        run.stack
-                    ),
-                    detail: None,
-                    trace_id: None,
-                })
-                .await;
-            }
-        }
-        let (mut names, reads) = stack
-            .map(|s| (s.secret_names(&revision), s.reads()))
-            .unwrap_or_default();
-        crate::secrets::ServerSecrets::cap(&revision, &trusted, &mut names);
-        let mut secrets = self.secrets.bundle(&revision, &names, &reads).await;
-        if let Some((grant, issued)) = token {
-            self.audit_token(&grant, &issued).await;
-            let entry = self.secrets.entry(IDENTITY_TOKEN, issued.token);
-            secrets.secrets.push(entry);
-        }
-        tracing::info!(buckle.host = %host, buckle.stack = %run.stack, run = %run.run_id, ?operation, secrets = secrets.secrets.len(), "a stack was opened");
-        Ok(Response::new(OpenedStack {
-            secrets: Some(secrets),
+        let grant = StackGrant {
+            stack: &served.stack,
+            host: &host,
+            revision: &served.revision.id.0,
+            audience: &identity.audience,
+            apply,
+            timeouts: &stack.config.timeouts,
+        };
+        let issuer = self.stack_issuer()?;
+        let issued = issuer
+            .issue(&grant, self.now())
+            .map_err(|e| refused(StateError::from(e)))?;
+        self.audit_token(&grant, &issued).await;
+        Ok(Response::new(IssuedIdentity {
+            expires_at: Some(prost_types::Timestamp {
+                seconds: issued.expires_at.timestamp(),
+                nanos: issued.expires_at.timestamp_subsec_nanos() as i32,
+            }),
+            token: issued.token,
+            issuer: issuer.issuer().to_owned(),
+            audience: identity.audience.clone(),
+            id: issued.id,
         }))
+    }
+
+    /// What the server encrypts the states of `revision`'s units with.
+    async fn seal(&self, revision: &Revision) -> Result<Seal, Status> {
+        let name = revision.state_key().map(str::to_owned);
+        let names = name.iter().cloned().collect();
+        let none = Default::default();
+        let secrets = self.secrets.store(revision, &names, &none).await;
+        let secret = name.and_then(|name| secrets.get(&name).cloned());
+        let secret = secret.ok_or_else(|| {
+            refused(StateError::blocked(
+                "The secret that state is encrypted with has no value.",
+                &["Name one in `fleet.state.key`, and give it a value on the server."],
+            ))
+        })?;
+        Seal::new(&secret).map_err(refused)
     }
 
     pub(super) async fn read_state(
         &self,
-        request: Request<StackRun>,
-    ) -> Result<Response<ChunkStream>, Status> {
+        request: Request<v3::Ref>,
+    ) -> Result<Response<StateStream>, Status> {
         let host = self.caller(&request).await?;
-        let run = request.into_inner();
+        let asked = request.into_inner();
         let states = self.states()?;
-        self.runner(&host, &run).await?;
-        let state = states.read(&run.stack).await.map_err(refused)?;
-        let (bytes, digest) =
-            state.map_or_else(Default::default, |(version, bytes)| (bytes, version.digest));
-        Ok(Response::new(chunks(&bytes, digest)))
+        let served = self
+            .served(&host, &asked.unit, &asked.target, &asked.revision)
+            .await?;
+        let key = key(&asked.unit, &asked.target);
+        let Some((version, object)) = states.read(&key).await.map_err(refused)? else {
+            return Ok(Response::new(Box::pin(futures::stream::empty())));
+        };
+        let state = match Seal::is_on(&object) {
+            false => object,
+            true => {
+                let seal = self.seal(&served.revision).await?;
+                tokio::task::spawn_blocking(move || seal.open(&key, &object))
+                    .await
+                    .map_err(|e| Status::internal(e.to_string()))?
+                    .map_err(refused)?
+            }
+        };
+        Ok(Response::new(in_parts(version.serial, &state)))
     }
 
     /// The lock is what allows a write: a run that got it may save what it
-    /// did, even if the stack or the runner changed since.
-    pub(super) async fn write_state(
+    /// did, even if the unit or its target changed since.
+    pub(super) async fn keep(
         &self,
-        request: Request<Streaming<StackStatePart>>,
-    ) -> Result<Response<StackStateKept>, Status> {
+        request: Request<Streaming<v3::Part>>,
+    ) -> Result<Response<v3::Kept>, Status> {
+        use v3::part::What;
         let host = self.caller(&request).await?;
         let mut parts = request.into_inner();
-        let mut run: Option<(StackRun, bool)> = None;
-        let (mut state, mut digest) = (Vec::new(), String::new());
-        while let Some(part) = parts.message().await? {
-            if let Some(first) = part.run {
-                run = Some((first, part.replace));
-            }
-            if state.len() + part.data.len() > MAX_STATE {
-                return Err(Status::resource_exhausted("the state is too large"));
-            }
-            state.extend_from_slice(&part.data);
-            if !part.digest.is_empty() {
-                digest = part.digest;
-            }
-        }
-        let (run, replace) = run.ok_or_else(|| Status::invalid_argument("name the run"))?;
-        if Digest::of(&state).as_str() != digest {
-            return Err(Status::data_loss("the state did not arrive whole"));
-        }
+        let first = parts.message().await?.unwrap_or_default();
+        let stack = stack_of(&first.unit)?;
+        let key = key(&first.unit, &first.target);
         let states = self.states()?;
-        let by = holder(host, &run);
-        let lock = states.held_by(&run.stack, &by).await.map_err(refused)?;
-        let replace = replace && lock.operation == IMPORT;
-        states
-            .write(&run.stack, state, replace)
+        let run = first.run;
+        let lock = states
+            .held_by(&key, &Holder { host, run })
             .await
             .map_err(refused)?;
-        let stored = states.flush(&run.stack).await.is_ok();
-        Ok(Response::new(StackStateKept { stored }))
-    }
-
-    pub(super) async fn close_stack_run(
-        &self,
-        request: Request<CloseStackRequest>,
-    ) -> Result<Response<ClosedStack>, Status> {
-        let host = self.caller(&request).await?;
-        let request = request.into_inner();
-        let run = request.run.unwrap_or_default();
-        let states = self.states()?;
-        let by = holder(host, &run);
-        // A run whose lock was taken away has nothing to say about the stack
-        // any more; one that asks again has had its outputs taken already.
-        if let Ok(lock) = states.held_by(&run.stack, &by).await {
-            if let Some(outputs) = request.outputs {
-                let outputs = published(outputs).map_err(internal)?;
+        let version = match first.what {
+            None => return Err(Status::invalid_argument("Say what to keep.")),
+            Some(What::Outputs(outputs)) => {
+                let outputs = published(outputs.outputs)
+                    .map_err(|e| Status::invalid_argument(e.description()))?;
                 self.secrets
                     .outputs
-                    .save(&run.stack, &outputs)
+                    .save(stack, &outputs)
                     .map_err(internal)?;
+                0
             }
-            let resources = request.resources.map(|r| r.addresses);
+            Some(What::Resources(resources)) => {
+                states
+                    .manages(&key, lock, resources.addresses)
+                    .await
+                    .map_err(refused)?;
+                0
+            }
+            Some(What::State(version)) => {
+                let version = whole(version, &mut parts).await?;
+                let sealed = self.sealed(&key, &lock, version.encrypted, version.data);
+                let sealed = sealed.await?;
+                let begins = states.begins(&key, &lock.holder);
+                begins.await.map_err(refused)?;
+                let kept = states.write(&key, version.replaces, sealed).await;
+                kept.map_err(refused)?.serial
+            }
+        };
+        Ok(Response::new(v3::Kept { version }))
+    }
+
+    /// `state` as the store gets it: encrypted, whatever the plugin says of it.
+    async fn sealed(
+        &self,
+        key: &str,
+        lock: &Lock,
+        encrypted: bool,
+        state: Vec<u8>,
+    ) -> Result<Sealed, Status> {
+        // Only OpenTofu encrypts its own, and says so in the open.
+        #[derive(serde::Deserialize)]
+        struct Encrypted {
+            #[serde(rename = "encrypted_data")]
+            _data: serde::de::IgnoredAny,
+        }
+        if encrypted && serde_json::from_slice::<Encrypted>(&state).is_ok() {
+            return Ok(Sealed::by_driver(state));
+        }
+        let revision = self
+            .revisions
+            .load(&lock.revision)
+            .await
+            .map_err(internal)?;
+        let seal = self.seal(&revision).await?;
+        let key = key.to_owned();
+        tokio::task::spawn_blocking(move || seal.close(&key, state))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(refused)
+    }
+
+    /// The lock of a unit for a run that somebody began on `host` itself: it
+    /// imports a state. With `release`, the run is over.
+    pub(super) async fn hold_unit(
+        &self,
+        request: Request<v3::Ask>,
+        release: bool,
+    ) -> Result<Response<v3::Held>, Status> {
+        let host = self.caller(&request).await?;
+        let asked = request.into_inner();
+        let scope = asked.scope.unwrap_or_default();
+        let [unit] = scope.units.as_slice() else {
+            return Err(Status::invalid_argument("Name one unit."));
+        };
+        if asked.run.is_empty() {
+            return Err(Status::invalid_argument("Name the run."));
+        }
+        let states = self.states()?;
+        let stack = stack_of(unit)?;
+        let key = key(unit, &scope.target);
+        let by = Holder {
+            host: host.clone(),
+            run: asked.run,
+        };
+        if release {
             states
-                .note(&run.stack, &lock, &run.revision, resources, self.now())
+                .finish(&key, &by, self.now())
                 .await
                 .map_err(refused)?;
+        } else if states.held_by(&key, &by).await.is_err() {
+            let served = self
+                .served(&host, unit, &scope.target, &asked.revision)
+                .await?;
+            let revision = &served.revision.id.0;
+            states
+                .lock(&key, &by, IMPORT, revision, self.now())
+                .await
+                .map_err(refused)?;
+            let user = match asked.user.as_str() {
+                "" => "somebody",
+                user => user,
+            };
+            self.audit_entry(NewAudit {
+                at: self.now(),
+                actor: host.clone(),
+                action: "stack.import".into(),
+                outcome: "ok".into(),
+                subject: Some(stack.to_owned()),
+                message: format!("{user} on {host} began to import a state into {stack}"),
+                detail: None,
+                trace_id: None,
+            })
+            .await;
         }
-        let stored = states.unlock(&run.stack, &by).await.map_err(refused)?;
-        self.events.stack_changed(&run.stack);
-        Ok(Response::new(ClosedStack { stored }))
+        self.events.stack_changed(stack);
+        let version = states.newest(&key).await.map_err(refused)?;
+        Ok(Response::new(v3::Held { version }))
+    }
+
+    /// The Apply that `run` names is over on `target` (as the controller calls
+    /// it), or was refused: its lock goes back, before anybody hears of it.
+    pub(super) async fn run_over(&self, host: &str, target: &str, run: &str) {
+        let (Some(stack), Some(states)) = (of_target(target), &self.stacks) else {
+            return;
+        };
+        let by = Holder {
+            host: host.to_owned(),
+            run: run.to_owned(),
+        };
+        match states.finish(stack, &by, self.now()).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(buckle.stack = %stack, run, "a run is over, and its state is not in the store yet; the unit stays locked until it is")
+            }
+            Err(error) => {
+                tracing::error!(buckle.stack = %stack, run, %error, "the lock of a run that is over could not be released")
+            }
+        }
+        self.events.stack_changed(stack);
+    }
+
+    /// The same where the plugin ended before the run did: what had begun
+    /// leaves its unit locked until somebody has looked.
+    pub(super) async fn run_cut(&self, host: &str, target: &str, run: &str) {
+        let (Some(stack), Some(states)) = (of_target(target), &self.stacks) else {
+            return;
+        };
+        let by = Holder {
+            host: host.to_owned(),
+            run: run.to_owned(),
+        };
+        if let Err(error) = states.lose(stack, &by, self.now()).await {
+            tracing::error!(buckle.stack = %stack, run, %error, "the lock of a run that was cut could not be settled")
+        }
+        self.events.stack_changed(stack);
     }
 }

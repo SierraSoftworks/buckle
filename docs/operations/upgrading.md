@@ -31,11 +31,12 @@ The repository moves by hand, in one commit.
 ### The order
 
 1. **Hold other merges**, Renovate's included, from the upgrade until the moved repository is in.
-   Finish the removals you have under way first.
+   Let the removals and the Terraform runs under way finish first.
 2. **Upgrade the server**, then **the agents**, then **merge the moved repository**, in one sitting.
-   Nothing rolls out in between, and what runs keeps running, but an upgraded agent cannot read the
-   old commit, so drift and health go unchecked until the new one is merged. A server that runs on
-   its own fleet closes the rollout that upgraded it.
+   A 2.x agent still connects, but only to be upgraded: its host needs you until it is. A 3.0 agent
+   works with a 3.0 server alone. Nothing rolls out in between, and what runs keeps running, but an
+   upgraded agent cannot read the old commit, so drift and health go unchecked until the new one is
+   merged. A server that runs on its own fleet closes the rollout that upgraded it.
 3. **See the first plan before it applies**: `approval: required` on the first phase of that commit.
 4. **Going back** ends with the move: Buckle does not roll back to a commit in the old layout.
 
@@ -63,7 +64,8 @@ The repository moves by hand, in one commit.
   `trust` before the upgrade.
 - **An executor inside a cluster** is refused between the upgrade and the merge, since who may serve
   the cluster is written in the repository. It connects by itself once that is read.
-
+- **A Kubernetes steward lists the nodes**, which the role `view` leaves out: apply
+  [`buckle-nodes`](../agent/server.md#identity) to each cluster.
 - **The database** is rewritten on the first start, which needs free disk of about 2.3 times its
   size. The server snapshots it first and does not start the upgrade without one. What runs now and
   every run that changed something carry over.

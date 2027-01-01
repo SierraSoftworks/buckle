@@ -1,9 +1,5 @@
 //! Controller scenarios driven by scripted fake hosts on tokio's paused clock.
 
-use super::controller::{
-    CHECK_DRIFT_CAPABILITY, NODE_OPS_CAPABILITY, SCHEDULED_NEEDS_CAPABILITY, SCOPES_CAPABILITY,
-    STACKS_CAPABILITY, TARGETS_CAPABILITY, UNIT_PAUSE_CAPABILITY, WORKLOADS_CAPABILITY,
-};
 use super::model::{HostPhase, RolloutHostRecord, RolloutRecord, STRAGGLERS};
 use super::*;
 use crate::clock::{Clock, TokioClock};
@@ -66,8 +62,8 @@ struct Script {
     /// The intent digest the agent reports with its plans; an Apply binding
     /// it runs whatever the fresh plan (`digest`) is, as a current agent does.
     intent: String,
-    /// The agent announces no capabilities (it predates force apply).
-    legacy_agent: bool,
+    /// The agent is one of Buckle 2, which gets no work.
+    outdated: bool,
     /// On the next Apply, leave these deferred modules alone: their real
     /// plan diverged from the approved preview.
     stale_deferred: Vec<String>,
@@ -75,20 +71,6 @@ struct Script {
     boot_id: Option<String>,
     /// Applies ask for this reboot.
     reboot: Option<pb::Reboot>,
-    /// The agent does not announce the `targets` capability (it runs no
-    /// pipeline per target), so it is never picked as an executor.
-    no_targets: bool,
-    /// The agent does not announce the `workloads` capability (it plans a
-    /// cluster whole), so clusters it could execute for are rolled as one
-    /// row.
-    no_workloads: bool,
-    /// The agent does not announce the `scopes` capability (it holds no
-    /// target to its bounds), so it never stewards a bounded target.
-    no_scopes: bool,
-    /// The agent predates node operations.
-    no_node_ops: bool,
-    /// The agent predates suspending a module or a workload.
-    no_unit_pause: bool,
     /// Never answer an Apply aimed at a cluster target (the agent's own
     /// applies are answered).
     silent_target_apply: bool,
@@ -125,8 +107,10 @@ struct Script {
     undrain_error: Option<String>,
     /// As a steward: never answer node operations.
     silent_node_ops: bool,
-    /// As a runner: an Apply of a stack fails to plan, with this error.
-    stack_apply_error: Option<String>,
+    /// An Apply on this target (none for the host) cannot plan, with this error.
+    apply_plan_error: Option<(&'static str, String)>,
+    /// As a steward: why the cluster cannot take work yet.
+    waiting: Option<String>,
 }
 
 /// A node as the fake scheduler sees it.
@@ -415,27 +399,21 @@ impl Harness {
         self.connect(host, on);
     }
 
-    /// An in-cluster executor of `cluster`, enrolled by workload identity.
-    async fn enrol_executor(&mut self, host: &str, cluster: &str) {
+    /// A plugin that lives in a cluster, whose token `issuer` gave it.
+    async fn enrol_executor(&mut self, host: &str, issuer: &str) {
         let now = self.clock.now();
-        let (h, method) = (
-            host.to_owned(),
-            format!(
-                "{}{cluster}|nomad|default/buckle",
-                crate::store::WORKLOAD_AUTH_PREFIX
-            ),
-        );
+        let (h, who) = (host.to_owned(), issuer.to_owned());
         self.store
             .call(move |db| {
-                db.hosts()
-                    .create(&NewHost {
-                        id: h,
-                        status: HostStatus::Active,
-                        token_hash: None,
-                        auth_method: method,
-                        at: now,
-                    })
-                    .map(|_| ())
+                db.hosts().create(&NewHost {
+                    id: h.clone(),
+                    status: HostStatus::Active,
+                    token_hash: None,
+                    auth_method: crate::store::WORKLOAD_IDENTITY.into(),
+                    at: now,
+                })?;
+                let until = now + chrono::Duration::days(365);
+                db.hosts().set_workload(&h, (&who, "default/buckle"), until)
             })
             .await
             .unwrap();
@@ -459,7 +437,10 @@ impl Harness {
 
     /// Attaches a scripted session for `host` without announcing it.
     fn attach(&mut self, host: &str) {
-        let (id, mut rx) = self.sessions.attach(host);
+        let (id, mut rx) = match self.scripts[host].lock().unwrap().outdated {
+            true => self.sessions.attach_outdated(host),
+            false => self.sessions.attach(host),
+        };
         self.session_ids.insert(host.to_owned(), id);
         let handle = self.handle.clone();
         let script = self.scripts[host].clone();
@@ -469,6 +450,7 @@ impl Harness {
         let scheduler = self.scheduler.clone();
         let drain_reads = self.drain_reads.clone();
         let (store, outputs) = (self.store.clone(), self.secrets.outputs.clone());
+        let states = self.states.clone();
         tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
                 let Some(m) = m.msg else { continue };
@@ -496,7 +478,7 @@ impl Harness {
                     }
                     SMsg::Plan(p) if !s.units.is_empty() => {
                         let units = match p.workload.is_empty() {
-                            true => asked_for(&s.units, &p.select),
+                            true => asked_for(&s.units, &p.units),
                             false => vec![p.workload.clone()],
                         };
                         let there = |u: &&String| !s.held.contains(u) && !s.still.contains(u);
@@ -612,6 +594,16 @@ impl Harness {
                         {
                             continue;
                         }
+                        if let Some(stack) = buckle_core::stacks::of_target(&a.target) {
+                            // The RPC layer gives the lock back with the
+                            // run's report.
+                            let run = crate::stacks::Holder {
+                                host: name.clone(),
+                                run: a.run_id.clone(),
+                            };
+                            let over = states.finish(stack, &run, clock.now()).await;
+                            over.unwrap();
+                        }
                         // A force apply, or an Apply binding the plan's
                         // unchanged intent, runs the fresh plan: the agent
                         // reports it, then its result.
@@ -647,6 +639,7 @@ impl Harness {
                                 revision: a.revision,
                                 digest: fresh.clone(),
                                 changes: 3,
+                                run_id: a.run_id.clone(),
                                 error: format!(
                                     "stale plan: the approved plan was {} but the host now plans {fresh}",
                                     a.plan_digest
@@ -684,9 +677,13 @@ impl Harness {
                         }
                         let failed = s.apply_fail.clone();
                         let stack = buckle_core::stacks::of_target(&a.target);
-                        if let (Some(_), Some(error)) = (stack, &s.stack_apply_error) {
+                        if let Some((target, error)) = &s.apply_plan_error
+                            && a.target == *target
+                        {
                             reply(AMsg::Plan(PlanResult {
                                 target: a.target.clone(),
+                                workload: a.workload.clone(),
+                                run_id: a.run_id.clone(),
                                 revision: a.revision.clone(),
                                 error: error.clone(),
                                 ..Default::default()
@@ -707,7 +704,7 @@ impl Harness {
                         let changed = if s.unchanged && a.target.is_empty() {
                             vec![]
                         } else if !s.units.is_empty() && a.target.is_empty() {
-                            asked_for(&s.units, &a.select)
+                            asked_for(&s.units, &a.units)
                         } else {
                             // A placement's run changes its workload.
                             s.changed.clone().unwrap_or_else(|| {
@@ -764,12 +761,7 @@ impl Harness {
                                 action: a.action,
                                 revision: a.revision,
                                 target: a.target,
-                                // An agent predating placements echoes none.
-                                workload: if s.no_workloads {
-                                    String::new()
-                                } else {
-                                    a.workload
-                                },
+                                workload: a.workload,
                                 report_id: id,
                                 succeeded: !failed,
                                 error: if failed {
@@ -846,6 +838,27 @@ impl Harness {
                         applied_revision: r.revision,
                         ..Default::default()
                     })),
+                    SMsg::Lease(l) if l.cluster.is_some() => {
+                        // The RPC layer stores how the cluster stands.
+                        let target = l.target.clone();
+                        let asked = store.call(move |db| {
+                            let hosts = db.hosts();
+                            let known = hosts.get(&target)?.and_then(|t| t.reachable);
+                            match known {
+                                Some(_) => Ok(()),
+                                None => {
+                                    let why = s.waiting.as_deref();
+                                    hosts.set_reachable(&target, true, None, why, None)
+                                }
+                            }
+                        });
+                        asked.await.unwrap();
+                        reply(AMsg::TargetStatus(pb::TargetStatus {
+                            target: l.target,
+                            reachable: true,
+                            ..Default::default()
+                        }));
+                    }
                     _ => {}
                 }
             }
@@ -854,45 +867,17 @@ impl Harness {
 
     /// Connects `host` with a Hello naming `unreported` apply revisions.
     fn connect_with(&mut self, host: &str, applied: Option<&str>, unreported: Vec<String>) {
-        let no_node_ops = self.scripts[host].lock().unwrap().no_node_ops;
-        let no_unit_pause = self.scripts[host].lock().unwrap().no_unit_pause;
-        let (legacy, no_targets, no_workloads, no_scopes) = {
-            let s = self.scripts[host].lock().unwrap();
-            (s.legacy_agent, s.no_targets, s.no_workloads, s.no_scopes)
-        };
+        if self.scripts[host].lock().unwrap().outdated {
+            return;
+        }
         self.handle.connected(Connected {
             host: host.to_owned(),
             applied_revision: applied.map(str::to_owned),
             known_revision: applied.map(str::to_owned),
             last_plan_digest: None,
             unreported_apply_revisions: unreported,
+            unreported_runs: None,
             new_session: true,
-            capabilities: if legacy {
-                vec![]
-            } else if no_targets {
-                vec!["force_plan".into(), "approval_digest".into()]
-            } else if no_workloads {
-                vec![
-                    "force_plan".into(),
-                    "approval_digest".into(),
-                    TARGETS_CAPABILITY.into(),
-                ]
-            } else {
-                vec![
-                    "force_plan".into(),
-                    "approval_digest".into(),
-                    TARGETS_CAPABILITY.into(),
-                    WORKLOADS_CAPABILITY.into(),
-                    CHECK_DRIFT_CAPABILITY.into(),
-                    SCHEDULED_NEEDS_CAPABILITY.into(),
-                    STACKS_CAPABILITY.into(),
-                ]
-                .into_iter()
-                .chain((!no_scopes).then(|| SCOPES_CAPABILITY.to_owned()))
-                .chain((!no_node_ops).then(|| NODE_OPS_CAPABILITY.to_owned()))
-                .chain((!no_unit_pause).then(|| UNIT_PAUSE_CAPABILITY.to_owned()))
-                .collect()
-            },
             boot_id: self.scripts[host].lock().unwrap().boot_id.clone(),
             dns_name: None,
         });
@@ -957,7 +942,14 @@ impl Harness {
             r.state,
             r.runtime.pause,
             h.iter()
-                .map(|h| (&h.host, &h.phase, h.state, &h.runtime.error))
+                .map(|h| (
+                    &h.host,
+                    &h.phase,
+                    h.state,
+                    &h.runtime.error,
+                    &h.runtime.waiting,
+                    h.runtime.step
+                ))
                 .collect::<Vec<_>>()
         );
     }
@@ -1054,9 +1046,9 @@ impl Harness {
     }
 }
 
-/// Those of `units` that `select`, a step's, asks for.
-fn asked_for(units: &[String], select: &str) -> Vec<String> {
-    let asked = |unit: &&String| select.is_empty() || select.contains(&format!("\"{unit}\""));
+/// Those of `units` that an instruction about `named` ones is about.
+fn asked_for(units: &[String], named: &[String]) -> Vec<String> {
+    let asked = |unit: &&String| named.is_empty() || named.contains(unit);
     units.iter().filter(asked).cloned().collect()
 }
 
@@ -3949,8 +3941,11 @@ async fn rollback_leaves_skipped_hosts_and_ignores_forward_results() {
 
 /// A rollback the agent cannot even plan fails the host (needs attention)
 /// instead of leaving it rolling back for ever.
+#[rstest::rstest]
+#[case::it_could_not_plan(false, "cannot fetch r1")]
+#[case::it_refused_without_a_word(true, "")]
 #[tokio::test(start_paused = true)]
-async fn a_rollback_that_cannot_be_planned_fails_the_host() {
+async fn a_rollback_that_is_not_done_fails_the_host(#[case] refused: bool, #[case] error: &str) {
     let h = on_stable_r1("").await;
     h.script("w1", |s| {
         s.apply_fail = Some(vec![]);
@@ -3968,11 +3963,21 @@ async fn a_rollback_that_cannot_be_planned_fails_the_host() {
         host(hs, "w1").state == HostPhase::RollingBack
     })
     .await;
+    let asked = h.sent(|x, m| x == "w1" && matches!(m, SMsg::Rollback(_)));
+    let Some((_, _, SMsg::Rollback(asked))) = asked.last() else {
+        panic!("no rollback was sent")
+    };
+    let (run_id, digest) = match refused {
+        true => (asked.run_id.clone(), "another".into()),
+        false => Default::default(),
+    };
     h.handle.agent_message(
         "w1",
         AMsg::Plan(PlanResult {
             revision: "r1".into(),
-            error: "cannot fetch r1".into(),
+            error: error.into(),
+            run_id,
+            digest,
             ..Default::default()
         }),
     );
@@ -4341,7 +4346,7 @@ async fn a_durable_report_stored_before_a_crash_is_replayed_on_start_up() {
     });
     // What the gRPC layer commits before handing the report over.
     let (key, value) = (
-        super::pending_report_key("a", 42),
+        super::pending_report_key("a", 42, ""),
         super::encode_pending_report("a", 42, &result),
     );
     h.store
@@ -4387,7 +4392,7 @@ async fn a_durable_report_is_confirmed_only_after_its_reaction_is_saved() {
         ..Default::default()
     });
     let (key, value) = (
-        super::pending_report_key("a", 7),
+        super::pending_report_key("a", 7, ""),
         super::encode_pending_report("a", 7, &result),
     );
     h.store
@@ -4422,6 +4427,40 @@ async fn a_durable_report_is_confirmed_only_after_its_reaction_is_saved() {
         .filter(|a| a == "rollout.host.failed")
         .count();
     assert_eq!(failed, 1);
+}
+
+/// A result counts for the Apply that it names, whatever its number, its plan
+/// or its revision; one of another run does not.
+#[rstest::rstest]
+#[case::of_this_run(true)]
+#[case::of_another(false)]
+#[tokio::test(start_paused = true)]
+async fn a_result_ends_the_apply_that_it_names(#[case] this: bool) {
+    let mut h = Harness::new().await;
+    let id = one_host(
+        &mut h,
+        ONE_PHASE,
+        |s| s.silent_apply = true,
+        |a| a.state == HostPhase::Applying,
+    )
+    .await;
+    let run = h.wait_apply(&id, "a").await.run_id;
+    let result = |run: &str| {
+        AMsg::Result(ApplyResult {
+            run_id: run.into(),
+            report_id: 1,
+            succeeded: true,
+            ..Default::default()
+        })
+    };
+    // The plugin counted from one before it restarted, too.
+    let before = h.handle.durable_report("a", 1, result("an earlier run"));
+    assert_eq!(before.await, Ok(true));
+    let named = if this { &run } else { "a later run" };
+    let saved = h.handle.durable_report("a", 1, result(named));
+    assert_eq!(saved.await, Ok(true));
+    let (_, rows) = h.snapshot(&id).await;
+    assert_eq!(host(&rows, "a").state != HostPhase::Applying, this);
 }
 
 // ---------------------------------------------------------------------------
@@ -4508,24 +4547,6 @@ async fn force_apply_runs_whatever_the_host_plans_now(
             .await
             .contains(&"rollout.host.force".to_owned())
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn force_apply_is_refused_for_an_agent_that_cannot_skip_its_digest_check() {
-    let mut h = Harness::new().await;
-    let id = one_host(
-        &mut h,
-        ONE_PHASE,
-        |s| {
-            s.apply_fail = Some(vec![]);
-            s.legacy_agent = true;
-        },
-        |a| a.state == HostPhase::Failed,
-    )
-    .await;
-    let err = h.command(force(&id)).await.expect_err("refused");
-    assert_eq!(err.kind, CommandErrorKind::Conflict);
-    assert!(!h.applies().last().unwrap().2.force_plan);
 }
 
 #[tokio::test(start_paused = true)]
@@ -4880,7 +4901,7 @@ async fn a_cluster_is_staged_between_its_nodes_modules_and_applied_through_an_ex
             .runtime
             .steps
             .iter()
-            .map(|s| (s.stage, s.select().contains("nomad")))
+            .map(|s| (s.stage, s.units().contains(&"nomad".to_owned())))
             .collect();
         assert_eq!(steps, [(0, true), (2, false)], "{n}");
     }
@@ -4913,9 +4934,9 @@ async fn a_cluster_is_staged_between_its_nodes_modules_and_applied_through_an_ex
             .map(|(i, _)| i)
             .collect()
     };
-    let module_step = index(&|a| a.target.is_empty() && a.select.contains("nomad"));
+    let module_step = index(&|a| a.target.is_empty() && a.units.contains(&"nomad".to_owned()));
     let cluster_apply = index(&|a| a.target == CLUSTER && a.workload == "postgres");
-    let whole = index(&|a| a.target.is_empty() && a.select.is_empty());
+    let whole = index(&|a| a.target.is_empty() && a.units.is_empty());
     assert_eq!(
         (module_step.len(), cluster_apply.len(), whole.len()),
         (2, 1, 2),
@@ -4969,6 +4990,271 @@ async fn a_cluster_is_staged_between_its_nodes_modules_and_applied_through_an_ex
     }
 }
 
+/// What a cluster's steward says of it: why it cannot take work, and the
+/// names of its machines.
+async fn says(h: &Harness, waiting: Option<&str>, machines: &[&str]) {
+    let waiting = waiting.map(str::to_owned);
+    let machines = machines.iter().map(|name| buckle_api::Machine {
+        name: (*name).into(),
+        ..Default::default()
+    });
+    let machines: Vec<_> = machines.collect();
+    h.store
+        .call(move |db| {
+            let hosts = db.hosts();
+            hosts.set_reachable(CLUSTER, true, None, waiting.as_deref(), Some(&machines))
+        })
+        .await
+        .unwrap();
+}
+
+/// A cluster says which machines it runs on, by names that its hosts need not
+/// know of, and a need on them means those. Its placements start once it can
+/// take work; if that takes too long the rollout stops, so that no later phase
+/// builds on them.
+#[rstest::rstest]
+#[case::it_gets_ready(true)]
+#[case::it_does_not(false)]
+#[tokio::test(start_paused = true)]
+async fn a_cluster_lists_its_machines_and_has_to_be_ready(#[case] gets_ready: bool) {
+    let mut h = Harness::new().await;
+    let listed = NOMAD_CLUSTER.replace("      hosts: 'target.groups contains \"nomad\"'\n", "");
+    assert_ne!(listed, NOMAD_CLUSTER);
+    h.revision_with("r1", ONE_PHASE_ALL, &listed, FLAT).await;
+    for n in ["n1", "n2"] {
+        h.enrol(n, "nomad").await;
+        h.connect(n, None);
+    }
+    let first = h.start("r1").await;
+    h.wait_state(&first, RolloutState::Completed).await;
+
+    let why = "No Nomad node can take work";
+    says(&h, Some(why), &["n2.home.example", "no-agent-here"]).await;
+    h.revision_with("r2", ONE_PHASE_ALL, &listed, LAYERED).await;
+    let id = h.start("r2").await;
+    let (_, hosts) = h
+        .wait(&id, "only the cluster is left", |_, hs| {
+            let waiting = host(hs, CLUSTER).runtime.waiting.as_ref();
+            waiting.is_some_and(|w| w.reason.contains(why))
+        })
+        .await;
+    let needs = &host(&hosts, CLUSTER).runtime.steps[0].needs;
+    let on: Vec<_> = needs.iter().flat_map(|n| &n.on).map(|p| &*p.key).collect();
+    assert_eq!(on, ["n2"], "the machine that it runs on");
+    assert_eq!(host(&hosts, CLUSTER).runtime.stage, 1);
+
+    if !gets_ready {
+        let (r, _) = h.wait_state(&id, RolloutState::Paused).await;
+        let said = r.runtime.pause.unwrap().reason;
+        assert!(said.contains(why), "{said}");
+        h.command(Command::Resume {
+            rollout: id.clone(),
+            note: String::new(),
+        })
+        .await
+        .unwrap();
+    }
+    says(&h, None, &["n2.home.example"]).await;
+    h.wait_state(&id, RolloutState::Completed).await;
+}
+
+/// A cluster with no machine yet waits for one, which joins the phase that
+/// waits when it enrols, also where nobody else can speak for the cluster.
+#[rstest::rstest]
+#[case::served_from_elsewhere("out")]
+#[case::served_by_that_machine("n1")]
+#[tokio::test(start_paused = true)]
+async fn the_first_machine_of_a_new_cluster_joins_the_phase_that_waits_for_it(
+    #[case] steward: &str,
+) {
+    let mut h = Harness::new().await;
+    let by = format!("plugin.host == \"{steward}\"");
+    let targets = NOMAD_CLUSTER.replace("plugin.labels.tier == \"nomad\"", &by);
+    assert_ne!(targets, NOMAD_CLUSTER);
+    h.revision_with("r1", ONE_PHASE_ALL, &targets, LAYERED)
+        .await;
+    h.enrol("out", "other").await;
+    let why = "No Nomad node can take work";
+    h.script("out", |s| s.waiting = Some(why.into()));
+    h.connect("out", None);
+    let id = h.start("r1").await;
+    if steward == "n1" {
+        h.idle(5).await;
+        h.enrol("n1", "nomad").await;
+        h.script("n1", |s| s.waiting = Some(why.into()));
+        h.handle.host_registered("n1");
+        h.connect("n1", None);
+    }
+    h.wait(&id, "the cluster waits", |_, hs| {
+        let waiting = host(hs, CLUSTER).runtime.waiting.as_ref();
+        waiting.is_some_and(|w| w.reason.contains(why))
+    })
+    .await;
+
+    if steward != "n1" {
+        h.enrol("n1", "nomad").await;
+        h.handle.host_registered("n1");
+        h.connect("n1", None);
+    }
+    h.wait(&id, "the machine joins", |_, hs| {
+        hs.iter().any(|x| x.host == "n1" && x.phase == "all")
+    })
+    .await;
+    says(&h, None, &["n1"]).await;
+    let (_, hosts) = h.wait_state(&id, RolloutState::Completed).await;
+    assert!(hosts.iter().all(|x| x.state == HostPhase::Healthy));
+}
+
+/// A cluster that cannot take work, or that nobody can reach, holds back the
+/// phases that go by it. Once it is back, Resume goes on, whenever that was.
+#[rstest::rstest]
+#[case::not_ready(false, false)]
+#[case::ready_before_resume(false, true)]
+#[case::no_agent(true, false)]
+#[case::agent_back_before_resume(true, true)]
+#[tokio::test(start_paused = true)]
+async fn a_canary_cluster_that_is_down_holds_back_the_next_phase(
+    #[case] away: bool,
+    #[case] back_first: bool,
+) {
+    let mut h = Harness::new().await;
+    let phases = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.id == \"home-nomad\"' }\n    - { name: prod, select: 'true' }\n";
+    let targets =
+        NOMAD_CLUSTER.replace("plugin.labels.tier == \"nomad\"", "plugin.host == \"out\"");
+    h.revision_with("r1", phases, &targets, FLAT).await;
+    h.enrol("out", "other").await;
+    h.enrol("n1", "nomad").await;
+    h.connect("out", None);
+    h.connect("n1", None);
+    let first = h.start("r1").await;
+    h.wait_state(&first, RolloutState::Completed).await;
+
+    let why = "No Nomad node can take work";
+    match away {
+        true => h.disconnect("out"),
+        false => says(&h, Some(why), &["n1"]).await,
+    }
+    let changed: Vec<_> = FLAT
+        .iter()
+        .map(|(path, text)| (*path, text.replace("{}", "{ x = 1 }")))
+        .chain([("host/new/unit.yaml", "vars: { x: 1 }\n".to_owned())])
+        .collect();
+    let changed: Vec<_> = changed.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    h.revision_with("r2", phases, &targets, &changed).await;
+    let id = h.start("r2").await;
+    let (r, rows) = h.wait_state(&id, RolloutState::Paused).await;
+    let said = r.runtime.pause.unwrap().reason;
+    assert!(said.contains(if away { "agent" } else { why }), "{said}");
+    assert!(!host(&rows, "n1").runtime.applied, "prod waits for canary");
+
+    let resume = Command::Resume {
+        rollout: id.clone(),
+        note: String::new(),
+    };
+    if !back_first {
+        h.command(resume.clone()).await.unwrap();
+        h.idle(30).await;
+    }
+    match away {
+        true => {
+            h.connect("out", Some("r1"));
+        }
+        false => says(&h, None, &["n1"]).await,
+    }
+    h.idle(30).await;
+    if back_first {
+        h.command(resume).await.unwrap();
+    }
+    let (_, rows) = h.wait_state(&id, RolloutState::Completed).await;
+    let up = |x: &RolloutHostRecord| x.state == HostPhase::Healthy && x.phase != STRAGGLERS;
+    assert!(rows.iter().all(up), "{rows:#?}");
+}
+
+/// The same where the agent leaves after the previews, and one of the
+/// cluster's units needs another.
+#[tokio::test(start_paused = true)]
+async fn linked_units_on_a_cluster_that_lost_its_agent_hold_back_the_next_phase() {
+    let mut h = Harness::new().await;
+    let phases = "  health: { bake: 30s }\n  phases:\n    - { name: first, select: 'target.id == \"n1\"' }\n    - { name: canary, select: 'target.id == \"home-nomad\"' }\n    - { name: prod, select: 'true' }\n";
+    let targets =
+        NOMAD_CLUSTER.replace("plugin.labels.tier == \"nomad\"", "plugin.host == \"out\"");
+    let files = [
+        FLAT,
+        &[
+            (
+                "nomad/web/unit.yaml",
+                "needs: ['nomad/postgres']\nspec:\n  resources: [web.nomad.hcl]\n",
+            ),
+            ("nomad/web/web.nomad.hcl", "job \"web\" {}\n"),
+            ("host/web/unit.yaml", "bake: 2h\n"),
+        ],
+    ]
+    .concat();
+    h.revision_with("r1", phases, &targets, &files).await;
+    h.enrol("out", "other").await;
+    h.enrol("n1", "nomad").await;
+    h.connect("out", None);
+    h.connect("n1", None);
+    let id = h.start("r1").await;
+    h.wait(&id, "the first phase baking", |_, hs| {
+        host(hs, "n1").state == HostPhase::Baking
+    })
+    .await;
+    h.disconnect("out");
+    let (r, _) = h.wait_state(&id, RolloutState::Paused).await;
+    assert!(r.runtime.pause.unwrap().reason.contains("agent"));
+
+    h.connect("out", None);
+    h.command(Command::Resume {
+        rollout: id.clone(),
+        note: String::new(),
+    })
+    .await
+    .unwrap();
+    h.wait_state(&id, RolloutState::Completed).await;
+}
+
+/// A cluster that does not answer, or whose last machine the rollout itself
+/// drained, cannot take work, whatever it said last.
+#[rstest::rstest]
+#[case::ready(true, &[], None)]
+#[case::down(false, &[], Some("connection refused"))]
+#[case::drained_here(true, &["n1"], Some("drained"))]
+#[tokio::test(start_paused = true)]
+async fn what_keeps_a_cluster_from_taking_work(
+    #[case] reachable: bool,
+    #[case] out: &[&str],
+    #[case] expected: Option<&str>,
+) {
+    let h = Harness::new().await;
+    h.revision_with("r1", ONE_PHASE_ALL, NOMAD_CLUSTER, FLAT)
+        .await;
+    h.start("r1").await;
+    let machine = buckle_api::Machine {
+        name: "N1".into(),
+        available: true,
+        ..Default::default()
+    };
+    let record = h
+        .store
+        .call(move |db| {
+            let error = (!reachable).then_some("connection refused");
+            let hosts = db.hosts();
+            hosts.set_reachable(CLUSTER, reachable, error, None, Some(&[machine]))?;
+            hosts.target(CLUSTER)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let out = out.iter().map(|name| name.to_string()).collect();
+    let why = super::controller::not_ready(&record, true, &out);
+    assert_eq!(why.is_some(), expected.is_some(), "{why:?}");
+    assert!(
+        why.unwrap_or_default()
+            .contains(expected.unwrap_or_default())
+    );
+}
+
 /// An executor running inside the cluster speaks for it, though no
 /// selector names it, and runs no modules of its own.
 #[tokio::test(start_paused = true)]
@@ -4984,8 +5270,8 @@ async fn an_in_cluster_executor_serves_only_its_cluster() {
     );
     h.revision_with("r1", ONE_PHASE_ALL, &other, FLAT).await;
     h.enrol("n1", "nomad").await;
-    h.script("n1", |s| s.no_targets = true);
-    h.enrol_executor("home-nomad-executor", CLUSTER).await;
+    h.script("n1", |s| s.outdated = true);
+    h.enrol_executor("home-nomad-executor", "nomad").await;
     h.connect("n1", None);
     h.connect("home-nomad-executor", None);
     let id = h.start("r1").await;
@@ -5009,6 +5295,35 @@ async fn an_in_cluster_executor_serves_only_its_cluster() {
             && matches!(m, SMsg::Plan(_) | SMsg::Apply(_))
     });
     assert!(untargeted.is_empty(), "{untargeted:?}");
+}
+
+/// An apply plans again first. One that cannot has applied nothing and sends no
+/// result: its row fails, and the rollout goes no further.
+#[rstest::rstest]
+#[case::of_a_host("  phases:\n    - { name: all, select: 'true' }\n", "", "n1")]
+#[case::of_a_cluster(ONE_PHASE_ALL, NOMAD_CLUSTER, CLUSTER)]
+#[tokio::test(start_paused = true)]
+async fn an_apply_that_cannot_plan_fails(
+    #[case] rollout: &str,
+    #[case] clusters: &str,
+    #[case] row: &str,
+) {
+    let on = if row == CLUSTER { CLUSTER } else { "" };
+    let mut h = Harness::new().await;
+    h.revision_with("r1", rollout, clusters, FLAT).await;
+    h.enrol("n1", "nomad").await;
+    h.script("n1", |s| {
+        s.apply_plan_error = Some((on, "no answer".into()))
+    });
+    h.connect("n1", None);
+    let id = h.start("r1").await;
+    let failed = |hs: &[RolloutHostRecord]| {
+        hs.iter()
+            .any(|h| h.host == row && h.state == HostPhase::Failed)
+    };
+    let (_, rows) = h.wait(&id, "the row failing", |_, hs| failed(hs)).await;
+    let error = host(&rows, row).runtime.error.clone().unwrap();
+    assert!(error.contains("no answer"), "{error}");
 }
 
 /// Between rollouts an applied cluster stays leased to its last executor,
@@ -5143,15 +5458,9 @@ const SCOPED: &[(&str, &str)] = &[
 ];
 
 /// A scoped target takes its cluster's executors and reaches them with the
-/// namespaces it owns, and the cluster with those namespaces excluded. An
-/// agent that holds no target to its bounds stewards neither.
-#[rstest::rstest]
-#[case::holds_bounds(false)]
-#[case::older_agent(true)]
+/// namespaces it owns, and the cluster with those namespaces excluded.
 #[tokio::test(start_paused = true)]
-async fn a_scoped_target_is_served_by_its_clusters_executors_within_its_namespaces(
-    #[case] older: bool,
-) {
+async fn a_scoped_target_is_served_by_its_clusters_executors_within_its_namespaces() {
     let mut h = Harness::new().await;
     let clusters = format!(
         "{NOMAD_CLUSTER}    public: {{ driver: nomad, spec: {{ cluster: home-nomad, namespaces: [edge] }} }}\n"
@@ -5159,21 +5468,8 @@ async fn a_scoped_target_is_served_by_its_clusters_executors_within_its_namespac
     h.revision_with("r1", ONE_PHASE_ALL, &clusters, SCOPED)
         .await;
     h.enrol("n1", "nomad").await;
-    h.script("n1", |s| s.no_scopes = older);
     h.connect("n1", None);
     let id = h.start("r1").await;
-
-    if older {
-        h.wait(&id, "n1 healthy", |_, hs| {
-            host(hs, "n1").state == HostPhase::Healthy
-        })
-        .await;
-        assert!(
-            h.sent(|_, m| targeted(m).is_some()).is_empty(),
-            "an agent that ignores bounds is never handed a bounded target"
-        );
-        return;
-    }
 
     h.wait_state(&id, RolloutState::Completed).await;
     let bounds = |target: &str| {
@@ -5209,12 +5505,15 @@ async fn a_node_operation_goes_to_the_clusters_steward(
     h.revision_with("r1", ONE_PHASE_ALL, NOMAD_CLUSTER, FLAT)
         .await;
     h.enrol("n1", "nomad").await;
-    h.script("n1", |s| s.no_node_ops = steward == "old");
     h.connect("n1", None);
     let id = h.start("r1").await;
     h.wait_state(&id, RolloutState::Completed).await;
-    if steward == "offline" {
+    if !steward.is_empty() {
         h.disconnect("n1");
+        if steward == "old" {
+            h.script("n1", |s| s.outdated = true);
+            h.connect("n1", None);
+        }
         h.idle(1).await;
     }
 
@@ -5248,21 +5547,23 @@ async fn a_node_operation_goes_to_the_clusters_steward(
     }
 }
 
-/// A cluster none of whose candidate executors runs a pipeline per target is
-/// handed nothing, waits through the grace, misses its phase and converges
-/// in the stragglers stage once a capable host connects.
+/// A cluster whose only candidate has an agent of Buckle 2 is handed nothing,
+/// waits through the grace, misses its phase and converges in the stragglers
+/// stage once another host connects.
 #[tokio::test(start_paused = true)]
-async fn a_cluster_without_a_capable_executor_misses_its_phase_and_converges_in_stragglers() {
+async fn a_cluster_without_a_current_executor_misses_its_phase_and_converges_in_stragglers() {
     let mut h = Harness::new().await;
     h.revision_with("r1", ONE_PHASE_ALL, NOMAD_CLUSTER, FLAT)
         .await;
     h.enrol("n1", "nomad").await;
-    h.script("n1", |s| s.no_targets = true);
+    h.script("n1", |s| s.outdated = true);
     h.connect("n1", None);
+    h.enrol("a", "web").await;
+    h.connect("a", None);
     let id = h.start("r1").await;
     let (_, hosts) = h
-        .wait(&id, "n1 healthy", |_, hs| {
-            host(hs, "n1").state == HostPhase::Healthy
+        .wait(&id, "a healthy", |_, hs| {
+            host(hs, "a").state == HostPhase::Healthy
         })
         .await;
     let cluster = host(&hosts, CLUSTER);
@@ -5274,7 +5575,7 @@ async fn a_cluster_without_a_capable_executor_misses_its_phase_and_converges_in_
     );
     assert!(
         h.sent(|_, m| targeted(m).is_some()).is_empty(),
-        "an agent without the capability is never handed cluster work"
+        "an agent of Buckle 2 is never handed cluster work"
     );
 
     let (r, hosts) = h.wait_state(&id, RolloutState::Completed).await;
@@ -6128,19 +6429,14 @@ async fn an_action_that_reboots_bakes_once_the_host_is_back() {
 }
 
 /// A cluster's action rollout moves the placement of the workload declaring
-/// the action, phased by its `workload.*`, through the cluster's executor,
-/// one predating placements included (it echoes no workload).
-#[rstest::rstest]
-#[case::current_executor(false)]
-#[case::executor_predating_placements(true)]
+/// the action, phased by its `unit.*`, through the cluster's executor.
 #[tokio::test(start_paused = true)]
-async fn a_cluster_action_rollout_runs_on_its_workloads_placement(#[case] no_workloads: bool) {
+async fn a_cluster_action_rollout_runs_on_its_workloads_placement() {
     let mut h = Harness::new().await;
     let phases = "  health: { bake: 30s }\n  phases:\n    - { name: pg, select: 'unit.id == \"postgres\"' }\n";
     h.revision_with("r1", phases, NOMAD_CLUSTER, FLAT).await;
     h.stable("r1").await;
     h.enrol("n1", "nomad").await;
-    h.script("n1", |s| s.no_workloads = no_workloads);
     h.connect("n1", Some("r1"));
     let id = h
         .command(Command::StartAction {
@@ -6631,31 +6927,6 @@ async fn a_placement_bakes_the_revision_it_applied() {
     assert_eq!(applied_revision(&h, CLUSTER).await.as_deref(), Some("r2"));
 }
 
-/// While an executor that predates placements (no `workloads` capability)
-/// is connected for a cluster, the cluster is rolled as one row, as before.
-#[tokio::test(start_paused = true)]
-async fn an_older_executor_rolls_the_cluster_as_one_row() {
-    let mut h = Harness::new().await;
-    h.revision_with("r1", ONE_PHASE_ALL, NOMAD_CLUSTER, TWO_WORKLOADS)
-        .await;
-    h.enrol("n1", "nomad").await;
-    h.script("n1", |s| s.no_workloads = true);
-    h.connect("n1", None);
-    let id = h.start("r1").await;
-    let (_, hosts) = h.wait_state(&id, RolloutState::Completed).await;
-    let rows: Vec<&RolloutHostRecord> = hosts.iter().filter(|x| x.host == CLUSTER).collect();
-    assert_eq!(rows.len(), 1, "{rows:#?}");
-    assert_eq!(rows[0].runtime.kind, TargetKind::Cluster);
-    assert_eq!(rows[0].workload, "");
-    assert_eq!(rows[0].state, HostPhase::Healthy);
-    assert_eq!(
-        cluster_applies(&h, CLUSTER),
-        vec![("n1".to_owned(), String::new())]
-    );
-    // The whole cluster's result names the applied revision itself (the
-    // server records it on arrival, outside this harness).
-}
-
 // ---------------------------------------------------------------- drift checks
 
 fn drift_checks(h: &Harness) -> Vec<(String, pb::CheckDrift)> {
@@ -6714,7 +6985,7 @@ async fn a_drift_check_is_refused_when_it_cannot_run(
     h.revision("r1", ONE_PHASE_ALL).await;
     h.enrol("a", "web").await;
     if why == "legacy" {
-        h.script("a", |s| s.legacy_agent = true);
+        h.script("a", |s| s.outdated = true);
     }
     if why != "offline" {
         h.connect("a", Some("r1"));
@@ -7122,40 +7393,6 @@ async fn a_needs_cycle_refuses_the_rollout() {
     assert!(h.applies().is_empty());
 }
 
-/// An agent that predates the new `needs` forms would take one for a
-/// missing module: its host fails with what to do instead of being asked to
-/// plan.
-#[tokio::test(start_paused = true)]
-async fn an_agent_that_predates_group_needs_is_not_asked_to_plan_them() {
-    let mut h = Harness::new().await;
-    let files = tiers("", "needs: ['group:db']\n");
-    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (*p, c.as_str())).collect();
-    h.revision_with("r1", TOLERANT, "", &files).await;
-    for (id, tier) in [("d1", "db"), ("w1", "web")] {
-        h.enrol(id, tier).await;
-    }
-    h.script("w1", |s| s.legacy_agent = true);
-    for id in ["d1", "w1"] {
-        h.connect(id, None);
-    }
-    let id = h.start("r1").await;
-    let (_, hosts) = h
-        .wait(&id, "the old agent's host failed", |_, hs| {
-            host(hs, "w1").state == HostPhase::Failed
-        })
-        .await;
-    let error = host(&hosts, "w1").runtime.error.clone().unwrap_or_default();
-    assert!(
-        error.contains("upgrade the agent") && error.contains("group:db"),
-        "{error}"
-    );
-    assert!(
-        h.sent(|host, m| host == "w1" && matches!(m, SMsg::Plan(_)))
-            .is_empty(),
-        "it is never asked for a plan"
-    );
-}
-
 /// An action rollout runs under the same limits and order as a revision's:
 /// the module's `parallel` and the group need apply to the action's runs.
 #[tokio::test(start_paused = true)]
@@ -7492,7 +7729,7 @@ async fn a_unit_is_suspended_only_where_the_pause_holds(
         "offline" => h.disconnect("a"),
         "old" => {
             h.disconnect("a");
-            h.script("a", |s| s.no_unit_pause = true);
+            h.script("a", |s| s.outdated = true);
             h.connect("a", Some("r1"));
         }
         "applying" => {

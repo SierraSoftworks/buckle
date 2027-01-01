@@ -29,7 +29,7 @@ pub use target::{IssuerDecl, keys_problem};
 pub use task_decl::{RetryPolicy, TaskDecl};
 pub(crate) use unit::brief;
 pub(crate) use unit::moved_key;
-pub use unit::{DriftPolicy, Driver, Need, UnitId, UnitRemoval, selector_labels};
+pub use unit::{DriftPolicy, Driver, Need, Traits, UnitId, UnitRemoval, selector_labels};
 pub use workload::{
     DispatchSpec, IMPLICIT_ACTIONS, ImplicitAction, Items, PolicyAttach, ResourceEntry,
     ResourceKind, WORKLOAD_ACTION_KINDS, WorkloadConfig, WorkloadRemoval, WorkloadTimeouts,

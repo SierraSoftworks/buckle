@@ -9,7 +9,7 @@
 //! * [`rollout`] — the persisted rollout controller, driving hosts through a
 //!   [`rollout::HostLink`] with time from a [`clock::Clock`].
 //! * [`stacks`] — the state of Terraform stacks, and who may write it.
-//! * [`grpc`] — the agent-facing `Fleet` service (token and Tailscale auth).
+//! * [`grpc`] — the plugin service, which agents connect to (token and Tailscale auth).
 //! * [`web`] — the operator API, SSE, OIDC sign-in and the embedded UI.
 
 pub mod actions;
@@ -21,6 +21,7 @@ pub mod fleet;
 pub mod grpc;
 pub mod identity;
 pub mod join;
+pub mod machines;
 pub mod metrics;
 pub mod node_ops;
 pub mod notifications;
@@ -391,6 +392,7 @@ pub async fn run_with(
         VERSION.to_owned(),
     );
     state.agent_sessions = guard.sessions.clone();
+    state.idle = guard.idle.clone();
     state.upgrades = upgrades;
     state.joins = joins;
     state.trace_url_template = config.telemetry.trace_url_template.clone();

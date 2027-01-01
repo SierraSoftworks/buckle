@@ -65,6 +65,7 @@ impl LocalTransport {
 /// Logs a report the way local mode shows it.
 pub fn log_report(report: &Report) {
     match report {
+        Report::Hello(_) => {}
         Report::For {
             target,
             workload,
@@ -75,13 +76,16 @@ pub fn log_report(report: &Report) {
                     .entered();
             log_report(report)
         }
+        Report::OfRun { report, .. } => log_report(report),
         Report::Local { origin, report } => {
             let _span =
                 tracing::info_span!("local", run = %origin.run_id, user = %origin.user).entered();
             log_report(report)
         }
         Report::Facts(_) => tracing::debug!("facts collected"),
-        Report::TargetStatus { reachable, error } => {
+        Report::TargetStatus {
+            reachable, error, ..
+        } => {
             tracing::info!(
                 reachable,
                 error = error.as_deref().unwrap_or(""),
@@ -240,6 +244,7 @@ fn assignment(revision: RevisionId, secrets: Vec<WireSecret>) -> [Instruction; 3
             carried: Vec::new(),
             rollout_id: None,
             phase: None,
+            run: None,
             target: None,
             workload: None,
         },

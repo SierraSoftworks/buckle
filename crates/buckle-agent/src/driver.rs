@@ -32,6 +32,7 @@ use buckle_core::engine::task_actions::Instances;
 use buckle_core::engine::{ApplyEvent, ApplyOutcome};
 use buckle_core::facts::Facts;
 use buckle_core::health::{HealthReport, HealthScope};
+use buckle_core::model::Traits;
 use buckle_core::plan::Plan;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -48,31 +49,34 @@ pub trait Driver: Send + Sync + 'static {
     /// What errors and logs call the driver.
     fn name(&self) -> &'static str;
 
+    /// What the server does differently for it.
+    fn traits(&self) -> Traits {
+        let ours = self.name().parse::<buckle_core::model::Driver>();
+        ours.map(|driver| driver.traits()).unwrap_or_default()
+    }
+
     /// How much of a plan its approval covers.
     fn approval_covers(&self) -> Covers {
-        Covers::Intent
+        match self.traits().exact_approval {
+            true => Covers::Everything,
+            false => Covers::Intent,
+        }
     }
 
     /// What applying `job` now would change.
     ///
-    /// With [`Cx::applying`] the plan is about to be applied. Until the
-    /// server holds a target's lock itself, a driver that needs one takes it
-    /// here; it gives the lock back before it returns an error, at the end
-    /// of an [apply](Driver::apply), or when the plan is
-    /// [discarded](Driver::discard).
+    /// With [`Cx::run`] the plan is about to be applied, and the server holds
+    /// the unit's lock for that run, where the driver has one.
     async fn plan(&self, job: &Self::Job, cx: &Cx) -> buckle_core::Result<Self::Planned>;
 
     /// Carries out `planned`. A change that fails is part of the outcome; an
-    /// error means that nothing was attempted, and the plan is then discarded.
+    /// error means that nothing was attempted.
     async fn apply(
         &self,
         job: &Self::Job,
         planned: &Self::Planned,
         cx: &Cx,
     ) -> buckle_core::Result<ApplyOutcome>;
-
-    /// Gives up a plan made to be applied, which was not.
-    async fn discard(&self, _planned: Self::Planned) {}
 
     /// Runs the health checks of `job`'s units.
     async fn check(
@@ -132,8 +136,9 @@ pub struct Cx {
     /// Ends the work, where the driver can, as soon as that leaves nothing
     /// half-done.
     pub cancel: CancellationToken,
-    /// Whether what is planned gets applied if it is what was approved.
-    pub applying: bool,
+    /// The run that an Apply began: what is planned gets applied if it is
+    /// what was approved. `None` when it is only looked at.
+    pub run: Option<String>,
     /// The rollout the work is for, if any.
     pub rollout: Option<String>,
 }
@@ -143,7 +148,7 @@ impl Default for Cx {
         Self {
             events: mpsc::channel(1).0,
             cancel: CancellationToken::new(),
-            applying: false,
+            run: None,
             rollout: None,
         }
     }
@@ -159,9 +164,9 @@ impl Cx {
     }
 
     /// For a plan that is about to be applied, and then its apply.
-    pub fn apply(rollout: Option<String>, cancel: CancellationToken) -> Self {
+    pub fn apply(run: Option<String>, rollout: Option<String>, cancel: CancellationToken) -> Self {
         Self {
-            applying: true,
+            run,
             rollout,
             ..Self::review(cancel)
         }
@@ -219,7 +224,7 @@ impl From<ApplyOutcome> for Acted {
 /// operator forced the apply, or it is a rollback: anything goes.
 #[derive(Debug, Clone, Default)]
 pub struct Approval {
-    /// The approved plan's intent digest (an older server sends none).
+    /// The approved plan's intent digest (none when an operator forces it).
     pub intent: Option<String>,
     /// The approved plan's full digest.
     pub plan: Option<String>,
@@ -272,6 +277,7 @@ pub(crate) fn failed_outcome(
         started_at: None,
         finished_at: None,
         reboot: None,
+        cut: false,
     }
 }
 

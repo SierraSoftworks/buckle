@@ -61,7 +61,7 @@ fn declare(
     }
     let url = jwks_url.unwrap_or("URL of the cluster's key set");
     Some(format!(
-        "Let the executor in with buckle.yaml: `fleet.issuers.{target}: {{ jwks: \"{url}\" }}`, and under `fleet.targets.{target}` `served_by: 'plugin.issuer == \"{target}\" && plugin.subject == \"{subject}\"'`. Where the server cannot reach the URL, give `keys` in place of `jwks`."
+        "Let the executor in with buckle.yaml: `fleet.issuers.{target}: {{ jwks: \"{url}\" }}`, and under `fleet.targets.{target}` `served_by: 'plugin.issuer == \"{target}\" && plugin.subject == \"{subject}\" || plugin.host == \"HOST\"'`, where HOST is an agent outside of the cluster that can repair it. Where the server cannot reach the URL, give `keys` in place of `jwks`."
     ))
 }
 

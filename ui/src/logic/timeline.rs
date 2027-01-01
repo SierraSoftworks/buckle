@@ -189,6 +189,7 @@ mod tests {
             current_phase: None,
             pause_reason: None,
             end_reason: None,
+            waits_for: None,
             superseded_by: None,
             trace_id: None,
             trace_url: None,

@@ -273,7 +273,7 @@ impl Stands for RolloutHost {
                     return say(w.reason.clone());
                 }
                 if self.kind != TargetKind::Host && self.executor.is_none() {
-                    return say("No agent can run it yet".into());
+                    return say(error.unwrap_or_else(|| "No agent can run it yet".into()));
                 }
                 say(match (self.state, self.changes()) {
                     (S::Planned, None) => "Planned".into(),
@@ -374,9 +374,12 @@ impl Stands for RolloutSummary {
         };
         let message = match self.state {
             S::Detected => "Queued behind another rollout".into(),
-            S::Planning => "Planning".into(),
+            S::Planning => self.waits_for.clone().unwrap_or("Planning".into()),
             S::AwaitingApproval => at("Waits for approval", " of"),
-            S::Rolling => at("Rolling out", ""),
+            S::Rolling => {
+                let waits = self.waits_for.clone();
+                waits.unwrap_or_else(|| at("Rolling out", ""))
+            }
             S::Baking => format!("{}, watching its checks", at("Applied", "")),
             S::Paused => match &self.pause_reason {
                 // `paused by alice`.
@@ -473,9 +476,35 @@ impl Stands for HostSummary {
                 },
             );
         }
+        let upgrade = self.upgrade.as_ref().map(|u| match u.state {
+            UpgradeState::Failed => {
+                Status::new(State::Failed, format!("Upgrade to {} failed", u.version))
+            }
+            UpgradeState::Requested => {
+                Status::new(State::Working, format!("Upgrading to {}", u.version))
+            }
+        });
+        if self.connection == Connection::Outdated {
+            return upgrade.unwrap_or_else(|| {
+                let version = self.agent_version.as_deref().unwrap_or("an older version");
+                Status::new(
+                    State::NeedsYou,
+                    format!("Upgrade this agent: it runs {version} and gets no work until then"),
+                )
+            });
+        }
+        if let Some(agent) = cluster.and_then(|c| c.outdated_agent.as_deref()) {
+            return Status::new(
+                State::NeedsYou,
+                format!("Upgrade {agent}, the agent that serves it"),
+            );
+        }
         if let Some(c) = cluster.filter(|c| c.reachable == Some(false)) {
             let why = first_said([c.reachable_error.as_deref()]);
             return Status::new(State::Failed, why.unwrap_or("Cannot be reached"));
+        }
+        if let Some(why) = cluster.and_then(|c| c.waiting.as_deref()) {
+            return Status::new(State::Waiting, why);
         }
         if cluster.is_some_and(|c| c.workloads > 0 && c.executor.is_none()) {
             return Status::new(State::NeedsYou, "No agent can run its workloads");
@@ -490,15 +519,8 @@ impl Stands for HostSummary {
         if self.health == HealthSummary::Held {
             return Status::new(State::NeedsYou, "Health held");
         }
-        if let Some(u) = &self.upgrade {
-            return match u.state {
-                UpgradeState::Failed => {
-                    Status::new(State::Failed, format!("Upgrade to {} failed", u.version))
-                }
-                UpgradeState::Requested => {
-                    Status::new(State::Working, format!("Upgrading to {}", u.version))
-                }
-            };
+        if let Some(upgrade) = upgrade {
+            return upgrade;
         }
         if self.drifted {
             return Status::new(State::NeedsYou, "Differs from the configuration");
@@ -507,8 +529,23 @@ impl Stands for HostSummary {
             let all: Vec<_> = c.deploying.iter().map(|d| d.workload.clone()).collect();
             return Status::new(State::Working, format!("Deploying {}", names(&all)));
         }
+        let unclear = cluster.and_then(|c| c.machines.iter().find(|m| !m.unclear.is_empty()));
         match (self.health, &self.applied_revision) {
-            (HealthSummary::Healthy, _) => Status::new(State::Ok, "Healthy"),
+            (HealthSummary::Healthy, _) => match unclear {
+                Some(m) => Status::new(
+                    State::Ok,
+                    format!(
+                        "Healthy; its machine {} may be {}",
+                        m.name,
+                        m.unclear.join(" or ")
+                    ),
+                ),
+                // It answers, but not to everything asked.
+                None => match cluster.and_then(|c| c.reachable_error.as_deref()) {
+                    Some(why) => Status::new(State::Ok, format!("Healthy; {why}")),
+                    None => Status::new(State::Ok, "Healthy"),
+                },
+            },
             (_, None) => Status::new(State::Waiting, "Nothing applied yet"),
             _ => Status::new(State::Waiting, "No health reading yet"),
         }
@@ -644,6 +681,10 @@ mod tests {
         json!({"kind": "workload", "workload": "loki"}),
         State::Waiting, "No agent can run it yet"
     )]
+    #[case::no_steward_since(
+        json!({"kind": "workload", "workload": "loki", "error": "pi-1 went away"}),
+        State::Waiting, "pi-1 went away"
+    )]
     #[case::draining(
         json!({"state": "applying", "nodes": [
             {"cluster": "nomad", "state": "draining", "since": "2027-01-01T00:00:00Z"}]}),
@@ -729,6 +770,11 @@ mod tests {
         json!({"kind": "cluster", "health": "unknown", "cluster_status": {"workloads": 3}}),
         State::NeedsYou, "No agent can run its workloads"
     )]
+    #[case::steward_too_old(
+        json!({"kind": "cluster", "cluster_status":
+            {"workloads": 3, "outdated_agent": "s1"}}),
+        State::NeedsYou, "Upgrade s1, the agent that serves it"
+    )]
     #[case::unreachable(
         json!({"kind": "cluster", "cluster_status": {"reachable": false}}),
         State::Failed, "Cannot be reached"
@@ -806,6 +852,10 @@ mod tests {
     #[case::aborted(
         json!({"state": "aborted", "end_reason": "aborted by alice"}),
         State::Off, "aborted by alice", None
+    )]
+    #[case::its_cluster_is_not_ready(
+        json!({"state": "planning", "waits_for": "lab is not ready: no leader"}),
+        State::Working, "lab is not ready: no leader", None
     )]
     #[case::nothing_to_roll(json!({"hosts_total": 0, "hosts_done": 0}), State::Working, "Rolling out canary", None)]
     fn a_rollout_says_where_it_is(

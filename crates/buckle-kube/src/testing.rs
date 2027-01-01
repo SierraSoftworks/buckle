@@ -280,6 +280,9 @@ impl FakeKube {
                 )
             })
             .collect();
+        if path == "/version" {
+            return ok(json!({"gitVersion": "v1.34.0"}));
+        }
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         // Discovery.
         let gv_len = if parts.first() == Some(&"api") { 2 } else { 3 };
@@ -351,6 +354,13 @@ impl FakeKube {
                     .filter(|(_, o)| selected(o, &selector))
                     .map(|(_, o)| o.clone())
                     .collect();
+                let accepts = |kind: &str| {
+                    let mut all = req.headers.iter().filter(|(k, _)| k == "Accept");
+                    all.any(|(_, v)| v.contains(kind))
+                };
+                if r.kind == "Node" && accepts("as=Table") {
+                    return ok(node_table(&items));
+                }
                 ok(json!({"items": items}))
             }
             ("GET", Some(name)) => match s.objects.get(&key(&name)) {
@@ -620,6 +630,28 @@ fn status(code: u16, reason: &str, message: &str) -> Response {
         )
         .unwrap(),
     }
+}
+
+/// What `kubectl get nodes` prints. A node is ready unless a condition says
+/// otherwise.
+fn node_table(nodes: &[Value]) -> Value {
+    let row = |node: &Value| {
+        let conditions = node["status"]["conditions"].as_array();
+        let down = |c: &Value| c["type"] == "Ready" && c["status"] != "True";
+        let mut status = match conditions.is_some_and(|all| all.iter().any(down)) {
+            true => "NotReady".to_owned(),
+            false => "Ready".to_owned(),
+        };
+        if node["spec"]["unschedulable"] == true {
+            status.push_str(",SchedulingDisabled");
+        }
+        json!({"cells": [node["metadata"]["name"], status, "v1.34.0"]})
+    };
+    json!({
+        "kind": "Table",
+        "columnDefinitions": [{"name": "Name"}, {"name": "Status"}, {"name": "Version"}],
+        "rows": nodes.iter().map(row).collect::<Vec<_>>(),
+    })
 }
 
 fn selected(obj: &Value, selector: &str) -> bool {

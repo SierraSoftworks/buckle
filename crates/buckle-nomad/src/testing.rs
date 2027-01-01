@@ -78,7 +78,9 @@ impl FakeNomad {
 
     /// Registers (or replaces) the client node `id`, named `name`.
     pub fn node(&self, id: &str, name: &str, status: &str, eligible: bool, draining: bool) {
-        self.state.lock().unwrap().nodes.insert(
+        let mut s = self.state.lock().unwrap();
+        s.index += 1;
+        s.nodes.insert(
             id.to_owned(),
             json!({
                 "ID": id,
@@ -89,6 +91,8 @@ impl FakeNomad {
                 "NodePool": "default",
             }),
         );
+        drop(s);
+        self.changed.notify_waiters();
     }
 
     /// The node `id` as the fake holds it.

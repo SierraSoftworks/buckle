@@ -34,7 +34,7 @@ use buckle_core::engine::{
 use buckle_core::error::ErrorReport;
 use buckle_core::health::{HealthReport, HealthResult, HealthStatus};
 use buckle_core::model::{
-    Bounds, ClusterIdentity, ClusterKind, RemovalPolicy, ResourceEntry, ResourceKind,
+    Bounds, ClusterIdentity, ClusterKind, DriftPolicy, RemovalPolicy, ResourceEntry, ResourceKind,
     WorkloadRemoval,
 };
 use buckle_core::plan::{
@@ -139,6 +139,13 @@ pub struct Assignment {
 }
 
 impl Assignment {
+    /// How often to look for drift: every `own`, or sooner if a unit asks.
+    pub fn drift_every(&self, own: Duration) -> Duration {
+        let context = self.context();
+        let units = buckle_core::engine::selected_workloads(&self.revision, &context);
+        DriftPolicy::soonest(own, units.iter().map(|w| w.config.drift.as_ref()))
+    }
+
     fn access(&self) -> Access<'_> {
         Access {
             target: &self.target,
@@ -216,9 +223,9 @@ impl Job {
 /// What a lane needs of a cluster beyond the work every driver does.
 #[async_trait]
 pub(crate) trait ClusterDriver: Driver<Job = Job, Planned = ClusterPlan> {
-    /// Whether the cluster's API answers at all, without a credential (a
-    /// lease holder's probe while nothing is applied yet).
-    async fn probe(&self, target: &str, spec: &TargetSpec) -> buckle_core::Result<()>;
+    /// How the cluster that `access` reaches stands, or why it does not
+    /// answer. What its credential may not read is left open.
+    async fn standing(&self, access: Access<'_>) -> buckle_core::Result<Standing>;
 
     /// Tells `events` whenever something in the cluster changes, until
     /// `cancel`. What it misses, the lane's timers read.
@@ -231,6 +238,42 @@ pub(crate) trait ClusterDriver: Driver<Job = Job, Planned = ClusterPlan> {
 
     /// Carries out `task` on a node of the cluster `access` reaches.
     async fn node(&self, access: Access<'_>, task: NodeTask<'_>) -> buckle_core::Result<NodeReply>;
+}
+
+/// What a cluster that answers says of itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Standing {
+    /// Why it cannot take work yet; `None` when it can.
+    pub waiting: Option<String>,
+    /// What it runs on, by name; `None` when that could not be read.
+    pub machines: Option<Vec<Machine>>,
+    /// Why that could not be read.
+    pub unread: Option<String>,
+}
+
+impl Standing {
+    /// By the nodes that the cluster lists, if it did.
+    fn of(nodes: buckle_core::Result<Vec<(String, bool)>>) -> Self {
+        let machine = |(name, available)| Machine { name, available };
+        match nodes {
+            Ok(nodes) => Self {
+                machines: Some(nodes.into_iter().map(machine).collect()),
+                ..Default::default()
+            },
+            Err(err) => Self {
+                unread: Some(format!("cannot list its nodes: {}", err.description())),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// A machine of a cluster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Machine {
+    pub name: String,
+    /// Whether the cluster can place work on it now.
+    pub available: bool,
 }
 
 /// What a cluster's watch tells its lane.
@@ -764,6 +807,7 @@ impl ClusterPlan {
             started_at: Some(started_at),
             finished_at: Some(Utc::now()),
             reboot: None,
+            cut: false,
         }
     }
 }

@@ -230,6 +230,9 @@ pub struct RolloutRuntime {
     /// While rolling back: the phase index being rolled back.
     #[serde(default)]
     pub rollback_phase: Option<usize>,
+    /// The cluster that the current phase waits for, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<String>,
     /// Why the rollout ended, when it did not complete.
     #[serde(default)]
     pub end_reason: Option<String>,
@@ -254,6 +257,11 @@ pub struct RolloutRuntime {
     /// completes, and are shown as done in their phase.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settled_stacks: Vec<SettledStack>,
+    /// The hosts that are machines of each cluster, as its driver listed them
+    /// when the rollout first needed to know. They stay, so that a machine
+    /// that restarts on the way is still one of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub machines: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// A stack a rollout has nothing to apply to.
@@ -446,8 +454,16 @@ pub struct HostRuntime {
     pub force: bool,
     #[serde(default)]
     pub disconnected_at: Option<DateTime<Utc>>,
+    /// Since when the row, which could start, waits for its cluster to be
+    /// able to take work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unready_since: Option<DateTime<Utc>>,
     #[serde(default)]
     pub apply_started_at: Option<DateTime<Utc>>,
+    /// What the Apply calls its run, which holds the unit's lock where its
+    /// driver has one. An Apply that is sent again has the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_run: Option<String>,
     #[serde(default)]
     pub attempts: u32,
     /// The phase index the host belongs to (stragglers use `usize::MAX` → None).
@@ -712,6 +728,17 @@ pub struct NodeHold {
 }
 
 impl NodeHold {
+    /// Whether the rollout has the node out of scheduling.
+    pub fn is_out(&self) -> bool {
+        use buckle_api::RolloutNodeState as S;
+        matches!(
+            self.state,
+            S::Draining | S::Drained | S::Undraining | S::LeftDrained
+        )
+    }
+}
+
+impl NodeHold {
     /// Out of scheduling (or on its way) by the rollout's doing: handed
     /// back once the host is healthy.
     pub fn held(&self) -> bool {
@@ -854,7 +881,8 @@ impl HostRuntime {
         self.waiting = None;
     }
 
-    /// Whether the current step waits for anything outside the row. A step
+    /// Whether the current step waits for anything outside the row, its
+    /// cluster among it. A step
     /// stored before needs were kept per target has only its depth to say
     /// so.
     pub fn has_needs(&self) -> bool {
@@ -862,6 +890,7 @@ impl HostRuntime {
             .get(self.step)
             .is_some_and(|s| !s.needs.is_empty() || s.stage > 0)
             || self.removal
+            || self.unready_since.is_some()
     }
 
     /// Whether the row has completed its step `step` (`None`: all of them).
@@ -906,8 +935,8 @@ impl RebootWait {
     }
 }
 
-/// One `rollout_hosts` row: a host, a whole cluster (an executor that
-/// predates placements), or one workload placement of a cluster.
+/// One `rollout_hosts` row: a host, a stack, or one workload placement of a
+/// cluster.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RolloutHostRecord {
     pub rollout: String,

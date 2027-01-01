@@ -28,38 +28,21 @@ fn non_empty(s: String) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+/// A filt-rs selector of every task of `units`; `None` selects all.
+pub fn unit_selector(units: &[String]) -> Option<String> {
+    let all: Vec<String> = units
+        .iter()
+        .map(|unit| format!("unit.id == {}", serde_json::Value::String(unit.clone())))
+        .collect();
+    (!all.is_empty()).then(|| all.join(" || "))
+}
+
 fn json_bytes<T: serde::Serialize>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).unwrap_or_else(|err| {
         tracing::error!(error = %err, "could not serialise a report document as JSON");
         Vec::new()
     })
 }
-
-/// Optional behaviours this agent understands, announced in Hello:
-/// `force_plan` (an operator's force apply skips the digest check),
-/// `approval_digest` (an approval binds the plan's intent), `targets` (it
-/// runs a pipeline per cluster target it executes for) and `workloads` (it
-/// plans, applies and checks one workload placement of a cluster at a time
-/// when an instruction names one, and echoes the workload on its reports),
-/// `check_drift` (it runs a drift pass when the server asks) and
-/// `scheduled_needs` (it plans modules whose `needs` name a group, or a
-/// module its host does not run: the rollout orders those), `scopes` (it
-/// holds a cluster target to its bounds), `node_ops` (as a cluster's
-/// steward it acts on the cluster's nodes for their hosts), `unit_pause`
-/// (it leaves the modules and workloads the server names as paused alone)
-/// and `stacks` (it runs Terraform stacks, given an OpenTofu to do it with).
-pub const CAPABILITIES: &[&str] = &[
-    "force_plan",
-    "approval_digest",
-    "targets",
-    "workloads",
-    "check_drift",
-    "scheduled_needs",
-    "scopes",
-    "node_ops",
-    "unit_pause",
-    "stacks",
-];
 
 /// A node operation on the wire.
 pub fn node_op_to_proto(op: buckle_core::task::NodeOp) -> pb::NodeOp {
@@ -138,11 +121,46 @@ pub fn hello_to_proto(hello: &Hello) -> pb::Hello {
             .iter()
             .map(|r| r.0.clone())
             .collect(),
-        unreported_local_runs: hello.unreported_local_runs.clone(),
-        capabilities: CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
+        unreported_local_runs: hello.unreported_runs.clone(),
+        capabilities: Vec::new(),
         boot_id: hello.boot_id.clone().unwrap_or_default(),
         workload_token: hello.workload_token.clone().unwrap_or_default(),
         workload_jwks: hello.workload_jwks.clone().unwrap_or_default(),
+        drivers: hello
+            .drivers
+            .iter()
+            .map(|d| driver_to_proto(*d, &hello.agent_version))
+            .collect(),
+    }
+}
+
+fn machines_to_proto(machines: &[crate::cluster::Machine]) -> buckle_proto::v3::TargetMachines {
+    let machine = |m: &crate::cluster::Machine| buckle_proto::v3::TargetMachine {
+        name: m.name.clone(),
+        available: m.available,
+    };
+    buckle_proto::v3::TargetMachines {
+        machines: machines.iter().map(machine).collect(),
+    }
+}
+
+/// A driver of this agent, which has the agent's own version.
+fn driver_to_proto(driver: buckle_core::model::Driver, version: &str) -> buckle_proto::v3::Driver {
+    let t = driver.traits();
+    buckle_proto::v3::Driver {
+        name: driver.to_string(),
+        version: version.to_owned(),
+        traits: Some(buckle_proto::v3::Traits {
+            whole_target: t.whole_target,
+            one_target: t.one_target,
+            state: t.state,
+            lock: t.lock,
+            outputs: t.outputs,
+            machines: t.machines,
+            drains: t.drains,
+            renders: t.renders,
+            exact_approval: t.exact_approval,
+        }),
     }
 }
 
@@ -288,7 +306,7 @@ pub fn instruction_from_proto(message: pb::ServerMessage) -> Option<Instruction>
         },
         Msg::Plan(p) => Instruction::RequestPlan {
             revision: RevisionId(p.revision),
-            select: non_empty(p.select),
+            select: unit_selector(&p.units),
             target: non_empty(p.target),
             workload: non_empty(p.workload),
         },
@@ -304,19 +322,21 @@ pub fn instruction_from_proto(message: pb::ServerMessage) -> Option<Instruction>
             waived_checks: a.waived_checks,
             force: a.force,
             traceparent: non_empty(a.traceparent),
-            select: non_empty(a.select),
+            select: unit_selector(&a.units),
             carried: a.carried_units,
             rollout_id: non_empty(a.rollout_id),
             phase: non_empty(a.phase),
+            run: non_empty(a.run_id),
             target: non_empty(a.target),
             workload: non_empty(a.workload),
         },
         Msg::Rollback(r) => Instruction::Rollback {
             revision: RevisionId(r.revision),
             reason: r.reason,
-            select: non_empty(r.select),
+            select: unit_selector(&r.units),
             carried: r.carried_units,
             rollout_id: non_empty(r.rollout_id),
+            run: non_empty(r.run_id),
             traceparent: non_empty(r.traceparent),
             target: non_empty(r.target),
             workload: non_empty(r.workload),
@@ -532,6 +552,7 @@ pub fn apply_event_to_proto(
 
 fn plan_result(plan: &buckle_core::plan::Plan, error: String) -> pb::PlanResult {
     pb::PlanResult {
+        run_id: String::new(),
         target: String::new(),
         workload: String::new(),
         module_errors: plan
@@ -576,6 +597,7 @@ fn local_rollback_to_proto(record: &LocalRollbackRecord) -> pb::LocalRollback {
 pub fn report_to_proto(report: &Report) -> pb::AgentMessage {
     use pb::agent_message::Msg;
     let msg = match report {
+        Report::Hello(hello) => Msg::Hello(hello_to_proto(hello)),
         Report::Facts(facts) => Msg::Facts(pb::Facts {
             target: String::new(),
             json: json_bytes(&facts.tree),
@@ -653,11 +675,13 @@ pub fn report_to_proto(report: &Report) -> pb::AgentMessage {
             outcome,
             applied_revision,
         } => Msg::Result(pb::ApplyResult {
+            run_id: String::new(),
             local: None,
             target: String::new(),
             workload: String::new(),
             report_id: *report_id,
             needs_attention: needs_attention(outcome),
+            cut: outcome.cut,
             revision: revision.0.clone(),
             plan_digest: outcome.plan_digest.to_string(),
             succeeded: outcome.succeeded,
@@ -742,11 +766,21 @@ pub fn report_to_proto(report: &Report) -> pb::AgentMessage {
             result: result.as_ref().ok().map(node_reply_to_proto),
             error: result.as_ref().err().cloned().unwrap_or_default(),
         }),
-        Report::TargetStatus { reachable, error } => Msg::TargetStatus(pb::TargetStatus {
+        Report::TargetStatus {
+            reachable,
+            error,
+            standing,
+        } => Msg::TargetStatus(pb::TargetStatus {
             target: String::new(),
             reachable: *reachable,
-            error: error.clone().unwrap_or_default(),
+            error: match reachable {
+                true => standing.waiting.clone().or(standing.unread.clone()),
+                false => error.clone(),
+            }
+            .unwrap_or_default(),
             at: Some(timestamp(chrono::Utc::now())),
+            waiting: *reachable && standing.waiting.is_some(),
+            machines: standing.machines.as_deref().map(machines_to_proto),
         }),
         Report::For {
             target,
@@ -756,6 +790,15 @@ pub fn report_to_proto(report: &Report) -> pb::AgentMessage {
             let mut inner = report_to_proto(report);
             if let Some(msg) = inner.msg.as_mut() {
                 set_target(msg, target, workload.as_deref().unwrap_or_default());
+            }
+            return inner;
+        }
+        Report::OfRun { run, report } => {
+            let mut inner = report_to_proto(report);
+            match inner.msg.as_mut() {
+                Some(Msg::Plan(m)) => m.run_id = run.clone(),
+                Some(Msg::Result(m)) => m.run_id = run.clone(),
+                _ => {}
             }
             return inner;
         }

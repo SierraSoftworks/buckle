@@ -22,6 +22,7 @@
 
 use super::super::model::{SettledStack, StackRow};
 use super::*;
+use crate::stacks::{Holder, StateError};
 use buckle_core::model::Driver;
 use buckle_core::stacks::{OutputRef, of_target};
 use std::sync::Arc;
@@ -265,7 +266,7 @@ impl Controller {
             Some((hosts, limit)) => (
                 targets
                     .iter()
-                    .filter(|(h, _)| h.kind == TargetKind::Host && h.executor_of().is_none())
+                    .filter(|(h, _)| h.kind == TargetKind::Host && h.has_machine())
                     .filter(|(h, _)| {
                         crate::fleet::trust_context(h, &revision.fleet).matches(&hosts)
                     })
@@ -543,12 +544,7 @@ impl Controller {
         if self.excluded.contains(&host.id) {
             return Some("is not active".to_owned());
         }
-        crate::targets::runner_lacks(
-            host,
-            facts,
-            self.connected(&host.id),
-            self.has_capability(&host.id, STACKS_CAPABILITY),
-        )
+        crate::targets::runner_lacks(host, facts, self.connected(&host.id))
     }
 
     /// Whether an apply of stack `target` is under way.
@@ -715,6 +711,114 @@ impl Controller {
         true
     }
 
+    /// Takes the lock of `target` for the run that `apply` starts on `plugin`,
+    /// where the target's driver has one.
+    pub(super) async fn lock_for(
+        &self,
+        plugin: &str,
+        target: &str,
+        apply: &pb::Apply,
+    ) -> Result<(), StateError> {
+        let Some(name) = of_target(target) else {
+            return Ok(());
+        };
+        let states = self.states.as_ref().ok_or_else(|| {
+            StateError::blocked(
+                "The Buckle server has nowhere to keep the state of units.",
+                &["Set `stacks.state` in server.yaml: a bucket, or `store: disk`."],
+            )
+        })?;
+        let holder = Holder {
+            host: plugin.to_owned(),
+            run: apply.run_id.clone(),
+        };
+        let taken = states.lock(name, &holder, "apply", &apply.revision, self.now());
+        taken.await?;
+        self.events.stack_changed(name);
+        Ok(())
+    }
+
+    /// The Apply of `run` was not sent: something else holds `target`.
+    pub(super) fn lock_refused(&mut self, target: &str, run: &str, error: &StateError) {
+        let row = self.live.iter().enumerate().find_map(|(ri, live)| {
+            let same = |h: &RolloutHostRecord| {
+                h.host == target && h.runtime.apply_run.as_deref() == Some(run)
+            };
+            Some((ri, live.hosts.iter().position(same)?))
+        });
+        let Some((ri, hi)) = row else { return };
+        let report = buckle_core::error::ErrorReport::of(&error.error);
+        let why = report.explained();
+        let runtime = &mut self.live[ri].hosts[hi].runtime;
+        runtime.applied = false;
+        runtime.error = Some(why.clone());
+        runtime.error_detail = Some(crate::views::error_view(&report));
+        self.fail_host(ri, hi, &why);
+    }
+
+    /// Whether the Apply of row `hi` did something, on a target whose units
+    /// have a state: running it once more could make everything twice.
+    pub(super) async fn apply_began(&self, ri: usize, hi: usize) -> bool {
+        let h = &self.live[ri].hosts[hi];
+        let (Some(states), Some(unit)) = (&self.states, of_target(&h.host)) else {
+            return false;
+        };
+        match states.locked(unit).await {
+            Ok(Some(lock)) if h.runtime.apply_run.as_ref() == Some(&lock.holder.run) => {
+                states.began(unit, &lock).await
+            }
+            Ok(_) => false,
+            Err(_) => true,
+        }
+    }
+
+    /// Leaves the lock of row `hi`'s run on `host` to an operator.
+    pub(super) async fn keep_locked(&self, ri: usize, hi: usize, host: &str) {
+        let h = &self.live[ri].hosts[hi];
+        let (Some(states), Some(unit), Some(run)) = (
+            &self.states,
+            of_target(&h.host),
+            h.runtime.apply_run.clone(),
+        ) else {
+            return;
+        };
+        let holder = crate::stacks::Holder {
+            host: host.to_owned(),
+            run,
+        };
+        if let Err(error) = states.is_unsure(unit, &holder).await {
+            tracing::error!(buckle.unit = %unit, %error, "the lock of a run that was lost could not be kept");
+        }
+    }
+
+    /// The plugin of `c` is back: ends the runs it holds locks for and knows
+    /// nothing of, unless their Apply is sent to it again.
+    pub(super) async fn end_lost_runs(&mut self, c: &Connected) {
+        let (Some(states), Some(known), true) = (&self.states, &c.unreported_runs, c.new_session)
+        else {
+            return;
+        };
+        let mut runs = known.clone();
+        let live = self.live.iter();
+        let live = live.filter(|l| l.record.is_active() || l.record.runtime.stragglers_open);
+        let rows = live.flat_map(|l| &l.hosts);
+        runs.extend(
+            rows.filter(|h| h.state == HostPhase::Applying)
+                .filter_map(|h| h.runtime.apply_run.clone()),
+        );
+        match states.finish_lost(&c.host, &runs, self.now()).await {
+            Ok(ended) => {
+                for unit in ended {
+                    tracing::info!(buckle.host = %c.host, buckle.unit = %unit, "its host knows nothing of this run any more");
+                    self.events.stack_changed(&unit);
+                }
+            }
+            Err(error) => {
+                tracing::error!(buckle.host = %c.host, %error, "the locks of runs that were lost could not be released")
+            }
+        }
+    }
+
     /// Hands stack `record`'s lease to `session`: the revision it is on, how
     /// often to look for drift, and when that is next due. `false` when the
     /// session is gone.
@@ -754,19 +858,16 @@ impl Controller {
             let due = at + chrono::Duration::seconds(every);
             seconds((due - now).num_seconds().max(0))
         });
-        let until =
-            now + chrono::Duration::from_std(self.options.disconnect_timeout).unwrap_or_default();
         self.link.send(
             session,
             msg(server_message::Msg::Lease(pb::Lease {
                 target: target.to_owned(),
-                cluster: None,
+                cluster: Some(runner_target(record)),
                 applied_revision: applied,
                 watch: Some(pb::Watch {
                     health: Some(seconds(HEALTH_SECONDS)),
                     drift: Some(seconds(every)),
                 }),
-                until: Some(timestamp(until)),
                 drift_in,
             })),
         )

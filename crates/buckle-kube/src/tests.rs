@@ -804,6 +804,27 @@ fn pod_on(node: &str, name: &str, extra: Value) -> Value {
     pod
 }
 
+#[tokio::test]
+async fn nodes_are_listed_with_whether_they_take_pods() {
+    let fake = FakeKube::new();
+    node_fixture(&fake, "cordoned", true);
+    node_fixture(&fake, "fine", false);
+    fake.insert(json!({
+        "apiVersion": "v1", "kind": "Node",
+        "metadata": {"name": "gone"},
+        "status": {"conditions": [{"type": "Ready", "status": "Unknown"}]},
+    }));
+    let nodes = crate::nodes::list(&fake.client()).await.unwrap();
+    let nodes: Vec<_> = nodes
+        .iter()
+        .map(|(name, takes)| (&**name, *takes))
+        .collect();
+    assert_eq!(
+        nodes,
+        [("cordoned", false), ("fine", true), ("gone", false)]
+    );
+}
+
 /// A drain cordons the node and asks its pods to leave, except the ones
 /// that belong on every node; it goes on until the node is empty, asking
 /// again for what a disruption budget held, and an uncordon hands the node

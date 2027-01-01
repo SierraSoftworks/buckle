@@ -1,7 +1,8 @@
 //! Durable agent reports (ApplyResult, LocalRollback) already stored, by
 //! `(host, report_id)`. Agents keep such a report until the server
 //! acknowledges it and re-send it after every Welcome, so the same report can
-//! arrive more than once; only its first arrival has effects.
+//! arrive more than once; only its first arrival has effects. A plugin that
+//! counts from one again after a restart reports another run.
 
 use super::{db_error, ts};
 use buckle_core::Result;
@@ -18,19 +19,21 @@ impl<'c> AgentReports<'c> {
         Self { conn }
     }
 
-    /// Records the arrival of a report; `false` when it was already stored.
+    /// Records the arrival of a report about `run`; `false` when it was
+    /// already stored.
     pub fn first_arrival(
         &self,
         host: &str,
         report_id: u64,
+        run: &str,
         kind: &str,
         at: DateTime<Utc>,
     ) -> Result<bool> {
         let n = self
             .conn
             .execute(
-                "INSERT OR IGNORE INTO agent_reports (host, report_id, kind, at) VALUES (?1, ?2, ?3, ?4)",
-                params![host, report_id as i64, kind, ts(at)],
+                "INSERT OR IGNORE INTO agent_reports (host, report_id, kind, at, run) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![host, report_id as i64, kind, ts(at), run],
             )
             .map_err(db_error)?;
         Ok(n == 1)
@@ -56,20 +59,28 @@ mod tests {
         let seen = store
             .call(move |db| {
                 Ok((
-                    db.reports().first_arrival("h1", 7, "apply_result", now)?,
-                    db.reports().first_arrival("h1", 7, "apply_result", now)?,
-                    db.reports().first_arrival("h2", 7, "apply_result", now)?,
+                    db.reports()
+                        .first_arrival("h1", 7, "r1", "apply_result", now)?,
+                    db.reports()
+                        .first_arrival("h1", 7, "r1", "apply_result", now)?,
+                    db.reports()
+                        .first_arrival("h2", 7, "r1", "apply_result", now)?,
+                    db.reports()
+                        .first_arrival("h1", 7, "r2", "apply_result", now)?,
                 ))
             })
             .await
             .unwrap();
-        assert_eq!(seen, (true, false, true));
+        assert_eq!(seen, (true, false, true, true));
         store
             .call(|db| db.reports().forget_host("h1"))
             .await
             .unwrap();
         let again = store
-            .call(move |db| db.reports().first_arrival("h1", 7, "apply_result", now))
+            .call(move |db| {
+                db.reports()
+                    .first_arrival("h1", 7, "r2", "apply_result", now)
+            })
             .await
             .unwrap();
         assert!(again);

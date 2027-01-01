@@ -83,6 +83,7 @@ pub fn succeeded(plan: &Plan) -> ApplyOutcome {
         started_at: None,
         finished_at: None,
         reboot: None,
+        cut: false,
     }
 }
 

@@ -15,8 +15,8 @@ pub(crate) use bake::planned;
 pub(crate) use controller::some_of;
 pub use controller::{
     Command, CommandError, CommandErrorKind, Connected, ControllerDeps, ControllerHandle,
-    ControllerOptions, NODE_OP_PREFIX, OwnPlacement, UNIT_PAUSE_CAPABILITY, approval_token,
-    encode_pending_report, pending_report_key, spawn,
+    ControllerOptions, NODE_OP_PREFIX, OwnPlacement, approval_token, encode_pending_report,
+    pending_report_key, reported_run, spawn,
 };
 pub use link::{HostLink, Sessions};
 pub use model::RolloutAction;

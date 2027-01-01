@@ -60,7 +60,6 @@ fn lease(target: &str, kind: &str, applied: &str, health: u64, drift: u64) -> SM
                 nanos: 0,
             }),
         }),
-        until: None,
         drift_in: None,
     })
 }
@@ -109,7 +108,7 @@ async fn apply_cluster(
             target: target.into(),
             workload: String::new(),
             revision: revision.into(),
-            select: String::new(),
+            units: Vec::new(),
         }))
         .await;
     let planned = session.expect(plan_result).await;
@@ -219,6 +218,34 @@ async fn a_leased_nomad_cluster_reports_health_when_its_jobs_change_and_stops_wh
         "{:?}",
         quiet.map(|(_, m)| m).collect::<Vec<_>>()
     );
+    h.stop().await.expect("clean exit");
+}
+
+/// A cluster that answers says what it runs on, and why it cannot take work
+/// yet; the server hears of each change.
+#[tokio::test(start_paused = true)]
+async fn a_cluster_says_what_it_runs_on_and_when_it_is_ready() {
+    let nomad = buckle_nomad::testing::FakeNomad::new();
+    nomad.node("1", "pi-1", "down", true, false);
+    let mut h = Harness::start(Setup {
+        cluster: Some(nomad.clone()),
+        ..Default::default()
+    })
+    .await;
+    let mut session = h.sessions.accept().await;
+    session.send(welcome(None, None)).await;
+    session.send(lease(NOMAD, "nomad", "", 60, 600)).await;
+    let status = session.expect(target_status).await;
+    assert!(status.reachable && status.waiting, "{status:?}");
+    assert!(!status.error.is_empty());
+
+    // Its machine is back, and the node from before is still listed.
+    nomad.node("2", "pi-1", "ready", true, false);
+    let status = session.expect(target_status).await;
+    assert!(status.reachable && !status.waiting, "{status:?}");
+    let machines = status.machines.unwrap_or_default().machines;
+    let machines: Vec<_> = machines.iter().map(|m| (&*m.name, m.available)).collect();
+    assert_eq!(machines, [("pi-1", true)]);
     h.stop().await.expect("clean exit");
 }
 
@@ -360,6 +387,30 @@ async fn drift_is_planned_every_interval_and_reported_only_as_a_report() {
         image, "grafana:0.0.1",
         "report-only: the cluster was not touched"
     );
+    h.stop().await.expect("clean exit");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cluster_is_looked_at_as_often_as_a_unit_asks() {
+    let mut h = Harness::start(Setup {
+        kube: Some(buckle_kube::testing::FakeKube::new()),
+        ..Default::default()
+    })
+    .await;
+    let mut session = h.sessions.accept().await;
+    session.send(welcome(None, None)).await;
+    let mut files = grafana_files();
+    let unit = format!("drift: {{ every: 2m }}\n{}", files[1].1);
+    files[1].1 = &unit;
+    apply_cluster(&h, &mut session, KUBE, "kubernetes", "rev1", &files).await;
+
+    session
+        .send(lease(KUBE, "kubernetes", "rev1", 600, 600))
+        .await;
+    session.expect(drift).await;
+    let last = tokio::time::Instant::now();
+    session.expect(drift).await;
+    assert_eq!(last.elapsed().as_secs(), 120);
     h.stop().await.expect("clean exit");
 }
 
@@ -519,7 +570,7 @@ async fn start_placement(session: &mut ServerSession, digest: &str, workload: &s
             target: NOMAD.into(),
             workload: workload.into(),
             revision: "rev1".into(),
-            select: String::new(),
+            units: Vec::new(),
         }))
         .await;
     let planned = session
@@ -586,7 +637,7 @@ async fn placements_apply_side_by_side() {
     target: NOMAD.into(),
     workload: "web".into(),
     revision: "rev1".into(),
-    select: String::new(),
+    units: Vec::new(),
 }))]
 #[tokio::test(start_paused = true)]
 async fn a_placement_bake_does_not_hold_its_siblings(#[case] sibling: SMsg) {
@@ -650,7 +701,6 @@ async fn a_steward_answers_node_operations() {
     })
     .await;
     let mut session = h.sessions.accept().await;
-    assert!(session.hello.capabilities.iter().any(|c| c == "node_ops"));
     session.send(welcome(None, None)).await;
     let ask = |op_id: &str, node: &str| {
         SMsg::NodeOperation(pb::RunNodeOperation {

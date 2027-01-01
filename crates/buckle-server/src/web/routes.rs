@@ -80,6 +80,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/repairs", web::post().to(repair))
             .route("/actions", web::get().to(fleet_actions))
             .route("/placements", web::get().to(placements))
+            .route("/plugins", web::get().to(plugins))
             .route("/changes", web::get().to(changes))
             .route("/units", web::get().to(units))
             .route("/units/paused", web::get().to(paused_units))
@@ -124,6 +125,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 pub const PROTECTED: &[(&str, &str)] = &[
     ("GET", "/api/v1/overview"),
     ("GET", "/api/v1/placements"),
+    ("GET", "/api/v1/plugins"),
     ("GET", "/api/v1/units"),
     ("GET", "/api/v1/changes"),
     ("GET", "/api/v1/fleet"),
@@ -604,7 +606,7 @@ pub(super) async fn fleet_of(state: &AppState) -> Result<Fleet, ApiError> {
         ..Default::default()
     };
     for h in &hosts {
-        counts.online += u32::from(h.connection == buckle_api::Connection::Online);
+        counts.online += u32::from(h.connection != buckle_api::Connection::Offline);
         counts.healthy += u32::from(h.health == HealthSummary::Healthy);
         counts.failing += u32::from(h.health == HealthSummary::Failing);
         counts.drifted += u32::from(h.drifted);
@@ -639,6 +641,14 @@ async fn hosts(state: Data, _: Authenticated) -> ApiResult {
 /// `GET /targets`: every target, hosts and clusters alike.
 async fn targets(state: Data, _: Authenticated) -> ApiResult {
     Ok(HttpResponse::Ok().json(summaries_of(&state, None, None).await?))
+}
+
+/// `GET /plugins`: who offers which drivers, and serves what.
+async fn plugins(state: Data, _: Authenticated) -> ApiResult {
+    let now = chrono::Utc::now();
+    let list =
+        crate::views::plugins::list(&state.store, &state.revisions, &state.idle, now).await?;
+    Ok(HttpResponse::Ok().json(list))
 }
 
 /// `GET /stacks`: the Terraform stacks, and the runners that apply them.
@@ -1137,47 +1147,17 @@ async fn cluster_view(
         return (Vec::new(), Vec::new());
     };
     let id = summary.id.clone();
-    let parent = summary
-        .cluster
-        .as_ref()
-        .and_then(|c| c.spec.cluster.clone());
-    let selector = summary
-        .cluster
-        .as_ref()
-        .and_then(|c| c.spec.executors.as_deref())
-        .and_then(|s| crate::fleet::stored_trust(s, &revision.fleet));
-    let stored = summary.cluster.as_ref().map(|c| c.spec.clone());
     let fleet = revision.fleet.clone();
     let Ok((Some(record), executors)) = state
         .store
         .read(move |db| {
-            // An executor inside a cluster goes by that cluster's own spec,
-            // also for a part of it.
-            let stored = match &parent {
-                Some(cluster) => db
-                    .hosts()
-                    .target(cluster)?
-                    .and_then(|c| c.cluster)
-                    .map(|c| c.spec),
-                None => stored,
-            };
+            let clusters = crate::workload::specs(&db.hosts().clusters()?);
+            let stored = |id: &str| clusters.get(id).cloned();
             let mut able = Vec::new();
             for h in db.hosts().list()? {
-                if h.status != HostStatus::Active {
-                    continue;
-                }
-                let speaks = match h.executor_of() {
-                    // An in-cluster executor speaks for its own cluster only.
-                    Some(c) => {
-                        (c == id || parent.as_deref() == Some(c))
-                            && crate::workload::still_admitted(&h, &fleet, stored.as_ref())
-                    }
-                    None => match &selector {
-                        Some(f) => crate::fleet::trust_context(&h, &fleet).matches(f),
-                        None => false,
-                    },
-                };
-                if speaks {
+                if h.status == HostStatus::Active
+                    && crate::workload::serves(&h, &id, &fleet, stored)
+                {
                     able.push(h.id.clone());
                 }
             }

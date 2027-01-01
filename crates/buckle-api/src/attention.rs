@@ -336,11 +336,15 @@ pub fn build(inputs: &AttentionInputs<'_>, now: DateTime<Utc>) -> Vec<AttentionI
             (h.agent_version.as_deref(), inputs.expected_version)
             && !same_version(running, expected)
         {
+            let but = match h.connection {
+                Connection::Outdated => "; it gets no work until it is upgraded",
+                _ => "",
+            };
             out.push(item(
                 K::VersionSkew,
                 T::Warn,
                 "",
-                format!("agent {running}, expected {expected}"),
+                format!("agent {running}, expected {expected}{but}"),
             ));
         }
     }
@@ -748,6 +752,7 @@ mod tests {
                 current_phase: None,
                 pause_reason: Some("operator".into()),
                 end_reason: None,
+                waits_for: None,
                 superseded_by: None,
                 trace_id: None,
                 trace_url: None,

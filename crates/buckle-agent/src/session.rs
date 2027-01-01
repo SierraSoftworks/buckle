@@ -21,6 +21,7 @@ use crate::driver::terraform::Terraform;
 use crate::driver::{Act, Approval, Checks, Cx, action_failed, failed_outcome};
 use crate::sink::ReportSink;
 use crate::store::{AgentState, PendingReboot, Store};
+use crate::transport::convert::unit_selector;
 use crate::transport::grpc::set_parent_from_traceparent;
 use crate::transport::{
     DurableReport, Hello, Instruction, LocalRollbackRecord, Report, RevisionSource, Session,
@@ -137,6 +138,7 @@ enum Op {
         carried: Vec<String>,
         rollout_id: Option<String>,
         phase: Option<String>,
+        run: Option<String>,
     },
     Rollback {
         revision: RevisionId,
@@ -145,6 +147,7 @@ enum Op {
         carried: Vec<String>,
         rollout_id: Option<String>,
         traceparent: Option<String>,
+        run: Option<String>,
     },
     Health {
         request_id: String,
@@ -297,9 +300,6 @@ struct Data {
     secrets: HashMap<RevisionId, Arc<SecretStore>>,
     /// Persisted in agent.json: applied and stable revision, facts, …
     agent: AgentState,
-    /// The selector each recent plan digest was made with (only selected
-    /// plans are remembered).
-    selects: HashMap<String, String>,
     /// The facts tree last reported to a server.
     reported_facts: Option<serde_json::Value>,
     /// Tarball digests the server named for revisions (Assign, Welcome):
@@ -307,10 +307,12 @@ struct Data {
     tree_digests: HashMap<RevisionId, String>,
     /// The latest targeted Assigns, per cluster target and revision.
     assignments: crate::cluster::Assignments,
-    /// The same for the stacks this host runs, by target; with each revision,
-    /// whether it is there to remove the stack.
-    stacks: HashMap<String, Vec<(RevisionId, bool)>>,
+    /// The same for the stacks this host runs, by target.
+    stacks: HashMap<String, Vec<stacks::Given>>,
 }
+
+/// When a host that was busy is looked at for drift instead.
+const DRIFT_RETRY: Duration = Duration::from_secs(30);
 
 struct Shared {
     config: AgentConfig,
@@ -338,10 +340,11 @@ struct Shared {
     watchdog: Mutex<Option<Watchdog>>,
     watchdog_wake: Notify,
     watchdog_queued: AtomicBool,
-    /// The revision an Apply is running for, for Hello.
-    applying: Mutex<Option<RevisionId>>,
-    /// The local apply that is running, if one is.
-    applying_local: Mutex<Option<String>>,
+    /// The revision an Apply is running for on the host itself, for Hello,
+    /// and what the server calls that run.
+    applying: Mutex<Option<(RevisionId, Option<String>)>>,
+    /// Every run in progress, for Hello too.
+    runs: crate::runs::Runs,
     /// The span of the current (or last) session, which agent-initiated
     /// passes follow from.
     session_span: Mutex<Option<tracing::Span>>,
@@ -357,6 +360,9 @@ struct Shared {
     /// what changed while the agent was down (a reboot, a stopped service) is
     /// corrected without waiting a whole `drift.interval`.
     startup_drift: AtomicBool,
+    /// How often this host is looked at for drift: every `drift.interval`, or
+    /// sooner if a unit it runs asks.
+    drift_every: tokio::sync::watch::Sender<Duration>,
     /// Signalled whenever the server acknowledges reports.
     acked: Notify,
     /// The drivers of the clusters this host is a steward of.
@@ -562,15 +568,6 @@ impl CheckSchedule {
     }
 }
 
-/// A filt-rs task selector matching every task of `modules`.
-fn unit_selector(modules: &[String]) -> String {
-    modules
-        .iter()
-        .map(|m| format!("unit.id == {}", serde_json::Value::String(m.clone())))
-        .collect::<Vec<_>>()
-        .join(" || ")
-}
-
 impl Agent {
     /// An agent for `config` over `transport`, changing this machine
     /// through `host`.
@@ -590,7 +587,14 @@ impl Agent {
         });
         let network = Arc::new(crate::cluster::Network);
         let clusters = crate::cluster::Clusters::new(transport.clone(), network);
-        let stacks = crate::stacks::Stacks::new(&config.state_dir, transport.clone());
+        let drift_every = config.drift.interval.max(Duration::from_secs(1));
+        let (runs, stop) = (crate::runs::Runs::default(), CancellationToken::new());
+        let stacks = crate::stacks::Stacks::new(
+            &config.state_dir,
+            transport.clone(),
+            runs.clone(),
+            stop.clone(),
+        );
         stacks.sweep();
         let terraform = Terraform::new(stacks.clone(), host.clone(), install_key.clone());
         Ok(Self {
@@ -618,18 +622,19 @@ impl Agent {
                 generation: AtomicU64::new(0),
                 session_cancel: Mutex::new(CancellationToken::new()),
                 bakes: bakes::Bakes::default(),
-                stop: CancellationToken::new(),
+                stop,
                 data: tokio::sync::Mutex::new(Data::default()),
                 watchdog: Mutex::new(None),
                 watchdog_wake: Notify::new(),
                 watchdog_queued: AtomicBool::new(false),
                 applying: Mutex::new(None),
-                applying_local: Mutex::new(None),
+                runs,
                 use_bootstrap: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
                 session_span: Mutex::new(None),
                 boot_id: Mutex::new(None),
                 startup_drift: AtomicBool::new(true),
+                drift_every: tokio::sync::watch::Sender::new(drift_every),
                 acked: Notify::new(),
                 lanes: lanes::Lanes::default(),
                 board: Arc::default(),
@@ -713,8 +718,17 @@ impl Agent {
             let hello = shared.hello().await;
             tracing::debug!(?hello, "connecting");
             let used_bootstrap = hello.bootstrap;
+            let shown = hello.workload_token.clone();
             let connected = tokio::select! {
-                result = shared.transport.connect(hello) => Some(result),
+                result = tokio::time::timeout(
+                    shared.options.welcome_timeout,
+                    shared.transport.connect(hello),
+                ) => Some(result.unwrap_or_else(|_| {
+                    Err(buckle_core::error::user(
+                        "The server did not answer in time.",
+                        &["Check that the server is healthy; the agent keeps trying."],
+                    ))
+                })),
                 _ = shutdown.cancelled() => None,
                 _ = shared.stop.cancelled() => None,
             };
@@ -728,7 +742,7 @@ impl Agent {
                     }
                     match shared
                         .clone()
-                        .drive(session, &queue, &shutdown)
+                        .drive(session, shown, &queue, &shutdown)
                         .instrument(span)
                         .await
                     {
@@ -993,22 +1007,18 @@ impl Shared {
             .filter_map(DurableReport::apply_revision)
             .cloned()
             .collect();
-        if let Some(running) = self.applying.lock().ok().and_then(|g| g.clone()) {
+        if let Some((running, _)) = self.applying.lock().ok().and_then(|g| g.clone()) {
             unreported.push(running);
         }
         unreported.sort();
         unreported.dedup();
-        let mut local_runs: Vec<String> = data
-            .agent
-            .unacked_reports
-            .iter()
-            .filter_map(DurableReport::local_run)
-            .map(str::to_owned)
-            .collect();
-        local_runs.extend(self.applying_local.lock().ok().and_then(|g| g.clone()));
+        let mut runs = self.runs.all();
+        let reports = data.agent.unacked_reports.iter();
+        runs.extend(reports.filter_map(DurableReport::run).map(str::to_owned));
+        runs.extend(self.stacks.unfinished());
         Hello {
             unreported_apply_revisions: unreported,
-            unreported_local_runs: local_runs,
+            unreported_runs: runs,
             host_id: self.host_id.clone(),
             agent_version: self.options.agent_version.clone(),
             labels: self.config.labels.clone(),
@@ -1021,7 +1031,34 @@ impl Shared {
             boot_id: self.current_boot(),
             workload_token,
             workload_jwks,
+            drivers: self.drivers(),
         }
+    }
+
+    /// Every driver of Buckle's own. An agent that lives in a cluster leaves
+    /// the machine that it happens to be on alone.
+    fn drivers(&self) -> Vec<buckle_core::model::Driver> {
+        use buckle_core::model::Driver;
+        let machine = self.config.workload_identity.is_none();
+        let all = Driver::ALL.into_iter();
+        all.filter(|d| machine || *d != Driver::Host).collect()
+    }
+
+    /// Presents a token that the scheduler has renewed, if it has: `shown` is
+    /// the one that the server has seen.
+    async fn present_again(&self, shown: &mut Option<String>) {
+        let Some(wi) = &self.config.workload_identity else {
+            return;
+        };
+        // What is wrong with the file is said when a session is opened.
+        let token = tokio::fs::read_to_string(&wi.token_file).await;
+        let token = token.map(|t| t.trim().to_owned()).unwrap_or_default();
+        if token.is_empty() || shown.as_ref() == Some(&token) {
+            return;
+        }
+        let hello = self.hello().await;
+        *shown = hello.workload_token.clone();
+        self.sink.send(Report::Hello(Box::new(hello))).await;
     }
 
     /// The workload identity token (read afresh: the scheduler rotates it)
@@ -1070,6 +1107,7 @@ impl Shared {
     async fn drive(
         self: Arc<Self>,
         mut session: Session,
+        mut shown: Option<String>,
         queue: &Queue,
         shutdown: &CancellationToken,
     ) -> SessionEnd {
@@ -1084,14 +1122,16 @@ impl Shared {
         let mut heartbeat =
             tokio::time::interval_at(start + self.options.heartbeat, self.options.heartbeat);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let drift_every = self.config.drift.interval.max(Duration::from_secs(1));
-        let mut drift = tokio::time::interval_at(start + drift_every, drift_every);
-        drift.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut drift_every = self.drift_every.subscribe();
+        let mut drift_due = start + *drift_every.borrow_and_update();
         let mut facts = tokio::time::interval_at(
             start + self.options.facts_interval,
             self.options.facts_interval,
         );
         facts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut identity =
+            tokio::time::interval_at(start + self.options.heartbeat, self.options.heartbeat);
+        identity.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let welcome_deadline = tokio::time::sleep(self.options.welcome_timeout);
         tokio::pin!(welcome_deadline);
 
@@ -1207,12 +1247,24 @@ impl Shared {
                         busy: self.busy.load(Ordering::SeqCst) || self.lanes.busy(),
                     }).await;
                 },
-                _ = drift.tick() => if welcomed
-                    && !self.busy.load(Ordering::SeqCst)
-                    && queue.is_empty()
-                    && self.data.lock().await.agent.applied_revision.is_some()
-                {
-                    queue.push(Op::Drift, None);
+                _ = identity.tick() => if welcomed {
+                    self.present_again(&mut shown).await;
+                },
+                _ = tokio::time::sleep_until(drift_due) => {
+                    let every = *drift_every.borrow_and_update();
+                    drift_due = Instant::now() + every;
+                    if self.busy.load(Ordering::SeqCst) || !queue.is_empty() {
+                        // Other work, a look at the facts even, puts it off
+                        // and not out.
+                        drift_due = Instant::now() + every.min(DRIFT_RETRY);
+                    } else if welcomed
+                        && self.data.lock().await.agent.applied_revision.is_some()
+                    {
+                        queue.push(Op::Drift, None);
+                    }
+                },
+                Ok(()) = drift_every.changed() => {
+                    drift_due = Instant::now() + *drift_every.borrow_and_update();
                 },
                 _ = facts.tick() => { queue.push(Op::Facts { force_report: false }, None); }
             }
@@ -1227,7 +1279,7 @@ impl Shared {
         end
     }
 
-    async fn on_welcome(&self, welcome: Welcome, queue: &Queue) {
+    async fn on_welcome(self: &Arc<Self>, welcome: Welcome, queue: &Queue) {
         tracing::info!(
             server = %welcome.server_version,
             session = %welcome.session_id,
@@ -1245,6 +1297,7 @@ impl Shared {
                 }
             }
         }
+        let unfinished = self.stacks.unfinished();
         let pending = {
             let mut data = self.data.lock().await;
             self.adopt_host(
@@ -1268,6 +1321,11 @@ impl Shared {
             data.agent
                 .unacked_reports
                 .iter()
+                // Those of a stack whose states are still here follow them.
+                .filter(|r| {
+                    !r.run()
+                        .is_some_and(|run| unfinished.iter().any(|id| id == run))
+                })
                 .filter_map(DurableReport::to_report)
                 .collect::<Vec<_>>()
         };
@@ -1282,9 +1340,10 @@ impl Shared {
         for report in pending {
             self.sink.send(report).await;
         }
-        // Runs of stacks that ended with an earlier session or agent.
-        let stacks = self.stacks.clone();
-        tokio::spawn(async move { stacks.recover().await });
+        if !unfinished.is_empty() {
+            let shared = self.clone();
+            tokio::spawn(async move { shared.finish_stack_runs().await }.in_current_span());
+        }
         queue.push(Op::Facts { force_report: true }, None);
     }
 
@@ -1385,16 +1444,16 @@ impl Shared {
         }
     }
 
-    fn set_applying(&self, revision: Option<RevisionId>) {
+    fn set_applying(&self, apply: Option<(RevisionId, Option<String>)>) {
         if let Ok(mut guard) = self.applying.lock() {
-            *guard = revision;
+            *guard = apply;
         }
     }
 
-    fn set_applying_local(&self, run: Option<String>) {
-        if let Ok(mut guard) = self.applying_local.lock() {
-            *guard = run;
-        }
+    /// `report` as an answer to the Apply that runs on the host, if one does.
+    fn of_apply(&self, report: Report) -> Report {
+        let apply = self.applying.lock().ok().and_then(|g| g.clone());
+        report.of_run(apply.and_then(|(_, run)| run).as_deref())
     }
 
     async fn on_ack(&self, ids: &[u64]) {
@@ -1410,9 +1469,17 @@ impl Shared {
     /// Records `report` as durable (kept until acknowledged) and sends it.
     async fn send_durable(&self, report: Report) {
         if let Some(durable) = DurableReport::from_report(&report) {
+            // The server gives back a run's lock once it hears this, and would
+            // then refuse its states: they go first.
+            let waits = durable
+                .run()
+                .is_some_and(|run| self.stacks.unfinished().iter().any(|id| id == run));
             let mut data = self.data.lock().await;
             data.agent.keep_report(durable);
             self.save_agent(&data);
+            if waits {
+                return;
+            }
         }
         self.sink.send(report).await;
     }
@@ -1541,6 +1608,7 @@ impl Shared {
                 carried,
                 rollout_id,
                 phase,
+                run,
             } => {
                 let span = tracing::info_span!(
                     "agent.apply",
@@ -1552,7 +1620,8 @@ impl Shared {
                     force
                 );
                 set_parent_from_traceparent(&span, traceparent.as_deref());
-                self.set_applying(Some(revision.clone()));
+                let running = run.as_deref().map(|run| self.runs.begin(run));
+                self.set_applying(Some((revision.clone(), run)));
                 self.apply(
                     revision,
                     plan_digest,
@@ -1565,6 +1634,7 @@ impl Shared {
                 .instrument(span)
                 .await;
                 self.set_applying(None);
+                drop(running);
                 self.reboot_if_pending().await;
             }
             Op::Rollback {
@@ -1574,6 +1644,7 @@ impl Shared {
                 carried,
                 rollout_id,
                 traceparent,
+                run,
             } => {
                 let span = tracing::info_span!(
                     "agent.apply",
@@ -1583,9 +1654,13 @@ impl Shared {
                     rollback = true
                 );
                 set_parent_from_traceparent(&span, traceparent.as_deref());
+                let running = run.as_deref().map(|run| self.runs.begin(run));
+                self.set_applying(Some((revision.clone(), run)));
                 self.rollback(revision, reason, select, carried)
                     .instrument(span)
                     .await;
+                self.set_applying(None);
+                drop(running);
                 self.reboot_if_pending().await;
             }
             Op::Health {
@@ -1966,13 +2041,6 @@ impl Shared {
         .await;
         match result {
             Ok(HostPlan { plan, facts }) => {
-                if let Some(select) = &select {
-                    let mut data = self.data.lock().await;
-                    if data.selects.len() >= 64 {
-                        data.selects.clear();
-                    }
-                    data.selects.insert(plan.digest.to_string(), select.clone());
-                }
                 self.remember_facts(facts).await;
                 self.remember_plan(&plan).await;
                 tracing::Span::current().record("buckle.plan.digest", plan.digest.as_str());
@@ -2020,9 +2088,7 @@ impl Shared {
         let (Job { revision: rev, ctx }, plan) = (job, &planned.plan);
         let started = Instant::now();
         let origin = local.map(local::LocalRun::origin);
-        if let Some(origin) = &origin {
-            self.set_applying_local(Some(origin.run_id.clone()));
-        }
+        let _running = origin.as_ref().map(|o| self.runs.begin(&o.run_id));
         let (tx, rx) = mpsc::channel(256);
         let rx = match local {
             Some(run) => run.watch(rx),
@@ -2076,7 +2142,6 @@ impl Shared {
                                 .from_local(Some(origin)),
                             )
                             .await;
-                            self.set_applying_local(None);
                         }
                     }
                     return failed;
@@ -2105,6 +2170,9 @@ impl Shared {
             }
             data.agent.applied_revision.clone()
         };
+        if record && outcome.succeeded {
+            self.look_every(rev, plan, false);
+        }
         if let Some(reboot) = outcome.reboot.as_mut() {
             reboot.boot_id = self.current_boot();
         }
@@ -2118,20 +2186,14 @@ impl Shared {
             if let Some(reboot) = &reported.reboot {
                 self.schedule_reboot(report_id, reboot.clone()).await;
             }
-            self.send_durable(
-                Report::ApplyResult {
-                    report_id,
-                    revision: rev.id.clone(),
-                    outcome: reported,
-                    applied_revision: applied,
-                }
-                .from_local(origin.as_ref()),
-            )
-            .await;
-        }
-        // The result is now among the unacknowledged reports.
-        if origin.is_some() {
-            self.set_applying_local(None);
+            let result = self.of_apply(Report::ApplyResult {
+                report_id,
+                revision: rev.id.clone(),
+                outcome: reported,
+                applied_revision: applied,
+            });
+            // Until then the run counts as in progress.
+            self.send_durable(result.from_local(origin.as_ref())).await;
         }
         outcome
     }
@@ -2229,16 +2291,6 @@ impl Shared {
         force: bool,
     ) {
         let connected_before = self.connected.load(Ordering::SeqCst);
-        // The approved plan was made with the RequestPlan's selector: the
-        // server echoes it; older servers do not, so fall back to the one
-        // this agent remembers planning that digest with.
-        let select = match select {
-            Some(select) => Some(select),
-            None => match &plan_digest {
-                Some(digest) => self.data.lock().await.selects.get(digest).cloned(),
-                None => None,
-            },
-        };
         let prepared = async {
             let rev = self.ensure_revision(&revision, None).await?;
             self.ensure_secrets(&revision, &rev).await;
@@ -2257,13 +2309,12 @@ impl Shared {
             Ok(p) => p,
             Err(err) => {
                 tracing::error!(error = %err.description(), "could not plan the revision to apply");
-                self.sink
-                    .send(Report::PlanFailed {
-                        revision,
-                        error: err.description(),
-                        target: None,
-                    })
-                    .await;
+                let failed = self.of_apply(Report::PlanFailed {
+                    revision,
+                    error: err.description(),
+                    target: None,
+                });
+                self.sink.send(failed).await;
                 return;
             }
         };
@@ -2281,12 +2332,11 @@ impl Shared {
             self.remember_plan(plan).await;
             // Named by the plan digest the operator saw, when there is one.
             let approved_digest = approval.plan.as_deref().unwrap_or(approved).to_owned();
-            self.sink
-                .send(Report::StalePlan {
-                    plan: planned.plan,
-                    approved_digest,
-                })
-                .await;
+            let stale = self.of_apply(Report::StalePlan {
+                plan: planned.plan,
+                approved_digest,
+            });
+            self.sink.send(stale).await;
             return;
         }
         // The plan about to run differs from the one the server holds (a
@@ -2328,21 +2378,19 @@ impl Shared {
             Ok(HostPlan { plan: fresh, facts }) => {
                 self.remember_facts(facts).await;
                 self.remember_plan(&fresh).await;
-                self.sink
-                    .send(Report::StalePlan {
-                        plan: fresh,
-                        approved_digest: approved.digest.to_string(),
-                    })
-                    .await;
+                let stale = self.of_apply(Report::StalePlan {
+                    plan: fresh,
+                    approved_digest: approved.digest.to_string(),
+                });
+                self.sink.send(stale).await;
             }
             Err(err) => {
-                self.sink
-                    .send(Report::PlanFailed {
-                        revision: job.revision.id.clone(),
-                        error: err.description(),
-                        target: None,
-                    })
-                    .await;
+                let failed = self.of_apply(Report::PlanFailed {
+                    revision: job.revision.id.clone(),
+                    error: err.description(),
+                    target: None,
+                });
+                self.sink.send(failed).await;
             }
         }
     }
@@ -2419,13 +2467,12 @@ impl Shared {
             }
             Err(err) => {
                 tracing::error!(error = %err.description(), "could not plan the rollback");
-                self.sink
-                    .send(Report::PlanFailed {
-                        revision,
-                        error: err.description(),
-                        target: None,
-                    })
-                    .await;
+                let failed = self.of_apply(Report::PlanFailed {
+                    revision,
+                    error: err.description(),
+                    target: None,
+                });
+                self.sink.send(failed).await;
             }
         }
     }
@@ -2601,7 +2648,7 @@ impl Shared {
             return;
         };
         tracing::warn!(modules = ?modules, stable = %stable.short(), %reason, "rolling failed units back to the stable revision");
-        let selector = unit_selector(&modules);
+        let selector = unit_selector(&modules).unwrap_or_default();
         let result = async {
             let rev = self.ensure_revision(&stable, None).await?;
             let mut ctx = self
@@ -2690,7 +2737,7 @@ impl Shared {
         }
         // Revisions of the cluster targets this host executes for.
         keep.extend(data.assignments.revisions().cloned());
-        keep.extend(data.stacks.values().flatten().map(|(id, _)| id.clone()));
+        keep.extend(data.stacks.values().flatten().map(|g| g.revision.clone()));
         keep
     }
 
@@ -2698,6 +2745,23 @@ impl Shared {
     /// output); scrub them before they go anywhere.
     async fn scrub_report(&self, revision: &RevisionId, report: HealthReport) -> HealthReport {
         scrub_health(&*self.secrets_for(revision).await, report)
+    }
+
+    /// Looks for drift as often as the units of `plan` ask. One that is not
+    /// of all that the host runs can only make that sooner.
+    fn look_every(&self, revision: &Revision, plan: &Plan, all: bool) {
+        let units = plan.modules.iter().map(|m| revision.module(&m.module));
+        let every = DriftPolicy::soonest(
+            self.config.drift.interval.max(Duration::from_secs(1)),
+            units.map(|unit| unit.and_then(|u| u.config.drift.as_ref())),
+        );
+        self.drift_every.send_if_modified(|now| {
+            let change = every < *now || (all && every != *now);
+            if change {
+                *now = every;
+            }
+            change
+        });
     }
 
     async fn drift(&self) {
@@ -2729,6 +2793,7 @@ impl Shared {
             Ok(planned) => {
                 self.remember_facts(planned.facts.clone()).await;
                 let plan = &planned.plan;
+                self.look_every(&job.revision, plan, true);
                 // A suspended module is held on purpose.
                 let uncertain: Vec<&str> = plan
                     .held
@@ -2822,7 +2887,7 @@ impl Shared {
         let planned = match drifted.all(|unit| units.iter().any(|u| *u == unit)) {
             true => found,
             false => {
-                job.ctx.select = Some(unit_selector(units));
+                job.ctx.select = unit_selector(units);
                 narrowed = self.host.plan(job, &Cx::default()).await?;
                 &narrowed
             }
@@ -3281,6 +3346,7 @@ fn op_for(instruction: Instruction) -> Option<Op> {
             carried,
             rollout_id,
             phase,
+            run,
             target: _,
             workload: _,
         } => Op::Apply {
@@ -3294,6 +3360,7 @@ fn op_for(instruction: Instruction) -> Option<Op> {
             carried,
             rollout_id,
             phase,
+            run,
         },
         Instruction::Rollback {
             revision,
@@ -3301,6 +3368,7 @@ fn op_for(instruction: Instruction) -> Option<Op> {
             select,
             carried,
             rollout_id,
+            run,
             traceparent,
             target: _,
             workload: _,
@@ -3311,6 +3379,7 @@ fn op_for(instruction: Instruction) -> Option<Op> {
             carried,
             rollout_id,
             traceparent,
+            run,
         },
         Instruction::RunHealth {
             request_id,

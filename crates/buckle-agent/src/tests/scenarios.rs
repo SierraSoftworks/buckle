@@ -475,6 +475,44 @@ async fn bake_health_repeats_until_the_deadline_then_stops() {
     h.stop().await.expect("clean exit");
 }
 
+/// A unit may ask to be compared more often than the agent does by itself.
+/// It counts from its first apply, and a pass covers the host's other units.
+#[rstest]
+#[case::as_the_agent_does("", 600)]
+#[case::sooner("drift: { every: 2m }\n", 120)]
+#[case::no_later("drift: { every: 1h }\n", 600)]
+#[tokio::test(start_paused = true)]
+async fn drift_is_looked_for_as_often_as_a_unit_asks(#[case] unit: &str, #[case] every: u64) {
+    let runner = FakeHost::new();
+    let plan = plan_with_changes(&rev("rev1"), 1);
+    runner.with_plans(&rev("rev1"), vec![plan.clone()]);
+    let mut h = Harness::start(Setup {
+        runner: runner.clone(),
+        yaml: "drift: { interval: 10m }\n".into(),
+        ..Default::default()
+    })
+    .await;
+    let mut session = h.sessions.accept().await;
+    session.send(welcome(None, None)).await;
+    let files = bundle_files(&[("buckle.yaml", FLEET_YAML), ("host/m/unit.yaml", unit)]);
+    roll_out_as(&h, &mut session, "rev1", &plan, files).await;
+
+    let drift =
+        |m: &pb::agent_message::Msg| matches!(m, pb::agent_message::Msg::Drift(_)).then_some(());
+    session.expect(drift).await;
+    for _ in 0..2 {
+        let last = tokio::time::Instant::now();
+        session.expect(drift).await;
+        // One that other work is in the way of comes right after it.
+        let after = last.elapsed().as_secs();
+        assert!(
+            (every - 30..=every + 30).contains(&after),
+            "after {after} s"
+        );
+    }
+    h.stop().await.expect("clean exit");
+}
+
 #[rstest]
 #[case::repaired("drift: { approval: auto }\n", true)]
 #[case::repaired_unless_destructive("drift: { approval: if_destructive }\n", true)]
@@ -991,6 +1029,7 @@ async fn a_corrupted_revision_stream_is_rejected_then_refetched() {
     let digest = h.fleet.add_revision("rev1", bundle(FLEET_YAML));
     h.fleet.set_corrupt(true);
     session.send(assign("rev1", &digest)).await;
+    session.send(request_plan("rev1")).await;
     let failed = session.expect(plan_result).await;
     assert_eq!(failed.revision, "rev1");
     assert!(failed.error.contains("corrupt"), "{}", failed.error);
@@ -999,8 +1038,9 @@ async fn a_corrupted_revision_stream_is_rejected_then_refetched() {
     h.fleet.set_corrupt(false);
     session.send(assign("rev1", &digest)).await;
     session.send(request_plan("rev1")).await;
-    let planned = session.expect(plan_result).await;
-    assert_eq!(planned.error, "");
+    session
+        .expect(|m| plan_result(m).filter(|p| p.error.is_empty()))
+        .await;
     assert!(h.state_dir().join("revisions/rev1/buckle.yaml").is_file());
     h.stop().await.expect("clean exit");
 }

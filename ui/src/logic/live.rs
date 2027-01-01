@@ -23,7 +23,7 @@ pub fn recount(hosts: &[HostSummary]) -> FleetCounts {
         ..FleetCounts::default()
     };
     for h in hosts {
-        c.online += u32::from(h.connection == Connection::Online);
+        c.online += u32::from(h.connection != Connection::Offline);
         c.healthy += u32::from(h.health == HealthSummary::Healthy);
         c.failing += u32::from(h.health == HealthSummary::Failing);
         c.drifted += u32::from(h.drifted);
@@ -447,6 +447,7 @@ mod tests {
             current_phase: None,
             pause_reason: None,
             end_reason: None,
+            waits_for: None,
             superseded_by: None,
             trace_id: None,
             trace_url: None,

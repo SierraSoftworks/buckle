@@ -1,5 +1,6 @@
 //! Host views shared by the gRPC and HTTP fronts.
 
+pub mod plugins;
 mod report;
 pub mod stacks;
 
@@ -40,6 +41,24 @@ pub async fn reference_revision(store: &Store, revisions: &RevisionCache) -> Opt
         .into_iter()
         .find(|r| r.status == buckle_api::RevisionStatus::Valid)?;
     revisions.load(&valid.id).await.ok()
+}
+
+/// The revisions that say who may do what now: [`reference_revision`], then
+/// those that running rollouts bring.
+pub async fn revisions_in_force(store: &Store, revisions: &RevisionCache) -> Vec<Arc<Revision>> {
+    let mut all: Vec<_> = reference_revision(store, revisions)
+        .await
+        .into_iter()
+        .collect();
+    let live = store.read(|db| db.rollouts().live_revisions()).await;
+    for id in live.unwrap_or_default() {
+        if all.iter().all(|r| r.id.0 != id)
+            && let Ok(revision) = revisions.load(&id).await
+        {
+            all.push(revision);
+        }
+    }
+    all
 }
 
 /// [`reference_revision`], with the cluster targets it declares brought in
@@ -240,16 +259,66 @@ pub fn cluster_status(
         }
     }
     let steward = host.steward.clone().or(executor);
+    let outdated_agent = outdated_agent(db, host, steward.as_deref(), fleet)?;
     Ok(Some(ClusterStatus {
+        outdated_agent,
         executor: steward.clone(),
         steward,
         reachable: host.reachable,
         reachable_error: host.reachable_error.clone(),
+        waiting: host.waiting.clone(),
+        machines: machines(db, host)?,
         watched_at: host.health_at,
         workloads,
         failing,
         deploying,
     }))
+}
+
+/// The agent of cluster `target` that has to be upgraded before the cluster
+/// gets any work: its steward, or one that is connected and could be.
+fn outdated_agent(
+    db: &crate::store::Db<'_>,
+    target: &HostRecord,
+    steward: Option<&str>,
+    fleet: Option<&Revision>,
+) -> buckle_core::Result<Option<String>> {
+    let outdated = |h: &HostRecord| h.connection == buckle_api::Connection::Outdated;
+    let found = match (steward, fleet) {
+        (Some(id), _) => db.hosts().get(id)?.filter(outdated),
+        (None, Some(fleet)) => {
+            let spec = target.cluster.as_ref().map(|c| &c.spec);
+            let may = |h: &HostRecord| {
+                crate::workload::serves(h, &target.id, &fleet.fleet, |_| spec.cloned())
+            };
+            let hosts = db.hosts().list()?;
+            hosts.into_iter().find(|h| outdated(h) && may(h))
+        }
+        (None, None) => None,
+    };
+    Ok(found.map(|h| h.id))
+}
+
+/// The machines of cluster `target`, or of the one that it is a part of, with
+/// the hosts that they are.
+fn machines(
+    db: &crate::store::Db<'_>,
+    target: &HostRecord,
+) -> buckle_core::Result<Vec<buckle_api::Machine>> {
+    let parent = target.cluster.as_ref().and_then(|c| c.spec.cluster.clone());
+    let listed: Option<Vec<_>> = match (&target.machines, parent) {
+        (None, Some(parent)) => db.hosts().target(&parent)?.and_then(|p| p.machines),
+        (own, _) => own.clone(),
+    };
+    let Some(listed) = listed.filter(|m| !m.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut hosts = Vec::new();
+    for host in db.hosts().list()? {
+        let facts = db.hosts().facts_or_null(&host.id)?;
+        hosts.push((host, facts));
+    }
+    Ok(crate::machines::link(&listed, &hosts))
 }
 
 /// The UI's typed view of an engine plan (design §11).

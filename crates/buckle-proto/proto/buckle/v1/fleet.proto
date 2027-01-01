@@ -3,49 +3,18 @@ syntax = "proto3";
 package buckle.v1;
 
 import "google/protobuf/timestamp.proto";
+import "buckle/v3/plugin.proto";
 import "google/protobuf/duration.proto";
 
-// The fleet protocol between Buckle agents and the Buckle server.
+// The messages that the server's controller and the agent's session are
+// written in. Between a server and an agent of Buckle 3 they travel as the
+// plugin protocol (buckle/v3/plugin.proto).
 //
-// One long-lived bidirectional Session stream per agent carries control and
-// reporting messages; bulk content (revision trees, large blobs) is fetched
-// through separate server-streaming calls so it never blocks the session.
+// An agent of Buckle 2 speaks this protocol itself. It can still open a
+// Session, for the server to upgrade it, and is given no work.
 service Fleet {
   // The long-lived session. The agent speaks first with Hello.
   rpc Session(stream AgentMessage) returns (stream ServerMessage);
-
-  // The tarball (gzip) of a revision's modules/, vars/ and buckle.yaml.
-  rpc FetchRevision(FetchRevisionRequest) returns (stream Chunk);
-
-  // Secrets the host needs for modules it selected after its facts changed.
-  rpc FetchSecrets(FetchSecretsRequest) returns (SecretBundle);
-
-  // A short-lived JWT the agent exchanges for a cluster credential (a Nomad
-  // ACL login, or a Kubernetes bearer token). Granted only for a cluster
-  // target the host may act for, and audited.
-  rpc IssueIdentity(IssueIdentityRequest) returns (IssuedIdentity);
-
-  // A host asks the steward of a cluster it is a node of for an operation
-  // on its own node. The host holds no cluster credential for it: the
-  // server checks the request, picks the pool a join is for, and hands it
-  // to the cluster's steward.
-  rpc NodeOperation(NodeOperationRequest) returns (NodeOperationResult);
-
-  // A runner begins to work on a Terraform stack: it gets the secrets the
-  // stack references and, for anything that may change the stack, the
-  // stack's lock. Granted only to hosts the stack's runner selects.
-  rpc OpenStack(OpenStackRequest) returns (OpenedStack);
-
-  // The stack's newest state, as the runner that wrote it encrypted it. The
-  // first chunk's `total` is 0 when the stack has none.
-  rpc ReadStackState(StackRun) returns (stream Chunk);
-
-  // Keeps a new state, encrypted, for the run that holds the lock. Once
-  // this answers, the state survives a crash of the server.
-  rpc WriteStackState(stream StackStatePart) returns (StackStateKept);
-
-  // Ends the run's hold of the stack's lock.
-  rpc CloseStack(CloseStackRequest) returns (ClosedStack);
 }
 
 // ---------------------------------------------------------------- agent → server
@@ -88,8 +57,7 @@ message Hello {
   // server has not acknowledged yet (it follows the Welcome). A server
   // waiting on such an apply waits for the result instead of re-sending it.
   repeated string unreported_apply_revisions = 10;
-  // Optional behaviours this agent understands (e.g. "force_plan"), so the
-  // server can offer them only where they work.
+  // Optional behaviours an agent of Buckle 2 announces.
   repeated string capabilities = 11;
   // The identity of the current boot (Linux boot_id), when the host exposes
   // one. A server waiting on a reboot (ApplyResult.reboot) takes a session
@@ -107,6 +75,8 @@ message Hello {
   // the server has not acknowledged yet. A local run the server shows as
   // running that is not listed here ended without a result.
   repeated string unreported_local_runs = 15;
+  // What a plugin of Buckle 3 offers.
+  repeated buckle.v3.Driver drivers = 16;
 }
 
 message Facts {
@@ -150,6 +120,8 @@ message PlanResult {
   // With `target`: the one workload the plan is scoped to (a workload
   // placement), echoed from the request. Empty: the whole cluster.
   string workload = 12;
+  // The Apply that this refuses (Apply.run_id).
+  string run_id = 13;
 }
 
 message ApplyEvent {
@@ -244,6 +216,10 @@ message ApplyResult {
   string workload = 20;
   // Set when the run was started on the host itself, not by the server.
   LocalOrigin local = 21;
+  // Apply.run_id.
+  string run_id = 22;
+  // The agent ended before the run did: what it did last is not known.
+  bool cut = 23;
 }
 
 message Reboot {
@@ -413,9 +389,8 @@ message Interrupt {
 }
 
 // The steward acts on one node of a cluster it holds the lease of, with a
-// `node` credential, and answers with a NodeOperationDone. Sent to agents
-// that announce the `node_ops` capability. It is served beside the
-// cluster's lane, so an apply under way does not hold a booting node up.
+// `node` credential, and answers with a NodeOperationDone. It is served beside
+// the cluster's lane, so an apply under way does not hold a booting node up.
 message RunNodeOperation {
   // Names the request; echoed in the answer.
   string op_id = 1;
@@ -448,10 +423,9 @@ message NodeOperationDone {
   string error = 3;
 }
 
-// Check for drift now, as the agent's own drift pass does (and correcting
-// it where its `drift.correct` says so), and report it. Sent to agents that
-// announce the `check_drift` capability. For a cluster target it goes to the
-// cluster's steward, whose lane re-plans the applied revision.
+// Check for drift now, as the agent's own drift pass does, and report it. For
+// a cluster target it goes to the cluster's steward, whose lane re-plans the
+// applied revision.
 message CheckDrift {
   // The cluster target to check; empty for the host itself.
   string target = 1;
@@ -476,9 +450,7 @@ message Lease {
   // empty when nothing is applied yet (the lane only probes reachability).
   string applied_revision = 3;
   Watch watch = 4;
-  // When the lease lapses unless renewed. Informational for now: a lease
-  // ends with a Release or the session (the server re-leases on reconnect).
-  google.protobuf.Timestamp until = 5;
+  reserved 5;
   // How long until the target is next due a drift check, where that is not
   // the whole interval: a stack is checked daily, by whichever host leases it.
   google.protobuf.Duration drift_in = 6;
@@ -507,6 +479,10 @@ message TargetStatus {
   // Why not, when it is not (scrubbed).
   string error = 3;
   google.protobuf.Timestamp at = 4;
+  // It answers, and cannot take work yet; `error` says why.
+  bool waiting = 5;
+  // Absent: as said before.
+  buckle.v3.TargetMachines machines = 6;
 }
 
 // Runs a module's action on the host (or a workload's on a cluster target,
@@ -646,12 +622,16 @@ message ClusterTarget {
   // nothing for them, removes nothing of theirs and reports their checks
   // as paused.
   repeated string paused_workloads = 8;
+  // What the repository calls the target. For a stack, the Terraform target
+  // that it runs on.
+  string name = 9;
 }
 
 message RequestPlan {
   string revision = 1;
-  // Optional task selector (filt-rs) to restrict the plan.
-  string select = 2;
+  reserved 2;
+  // Of a host, only these units. None: all of them.
+  repeated string units = 5;
   // The target this concerns: a cluster target's name, or empty for the
   // host itself.
   string target = 3;
@@ -674,11 +654,11 @@ message Apply {
   // W3C trace context of the rollout span driving this apply; the agent's
   // `agent.apply` span uses it as its parent. Empty when not traced.
   string traceparent = 8;
-  // The task selector of the RequestPlan whose plan was approved; the agent
-  // re-plans with it so the digest can match. Empty: the whole revision.
-  string select = 9;
+  reserved 9;
+  // The units of the RequestPlan whose plan was approved.
+  repeated string units = 15;
   // Apply whatever the host plans now, without comparing digests: an
-  // operator's force apply. Needs the "force_plan" capability.
+  // operator's force apply.
   bool force_plan = 10;
   // The approved intent digest (PlanResult.approval_digest). When set, the
   // agent compares it with its fresh plan's intent instead of plan_digest.
@@ -689,10 +669,12 @@ message Apply {
   // With `target`: the one workload placement this concerns. Empty: the
   // whole cluster.
   string workload = 13;
-  // With `select`: units of the host that the rollout left out because
+  // With `units`: units of the host that the rollout left out because
   // nothing it gives them changed. Once the run succeeds they count as on
   // `revision`, as they are.
   repeated string carried_units = 14;
+  // Names the run. An Apply that is sent again has the same.
+  string run_id = 16;
 }
 
 message Rollback {
@@ -707,11 +689,13 @@ message Rollback {
   // With `target`: the one workload placement this concerns. Empty: the
   // whole cluster.
   string workload = 6;
-  // The units the rollout had something for (a task selector, as in
-  // RequestPlan): the others are left alone. Empty: the whole revision.
-  string select = 7;
+  reserved 7;
+  // The units the rollout had something for: the others are left alone.
+  // None: the whole revision.
+  repeated string units = 9;
   // As in Apply.
   repeated string carried_units = 8;
+  string run_id = 10;
 }
 
 message RunHealth {
@@ -776,73 +760,6 @@ message FetchRevisionRequest {
   string revision = 1;
 }
 
-// One run of one stack.
-message StackRun {
-  string stack = 1;
-  // The revision that declares the stack; empty: the fleet's stable one.
-  string revision = 2;
-  // Names the run, and is the lock's owner together with the host.
-  string run_id = 3;
-}
-
-enum StackOperation {
-  STACK_OPERATION_UNSPECIFIED = 0;
-  // Reads only, and takes no lock.
-  STACK_OPERATION_PLAN = 1;
-  STACK_OPERATION_APPLY = 2;
-  // Replaces the state by one kept elsewhere.
-  STACK_OPERATION_IMPORT = 3;
-}
-
-message OpenStackRequest {
-  StackRun run = 1;
-  StackOperation operation = 2;
-  // Who on the host asked for it, when somebody did.
-  string user = 3;
-}
-
-message OpenedStack {
-  SecretBundle secrets = 1;
-}
-
-message StackStatePart {
-  // On the first part.
-  StackRun run = 1;
-  // On the first part: the state may be of other infrastructure than, or
-  // older than, the stack's current one.
-  bool replace = 2;
-  bytes data = 3;
-  // Digest of the whole state, on the last part.
-  string digest = 4;
-}
-
-message StackStateKept {
-  // Whether the state's store has it, too; the server keeps sending it.
-  bool stored = 1;
-}
-
-message CloseStackRequest {
-  StackRun run = 1;
-  // What the stack now publishes: its outputs, and the values of sensitive
-  // ones. Absent when the run did not get to the end of an apply; the stack
-  // then keeps what it published before.
-  SecretBundle outputs = 2;
-  // What is in the state now, when the run changed it and could tell.
-  StackResources resources = 3;
-}
-
-message StackResources {
-  // Of the resources the stack manages (not its data sources):
-  // `module.cdn.cloudflare_workers_script.cdn`.
-  repeated string addresses = 1;
-}
-
-message ClosedStack {
-  // Whether the state's store has all the run saved. The server keeps the
-  // lock until it does.
-  bool stored = 1;
-}
-
 message Chunk {
   bytes data = 1;
   // Total size, sent on the first chunk.
@@ -854,6 +771,10 @@ message Chunk {
 message FetchSecretsRequest {
   string revision = 1;
   repeated string names = 2;
+  // Instead of names: all that this unit (`terraform/dns`) uses, for a host
+  // that serves its target.
+  string target = 3;
+  string unit = 4;
 }
 
 message SecretValue {
@@ -882,6 +803,10 @@ enum IdentityPurpose {
   // Node operations (eligibility, drains, introduction tokens) on behalf
   // of the cluster's nodes: for executors only, never for a scoped target.
   IDENTITY_PURPOSE_NODE = 5;
+  // The identity that a stack declares, while it is planned.
+  IDENTITY_PURPOSE_PLAN = 6;
+  // The same, while it is applied.
+  IDENTITY_PURPOSE_APPLY = 7;
 }
 
 message IssueIdentityRequest {
@@ -898,6 +823,10 @@ message IssueIdentityRequest {
   // entry, for a token another system verifies (it carries the host's
   // verified tags and reserved labels and no cluster claims).
   string audience = 5;
+  // With the purposes PLAN and APPLY: the stack (`terraform/dns`), and the run
+  // that holds its lock.
+  string unit = 6;
+  string run_id = 7;
 }
 
 message IssuedIdentity {

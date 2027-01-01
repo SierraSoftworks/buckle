@@ -93,10 +93,9 @@ pub fn list(db: &Db<'_>, revision: Option<&Revision>) -> buckle_core::Result<Sta
     Ok(StackList { stacks, runners })
 }
 
-/// What keeps `host` from running a stack, as far as its row says. One whose
-/// agent predates stacks reports no OpenTofu either.
+/// What keeps `host` from running a stack, as far as its row says.
 fn lacks(host: &HostRecord, facts: &Arc<serde_json::Value>) -> Option<String> {
-    runner_lacks(host, facts, host.connection == Connection::Online, true)
+    runner_lacks(host, facts, host.connection == Connection::Online)
 }
 
 /// The newest live rollout each stack is part of, by target id.

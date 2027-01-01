@@ -13,10 +13,14 @@ use crate::store::{NewHost, Store};
 use async_trait::async_trait;
 use buckle_api::HostStatus;
 use buckle_core::secrets::InstallKey;
+use buckle_proto::bridge::{Client, Said, ServerStream};
 use buckle_proto::v1::fleet_client::FleetClient;
 use buckle_proto::v1::{
-    AgentMessage, Facts, FetchRevisionRequest, Hello, ServerMessage, agent_message, server_message,
+    AgentMessage, Facts, FetchRevisionRequest, FetchSecretsRequest, Hello, IdentityPurpose,
+    IssueIdentityRequest, ServerMessage, agent_message, server_message,
 };
+use buckle_proto::v3;
+use futures::StreamExt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -77,7 +81,21 @@ struct Server {
     upgrades: Arc<crate::upgrades::AgentUpgrades>,
     joins: Arc<crate::join::Joins>,
     node_ops: Arc<crate::node_ops::NodeOps>,
+    stacks: crate::stacks::States,
     cancel: CancellationToken,
+}
+
+impl Server {
+    /// Locks the stack `dns` for a run of `pi-1`, as before an Apply.
+    async fn holds(&self, run: &str) {
+        let holder = crate::stacks::Holder {
+            host: "pi-1".into(),
+            run: run.into(),
+        };
+        let at = chrono::Utc::now();
+        let locked = self.stacks.lock("dns", &holder, "apply", "abc", at).await;
+        locked.unwrap();
+    }
 }
 
 impl Drop for Server {
@@ -228,6 +246,7 @@ async fn server_signing(
         upgrades,
         joins,
         node_ops,
+        stacks,
         cancel,
     }
 }
@@ -245,26 +264,80 @@ fn hello(host: &str, token: &str, version: &str) -> AgentMessage {
     }
 }
 
+async fn channel(addr: SocketAddr) -> tonic::transport::Channel {
+    tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap()
+}
+
+async fn client(addr: SocketAddr) -> Client {
+    Client::new(channel(addr).await)
+}
+
+/// What the server says in a session, read as it comes, as an agent does.
+struct Inbound(tokio::sync::mpsc::UnboundedReceiver<Result<ServerMessage, tonic::Status>>);
+
+impl Inbound {
+    fn read(mut stream: ServerStream) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let next = tokio::select! {
+                    next = stream.next() => next,
+                    _ = tx.closed() => None,
+                };
+                let Some(next) = next else { break };
+                let _ = tx.send(next);
+            }
+        });
+        Self(rx)
+    }
+
+    async fn message(&mut self) -> Result<Option<ServerMessage>, tonic::Status> {
+        self.0.recv().await.transpose()
+    }
+}
+
+/// A session of `client` that begins with `first`, and the server's answer.
+async fn open_with(
+    client: &Client,
+    first: AgentMessage,
+) -> (
+    tokio::sync::mpsc::Sender<AgentMessage>,
+    Inbound,
+    server_message::Msg,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    tx.send(first).await.unwrap();
+    let request = tonic::Request::new(Box::pin(ReceiverStream::new(rx)) as Said);
+    let mut stream = Inbound::read(match client.session(request).await {
+        Ok(response) => response.into_inner(),
+        Err(status) if status.code() == tonic::Code::Unavailable => {
+            let later = buckle_proto::v1::Rejected {
+                reason: status.message().to_owned(),
+                retry: true,
+            };
+            Box::pin(futures::stream::iter([Ok(ServerMessage {
+                msg: Some(server_message::Msg::Rejected(later)),
+            })]))
+        }
+        Err(status) => panic!("{status:?}"),
+    });
+    let reply = stream.message().await.unwrap().unwrap().msg.unwrap();
+    (tx, stream, reply)
+}
+
 async fn open(
     addr: SocketAddr,
     first: AgentMessage,
 ) -> (
     tokio::sync::mpsc::Sender<AgentMessage>,
-    tonic::Streaming<ServerMessage>,
+    Inbound,
     server_message::Msg,
 ) {
-    let mut client = FleetClient::connect(format!("http://{addr}"))
-        .await
-        .unwrap();
-    let (tx, rx) = tokio::sync::mpsc::channel(16);
-    tx.send(first).await.unwrap();
-    let mut stream = client
-        .session(ReceiverStream::new(rx))
-        .await
-        .unwrap()
-        .into_inner();
-    let reply = stream.message().await.unwrap().unwrap().msg.unwrap();
-    (tx, stream, reply)
+    open_with(&client(addr).await, first).await
 }
 
 fn expect_welcome(m: server_message::Msg) -> buckle_proto::v1::Welcome {
@@ -513,7 +586,7 @@ async fn bootstrap_guesses_are_throttled_per_address() {
 }
 
 #[tokio::test]
-async fn a_stream_that_never_says_hello_is_closed() {
+async fn a_stream_that_never_registers_is_closed() {
     let s = server_with(
         Registration::Auto,
         None,
@@ -524,20 +597,16 @@ async fn a_stream_that_never_says_hello_is_closed() {
         },
     )
     .await;
-    let mut client = FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap();
-    let (_tx, rx) = tokio::sync::mpsc::channel::<AgentMessage>(1);
-    let mut stream = tokio::time::timeout(
+    let (_tx, rx) = tokio::sync::mpsc::channel::<buckle_proto::v3::FromPlugin>(1);
+    let mut plugins = buckle_proto::v3::plugins_client::PluginsClient::new(channel(s.addr).await);
+    let refused = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        client.session(ReceiverStream::new(rx)),
+        plugins.connect(ReceiverStream::new(rx)),
     )
     .await
-    .expect("the server answers without a Hello")
-    .unwrap()
-    .into_inner();
-    let reply = stream.message().await.unwrap().unwrap().msg.unwrap();
-    assert!(expect_rejected(reply).reason.contains("Hello"));
+    .expect("the server answers without a Register")
+    .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
 }
 
 #[tokio::test]
@@ -547,16 +616,11 @@ async fn closing_a_host_ends_its_live_session() {
     expect_welcome(reply);
     assert!(s.guard.sessions.is_live("pi-1"));
     assert!(s.guard.sessions.close("pi-1"));
-    let end = tokio::time::timeout(std::time::Duration::from_secs(5), stream.message())
-        .await
-        .expect("the stream ends");
-    assert!(matches!(end, Ok(None) | Err(_)), "{end:?}");
+    assert!(ends(&mut stream).await);
 }
 
 async fn fetch_revision_code(addr: SocketAddr, token: &str, revision: &str) -> tonic::Code {
-    let mut client = FleetClient::connect(format!("http://{addr}"))
-        .await
-        .unwrap();
+    let client = client(addr).await;
     let mut request = tonic::Request::new(FetchRevisionRequest {
         revision: revision.into(),
     });
@@ -564,7 +628,7 @@ async fn fetch_revision_code(addr: SocketAddr, token: &str, revision: &str) -> t
         .metadata_mut()
         .insert(buckle_proto::TOKEN_METADATA_KEY, token.parse().unwrap());
     match client.fetch_revision(request).await {
-        Ok(mut s) => match s.get_mut().message().await {
+        Ok(mut s) => match s.get_mut().next().await.transpose() {
             Ok(_) => tonic::Code::Ok,
             Err(e) => e.code(),
         },
@@ -628,6 +692,11 @@ async fn only_active_hosts_fetch_and_only_revisions_meant_for_them() {
         tonic::Code::Ok
     );
     assert_eq!(
+        fetch_revision_code(s.addr, &token, "").await,
+        tonic::Code::Ok,
+        "none means the one the fleet has settled on"
+    );
+    assert_eq!(
         fetch_revision_code(s.addr, &token, "bbb").await,
         tonic::Code::PermissionDenied,
         "a revision nobody assigned it"
@@ -674,6 +743,16 @@ async fn a_failed_whois_is_retried_not_refused(#[case] auth: Vec<AgentAuth>) {
         "{}",
         rejected.reason
     );
+}
+
+/// A call that cannot be told from whom it comes may be made again; the agent
+/// keeps what it has to say.
+#[tokio::test]
+async fn a_call_is_not_refused_for_good_when_whois_fails() {
+    let auth = vec![AgentAuth::Tailscale];
+    let s = server(Registration::Auto, Some(Arc::new(FailingWhois)), auth).await;
+    let code = fetch_revision_code(s.addr, "", "abc").await;
+    assert_eq!(code, tonic::Code::Unavailable);
 }
 
 #[rstest::rstest]
@@ -797,9 +876,7 @@ async fn revisions_stream_in_chunks_with_total_and_digest() {
         .await
         .unwrap();
 
-    let mut client = FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap();
+    let client = client(s.addr).await;
     let mut request = tonic::Request::new(FetchRevisionRequest {
         revision: "abc".into(),
     });
@@ -810,7 +887,7 @@ async fn revisions_stream_in_chunks_with_total_and_digest() {
     let mut bytes = Vec::new();
     let mut first_total = None;
     let mut last_digest = String::new();
-    while let Some(chunk) = stream.message().await.unwrap() {
+    while let Some(chunk) = stream.next().await.transpose().unwrap() {
         first_total.get_or_insert(chunk.total);
         last_digest = chunk.digest.clone();
         bytes.extend_from_slice(&chunk.data);
@@ -820,16 +897,17 @@ async fn revisions_stream_in_chunks_with_total_and_digest() {
     assert_eq!(buckle_core::Digest::of(&bytes).to_string(), last_digest);
 
     let anonymous = client
-        .fetch_revision(FetchRevisionRequest {
+        .fetch_revision(tonic::Request::new(FetchRevisionRequest {
             revision: "abc".into(),
-        })
+        }))
         .await
-        .unwrap_err();
+        .err()
+        .unwrap();
     assert_eq!(anonymous.code(), tonic::Code::Unauthenticated);
 }
 
 /// The next Ack on `stream`, skipping other messages.
-async fn next_ack(stream: &mut tonic::Streaming<ServerMessage>) -> Vec<u64> {
+async fn next_ack(stream: &mut Inbound) -> Vec<u64> {
     loop {
         let m = tokio::time::timeout(std::time::Duration::from_secs(10), stream.message())
             .await
@@ -1111,13 +1189,7 @@ async fn a_unit_behind_the_watched_revision_has_not_drifted() {
         })
         .await
         .unwrap();
-    let mut again = hello("pi-1", &token, "2.0.0");
-    if let Some(agent_message::Msg::Hello(h)) = &mut again.msg {
-        h.capabilities = ["targets", "workloads", "scopes"]
-            .map(String::from)
-            .to_vec();
-    }
-    let (tx, _stream, reply) = open(s.addr, again).await;
+    let (tx, _stream, reply) = open(s.addr, hello("pi-1", &token, "2.0.0")).await;
     expect_welcome(reply);
 
     let changed = |unit: &str| ModulePlan {
@@ -1394,7 +1466,7 @@ async fn a_local_apply_is_recorded_with_who_ran_it_and_is_no_rollout_s_run() {
         ),
         ("succeeded", 2, Some("root"), None)
     );
-    let key = crate::rollout::pending_report_key("pi-1", 21);
+    let key = crate::rollout::pending_report_key("pi-1", 21, "local-1");
     let (open, latest, pending, audit) = s
         .store
         .call(move |db| {
@@ -1637,13 +1709,14 @@ async fn a_resent_report_still_pending_reaches_the_controller_again() {
     // controller reacted: the arrival is recorded and the copy is pending.
     let msg = agent_message::Msg::Result(result.clone());
     let (key, value) = (
-        crate::rollout::pending_report_key("pi-1", 9),
+        crate::rollout::pending_report_key("pi-1", 9, ""),
         crate::rollout::encode_pending_report("pi-1", 9, &msg),
     );
     let now = chrono::Utc::now();
     s.store
         .call(move |db| {
-            db.reports().first_arrival("pi-1", 9, "apply_result", now)?;
+            db.reports()
+                .first_arrival("pi-1", 9, "", "apply_result", now)?;
             db.kv().set(&key, &value)
         })
         .await
@@ -1682,7 +1755,7 @@ async fn wait_upgrade(
     panic!("{what}: {:?}", s.upgrades.get("pi-1"));
 }
 
-async fn next_upgrade(stream: &mut tonic::Streaming<ServerMessage>) -> buckle_proto::v1::Upgrade {
+async fn next_upgrade(stream: &mut Inbound) -> buckle_proto::v1::Upgrade {
     loop {
         match stream.message().await.unwrap().unwrap().msg {
             Some(server_message::Msg::Upgrade(u)) => return u,
@@ -1690,6 +1763,61 @@ async fn next_upgrade(stream: &mut tonic::Streaming<ServerMessage>) -> buckle_pr
             None => panic!("the stream ended"),
         }
     }
+}
+
+/// An agent of Buckle 2 speaks the protocol of Buckle 2. It is there to be
+/// upgraded: it is told nothing else, and what it says of the host is not
+/// taken for what Buckle 3 would find.
+#[tokio::test]
+async fn an_agent_of_buckle_2_can_only_be_upgraded() {
+    let (s, token) = identity_host(&[("role", "server"), ("nomad", "true")]).await;
+    let connection = || async {
+        s.store
+            .call(|db| db.hosts().get("pi-1"))
+            .await
+            .unwrap()
+            .unwrap()
+            .connection
+    };
+    let mut old = FleetClient::new(channel(s.addr).await);
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    tx.send(hello("pi-1", &token, "2.24.1")).await.unwrap();
+    let stream = old.session(ReceiverStream::new(rx)).await.unwrap();
+    let mut stream = Inbound::read(Box::pin(stream.into_inner()));
+    let welcome = expect_welcome(stream.message().await.unwrap().unwrap().msg.unwrap());
+    assert_eq!(
+        (welcome.stable_revision.as_str(), welcome.secrets),
+        ("", None)
+    );
+    assert_eq!(connection().await, buckle_api::Connection::Outdated);
+
+    tx.send(AgentMessage {
+        msg: Some(agent_message::Msg::Facts(Facts {
+            json: br#"{"os": {"name": "from-2"}}"#.to_vec(),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    s.upgrades
+        .request("pi-1", Some("2.24.1"), None, "ben", chrono::Utc::now())
+        .unwrap();
+    let first = stream.message().await.unwrap().unwrap().msg.unwrap();
+    assert!(
+        matches!(first, server_message::Msg::Upgrade(_)),
+        "{first:?}"
+    );
+    let facts = s
+        .store
+        .call(|db| db.hosts().facts_or_null("pi-1"))
+        .await
+        .unwrap();
+    assert!(!facts.to_string().contains("from-2"), "{facts}");
+    drop((tx, stream));
+
+    let (_tx, _stream, reply) = open(s.addr, hello("pi-1", &token, "3.0.0")).await;
+    assert_eq!(expect_welcome(reply).stable_revision, "abc");
+    assert_eq!(connection().await, buckle_api::Connection::Online);
 }
 
 #[tokio::test]
@@ -1843,9 +1971,7 @@ async fn issue(
     target: &str,
     purpose: buckle_proto::v1::IdentityPurpose,
 ) -> Result<buckle_proto::v1::IssuedIdentity, tonic::Status> {
-    let mut client = FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap();
+    let client = client(s.addr).await;
     let mut request = tonic::Request::new(buckle_proto::v1::IssueIdentityRequest {
         target: target.into(),
         purpose: purpose as i32,
@@ -1882,17 +2008,14 @@ async fn node_operation(
     cluster: &str,
     op: buckle_proto::v1::NodeOp,
 ) -> tonic::Code {
-    let mut client = FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap();
-    let mut request = tonic::Request::new(buckle_proto::v1::NodeOperationRequest {
+    let client = client(s.addr).await;
+    let (_tx, _stream, reply) = open_with(&client, hello("pi-1", token, "2.0.0")).await;
+    expect_welcome(reply);
+    let request = buckle_proto::v1::NodeOperationRequest {
         cluster: cluster.into(),
         op: op as i32,
         ..Default::default()
-    });
-    request
-        .metadata_mut()
-        .insert(buckle_proto::TOKEN_METADATA_KEY, token.parse().unwrap());
+    };
     match client.node_operation(request).await {
         Ok(_) => tonic::Code::Ok,
         Err(status) => status.code(),
@@ -1969,42 +2092,26 @@ async fn a_node_operation_is_answered_by_the_clusters_steward(
         false => identity_host(&labels).await,
     };
     // Reconnecting with the stable revision in place makes it the steward.
-    let mut again = hello(host, &token, "2.0.0");
-    if let Some(agent_message::Msg::Hello(h)) = &mut again.msg {
-        h.capabilities = ["targets", "workloads", "scopes", "node_ops"]
-            .map(String::from)
-            .to_vec();
-    }
-    let (tx, mut stream, reply) = open(s.addr, again).await;
+    let client = client(s.addr).await;
+    let (tx, mut stream, reply) = open_with(&client, hello(host, &token, "2.0.0")).await;
     expect_welcome(reply);
 
-    let asking = {
-        let (addr, token) = (s.addr, token.clone());
-        tokio::spawn(async move {
-            let mut client = FleetClient::connect(format!("http://{addr}"))
-                .await
-                .unwrap();
-            // The lease follows the Welcome; ask until the steward is known.
-            loop {
-                let mut request = tonic::Request::new(buckle_proto::v1::NodeOperationRequest {
-                    cluster: "home-nomad".into(),
-                    op: buckle_proto::v1::NodeOp::Undrain as i32,
-                    ..Default::default()
-                });
-                if !token.is_empty() {
-                    request
-                        .metadata_mut()
-                        .insert(buckle_proto::TOKEN_METADATA_KEY, token.parse().unwrap());
+    let asking = tokio::spawn(async move {
+        // The lease follows the Welcome; ask until the steward is known.
+        loop {
+            let request = buckle_proto::v1::NodeOperationRequest {
+                cluster: "home-nomad".into(),
+                op: buckle_proto::v1::NodeOp::Undrain as i32,
+                ..Default::default()
+            };
+            match client.node_operation(request).await {
+                Err(status) if status.code() == tonic::Code::Unavailable => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await
                 }
-                match client.node_operation(request).await {
-                    Err(status) if status.code() == tonic::Code::Unavailable => {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await
-                    }
-                    other => return other.map(|r| r.into_inner()),
-                }
+                other => return other,
             }
-        })
-    };
+        }
+    });
     let asked = loop {
         let next = tokio::time::timeout(std::time::Duration::from_secs(10), stream.message())
             .await
@@ -2161,6 +2268,54 @@ async fn an_agent_cannot_report_its_way_to_an_executor_identity(
     );
 }
 
+/// What a commit takes away is gone, also for a plugin whose cluster is still
+/// on the commit before it.
+#[rstest::rstest]
+#[case::still_granted("plugin.labels.role == \"server\"", true)]
+#[case::taken_away("plugin.labels.role == \"none\"", false)]
+#[tokio::test]
+async fn an_older_commit_grants_no_identity_that_the_current_one_does_not(
+    #[case] now: &str,
+    #[case] granted: bool,
+) {
+    let (s, token) = identity_host(&[("role", "server")]).await;
+    let changed = CLUSTERS.replace("plugin.labels.role == \"server\"", now);
+    build_revision_with(&s, "def", &changed).await;
+    s.store
+        .call(|db| {
+            db.kv()
+                .set(crate::store::kv::keys::STABLE_REVISION, "def")?;
+            db.hosts().set_steward("home-nomad", Some("pi-1"))?;
+            db.hosts().set_applied_revision("home-nomad", "abc")
+        })
+        .await
+        .unwrap();
+    for asked in [
+        buckle_proto::v1::IssueIdentityRequest {
+            target: "home-nomad".into(),
+            purpose: buckle_proto::v1::IdentityPurpose::Deploy as i32,
+            revision: "abc".into(),
+            ..Default::default()
+        },
+        buckle_proto::v1::IssueIdentityRequest {
+            audience: "vault".into(),
+            revision: "abc".into(),
+            ..Default::default()
+        },
+    ] {
+        let got = client(s.addr)
+            .await
+            .issue_identity(with_token(asked, &token))
+            .await;
+        let code = got.map(|_| tonic::Code::Ok).unwrap_or_else(|e| e.code());
+        let expected = match granted {
+            true => tonic::Code::Ok,
+            false => tonic::Code::PermissionDenied,
+        };
+        assert_eq!(code, expected);
+    }
+}
+
 #[rstest::rstest]
 #[case::deploys(buckle_proto::v1::IdentityPurpose::Deploy, tonic::Code::Ok)]
 #[case::never_manages_acls(buckle_proto::v1::IdentityPurpose::Acl, tonic::Code::PermissionDenied)]
@@ -2208,15 +2363,15 @@ async fn verified_tags_select_executors_and_travel_in_the_token() {
         .unwrap();
     assert_eq!(record.verified_tags, Some(vec!["tag:buckle".to_owned()]));
 
-    let mut client = FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap();
+    let client = client(s.addr).await;
     let issued = client
-        .issue_identity(buckle_proto::v1::IssueIdentityRequest {
-            target: "tagged-nomad".into(),
-            purpose: buckle_proto::v1::IdentityPurpose::Deploy as i32,
-            ..Default::default()
-        })
+        .issue_identity(tonic::Request::new(
+            buckle_proto::v1::IssueIdentityRequest {
+                target: "tagged-nomad".into(),
+                purpose: buckle_proto::v1::IdentityPurpose::Deploy as i32,
+                ..Default::default()
+            },
+        ))
         .await
         .expect("the verified tag makes it an executor")
         .into_inner();
@@ -2253,9 +2408,7 @@ async fn issue_for_audience(
     token: &str,
     audience: &str,
 ) -> Result<buckle_proto::v1::IssuedIdentity, tonic::Status> {
-    let mut client = FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap();
+    let client = client(s.addr).await;
     let mut request = tonic::Request::new(buckle_proto::v1::IssueIdentityRequest {
         audience: audience.into(),
         ..Default::default()
@@ -2369,7 +2522,6 @@ fn workload_hello(host: &str, token: &str) -> AgentMessage {
             host_id: host.into(),
             agent_version: "2.0.0".into(),
             workload_token: token.into(),
-            capabilities: vec!["targets".into()],
             ..Default::default()
         })),
     }
@@ -2437,7 +2589,10 @@ async fn an_in_cluster_executor_enrols_with_its_workload_identity() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(host.executor_of(), Some("home-nomad"));
+    assert_eq!(
+        host.workload(),
+        Some(("target:home-nomad", "default/buckle-executor"))
+    );
     assert_eq!(
         host.token_hash.as_deref(),
         Some(auth::hash_token(&first.issued_token).as_str()),
@@ -2497,6 +2652,234 @@ async fn workload_identities_are_refused_with_a_reason(
     let rejected = expect_rejected(reply);
     assert!(rejected.reason.contains(reason), "{}", rejected.reason);
     assert!(!rejected.retry);
+}
+
+/// A server whose repository has the issuer `nomad`, with the test cluster's
+/// key, and a target `inside` that takes the job `default/JOB` of it.
+async fn plugin_server() -> Server {
+    let s = server(
+        Registration::Approve,
+        None,
+        vec![AgentAuth::WorkloadIdentity],
+    )
+    .await;
+    takes_job(&s, "r1", "buckle").await;
+    s
+}
+
+/// Makes a revision the stable one whose target `inside` takes `job`.
+async fn takes_job(s: &Server, revision: &'static str, job: &str) {
+    use crate::workload::tests::{CLUSTER, jwks};
+    let keys = jwks(&[&CLUSTER]);
+    let fleet = format!(
+        "version: 3\nfleet:\n  issuers: {{ nomad: {{ keys: {keys} }} }}\n  targets:\n    inside: {{ driver: nomad, served_by: 'plugin.issuer == \"nomad\" && plugin.subject == \"default/{job}\"' }}\n"
+    );
+    build_revision_with(s, revision, &fleet).await;
+    s.store
+        .call(move |db| {
+            db.kv()
+                .set(crate::store::kv::keys::STABLE_REVISION, revision)
+        })
+        .await
+        .unwrap();
+}
+
+/// A Hello of `host` with a token for `job` that counts for `seconds`.
+fn plugin_hello(host: &str, job: &str, seconds: i64) -> AgentMessage {
+    use crate::workload::tests::{CLUSTER, mint, nomad_claims};
+    let mut claims = nomad_claims(job);
+    claims["exp"] = (chrono::Utc::now().timestamp() + seconds).into();
+    let mut hello = workload_hello(host, &mint(&CLUSTER, "k1", &claims));
+    if let Some(agent_message::Msg::Hello(h)) = &mut hello.msg {
+        h.drivers = vec![buckle_proto::v3::Driver {
+            name: "nomad".into(),
+            version: "3.1".into(),
+            traits: Some(buckle_proto::v3::Traits {
+                drains: true,
+                ..Default::default()
+            }),
+        }];
+    }
+    hello
+}
+
+async fn plugins(s: &Server) -> Vec<buckle_api::Plugin> {
+    let now = chrono::Utc::now();
+    crate::views::plugins::list(&s.store, &s.revisions, &s.guard.idle, now)
+        .await
+        .unwrap()
+}
+
+/// Waits for the end of a session, which has to come within a few seconds.
+/// Whether the server ends the session soon, and says why.
+async fn ends(stream: &mut Inbound) -> bool {
+    let end = async {
+        loop {
+            match stream.message().await {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the session ended without a word"),
+                Err(why) => return why,
+            }
+        }
+    };
+    let most = std::time::Duration::from_secs(5);
+    tokio::time::timeout(most, end)
+        .await
+        .is_ok_and(|why| why.code() == tonic::Code::Unavailable && !why.message().is_empty())
+}
+
+/// A plugin that no target takes stays connected, is listed with what would
+/// select it, and is stored nowhere. Once a target takes it, it enrols.
+#[tokio::test]
+async fn a_plugin_that_no_target_takes_waits_until_one_does() {
+    let s = plugin_server().await;
+    let (_tx, mut stream, reply) = open(s.addr, plugin_hello("p", "other", 600)).await;
+    assert_eq!(expect_welcome(reply).status, "idle");
+
+    let listed = plugins(&s).await;
+    let [p] = listed.as_slice() else {
+        panic!("{listed:?}")
+    };
+    assert_eq!(p.status.state, buckle_api::State::Waiting);
+    assert_eq!((p.machine, p.serves.len()), (false, 0));
+    assert_eq!(p.drivers[0].traits, ["drains"]);
+    assert_eq!(
+        p.selector,
+        "plugin.issuer == \"nomad\" && plugin.subject == \"default/other\""
+    );
+    let stored = s.store.call(|db| db.hosts().get("p")).await.unwrap();
+    assert!(stored.is_none());
+
+    takes_job(&s, "r2", "other").await;
+    assert!(ends(&mut stream).await, "so that it registers again");
+    let (_tx, _stream, reply) = open(s.addr, plugin_hello("p", "other", 600)).await;
+    assert_eq!(expect_welcome(reply).status, "active");
+    let listed = plugins(&s).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].subject.as_deref(), Some("default/other"));
+}
+
+/// A session ends with the token that it was opened with, unless the plugin
+/// presents a fresh one of its own. Its other calls end with it.
+#[rstest::rstest]
+#[case::not_renewed("buckle", None, true)]
+#[case::renewed("buckle", Some("buckle"), false)]
+#[case::renewed_while_idle("other", Some("other"), false)]
+#[case::with_the_token_of_another("buckle", Some("other"), true)]
+#[tokio::test]
+async fn a_session_ends_with_its_token(
+    #[case] job: &str,
+    #[case] renewed: Option<&str>,
+    #[case] over: bool,
+) {
+    let s = plugin_server().await;
+    // It counts 30 seconds longer, for clocks that differ.
+    let (tx, mut stream, reply) = open(s.addr, plugin_hello("p", job, -28)).await;
+    let issued = expect_welcome(reply).issued_token;
+    if let Some(job) = renewed {
+        tx.send(plugin_hello("p", job, 600)).await.unwrap();
+    }
+    assert_eq!(ends(&mut stream).await, over);
+    if job == "buckle" {
+        let got = issue(
+            &s,
+            &issued,
+            "inside",
+            buckle_proto::v1::IdentityPurpose::Read,
+        )
+        .await;
+        let refused = got.is_err_and(|e| e.code() == tonic::Code::Unauthenticated);
+        assert_eq!(refused, over);
+    }
+}
+
+/// The token a session gives out opens no other: that takes the cluster's word
+/// again.
+#[tokio::test]
+async fn a_plugin_cannot_connect_with_the_token_of_an_earlier_session() {
+    let s = workload_server(vec![AgentAuth::Token, AgentAuth::WorkloadIdentity]).await;
+    let token = executor_token("buckle-executor");
+    let (_tx, _stream, reply) = open(s.addr, workload_hello("p", &token)).await;
+    let issued = expect_welcome(reply).issued_token;
+    let (_tx, _stream, reply) = open(s.addr, hello("p", &issued, "3.0.0")).await;
+    let refused = expect_rejected(reply);
+    assert!(!refused.retry && refused.reason.contains("cluster's token"));
+}
+
+/// A plugin that a commit brings in is let in while that commit rolls out, as
+/// it may be the only one that can do so.
+#[tokio::test]
+async fn a_running_rollouts_revision_lets_its_plugins_in() {
+    let s = plugin_server().await;
+    let opens = async || {
+        let (_tx, _stream, reply) = open(s.addr, plugin_hello("p", "other", 600)).await;
+        expect_welcome(reply).status
+    };
+    assert_eq!(opens().await, "idle");
+    takes_job(&s, "r2", "other").await;
+    let rollout =
+        crate::store::rollouts::tests::rollout("now", "r2", buckle_api::RolloutState::Rolling);
+    s.store
+        .call(move |db| {
+            db.kv().set(crate::store::kv::keys::STABLE_REVISION, "r1")?;
+            db.rollouts().save(&rollout)
+        })
+        .await
+        .unwrap();
+    assert_eq!(opens().await, "active");
+}
+
+/// What a plugin says of a target counts only if it may serve it, and never
+/// for the machine of another.
+#[rstest::rstest]
+#[case::its_own("inside", true)]
+#[case::another_target("outside", false)]
+#[case::a_host("pi-1", false)]
+#[tokio::test]
+async fn a_plugin_reports_only_on_what_it_serves(#[case] target: &str, #[case] counts: bool) {
+    let s = plugin_server().await;
+    let (tx, mut stream, reply) = open(s.addr, plugin_hello("p", "buckle", 600)).await;
+    assert_eq!(expect_welcome(reply).status, "active");
+    s.store
+        .call(|db| {
+            db.hosts().create(&crate::store::NewHost {
+                id: "pi-1".into(),
+                status: HostStatus::Active,
+                token_hash: None,
+                auth_method: "token".into(),
+                at: chrono::Utc::now(),
+            })
+        })
+        .await
+        .unwrap();
+    let result = buckle_proto::v1::ApplyResult {
+        target: target.into(),
+        revision: "r1".into(),
+        plan_digest: "d".into(),
+        succeeded: true,
+        report_id: 7,
+        ..Default::default()
+    };
+    let msg = Some(agent_message::Msg::Result(result));
+    tx.send(AgentMessage { msg }).await.unwrap();
+    assert_eq!(next_ack(&mut stream).await, vec![7], "or it comes back");
+    let of = target.to_owned();
+    let runs = s.store.call(move |db| db.runs().for_host(&of, 10)).await;
+    assert_eq!(!runs.unwrap().is_empty(), counts);
+}
+
+/// A refused plugin that keeps trying is in the audit log once.
+#[tokio::test]
+async fn a_refused_plugin_is_audited_once() {
+    let s = plugin_server().await;
+    for _ in 0..3 {
+        let (_tx, _stream, reply) = open(s.addr, workload_hello("p", "made up")).await;
+        assert!(!expect_rejected(reply).retry);
+    }
+    let audit = s.store.call(|db| db.audit().list(&Default::default()));
+    let (audit, _) = audit.await.unwrap();
+    let refused = audit.iter().filter(|a| a.action == "plugin.refused");
+    assert_eq!(refused.count(), 1);
 }
 
 #[tokio::test]
@@ -2687,16 +3070,15 @@ async fn an_untrusted_peer_cannot_forward_an_address(#[case] trusted: &[&str]) {
     let addr = tcp_proxy(s.addr, true).await;
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     tx.send(hello("tail-1", "", "2.0.0")).await.unwrap();
-    let welcomed = match FleetClient::connect(format!("http://{addr}")).await {
-        Ok(mut client) => match client.session(ReceiverStream::new(rx)).await {
-            Ok(r) => matches!(
-                r.into_inner().message().await,
-                Ok(Some(ServerMessage {
-                    msg: Some(server_message::Msg::Welcome(_))
-                }))
-            ),
-            Err(_) => false,
-        },
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap();
+    let request = tonic::Request::new(Box::pin(ReceiverStream::new(rx)) as Said);
+    let welcomed = match Client::new(endpoint.connect_lazy()).session(request).await {
+        Ok(r) => matches!(
+            r.into_inner().next().await,
+            Some(Ok(ServerMessage {
+                msg: Some(server_message::Msg::Welcome(_))
+            }))
+        ),
         Err(_) => false,
     };
     assert!(!welcomed, "the header is not read from an untrusted peer");
@@ -2735,17 +3117,11 @@ async fn stack_host_of(
         std::fs::create_dir_all(dir).unwrap();
     }
     for name in ["state", "token", "other"] {
-        std::fs::write(secrets.join(name), format!("{name}-value")).unwrap();
+        std::fs::write(secrets.join(name), format!("{name}-value-for-the-tests")).unwrap();
     }
     std::fs::write(stack.join("unit.yaml"), config).unwrap();
     std::fs::write(stack.join("main.tf"), "locals {}\n").unwrap();
     enrolled_host(s, "pi-1", "boot", STACKS, reported, labels).await
-}
-
-async fn stacks_client(s: &Server) -> FleetClient<tonic::transport::Channel> {
-    FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap()
 }
 
 fn with_token<T>(message: T, token: &str) -> tonic::Request<T> {
@@ -2756,91 +3132,98 @@ fn with_token<T>(message: T, token: &str) -> tonic::Request<T> {
     request
 }
 
-fn stack_run(stack: &str, run: &str) -> buckle_proto::v1::StackRun {
-    buckle_proto::v1::StackRun {
-        stack: stack.into(),
-        run_id: run.into(),
-        ..Default::default()
+/// What a run of `dns` keeps.
+fn part(run: &str, what: v3::part::What) -> v3::Part {
+    v3::Part {
+        run: run.into(),
+        target: "home".into(),
+        unit: "terraform/dns".into(),
+        what: Some(what),
     }
 }
 
-fn opening(
-    stack: &str,
-    run: &str,
-    operation: buckle_proto::v1::StackOperation,
-) -> buckle_proto::v1::OpenStackRequest {
-    buckle_proto::v1::OpenStackRequest {
-        run: Some(stack_run(stack, run)),
-        operation: operation as i32,
+/// A state that replaces version `replaces`, in two parts.
+fn state_parts(run: &str, replaces: u64, state: &[u8], encrypted: bool) -> Vec<v3::Part> {
+    use v3::part::What;
+    let (head, tail) = state.split_at(1);
+    let head = v3::Version {
+        replaces,
+        data: head.to_vec(),
+        encrypted,
         ..Default::default()
+    };
+    let tail = v3::Version {
+        data: tail.to_vec(),
+        digest: buckle_core::Digest::of(state).to_string(),
+        ..Default::default()
+    };
+    vec![
+        part(run, What::State(head)),
+        v3::Part {
+            what: Some(What::State(tail)),
+            ..Default::default()
+        },
+    ]
+}
+
+/// The newest state of `unit` and its version.
+async fn newest_state(
+    client: &Client,
+    unit: &str,
+    token: &str,
+) -> Result<(u64, Vec<u8>), tonic::Status> {
+    let asked = v3::Ref {
+        what: Some(v3::r#ref::What::State(v3::Newest {})),
+        target: "home".into(),
+        unit: unit.into(),
+        ..Default::default()
+    };
+    let chunks = client.state(with_token(asked, token)).await?;
+    let mut chunks = chunks.into_inner();
+    let (mut version, mut state) = (0, Vec::new());
+    while let Some(chunk) = chunks.message().await? {
+        version = version.max(chunk.version);
+        state.extend(chunk.data);
     }
+    Ok((version, state))
 }
 
-/// A state in two parts.
-fn state_parts(
-    run: &str,
-    serial: u64,
-    replace: bool,
-) -> impl futures::Stream<Item = buckle_proto::v1::StackStatePart> + use<> {
-    let state = serde_json::json!({
-        "serial": serial, "lineage": format!("l{serial}"), "encrypted_data": "x",
-    });
-    let state = state.to_string().into_bytes();
-    let (head, tail) = state.split_at(5);
-    futures::stream::iter([
-        buckle_proto::v1::StackStatePart {
-            run: Some(stack_run("dns", run)),
-            replace,
-            data: head.to_vec(),
-            ..Default::default()
-        },
-        buckle_proto::v1::StackStatePart {
-            data: tail.to_vec(),
-            digest: buckle_core::Digest::of(&state).to_string(),
-            ..Default::default()
-        },
-    ])
-}
-
-/// Only a host the runner selects gets a stack's secrets, by what the server
-/// knows of it, and only those the stack references.
+/// Only a host that serves the stack's target gets its secrets and its state,
+/// by what the server knows of it, and only the secrets that it uses.
 #[rstest::rstest]
 #[case::runner(&[], &[("role", "runner")], "dns", tonic::Code::Ok)]
 #[case::outsider(&[], &[("role", "server")], "dns", tonic::Code::PermissionDenied)]
 #[case::says_so_itself(&[("role", "runner")], &[], "dns", tonic::Code::PermissionDenied)]
 #[case::unknown_stack(&[], &[("role", "runner")], "web", tonic::Code::PermissionDenied)]
 #[tokio::test]
-async fn a_stack_is_opened_by_its_runner_only(
+async fn a_stack_is_given_to_its_runner_only(
     #[case] reported: &[(&str, &str)],
     #[case] labels: &[(&str, &str)],
     #[case] stack: &str,
     #[case] expected: tonic::Code,
 ) {
-    use buckle_proto::v1::StackOperation;
     let (s, token) = stack_host(reported, labels).await;
-    let mut client = stacks_client(&s).await;
-    let request = with_token(opening(stack, "r1", StackOperation::Plan), &token);
-    match client.open_stack(request).await {
-        Ok(opened) => {
+    let client = client(s.addr).await;
+    let unit = format!("terraform/{stack}");
+    let secrets = FetchSecretsRequest {
+        target: "home".into(),
+        unit: unit.clone(),
+        ..Default::default()
+    };
+    let given = client.fetch_secrets(with_token(secrets, &token)).await;
+    let state = newest_state(&client, &unit, &token).await;
+    match given {
+        Ok(given) => {
             assert_eq!(expected, tonic::Code::Ok);
-            let mut names: Vec<String> = opened
-                .into_inner()
-                .secrets
-                .unwrap()
-                .secrets
-                .into_iter()
-                .map(|s| s.name)
-                .collect();
+            let given = given.into_inner().secrets;
+            let mut names: Vec<_> = given.iter().map(|s| s.name.as_str()).collect();
             names.sort();
             assert_eq!(names, ["STATE", "TOKEN"]);
+            assert_eq!(state.unwrap(), (0, Vec::new()));
         }
         Err(status) => {
             assert_eq!(status.code(), expected);
-            let read = with_token(stack_run(stack, "r1"), &token);
-            assert_eq!(
-                client.read_stack_state(read).await.unwrap_err().code(),
-                expected
-            );
+            assert_eq!(state.unwrap_err().code(), expected);
             let denied = s
                 .store
                 .call(move |db| {
@@ -2857,11 +3240,49 @@ async fn a_stack_is_opened_by_its_runner_only(
     }
 }
 
-/// The run's token says which stack runs and what it does. A server that
-/// signs none refuses the run before it locks the stack.
+/// A host that the current revision no longer lets in gets nothing by naming
+/// an older one, even where it still fetches that.
+#[tokio::test]
+async fn a_host_that_no_longer_serves_a_target_cannot_go_by_an_older_revision() {
+    let (s, token) = stack_host(&[], &[("role", "runner")]).await;
+    let elsewhere = STACKS.replace("== \"runner\"", "== \"server\"");
+    assert_ne!(elsewhere, STACKS);
+    build_revision_with(&s, "new", &elsewhere).await;
+    s.store
+        .call(|db| {
+            db.kv()
+                .set(crate::store::kv::keys::STABLE_REVISION, "new")?;
+            // It may fetch what a rollout would go back to.
+            let mut live = crate::store::rollouts::tests::rollout(
+                "now",
+                "new",
+                buckle_api::RolloutState::Rolling,
+            );
+            live.runtime.previous_stable = Some("abc".into());
+            db.rollouts().save(&live)?;
+            db.rollouts()
+                .save_host(&crate::store::rollouts::tests::host_row(
+                    "now", "pi-1", "new",
+                ))
+        })
+        .await
+        .unwrap();
+    let asked = FetchSecretsRequest {
+        target: "home".into(),
+        unit: "terraform/dns".into(),
+        revision: "abc".into(),
+        ..Default::default()
+    };
+    let client = client(s.addr).await;
+    let refused = client.fetch_secrets(with_token(asked, &token)).await;
+    let refused = refused.unwrap_err();
+    assert!(refused.message().contains("served_by"), "{refused}");
+}
+
+/// The token says which stack runs and what it does. The one that may change
+/// things is for the run that holds the lock alone.
 #[tokio::test]
 async fn a_run_of_a_stack_with_an_identity_is_given_its_token() {
-    use buckle_proto::v1::StackOperation;
     let config = format!("{STACK}  identity: {{ audience: cloud }}\n");
     let labels = [("role", "runner")];
     let issuer = crate::stacks::StackIssuer::testing();
@@ -2870,108 +3291,138 @@ async fn a_run_of_a_stack_with_an_identity_is_given_its_token() {
         let (auth, guard) = (vec![AgentAuth::Token], SessionGuard::default());
         server_signing(Registration::Auto, None, auth, guard, agents, issuer)
     };
+    let claim = |purpose: IdentityPurpose, run: &str| IssueIdentityRequest {
+        purpose: purpose as i32,
+        target: "home".into(),
+        unit: "terraform/dns".into(),
+        run_id: run.into(),
+        ..Default::default()
+    };
     let s = with_issuer(Some(issuer.clone())).await;
     let (s, token) = stack_host_of(s, &config, &[], &labels).await;
-    let mut client = stacks_client(&s).await;
-    for (operation, subject) in [
-        (StackOperation::Plan, "stack:dns:plan"),
-        (StackOperation::Apply, "stack:dns:apply"),
+    let client = client(s.addr).await;
+    s.holds("apply-1").await;
+    for (purpose, run, subject) in [
+        (IdentityPurpose::Plan, "", Some("stack:dns:plan")),
+        (IdentityPurpose::Apply, "apply-1", Some("stack:dns:apply")),
+        (IdentityPurpose::Apply, "apply-2", None),
     ] {
-        let request = with_token(opening("dns", "r1", operation), &token);
-        let opened = client.open_stack(request).await.unwrap().into_inner();
-        let given = opened.secrets.unwrap().secrets;
-        let given = given
-            .into_iter()
-            .find(|s| s.name == buckle_core::stacks::IDENTITY_TOKEN)
-            .expect("a token");
-        let claims = issuer.verified(std::str::from_utf8(&given.value).unwrap(), "cloud");
-        assert_eq!(claims["sub"], subject);
+        let issued = client.issue_identity(with_token(claim(purpose, run), &token));
+        let issued = issued.await.ok().map(|i| i.into_inner().token);
+        let given = issued.map(|t| issuer.verified(&t, "cloud")["sub"].clone());
+        assert_eq!(given, subject.map(Into::into), "{purpose:?} {run}");
     }
 
     let (s, token) = stack_host_of(with_issuer(None).await, &config, &[], &labels).await;
-    let mut client = stacks_client(&s).await;
-    let apply = with_token(opening("dns", "r1", StackOperation::Apply), &token);
-    let refused = client.open_stack(apply).await.unwrap_err();
+    let client = Client::new(channel(s.addr).await);
+    let plan = claim(IdentityPurpose::Plan, "");
+    let refused = client.issue_identity(with_token(plan, &token)).await;
+    let refused = refused.unwrap_err();
     assert!(refused.message().contains("stacks.identity"), "{refused}");
-    // Nothing was locked, so an import, which needs no token, goes ahead.
-    let import = with_token(opening("dns", "r2", StackOperation::Import), &token);
-    let opened = client.open_stack(import).await.unwrap().into_inner();
-    let names: Vec<String> = opened
-        .secrets
-        .unwrap()
-        .secrets
-        .into_iter()
-        .map(|s| s.name)
-        .collect();
-    assert!(!names.contains(&buckle_core::stacks::IDENTITY_TOKEN.to_owned()));
 }
 
+/// A state is kept for the run that has the lock, in place of the version it
+/// names. What a driver did not encrypt, the server does, whatever it is told.
+#[rstest::rstest]
+#[case::encrypted_by_its_driver(true, [r#"{"encrypted_data":"1"}"#, r#"{"encrypted_data":"2"}"#], true)]
+#[case::encrypted_by_the_server(false, ["one", "two"], false)]
+#[case::only_said_to_be_encrypted(true, [r#"{"serial":1}"#, r#"{"serial":2}"#], false)]
 #[tokio::test]
-async fn a_run_saves_a_stacks_state_while_it_holds_the_lock() {
-    use buckle_proto::v1::{CloseStackRequest, StackOperation as Operation};
+async fn a_run_keeps_a_state_while_it_holds_the_lock(
+    #[case] encrypted: bool,
+    #[case] states: [&str; 2],
+    #[case] as_it_came: bool,
+) {
+    let [one, two] = states.map(str::as_bytes);
     let (s, token) = stack_host(&[], &[("role", "runner")]).await;
-    let mut client = stacks_client(&s).await;
-    let opener = client.clone();
-    let open = async |run: &str, operation| {
-        opener
-            .clone()
-            .open_stack(with_token(opening("dns", run, operation), &token))
-            .await
+    let client = client(s.addr).await;
+    let write = async |run: &str, replaces: u64, state: &[u8]| {
+        let parts = state_parts(run, replaces, state, encrypted);
+        let kept = client.write(with_token(parts, &token)).await;
+        kept.map(|k| k.into_inner().version).map_err(|e| e.code())
     };
-    // A plan holds nothing, so it saves nothing.
-    open("plan", Operation::Plan).await.unwrap();
-    let unlocked = client
-        .write_stack_state(with_token(state_parts("plan", 1, false), &token))
-        .await;
-    assert_eq!(
-        unlocked.unwrap_err().code(),
-        tonic::Code::FailedPrecondition
-    );
+    let refused = Err(tonic::Code::FailedPrecondition);
+    assert_eq!(write("apply-1", 0, one).await, refused, "no lock");
 
-    open("a1", Operation::Apply).await.unwrap();
-    let busy = open("a2", Operation::Apply).await.unwrap_err();
-    assert!(busy.message().contains("locked"), "{busy}");
-    assert!(
-        busy.message().contains("unlock the stack"),
-        "the runner gets the advice, too"
-    );
+    s.holds("apply-1").await;
+    assert_eq!(write("apply-2", 0, one).await, refused, "another's lock");
+    assert_eq!(write("apply-1", 0, one).await, Ok(1));
+    assert_eq!(write("apply-1", 0, two).await, refused, "outdated");
+    assert_eq!(write("apply-1", 0, one).await, Ok(1), "sent again");
+    assert_eq!(write("apply-1", 1, two).await, Ok(2));
+    let state = newest_state(&client, "terraform/dns", &token).await;
+    assert_eq!(state.unwrap(), (2, two.to_vec()));
+    let (_, kept) = s.stacks.read("dns").await.unwrap().unwrap();
+    assert_eq!(kept == two, as_it_came, "what is in the store");
+}
 
-    let kept = client
-        .write_stack_state(with_token(state_parts("a1", 1, false), &token))
-        .await
-        .unwrap();
-    assert!(kept.into_inner().stored);
-    // An apply never replaces a state by an unrelated one, whatever it asks.
-    let unrelated = client
-        .write_stack_state(with_token(state_parts("a1", 2, true), &token))
-        .await;
-    assert!(unrelated.is_err());
-    let closed = client
-        .close_stack(with_token(
-            CloseStackRequest {
-                run: Some(stack_run("dns", "a1")),
-                ..Default::default()
-            },
-            &token,
-        ))
-        .await
-        .unwrap();
-    assert!(closed.into_inner().stored);
-
-    open("i1", Operation::Import).await.unwrap();
-    client
-        .write_stack_state(with_token(state_parts("i1", 2, true), &token))
-        .await
-        .unwrap();
-    let mut chunks = client
-        .read_stack_state(with_token(stack_run("dns", "plan"), &token))
-        .await
-        .unwrap()
-        .into_inner();
-    let mut state = Vec::new();
-    while let Some(chunk) = chunks.message().await.unwrap() {
-        state.extend(chunk.data);
+/// The end of an Apply gives the lock back, except where the plugin ended
+/// first and the Apply had begun: nobody knows what that did last.
+#[rstest::rstest]
+#[case::ended(true, false, false)]
+#[case::cut(true, true, true)]
+#[case::cut_before_it_began(false, true, false)]
+#[tokio::test]
+async fn an_apply_that_was_cut_leaves_its_unit_locked(
+    #[case] begun: bool,
+    #[case] cut: bool,
+    #[case] locked: bool,
+) {
+    let (s, token) = stack_host(&[], &[("role", "runner")]).await;
+    let (tx, mut stream, reply) = open(s.addr, hello("pi-1", &token, "3.0.0")).await;
+    expect_welcome(reply);
+    s.holds("apply-1").await;
+    if begun {
+        let parts = state_parts("apply-1", 0, b"one", true);
+        let client = client(s.addr).await;
+        client.write(with_token(parts, &token)).await.unwrap();
     }
-    let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
-    assert_eq!(state["serial"], 2);
+    let result = buckle_proto::v1::ApplyResult {
+        target: buckle_core::stacks::target("dns"),
+        run_id: "apply-1".into(),
+        revision: "abc".into(),
+        report_id: 7,
+        cut,
+        ..Default::default()
+    };
+    let msg = Some(agent_message::Msg::Result(result));
+    tx.send(AgentMessage { msg }).await.unwrap();
+    assert_eq!(next_ack(&mut stream).await, vec![7]);
+    let lock = s.stacks.locked("dns").await.unwrap();
+    assert_eq!(lock.is_some_and(|l| l.unsure), locked);
+    let holder = crate::stacks::Holder {
+        host: "pi-1".into(),
+        run: "apply-2".into(),
+    };
+    let next = s
+        .stacks
+        .lock("dns", &holder, "apply", "abc", chrono::Utc::now());
+    assert_eq!(next.await.is_err(), locked);
+}
+
+/// An import has no Apply, so it asks for the lock itself.
+#[tokio::test]
+async fn an_import_takes_the_lock_and_gives_it_back() {
+    let (s, token) = stack_host(&[], &[("role", "runner")]).await;
+    let client = client(s.addr).await;
+    let (_tx, _inbound, _) = open_with(&client, hello("pi-1", &token, "3.0.0")).await;
+    let ask = |run: &str| v3::Ask {
+        scope: Some(v3::Scope {
+            target: "home".into(),
+            units: vec!["terraform/dns".into()],
+            ..Default::default()
+        }),
+        run: run.into(),
+        user: "ben".into(),
+        ..Default::default()
+    };
+    assert_eq!(client.lock(ask("import-1")).await.unwrap().version, 0);
+    let busy = client.lock(ask("import-2")).await.unwrap_err();
+    assert!(busy.message().contains("locked"), "{busy}");
+    assert!(busy.message().contains("unlock the unit"), "with advice");
+
+    let parts = state_parts("import-1", 0, b"one", true);
+    client.write(with_token(parts, &token)).await.unwrap();
+    assert_eq!(client.unlock(ask("import-1")).await.unwrap().version, 1);
+    assert_eq!(client.lock(ask("import-2")).await.unwrap().version, 1);
 }

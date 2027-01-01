@@ -1,6 +1,10 @@
-//! The gRPC protocol between Buckle agents and the Buckle server, generated
-//! from `proto/buckle/v1/fleet.proto` with tonic, and the one the command
-//! line speaks to the agent on its own host (`proto/buckle/v1/local.proto`).
+//! The gRPC protocols of Buckle, generated with tonic:
+//! * [`v3`], which a plugin speaks to the server (`proto/buckle/v3`);
+//! * [`v1`], the messages that the server's controller and the agent's session
+//!   are written in, which [`bridge`] carries over v3. As a protocol of its
+//!   own it only serves to upgrade agents of Buckle 2;
+//! * the one the command line speaks to the agent on its own host
+//!   (`proto/buckle/v1/local.proto`).
 //!
 //! Conventions:
 //! * Revision and digest fields are hex strings.
@@ -13,6 +17,9 @@
 //! * Messages carrying secret values or tokens (SecretValue, SecretBundle,
 //!   Welcome, Assign, Hello, HostUpdate) have Debug impls that show names and
 //!   fingerprints only, never values or tokens.
+
+pub mod bridge;
+pub mod v3;
 
 pub mod v1 {
     tonic::include_proto!("buckle.v1");

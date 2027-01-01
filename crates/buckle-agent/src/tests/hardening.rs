@@ -583,6 +583,7 @@ async fn a_host_update_reaches_a_connected_agent() {
     let session = h.sessions.accept().await;
     session
         .send(pb::server_message::Msg::Welcome(pb::Welcome {
+            session_id: "s1".into(),
             status: "pending".into(),
             ..Default::default()
         }))
@@ -753,7 +754,7 @@ async fn an_engine_stale_plan_is_reported_as_a_stale_plan_not_a_failure() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_apply_re_plans_with_the_select_of_the_approved_plan() {
+async fn an_apply_covers_the_units_it_names() {
     let fake = FakeHost::new();
     let plan = plan_with_changes(&rev("rev1"), 1);
     fake.with_plans(&rev("rev1"), vec![plan.clone()]);
@@ -766,28 +767,18 @@ async fn an_apply_re_plans_with_the_select_of_the_approved_plan() {
     session.send(welcome(None, None)).await;
     let digest = h.fleet.add_revision("rev1", bundle(FLEET_YAML));
     session.send(assign("rev1", &digest)).await;
-    let select = "task.tags contains \"network\"";
     session
         .send(pb::server_message::Msg::Plan(pb::RequestPlan {
             target: String::new(),
             workload: String::new(),
             revision: "rev1".into(),
-            select: select.into(),
+            units: vec!["m".into(), "n".into()],
         }))
         .await;
     session.expect(plan_result).await;
-    // An older server does not echo the select: the agent remembers it.
-    session
-        .send(pb::server_message::Msg::Apply(apply(
-            "rev1",
-            plan.digest.as_str(),
-        )))
-        .await;
-    assert!(session.expect(apply_result).await.succeeded);
-    // A server that echoes it is followed.
     session
         .send(pb::server_message::Msg::Apply(pb::Apply {
-            select: "unit.id == \"m\"".into(),
+            units: vec!["m".into()],
             ..apply("rev1", plan.digest.as_str())
         }))
         .await;
@@ -803,8 +794,7 @@ async fn an_apply_re_plans_with_the_select_of_the_approved_plan() {
     assert_eq!(
         selects,
         vec![
-            Some(select.to_owned()),
-            Some(select.to_owned()),
+            Some(r#"unit.id == "m" || unit.id == "n""#.to_owned()),
             Some("unit.id == \"m\"".to_owned())
         ]
     );
@@ -916,6 +906,7 @@ async fn a_stable_revision_that_does_not_match_its_named_digest_is_not_cached() 
     let mut session = h.sessions.accept().await;
     session
         .send(pb::server_message::Msg::Welcome(pb::Welcome {
+            session_id: "s1".into(),
             stable_revision: "stable1".into(),
             stable_tree_digest: wrong,
             status: "active".into(),
@@ -933,6 +924,7 @@ async fn a_stable_revision_that_does_not_match_its_named_digest_is_not_cached() 
     let session = h.sessions.accept().await;
     session
         .send(pb::server_message::Msg::Welcome(pb::Welcome {
+            session_id: "s1".into(),
             stable_revision: "stable1".into(),
             stable_tree_digest: digest,
             status: "active".into(),
@@ -1035,6 +1027,7 @@ async fn the_watchdog_fallback_survives_a_new_stable_revision() {
             ..Default::default()
         }))
         .await;
+    session.send(request_plan("stable2")).await;
     wait_until(|| store.has_revision(&rev("stable2"))).await;
     assert!(store.has_revision(&rev("stable1")));
     assert_eq!(
@@ -1094,6 +1087,7 @@ async fn a_revision_assigned_again_later_has_its_files_again() {
     for (now, before) in [(one, None), (two, Some(one)), (one, Some(two))] {
         let digest = h.fleet.add_revision(now, bundle(FLEET_YAML));
         session.send(assign(now, &digest)).await;
+        session.send(request_plan(now)).await;
         wait_until(|| {
             store.has_revision(&rev(now)) && before.is_none_or(|b| !store.has_revision(&rev(b)))
         })
@@ -1115,11 +1109,13 @@ async fn secrets_of_a_revision_that_never_arrived_are_pruned_once_unwanted() {
             vec![secret("db", b"hunter2", "01020304")],
         ))
         .await;
+    session.send(request_plan("rev-gone")).await;
     session.expect(plan_result).await;
     let secrets = h.state_dir().join("secrets/rev-gone.cbor");
     assert!(secrets.is_file());
     let digest = h.fleet.add_revision("rev2", bundle(FLEET_YAML));
     session.send(assign("rev2", &digest)).await;
+    session.send(request_plan("rev2")).await;
     let store = Store::new(h.state_dir());
     wait_until(|| store.has_revision(&rev("rev2"))).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1202,6 +1198,7 @@ async fn a_local_rollback_renders_the_stable_revision_with_both_revisions_secret
     let mut session = h.sessions.accept().await;
     session
         .send(pb::server_message::Msg::Welcome(pb::Welcome {
+            session_id: "s1".into(),
             stable_revision: "stable1".into(),
             status: "active".into(),
             secrets: Some(pb::SecretBundle {
@@ -1275,6 +1272,7 @@ async fn an_upgrade_when_idle_waits_for_queued_operations(#[case] when_idle: boo
         }))
         .await;
     session.send(assign("rev2", &later)).await;
+    session.send(request_plan("rev2")).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     runner.release.notify_one();
     assert_eq!(h.join().await.expect("exits after upgrading"), 0);
@@ -1364,6 +1362,7 @@ async fn a_pending_host_caches_the_stable_revision_only_once_it_is_active() {
     let mut session = h.sessions.accept().await;
     session
         .send(pb::server_message::Msg::Welcome(pb::Welcome {
+            session_id: "s1".into(),
             stable_revision: "stable1".into(),
             status: "pending".into(),
             ..Default::default()
@@ -1419,7 +1418,6 @@ async fn an_executor_plans_applies_and_checks_a_cluster_target_beside_its_host()
     })
     .await;
     let mut session = h.sessions.accept().await;
-    assert!(session.hello.capabilities.contains(&"targets".to_owned()));
     session.send(welcome(None, None)).await;
     let job = r#"{"ID": "paste", "Type": "service", "TaskGroups": [{"Name": "api", "Count": 1, "Tasks": [{"Name": "paste"}]}]}"#;
     let digest = h.fleet.add_revision(
@@ -1441,7 +1439,7 @@ async fn an_executor_plans_applies_and_checks_a_cluster_target_beside_its_host()
             target: "home-nomad".into(),
             workload: String::new(),
             revision: "rev1".into(),
-            select: String::new(),
+            units: Vec::new(),
         }))
         .await;
     let planned = session.expect(plan_result).await;
@@ -1527,7 +1525,7 @@ async fn targeted_work_without_its_assignment_fails_with_a_reason() {
             target: "home-nomad".into(),
             workload: String::new(),
             revision: "rev1".into(),
-            select: String::new(),
+            units: Vec::new(),
         }))
         .await;
     let refused = session.expect(plan_result).await;
@@ -1549,15 +1547,26 @@ async fn an_in_cluster_executor_presents_its_current_workload_identity() {
         ..Default::default()
     })
     .await;
-    let first = h.sessions.accept().await;
+    let mut first = h.sessions.accept().await;
     assert_eq!(first.hello.workload_token, "jwt-one");
+    let offered: Vec<_> = first.hello.drivers.iter().map(|d| &*d.name).collect();
+    assert!(
+        offered.contains(&"nomad") && !offered.contains(&"host"),
+        "the machine that it happens to be on is not its own: {offered:?}"
+    );
     assert_eq!(first.hello.host_id, "test-host");
     first.send(welcome(None, Some("session-token"))).await;
     let store = Store::new(h.state_dir());
     wait_until(|| store.read_token().ok().flatten().as_deref() == Some("session-token")).await;
 
-    // The scheduler rotated the token; the next session presents the new one.
+    // The scheduler renews the token: the agent presents it at once, and in
+    // the sessions that follow.
     std::fs::write(&token_file, "jwt-two").unwrap();
+    let fresh = first.expect(|m| match m {
+        pb::agent_message::Msg::Hello(h) => Some(h.workload_token.clone()),
+        _ => None,
+    });
+    assert_eq!(fresh.await, "jwt-two");
     drop(first);
     let second = h.sessions.accept().await;
     assert_eq!(second.hello.workload_token, "jwt-two");

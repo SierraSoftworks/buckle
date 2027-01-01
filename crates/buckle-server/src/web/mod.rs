@@ -50,6 +50,8 @@ pub struct AppState {
     pub server_version: String,
     /// Live agent sessions, so forgetting a host closes its stream.
     pub agent_sessions: Arc<crate::grpc::LiveSessions>,
+    /// The plugins that are connected and that no target takes.
+    pub idle: Arc<crate::grpc::IdlePlugins>,
     /// Agent upgrades requested here, sent on the hosts' sessions.
     pub upgrades: Arc<crate::upgrades::AgentUpgrades>,
     /// Join commands for new hosts, shared with the gRPC enrolment.
@@ -118,6 +120,7 @@ impl AppState {
             secure_cookies,
             server_version,
             agent_sessions: Default::default(),
+            idle: Default::default(),
             upgrades: Default::default(),
             joins: Default::default(),
             sse_recheck: std::time::Duration::from_secs(30),

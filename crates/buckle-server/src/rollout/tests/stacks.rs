@@ -124,6 +124,24 @@ async fn applied(h: &Harness, stack: (&str, &str)) {
     h.wait_state(&id, RolloutState::Completed).await;
 }
 
+/// A plugin that lives in a cluster runs stacks as a host does.
+#[tokio::test(start_paused = true)]
+async fn a_stack_runs_on_a_plugin_inside_a_cluster() {
+    let mut h = Harness::new().await;
+    h.enrol_executor("inside", "nomad").await;
+    h.script("inside", |s| {
+        s.target_digest = Some("stack-plan".into());
+    });
+    has_opentofu(&h, "inside", "1.10.0").await;
+    h.connect("inside", None);
+    let inside = "  targets:\n    home: { driver: terraform, served_by: 'plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }\n";
+    h.revision_with("r1", ONE_PHASE, inside, &[DNS, TF]).await;
+    let id = h.start("r1").await;
+    planned_and_approved(&h, &id, "stack:dns").await;
+    h.wait_state(&id, RolloutState::Completed).await;
+    assert_eq!(applies_to(&h, "stack:dns").remove(0).0, "inside");
+}
+
 /// The first apply of a stack asks even in a phase that does not, what reads
 /// from it waits, and what does not goes ahead.
 #[tokio::test(start_paused = true)]
@@ -368,6 +386,124 @@ async fn an_apply_never_moves_to_another_host() {
     );
 }
 
+/// The stack is locked before its runner hears of the apply. Where somebody
+/// else has the lock, the row says who, and the runner is not told.
+#[tokio::test(start_paused = true)]
+async fn a_stack_somebody_else_holds_is_not_applied() {
+    let h = fleet(Some("1.10.0")).await;
+    h.revision_with("r1", ONE_PHASE, RUNNERS, &[DNS, TF]).await;
+    let import = crate::stacks::Holder {
+        host: "pi-9".into(),
+        run: "import".into(),
+    };
+    let now = h.clock.now();
+    let held = h.states.lock("dns", &import, "import", "r1", now).await;
+    held.unwrap();
+    let id = h.start("r1").await;
+    planned_and_approved(&h, &id, "stack:dns").await;
+    let (_, rows) = h
+        .wait(&id, "the stack failing", |_, hs| {
+            host(hs, "stack:dns").state == HostPhase::Failed
+        })
+        .await;
+    let error = host(&rows, "stack:dns").runtime.error.clone().unwrap();
+    assert!(error.contains("import on pi-9"), "{error}");
+    assert!(applies_to(&h, "stack:dns").is_empty());
+
+    let over = h.states.finish("dns", &import, h.clock.now()).await;
+    assert!(over.unwrap());
+    h.command(Command::Retry {
+        rollout: id.clone(),
+        host: "stack:dns".into(),
+        workload: String::new(),
+        note: String::new(),
+    })
+    .await
+    .unwrap();
+    h.wait_state(&id, RolloutState::Completed).await;
+}
+
+/// A runner that comes back says which runs it knows. An apply that it never
+/// got is sent again, as the run that holds the lock; one that it knows is
+/// waited for. One that it had begun and knows nothing of is never run twice:
+/// it fails, and the unit stays locked until somebody has looked.
+#[rstest]
+#[case::lost(false, false)]
+#[case::known(true, false)]
+#[case::begun_and_lost(false, true)]
+#[tokio::test(start_paused = true)]
+async fn an_apply_that_its_runner_never_got_is_sent_again(
+    #[case] known: bool,
+    #[case] begun: bool,
+) {
+    let mut h = fleet(Some("1.10.0")).await;
+    h.revision_with("r1", ONE_PHASE, RUNNERS, &[DNS, TF]).await;
+    h.script("pi-1", |s| s.silent_target_apply = true);
+    let id = h.start("r1").await;
+    planned_and_approved(&h, &id, "stack:dns").await;
+    h.wait(&id, "the stack applying", |_, hs| {
+        host(hs, "stack:dns").state == HostPhase::Applying
+    })
+    .await;
+    h.disconnect("pi-1");
+    h.script("pi-1", |s| s.silent_target_apply = false);
+    let apply = applies_to(&h, "stack:dns")[0].1.clone();
+    let first = apply.run_id.clone();
+    if begun {
+        let at = h.clock.now();
+        let run = crate::store::RunRecord {
+            id: String::new(),
+            host: "stack:dns".into(),
+            rollout: Some(id.clone()),
+            revision: "r1".into(),
+            plan_digest: apply.plan_digest,
+            started_at: at,
+            finished_at: at,
+            outcome: crate::store::RUNNING.into(),
+            changes: 0,
+            removals: 0,
+            error: None,
+            trace_id: None,
+            outcome_json: None,
+            action: None,
+            local: None,
+        };
+        let began = h.store.call(move |db| db.runs().add(&run).map(|_| ()));
+        began.await.unwrap();
+    }
+    h.attach("pi-1");
+    h.handle.connected(Connected {
+        host: "pi-1".into(),
+        applied_revision: None,
+        known_revision: None,
+        last_plan_digest: None,
+        unreported_apply_revisions: Vec::new(),
+        unreported_runs: Some(known.then(|| first.clone()).into_iter().collect()),
+        new_session: true,
+        boot_id: None,
+        dns_name: None,
+    });
+    if known {
+        h.idle(60).await;
+        assert_eq!(applies_to(&h, "stack:dns").len(), 1);
+        return;
+    }
+    if begun {
+        h.wait(&id, "the stack failing", |_, hs| {
+            host(hs, "stack:dns").state == HostPhase::Failed
+        })
+        .await;
+        h.idle(60).await;
+        assert_eq!(applies_to(&h, "stack:dns").len(), 1);
+        assert!(h.states.locked("dns").await.unwrap().is_some());
+        return;
+    }
+    h.wait_state(&id, RolloutState::Completed).await;
+    let applies = applies_to(&h, "stack:dns");
+    let runs: Vec<_> = applies.iter().map(|(_, a)| a.run_id.as_str()).collect();
+    assert_eq!(runs, [first.as_str(); 2]);
+}
+
 /// An apply plans again first; one that cannot has applied nothing.
 #[tokio::test(start_paused = true)]
 async fn an_apply_that_cannot_plan_fails_the_stack_and_a_retry_plans_it_again() {
@@ -375,7 +511,7 @@ async fn an_apply_that_cannot_plan_fails_the_stack_and_a_retry_plans_it_again() 
     h.revision_with("r1", ONE_PHASE, RUNNERS, &[DNS, TF, WEB])
         .await;
     h.script("pi-1", |s| {
-        s.stack_apply_error = Some("the provider is down".into())
+        s.apply_plan_error = Some(("stack:dns", "the provider is down".into()))
     });
     let id = h.start("r1").await;
     planned_and_approved(&h, &id, "stack:dns").await;
@@ -392,7 +528,7 @@ async fn an_apply_that_cannot_plan_fails_the_stack_and_a_retry_plans_it_again() 
         !host(&rows, "web-1").runtime.applied,
         "it reads from the stack that failed"
     );
-    h.script("pi-1", |s| s.stack_apply_error = None);
+    h.script("pi-1", |s| s.apply_plan_error = None);
     h.command(Command::Retry {
         rollout: id.clone(),
         host: "stack:dns".into(),
@@ -414,8 +550,8 @@ async fn a_removed_stack_is_let_go_of(#[case] removal: &str, #[case] destroys: b
     let h = fleet(Some("1.10.0")).await;
     let dns = format!("{}{removal}", DNS.1);
     applied(&h, (DNS.0, &dns)).await;
-    let state = br#"{"serial":1,"lineage":"l","meta":{},"encrypted_data":"x"}"#.to_vec();
-    h.states.write("dns", state, false).await.unwrap();
+    let state = crate::stacks::Sealed::by_driver(b"x".to_vec());
+    h.states.write("dns", 0, state).await.unwrap();
 
     // Its row follows whichever revision was synced last; what it last
     // applied is what counts.
@@ -471,7 +607,7 @@ async fn a_removed_stack_stays_until_its_lock_is_free() {
         run: "import".into(),
     };
     h.states
-        .lock("dns", &run, "import", h.clock.now())
+        .lock("dns", &run, "import", "r1", h.clock.now())
         .await
         .unwrap();
     for (revision, stays) in [("r2", true), ("r3", false)] {
@@ -480,7 +616,8 @@ async fn a_removed_stack_stays_until_its_lock_is_free() {
         h.wait_state(&id, RolloutState::Completed).await;
         h.idle(60).await;
         assert_eq!(target(&h, "stack:dns").await.is_some(), stays);
-        h.states.unlock("dns", &run).await.unwrap();
+        let over = h.states.finish("dns", &run, h.clock.now()).await;
+        over.unwrap();
     }
 }
 

@@ -65,6 +65,7 @@ impl Shared {
                 rollout_id,
                 phase,
                 traceparent,
+                run,
                 ..
             } => {
                 let span = tracing::info_span!(
@@ -81,7 +82,8 @@ impl Shared {
                     intent: approval_digest,
                     plan: plan_digest,
                 };
-                self.apply_cluster(&about, revision, approval, rollout_id)
+                let cx = Cx::apply(run, rollout_id, CancellationToken::new());
+                self.apply_cluster(&about, revision, approval, cx)
                     .instrument(span)
                     .await
             }
@@ -89,6 +91,7 @@ impl Shared {
                 revision,
                 reason,
                 rollout_id,
+                run,
                 traceparent,
                 ..
             } => {
@@ -102,7 +105,8 @@ impl Shared {
                 );
                 set_parent_from_traceparent(&span, traceparent.as_deref());
                 tracing::warn!(%target, workload = workload.as_deref().unwrap_or(""), revision = %revision.short(), %reason, "rolling a cluster back on the server's instruction");
-                self.apply_cluster(&about, revision, Approval::default(), rollout_id)
+                let cx = Cx::apply(run, rollout_id, CancellationToken::new());
+                self.apply_cluster(&about, revision, Approval::default(), cx)
                     .instrument(span)
                     .await
             }
@@ -211,7 +215,7 @@ impl Shared {
             }
             Err(err) => {
                 tracing::error!(%target, revision = %revision.short(), error = %err.description(), "could not take on the cluster's revision");
-                self.plan_failed(&About::target(target), revision, &err)
+                self.plan_failed(&About::target(target), revision, &err, None)
                     .await;
             }
         }
@@ -255,10 +259,9 @@ impl Shared {
         about: &About,
         revision: RevisionId,
         approval: Approval,
-        rollout: Option<String>,
+        cx: Cx,
     ) -> Option<RevisionId> {
         let ready = self.cluster_job(about, &revision).await;
-        let cx = Cx::apply(rollout, CancellationToken::new());
         self.apply_with(about, revision, ready, approval, cx).await
     }
 }

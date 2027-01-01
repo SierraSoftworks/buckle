@@ -567,20 +567,41 @@ impl Driver for NomadDriver {
             started_at: Some(started_at),
             finished_at: Some(Utc::now()),
             reboot: None,
+            cut: false,
         }))
     }
 }
 
+/// What lists the nodes of a cluster.
+const NODES: &str = "/v1/nodes";
+
 #[async_trait]
 impl ClusterDriver for NomadDriver {
-    async fn probe(&self, target: &str, spec: &TargetSpec) -> buckle_core::Result<()> {
-        let nomad = self.clusters.connect.nomad(target, spec)?;
-        let resp = nomad.send("GET", "/v1/status/leader", None).await?;
-        nomad.ok("GET", "/v1/status/leader", resp).map(|_| ())
+    /// Nomad takes work once it has a leader and a node to place it on.
+    async fn standing(&self, access: Access<'_>) -> buckle_core::Result<Standing> {
+        let nomad = self.clusters.connect.nomad(access.target, access.spec)?;
+        let leader: Option<String> = nomad.get("/v1/status/leader").await?;
+        let nodes = async {
+            let nomad = self.clusters.nomad_as(access, Purpose::Read, None).await?;
+            buckle_nomad::nodes::list(&nomad).await
+        };
+        let says = Standing::of(nodes.await);
+        let nodes = says.machines.as_ref();
+        let waiting = if leader.is_none_or(|l| l.is_empty()) {
+            Some("Nomad has no leader")
+        } else if nodes.is_some_and(|all| !all.iter().any(|m| m.available)) {
+            Some("No Nomad node can take work")
+        } else {
+            None
+        };
+        Ok(Standing {
+            waiting: waiting.map(str::to_owned),
+            ..says
+        })
     }
 
-    /// Long polls the jobs, allocations and deployments of every namespace.
-    /// A dropped poll is covered by the lane's health timer.
+    /// Long polls the nodes, and the jobs, allocations and deployments of
+    /// every namespace. A dropped poll is covered by the lane's health timer.
     async fn watch(
         &self,
         a: &Assignment,
@@ -592,6 +613,7 @@ impl ClusterDriver for NomadDriver {
             "/v1/jobs?namespace=*",
             "/v1/allocations?namespace=*",
             "/v1/deployments?namespace=*",
+            NODES,
         ] {
             let clusters = self.clusters.clone();
             let a = a.clone();
@@ -636,6 +658,11 @@ impl ClusterDriver for NomadDriver {
                                 }
                             }
                         }
+                        // Its credential may well be refused these.
+                        Err(_) if path == NODES => tokio::select! {
+                            _ = tokio::time::sleep(BLOCKING_WAIT) => {}
+                            _ = cancel.cancelled() => return,
+                        },
                         Err(err) => {
                             failed = true;
                             if events

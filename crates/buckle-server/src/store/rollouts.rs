@@ -546,6 +546,23 @@ impl<'c> Rollouts<'c> {
 }
 
 impl Rollouts<'_> {
+    /// The revisions that live rollouts bring, oldest rollout first.
+    pub fn live_revisions(&self) -> Result<Vec<String>> {
+        let sql = "SELECT revision FROM rollouts WHERE live = 1 ORDER BY started_at, rowid";
+        let mut stmt = self.conn.prepare_cached(sql).map_err(db_error)?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(db_error)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+    }
+
+    /// Whether a live rollout has `host` speak for `target`.
+    pub fn speaks_for(&self, host: &str, target: &str) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM rollouts r JOIN rollout_hosts h ON h.rollout = r.id
+             WHERE r.live = 1 AND h.host = ?2 AND json_valid(h.detail) AND json_extract(h.detail, '$.executor') = ?1)";
+        self.conn
+            .query_row(sql, params![host, target], |r| r.get(0))
+            .map_err(db_error)
+    }
+
     /// The revisions live rollouts ask `host` to fetch, for itself or for a
     /// cluster or a stack that it serves: what each moves its rows to (the
     /// stable revision in the stragglers stage), and the previous stable
@@ -570,6 +587,20 @@ impl Rollouts<'_> {
             .map_err(db_error)?;
         let revisions = rows.into_iter().flatten().flatten();
         Ok(revisions.filter(|id| !id.is_empty()).collect())
+    }
+
+    /// Whether some rollout was to bring `target` to `revision`, or back to it.
+    pub fn brought(&self, target: &str, revision: &str) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM rollout_hosts h JOIN rollouts r ON r.id = h.rollout
+                 WHERE h.host = ?1 AND (r.revision = ?2
+                    OR (json_valid(r.detail) AND json_extract(r.detail, '$.previous_stable') = ?2)
+                    OR (json_valid(h.detail) AND json_extract(h.detail, '$.revision') = ?2)))",
+                params![target, revision],
+                |r| r.get(0),
+            )
+            .map_err(db_error)
     }
 
     /// The most recent healthy row for a host (what it last converged to).

@@ -136,9 +136,27 @@ fleet:
 | `description` | One line, shown in the UI. |
 | `labels` | Read as `target.labels.*`. A cluster's are seed labels, as an agent's are for a host: operators may add to them in the UI. |
 | `served_by` | **Required**, except on a [scoped target](#scoped-targets). Which agents may plan and apply on the target: a [trust selector](#trust). |
-| `needs` | What each unit on the target waits for. A `host` unit is waited for on the target's own machines: those in `hosts`, or for `terraform` the hosts that serve it. |
-| `hosts` | The machines of a cluster, a [selector](./expressions.md) over `target.*`. A need between a `host` unit and a unit on the cluster is about these, and only they may [join or drain](./tasks/commands.md#cluster-node) their own node. Not for `terraform`. |
+| `needs` | What each unit on the target waits for. A `host` unit is waited for on the target's own [machines](#machines-and-readiness), or for `terraform` on the hosts that serve it. |
+| `hosts` | More machines of a cluster than [it lists itself](#machines-and-readiness), a [selector](./expressions.md) over `target.*`. Only these may [join or drain](./tasks/commands.md#cluster-node) their own node. Not for `terraform`. |
 | `spec` | The driver's own keys. |
+
+### Machines and readiness
+
+A cluster says which machines it runs on and whether it can take work. Both are read by its
+[steward](#stewards).
+
+- **Machines** are the cluster's nodes, and the hosts that `hosts` selects: a host about to join is
+  no node yet. A need between a `host` unit and a unit on the cluster is about these. A rollout
+  matches nodes to hosts once, when it first orders the cluster, by id, full name or short name.
+  - A node **without an agent** holds nothing up, and the target counts it.
+  - A name that **fits two machines** matches neither, and the target says so.
+  - Where **none** of its nodes is a host, a need on a `host` unit is about every host that has it.
+- **Ready** means that its API answers and, for Nomad, that it has a leader and a node that takes
+  work. Until then its units wait, and say why. What is being removed does not.
+  - After [`agents.disconnect_timeout`](../agent/server.md) the **rollout pauses**, so that no later
+    phase goes ahead. Resuming gives the cluster that long again, and skipping leaves the unit out.
+    Under `on_failure: continue` the rollout goes on without it instead.
+  - The first machines of a **new cluster** join the phase that waits for them when they enrol.
 
 ### Cluster spec
 
@@ -276,8 +294,9 @@ The steward watches the cluster from one lane per lease, beside its own host's w
   Kubernetes watch stream is followed (with a full re-sync whenever the steward's identity is
   re-issued); each change re-reads the applied units' health once it settles, and the
   `watch.health` timer covers a dropped poll;
-- **drift** every `watch.drift`: the applied revision is planned again and a non-empty plan is
-  reported, and [repaired](./README.md#drift) where the unit allows it;
+- **drift** every `watch.drift`, or sooner if a unit's `drift.every` asks: the applied revision is
+  planned again and a non-empty plan is reported, and [repaired](./README.md#drift) where the unit
+  allows it;
 - **reachability**: whether the cluster's API answers, shown on its page and reported as it
   changes.
 
@@ -302,7 +321,7 @@ fleet:
   targets:
     home:
       driver: nomad
-      served_by: 'plugin.issuer == "nomad" && plugin.subject == "default/buckle-executor"'
+      served_by: 'plugin.issuer == "nomad" && plugin.subject == "default/buckle-executor" || plugin.host == "boundary"'
 ```
 
 | Key | Description |
@@ -314,6 +333,10 @@ fleet:
 `plugin.subject` is `namespace/job` for Nomad and the service account
 (`system:serviceaccount:NAMESPACE:NAME`) for Kubernetes. A `served_by` that reads `plugin.issuer`
 has to read `plugin.subject` too, or anything the cluster runs could speak for it.
+
+Let in an agent outside the cluster as well (`… || plugin.host == "boundary"`). If the only one runs
+on the cluster itself, a bad rollout can take away what would repair it; `buckle validate` warns
+about that.
 
 ## Identities
 

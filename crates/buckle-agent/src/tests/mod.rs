@@ -238,7 +238,7 @@ pub fn request_plan(revision: &str) -> pb::server_message::Msg {
         target: String::new(),
         workload: String::new(),
         revision: revision.into(),
-        select: String::new(),
+        units: Vec::new(),
     })
 }
 

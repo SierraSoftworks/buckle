@@ -231,7 +231,7 @@ pub fn host_page(props: &Props) -> Html {
             pending: h.status == HostStatus::Pending,
             paused: h.status == HostStatus::Paused,
             approval_wanted: review.is_some(),
-            upgradable: h.connection == Connection::Online,
+            upgradable: h.connection != Connection::Offline,
             behind: desired.as_deref().is_some_and(|v| {
                 !agents_behind(std::slice::from_ref(h), v)
                     .upgradable

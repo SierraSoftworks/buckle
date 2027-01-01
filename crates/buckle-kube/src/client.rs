@@ -133,7 +133,19 @@ impl Kube {
         content_type: Option<&'static str>,
         body: Option<Vec<u8>>,
     ) -> Result<Response> {
+        self.request(method, path, None, content_type, body).await
+    }
+
+    async fn request(
+        &self,
+        method: &'static str,
+        path: &str,
+        accept: Option<&str>,
+        content_type: Option<&'static str>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Response> {
         let mut headers = Vec::new();
+        headers.extend(accept.map(|a| ("Accept".to_owned(), a.to_owned())));
         if let Some(token) = &self.token {
             headers.push((
                 "Authorization".to_owned(),
@@ -229,6 +241,36 @@ impl Kube {
         }
         let resp = self.ok("GET", path, resp)?;
         decode(path, &resp.body).map(Some)
+    }
+
+    /// `GET path` as the table that `kubectl get` prints, with no objects in
+    /// it: the cells of each row under `columns`, in that order.
+    pub async fn table<const N: usize>(
+        &self,
+        path: &str,
+        columns: [&str; N],
+    ) -> Result<Vec<[String; N]>> {
+        let path = with_query(path, "includeObject", "None");
+        let accept = "application/json;as=Table;v=v1;g=meta.k8s.io";
+        let resp = self.request("GET", &path, Some(accept), None, None).await?;
+        let table: Value = decode(&path, &self.ok("GET", &path, resp)?.body)?;
+        let named = |name: &str| {
+            let all = table["columnDefinitions"].as_array()?;
+            all.iter().position(|c| c["name"] == name)
+        };
+        let at = columns.map(named);
+        let rows = table["rows"].as_array().filter(|_| !at.contains(&None));
+        let rows = rows.ok_or_else(|| {
+            buckle_core::error::system(
+                format!("Kubernetes answered {path} with something other than a table."),
+                &["Check that `api` is a Kubernetes API server."],
+            )
+        })?;
+        let cell = |row: &Value, at: Option<usize>| {
+            let cell = at.and_then(|at| row["cells"][at].as_str());
+            cell.unwrap_or_default().to_owned()
+        };
+        Ok(rows.iter().map(|row| at.map(|at| cell(row, at))).collect())
     }
 
     /// Server-side apply of `body` (an object, as JSON) at its object path,

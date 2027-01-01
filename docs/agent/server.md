@@ -164,9 +164,8 @@ and the fleet stays on the last valid one.
 
 An agent that serves a cluster from inside it, its executor (a Nomad job, a Kubernetes Deployment),
 authenticates with the token its scheduler gives it rather than a per-host token, so nothing is kept
-in the container. With `workload_identity` in `agents.auth`, an agent whose Hello carries a workload
-identity is accepted when one of the fleet's [issuers](../units/fleet.md#issuers) signed it and
-exactly one cluster's `served_by` takes what it says:
+in the container. With `workload_identity` in `agents.auth`, an agent that presents such a token is
+accepted when one of the fleet's [issuers](../units/fleet.md#issuers) signed it:
 
 - the token is signed (RS, PS, ES or EdDSA) by a key from the issuer's `jwks` or `keys`, or a
   key set learned from the executor, and carries `aud: buckle`, a live `exp` and the issuer's
@@ -174,15 +173,33 @@ exactly one cluster's `served_by` takes what it says:
 - `plugin.issuer` is the issuer's name, and `plugin.subject` is `namespace/job` from a Nomad
   identity's `nomad_namespace` and `nomad_job_id` claims, else `sub`.
 
-The host (its configured `host_id`) is enrolled active on first contact and bound to the cluster:
-it takes the [lease](../units/fleet.md#stewards) of that cluster and its scoped targets only
-(over any outside host, as soon as it connects), runs no units of its own, and gets no host
-secrets. Each session issues it a fresh per-host token for its other calls.
-A server that cannot reach the cluster pins the issuer's `keys`; the executor relays the key set it
-reads inside the cluster (`workload_identity.jwks_url`), which the server keeps under kv
-`trust/<cluster>/<issuer>/<digest of the issuer's declaration>/jwks` once the token verified against
-a key it already trusted and the relayed set holds that same key. So it follows key rotation, for
-that cluster and that issuer only, and a changed declaration starts from its own `keys` again.
+The token says who the agent is, and each target's `served_by` whom it takes. The selector has to
+name such an agent, by `plugin.issuer` and `plugin.subject`; one written for hosts never lets it in.
+
+- **Selected** by a target, it is enrolled active under its `host_id` on first contact. It takes the
+  [lease](../units/fleet.md#stewards) of those targets (over any outside host, as soon as it
+  connects), runs no host units, and gets no host secrets.
+- **Not selected**, it stays connected and idle, and the server stores nothing of it.
+  `GET /api/v1/plugins` lists it with the selector that would let it serve; it starts once a
+  commit has that.
+- **Refused**, it is audited as `plugin.refused`, a few times an hour at most.
+- **Revoked** by a commit that takes it out of `served_by`, or its key out of the issuer's `keys`,
+  once the rollout of that commit is done: until then the one before is in force too. To stop a plugin
+  at once, stop its job and revoke what it holds at the cluster. Deleting the service account alone is
+  not enough: a token it already has counts until it ends.
+- **Two of one name** end each other's sessions, which is audited as `plugin.contested`.
+
+Its session ends with the token. The agent presents a renewed one from `token_file` within the
+session, so a scheduler that renews the file in time keeps it connected. An enrolled `host_id`
+belongs to one issuer and subject: after renaming the job or service account, forget the old one on
+the Hosts page or choose another `host_id`.
+
+A server that cannot reach the cluster pins the issuer's `keys`, without a `jwks`. The agent relays the key set it
+reads inside the cluster (`workload_identity.jwks_url`), and the server keeps it once the token has
+verified against a key it already trusted and the relayed set holds that same key. So it follows key
+rotation, for that one agent only, and a changed declaration starts from its own `keys` again. Each
+set it brings is audited as `issuer.keys`, with the ids of its keys. A token counts for 24 hours at
+most.
 
 **Add a cluster** on the Hosts page (or `GET /api/v1/targets/{id}/executor`) renders a Nomad
 executor: a `buckle-executor` job running `ghcr.io/sierrasoftworks/buckle` with a `buckle`
@@ -194,6 +211,11 @@ Kubernetes cluster it renders a `buckle-system` namespace with a `buckle-executo
 Deployment (the agent config in a ConfigMap, a projected token with audience `buckle`), a
 ClusterRoleBinding to `cluster-admin`, and the `kubectl apply` commands; the server reads the
 ServiceAccount keys from the API server's `/openid/v1/jwks`.
+
+**For a `terraform` target**, give an executor a `state_dir` that outlives its container, and never
+run two at once (`strategy: Recreate`, no canary): it keeps there what it has yet to hand over. One
+that comes back without it fails the apply it had begun, and the unit stays locked until an operator
+[unlocks it](../units/terraform.md#unlocking-by-hand).
 
 #### Tailscale provisioning
 
@@ -385,7 +407,12 @@ and run health checks as `buckle:read`, which reads the objects and the index Co
 ```sh
 kubectl create clusterrolebinding buckle-deploy --clusterrole=cluster-admin --group=buckle:deploy
 kubectl create clusterrolebinding buckle-read --clusterrole=view --group=buckle:read
+kubectl create clusterrole buckle-nodes --verb=list --resource=nodes
+kubectl create clusterrolebinding buckle-nodes --clusterrole=buckle-nodes --group=buckle:read
 ```
+
+`view` leaves out nodes. Without `buckle-nodes` the target says that it cannot list its
+[machines](../units/fleet.md#machines-and-readiness), and goes by its `hosts` alone.
 
 #### Node operations
 
@@ -455,7 +482,7 @@ An executor on a cluster node finds the API server and its CA in the node's kube
 
 ### stacks
 
-Where the state of the fleet's [stacks](../units/terraform.md#state) is kept. Without `stacks.state`
+Where the state of the fleet's [stacks](../units/terraform.md#unlocking-by-hand) is kept. Without `stacks.state`
 the server runs none: a state cannot be made again, so where it goes is never a guess.
 
 | Key | Default | Description |
@@ -558,6 +585,7 @@ session cookie or behind the same ACLs. Useful endpoints:
 | `POST /api/v1/rollouts/{id}/phases/{phase}/expedite` | End the bake of every baking host in one phase (admin, CSRF-protected, audited). |
 | `POST /api/v1/targets/{id}/steward` | Moves a cluster's lease to the host in the body (`{"host": …, "note": …}`), which must qualify now (admin, CSRF-protected, audited). |
 | `GET /api/v1/placements` | Each unit on each target with its state, the most pressing first, 100 at a time (`after` takes an answer's `next`). Narrow with `target`, `unit`, `driver`, `state` and `q`; `sort=unit` lists by name. |
+| `GET /api/v1/plugins` | The connected and known agents: which drivers each offers, what it serves, and the selector that names it. |
 | `GET /api/v1/units` | The same, one row for each unit with its placements counted by state. |
 | `GET /api/v1/changes?since=` | The placements, targets and rollouts that changed since an earlier answer's `next`, and what is gone. `reset` means too much did: load the page again. |
 | `POST /api/v1/repairs` | Starts a [repair](../operations/rollouts.md#repair-what-drifted) of `{"target": …, "units": […]}`; without `units` the whole target, without `target` the fleet (admin, CSRF-protected, audited). |

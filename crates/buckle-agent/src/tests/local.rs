@@ -532,14 +532,13 @@ async fn a_local_apply_puts_drift_right_and_the_server_hears_who_ran_it(#[case] 
 }
 
 #[rstest]
-#[case::the_fleet_says_no("active", Some(true), &[], "does not allow")]
-#[case::a_server_too_old_to_record_it("active", None, &[], "has not said")]
-#[case::a_paused_host("paused", Some(false), &[], "paused")]
-#[case::rolled_back_modules("active", Some(false), &["m"], "--include-rolled-back")]
+#[case::the_fleet_says_no("active", true, &[], "does not allow")]
+#[case::a_paused_host("paused", false, &[], "paused")]
+#[case::rolled_back_modules("active", false, &["m"], "--include-rolled-back")]
 #[tokio::test]
 async fn a_local_apply_is_refused_where_the_host_may_not_change(
     #[case] status: &str,
-    #[case] apply_off: Option<bool>,
+    #[case] apply_off: bool,
     #[case] rolled_back: &'static [&'static str],
     #[case] why: &str,
 ) {
@@ -569,7 +568,7 @@ async fn a_local_apply_is_refused_where_the_host_may_not_change(
             server_version: "2.0.0".into(),
             session_id: "s1".into(),
             status: status.into(),
-            local_runs: apply_off.map(|apply_off| pb::LocalRuns { apply_off }),
+            local_runs: Some(pb::LocalRuns { apply_off }),
             ..Default::default()
         }))
         .await;

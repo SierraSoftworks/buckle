@@ -159,8 +159,8 @@ async fn a_rollout_plans_what_its_commit_changed(
     assert!(counted as usize >= total - units.len() * 2 - 1, "{counted}");
     for (_, to, apply) in h.applies().iter().filter(|(.., a)| a.target.is_empty()) {
         for unit in UNITS {
-            let asked = apply.select.contains(&format!("\"{unit}\""));
-            assert_eq!(asked, units.contains(unit), "{to}: {}", apply.select);
+            let asked = apply.units.iter().any(|u| u == unit);
+            assert_eq!(asked, units.contains(unit), "{to}: {:?}", apply.units);
             let carried = apply.carried_units.iter().any(|u| u == unit);
             assert_eq!(carried, !units.contains(unit), "{to}: {unit}");
         }
@@ -328,7 +328,7 @@ async fn a_rollback_covers_what_the_rollout_changed() {
     assert!(!sent.is_empty());
     for (_, to, m) in sent {
         let SMsg::Rollback(r) = m else { unreachable!() };
-        assert_eq!(r.select, "unit.id == \"web\"", "{to}");
+        assert_eq!(r.units, ["web"], "{to}");
         assert_eq!(r.carried_units, ["app", "logs"], "{to}");
     }
     let placed = placements(&h, "pi-1").await;
@@ -534,12 +534,12 @@ async fn a_host_resumed_after_a_rollout_gets_what_the_commit_changed() {
         row.is_some_and(|r| r.state == HostPhase::Healthy)
     })
     .await;
-    let asked: Vec<String> = h
+    let asked: Vec<Vec<String>> = h
         .applies()
         .into_iter()
         .filter(|(_, host, _)| host == "pi-1")
-        .map(|(.., apply)| apply.select)
+        .map(|(.., apply)| apply.units)
         .collect();
     assert_eq!(asked.len(), 1);
-    assert!(asked[0].contains("web"), "{asked:?}");
+    assert!(asked[0].contains(&"web".to_owned()), "{asked:?}");
 }

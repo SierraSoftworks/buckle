@@ -117,8 +117,8 @@ count. A stack that is not planned shows as done in its phase. A
 [repair](../operations/rollouts.md#repair-what-drifted) plans the stacks it names.
 
 A host that the target's `served_by` selects does the work, its *runner*: one that is connected and
-has OpenTofu. Until there is
-one, the stack says what each host lacks, and misses its phase as an offline host does. The host
+has OpenTofu. An agent that lives [in a cluster](../agent/server.md#in-cluster-executors) can be one
+too. Until there is one, the stack says what each host lacks, and misses its phase as an offline host does. The host
 applies nothing of its own meanwhile, and stacks on one target go up to its `parallel` at a time.
 
 ### What asks for approval
@@ -137,7 +137,9 @@ anything in it differs. The rest of the phase does not wait: only what needs the
 
 - **It fails**: what needs it waits. **Retry** plans what is left to do.
 - **Its runner disappears during an apply**: the stack fails and stays locked, and no other host
-  takes it over. When the runner returns it hands over the state it kept.
+  takes it over. When the runner returns it hands over the state it kept. If its agent was still
+  running, the apply ends as usual. If the agent had ended too, nobody knows what the apply did last,
+  so the stack stays locked until an admin has looked and unlocks it.
 - **The rollout is aborted**: OpenTofu is interrupted, and stops once the resource it is working on
   is done.
 - **The rollout is rolled back**: stacks stay as they are, since undoing one may delete what it

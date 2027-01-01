@@ -9,7 +9,7 @@ use crate::store::{Db, HostRecord, NewCluster};
 use buckle_api::{ClusterInfo, ClusterSpec, HostStatus, StackInfo, StackRemoval, TargetKind};
 use buckle_core::Filter;
 use buckle_core::engine::{LoadedStack, Revision};
-use buckle_core::model::{ClusterDecl, ClusterIdentity, FleetConfig};
+use buckle_core::model::{ClusterDecl, ClusterIdentity, Driver, FleetConfig};
 use buckle_core::selectors::{SelectorUse, selector_problems};
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
@@ -306,16 +306,14 @@ pub fn stack_info(stack: &LoadedStack, revision: &Revision) -> StackInfo {
     }
 }
 
-/// The hosts of `targets` that a terraform target's `served_by` selects.
+/// The plugins of `targets` that a terraform target's `served_by` selects.
 pub fn runner_hosts<'a>(
     served_by: Option<&'a Filter>,
     fleet: &'a FleetConfig,
     targets: &'a [(HostRecord, Arc<serde_json::Value>)],
 ) -> impl Iterator<Item = &'a (HostRecord, Arc<serde_json::Value>)> {
     targets.iter().filter(move |(h, _)| {
-        h.kind == TargetKind::Host
-            && h.executor_of().is_none()
-            && served_by.is_some_and(|f| crate::fleet::trust_context(h, fleet).matches(f))
+        h.kind == TargetKind::Host && crate::workload::takes(served_by, Driver::Terraform, h, fleet)
     })
 }
 
@@ -325,14 +323,11 @@ pub fn runner_lacks(
     host: &HostRecord,
     facts: &serde_json::Value,
     connected: bool,
-    capable: bool,
 ) -> Option<String> {
     if host.status != HostStatus::Active {
         Some("is not active".to_owned())
     } else if !connected {
         Some("is offline".to_owned())
-    } else if !capable {
-        Some("has an agent that predates stacks".to_owned())
     } else {
         buckle_core::stacks::opentofu(facts).err()
     }

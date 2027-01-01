@@ -2,6 +2,7 @@
 //! whether or not the commit gives the host itself something to do.
 
 use crate::common::{self, ONE_PHASE};
+use buckle_api::RolloutDetail;
 use buckle_integration::{Fleet, WAIT, World, eventually, nomad, rollout_host};
 use buckle_nomad::testing::FakeNomad;
 use std::net::SocketAddr;
@@ -31,6 +32,7 @@ fn with_job(nomad: SocketAddr, n: u32) -> Fleet {
         )
 }
 
+/// It starts once the cluster has a machine to run it on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_that_changes_only_a_cluster_unit_is_applied() {
     let cluster = FakeNomad::new();
@@ -51,6 +53,16 @@ async fn a_commit_that_changes_only_a_cluster_unit_is_applied() {
     };
     for (n, job) in [(1, "1"), (2, "2")] {
         let revision = world.publish(&with_job(addr, n)).await.id;
+        if n == 1 {
+            let id = world.rollout_for(&revision).await.summary.id;
+            let waits = |d: &RolloutDetail| {
+                let row = rollout_host(d, "home");
+                row.is_some_and(|r| r.standing.message.contains("No Nomad node can take work"))
+            };
+            world.wait_rollout(&id, "the job waits", waits).await;
+            assert!(cluster.job("default", "web").is_none());
+            cluster.node("1", "another-name", "ready", true, false);
+        }
         eventually("the job of the commit", WAIT, runs(job)).await;
         let detail = world.rollout_for(&revision).await;
         assert!(rollout_host(&detail, "pi-1").is_none(), "left alone");

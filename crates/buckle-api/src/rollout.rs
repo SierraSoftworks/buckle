@@ -122,9 +122,7 @@ pub struct RolloutHost {
     /// The reboot the host's run asked for in this rollout, once it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reboot: Option<HostReboot>,
-    /// A host, a whole cluster applied through an executor (an executor
-    /// that predates placements), one workload placement on a cluster, or
-    /// a Terraform stack.
+    /// A host, one workload placement on a cluster, or a Terraform stack.
     #[serde(default)]
     pub kind: crate::TargetKind,
     /// The dependency step inside the phase the target's current step runs
@@ -359,6 +357,10 @@ pub struct RolloutSummary {
     pub current_phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    /// What keeps its current phase from starting, while nothing else of it
+    /// runs: a cluster that cannot take work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<String>,
     /// Why a finished rollout ended (`superseded by …`, `aborted by …`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_reason: Option<String>,

@@ -10,10 +10,12 @@ use async_trait::async_trait;
 use buckle_agent::config::AgentConfig;
 use buckle_agent::driver::host::EngineHost;
 use buckle_agent::session::{Agent, AgentOptions};
-use buckle_agent::stacks::{Left, StackOperation, StackRun};
+use buckle_agent::stacks::StackRun;
 use buckle_agent::store::{AgentState, Store};
 use buckle_agent::transport::grpc::GrpcTransport;
-use buckle_agent::transport::{Hello, Report, RevisionSource, Session, Transport, WireSecret};
+use buckle_agent::transport::{
+    Hello, Keep, Report, RevisionSource, Session, Transport, WireSecret,
+};
 use buckle_agent::update::{UpdateOutcome, Updater};
 use buckle_core::plan::RevisionId;
 use buckle_core::system::{FilePerms, System};
@@ -154,30 +156,28 @@ impl Transport for Recording {
         self.inner.fetch_secrets(revision, names).await
     }
 
-    async fn open_stack(
-        &self,
-        run: &StackRun,
-        operation: StackOperation,
-        user: &str,
-    ) -> buckle_core::Result<Vec<WireSecret>> {
-        self.inner.open_stack(run, operation, user).await
+    async fn stack_secrets(&self, run: &StackRun) -> buckle_core::Result<Vec<WireSecret>> {
+        self.inner.stack_secrets(run).await
     }
 
-    async fn read_stack_state(&self, run: &StackRun) -> buckle_core::Result<Option<Vec<u8>>> {
-        self.inner.read_stack_state(run).await
+    async fn stack_identity(&self, run: &StackRun, apply: bool) -> buckle_core::Result<String> {
+        self.inner.stack_identity(run, apply).await
     }
 
-    async fn write_stack_state(
-        &self,
-        run: &StackRun,
-        replace: bool,
-        state: Vec<u8>,
-    ) -> buckle_core::Result<bool> {
-        self.inner.write_stack_state(run, replace, state).await
+    async fn read_state(&self, run: &StackRun) -> buckle_core::Result<Option<(u64, Vec<u8>)>> {
+        self.inner.read_state(run).await
     }
 
-    async fn close_stack(&self, run: &StackRun, left: &Left) -> buckle_core::Result<bool> {
-        self.inner.close_stack(run, left).await
+    async fn keep(&self, run: &StackRun, what: Keep) -> buckle_core::Result<u64> {
+        self.inner.keep(run, what).await
+    }
+
+    async fn lock_stack(&self, run: &StackRun, user: &str) -> buckle_core::Result<u64> {
+        self.inner.lock_stack(run, user).await
+    }
+
+    async fn unlock_stack(&self, run: &StackRun) -> buckle_core::Result<()> {
+        self.inner.unlock_stack(run).await
     }
 }
 
@@ -207,12 +207,14 @@ pub struct AgentView {
 }
 
 impl AgentView {
-    /// Every report sent so far.
+    /// Every report sent so far, without the runs that they answer.
     pub fn reports(&self) -> Vec<Report> {
-        self.reports
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        let reports = self.reports.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = |r: &Report| match r {
+            Report::OfRun { report, .. } => (**report).clone(),
+            r => r.clone(),
+        };
+        reports.iter().map(inner).collect()
     }
 
     /// The persisted session state (labels and status from Welcome,

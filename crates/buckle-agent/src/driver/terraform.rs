@@ -6,20 +6,19 @@
 //! ([`Cx::cancel`]), OpenTofu is interrupted: it finishes the resources in
 //! hand and saves its state.
 //!
-//! A plan made to be applied holds the stack's lock on the server, from
-//! before OpenTofu reads the state until the apply has saved it.
+//! An apply is over only once the server has every state it saved.
 
 use super::host::{self, Host};
-use super::{Checks, Covers, Cx, Driver, Planned};
-use crate::stacks::{Left, RunState, StackOperation, StackRun, Stacks};
+use super::{Checks, Cx, Driver, Planned};
+use crate::stacks::{Left, RunState, StackRun, Stacks};
 use async_trait::async_trait;
 use buckle_core::engine::{ApplyOutcome, LoadedStack, ModuleStatus, Revision};
 use buckle_core::error::ErrorReport;
 use buckle_core::health::HealthReport;
 use buckle_core::plan::Plan;
 use buckle_core::secrets::{InstallKey, Secret, SecretStore};
+use buckle_core::stacks::IDENTITY_TOKEN;
 use std::sync::Arc;
-use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 /// One stack at one revision.
@@ -30,18 +29,22 @@ pub struct Job {
     pub destroy: bool,
     /// The revision, and this host as the stack's checks see it.
     pub host: host::Job,
-    /// The secrets the checks may read: asked for once, as a bake runs them
-    /// again and again.
-    secrets: OnceCell<Arc<SecretStore>>,
+    /// What the stack uses, as the server sent it with the work.
+    pub secrets: Arc<SecretStore>,
 }
 
 impl Job {
-    pub fn new(stack: impl Into<String>, destroy: bool, host: host::Job) -> Self {
+    pub fn new(
+        stack: impl Into<String>,
+        destroy: bool,
+        host: host::Job,
+        secrets: Arc<SecretStore>,
+    ) -> Self {
         Self {
             stack: stack.into(),
             destroy,
             host,
-            secrets: OnceCell::new(),
+            secrets,
         }
     }
 
@@ -59,11 +62,14 @@ impl Job {
         })
     }
 
-    fn run(&self) -> StackRun {
+    /// The run that `cx` names, or one that only looks.
+    fn run(&self, loaded: &LoadedStack, cx: &Cx) -> StackRun {
+        let looks = || format!("run-{:016x}", rand::random::<u64>());
         StackRun {
             stack: self.stack.clone(),
+            target: loaded.config.runner.clone(),
             revision: self.host.revision.id.clone(),
-            run_id: format!("run-{:016x}", rand::random::<u64>()),
+            run_id: cx.run.clone().unwrap_or_else(looks),
         }
     }
 }
@@ -71,10 +77,8 @@ impl Job {
 /// A stack's plan and the run of OpenTofu that made it, which alone can
 /// apply it.
 pub struct StackPlan {
-    stack: String,
     planned: buckle_tofu::Planned,
     session: buckle_tofu::Session,
-    /// Holds the lock, where the plan was made to be applied.
     state: Arc<RunState>,
     started: Instant,
     started_at: chrono::DateTime<chrono::Utc>,
@@ -107,13 +111,6 @@ pub(crate) fn state_key(rev: &Revision, secrets: &SecretStore) -> buckle_core::R
     })
 }
 
-/// Ends a run that applied nothing.
-async fn give_up(stack: &str, state: &RunState) {
-    if let Err(e) = state.close().await {
-        tracing::warn!(buckle.stack = %stack, error = %e.description(), "a stack run that applied nothing is still open");
-    }
-}
-
 impl Terraform {
     pub fn new(stacks: Stacks, host: Arc<dyn Host>, install_key: InstallKey) -> Self {
         Self {
@@ -123,40 +120,38 @@ impl Terraform {
         }
     }
 
-    /// Makes OpenTofu ready for `job`, with the secrets the server gave.
+    /// Makes OpenTofu ready for `job`.
     async fn session(
         &self,
         job: &Job,
+        run: StackRun,
         tofu: buckle_tofu::Tofu,
-        secrets: SecretStore,
-        state: Arc<RunState>,
         cx: &Cx,
-    ) -> buckle_core::Result<buckle_tofu::Session> {
+    ) -> buckle_core::Result<(buckle_tofu::Session, Arc<RunState>)> {
         let (loaded, revision) = (job.loaded()?, &job.host.revision);
-        let secrets = Arc::new(secrets);
+        let mut secrets = job.secrets.clone();
+        let apply = cx.run.is_some();
+        if loaded.config.identity.is_some() {
+            let token = self.stacks.identity(&run, apply).await?;
+            let token = Secret::new(IDENTITY_TOKEN, token, &self.install_key);
+            Arc::make_mut(&mut secrets).insert(token);
+        }
+        let state = match apply {
+            true => self.stacks.applying(run),
+            false => self.stacks.reading(run),
+        };
         let settings = buckle_tofu::Settings {
             tofu,
             state_key: state_key(revision, &secrets)?,
             secrets: secrets.clone(),
-            state,
+            state: state.clone(),
             base: self.stacks.workspace()?,
             cancel: cx.cancel.clone(),
         };
         let inputs = loaded.inputs(revision, secrets)?;
-        buckle_tofu::Session::open(settings, loaded, revision.id.clone(), &inputs).await
-    }
-
-    /// The secrets `job`'s checks may read, and the outputs it is given.
-    async fn check_secrets(&self, job: &Job) -> buckle_core::Result<Arc<SecretStore>> {
-        let fetch = async || {
-            let plan = StackOperation::Plan;
-            let (secrets, _) = self.stacks.open(job.run(), plan, false, "").await?;
-            Ok(Arc::new(crate::session::import_secrets(
-                &secrets,
-                &self.install_key,
-            )))
-        };
-        job.secrets.get_or_try_init(fetch).await.cloned()
+        let session =
+            buckle_tofu::Session::open(settings, loaded, revision.id.clone(), &inputs).await?;
+        Ok((session, state))
     }
 }
 
@@ -170,41 +165,18 @@ impl Driver for Terraform {
     }
 
     /// An attribute's value is what a resource is, so each was approved.
-    fn approval_covers(&self) -> Covers {
-        Covers::Everything
-    }
-
     async fn plan(&self, job: &Job, cx: &Cx) -> buckle_core::Result<StackPlan> {
         let (started, started_at) = (Instant::now(), chrono::Utc::now());
-        // What can fail here does so before the lock is taken.
         let tofu = buckle_tofu::Tofu::find().await?;
-        job.loaded()?;
-        let operation = match cx.applying {
-            true => StackOperation::Apply,
-            false => StackOperation::Plan,
-        };
-        let (secrets, state) = self.stacks.open(job.run(), operation, false, "").await?;
-        let secrets = crate::session::import_secrets(&secrets, &self.install_key);
-        let planned = async {
-            let session = self.session(job, tofu, secrets, state.clone(), cx).await?;
-            let planned = session.plan(job.destroy).await?;
-            Ok((session, planned))
-        }
-        .await;
-        match planned {
-            Ok((session, planned)) => Ok(StackPlan {
-                stack: job.stack.clone(),
-                planned,
-                session,
-                state,
-                started,
-                started_at,
-            }),
-            Err(e) => {
-                give_up(&job.stack, &state).await;
-                Err(e)
-            }
-        }
+        let run = job.run(job.loaded()?, cx);
+        let (session, state) = self.session(job, run, tofu, cx).await?;
+        Ok(StackPlan {
+            planned: session.plan(job.destroy).await?,
+            session,
+            state,
+            started,
+            started_at,
+        })
     }
 
     async fn apply(
@@ -219,16 +191,16 @@ impl Driver for Terraform {
             state,
             started,
             started_at,
-            ..
         } = planned;
+        state.begin()?;
         let applied = session.apply(planned, &cx.events).await;
         state.leave(Left {
             outputs: applied.outputs,
             resources: applied.resources,
         });
         // Before the result: whatever waits for the stack reads its outputs.
-        let closed = state.close().await;
-        let error = applied.error.or(closed.err());
+        let finished = state.finish().await;
+        let error = applied.error.or(finished.err());
         let mut outcome = ApplyOutcome {
             plan_digest: planned.plan.digest.clone(),
             succeeded: true,
@@ -246,6 +218,7 @@ impl Driver for Terraform {
             started_at: Some(*started_at),
             finished_at: Some(chrono::Utc::now()),
             reboot: None,
+            cut: false,
         };
         if let Some(e) = error {
             outcome.succeeded = false;
@@ -259,16 +232,9 @@ impl Driver for Terraform {
         Ok(outcome)
     }
 
-    async fn discard(&self, planned: StackPlan) {
-        give_up(&planned.stack, &planned.state).await;
-    }
-
     async fn check(&self, job: &Job, checks: &Checks<'_>) -> buckle_core::Result<HealthReport> {
         let mut host = job.host.clone();
-        let declares = |s: &LoadedStack| !s.config.health.is_empty();
-        if host.revision.stack(&job.stack).is_some_and(declares) {
-            host.ctx.secrets = self.check_secrets(job).await?;
-        }
+        host.ctx.secrets = job.secrets.clone();
         let report = self
             .host
             .stack_health(&host, &job.stack, checks.scope)
@@ -326,26 +292,34 @@ mod tests {
             value: value.as_bytes().to_vec(),
             fingerprint: "0a1b2c3d".into(),
         };
-        let server = Server::giving(vec![
+        let key = InstallKey::from_bytes([1; 32]);
+        let secrets = [
             secret("state_key", "a passphrase that is long enough"),
             secret("DB", SECRET),
-        ]);
+        ];
+        let secrets = Arc::new(crate::session::import_secrets(&secrets, &key));
+        let server = Arc::<Server>::default();
         let engine = EngineHost::new(
             Arc::new(buckle_core::system::RealSystem::new()),
             Arc::new(buckle_core::state::MemoryStateStore::default()),
         );
         let terraform = Terraform::new(
-            Stacks::new(&dir.path().join("state"), server.clone()),
+            Stacks::new(
+                &dir.path().join("state"),
+                server.clone(),
+                Default::default(),
+                Default::default(),
+            ),
             Arc::new(engine),
-            InstallKey::from_bytes([1; 32]),
+            key,
         );
         let host = host::Job {
             revision: Arc::new(revision),
             ctx: RunContext::default(),
         };
-        let job = Job::new("dns", false, host);
+        let job = Job::new("dns", false, host, secrets);
 
-        let holds = || format!("{} {}", server.states().len(), server.locked());
+        let holds = || server.states().len().to_string();
         let broken = crate::driver::promises::broken(&terraform, &job, SECRET, holds).await;
         assert!(broken.is_empty(), "{broken:?}");
     }

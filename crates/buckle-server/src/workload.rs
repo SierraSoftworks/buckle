@@ -1,34 +1,48 @@
-//! Workload identity for executors running inside a cluster
-//! (`agents.auth: workload_identity`). The executor presents the token its
-//! scheduler gave it (a Nomad workload identity, a projected ServiceAccount
-//! token); the server accepts it when it is signed by one of the issuer's
-//! keys, is meant for `buckle`, and names someone who may serve a cluster:
-//! whom its `served_by` lets in (`fleet.issuers` and `fleet.targets` in
-//! buckle.yaml), or for a cluster added through the API one of the subjects
-//! of its own `trust`.
+//! Who a plugin is that runs inside a cluster (`agents.auth:
+//! workload_identity`), and which targets a plugin may serve.
 //!
-//! Keys come from three places: the URL the server fetches (cached for an
-//! hour, refetched at most once a minute for an unknown `kid`), the keys
-//! pinned in the configuration, and keys learned from the executor. An
-//! executor relays the key set it reads inside the cluster; the server
-//! learns it, for that cluster alone, only once the token has verified
-//! against a key it already trusted and the relayed set holds that same
-//! key. So a relay follows the cluster's key rotation, and could at most
-//! say who else speaks for the cluster it already serves.
+//! The plugin presents the token its scheduler gave it (a Nomad workload
+//! identity, a projected ServiceAccount token). The server accepts it when one
+//! of the issuers in `fleet.issuers` signed it and it is meant for `buckle`.
+//! That says who the plugin is and nothing more: each target's `served_by`
+//! says whom it takes ([`serves`]). A cluster that was added through the API
+//! has an issuer and subjects of its own instead (`trust`).
+//!
+//! Keys come from three places: those pinned in the configuration, those
+//! learned from a plugin, and the URL the server fetches (cached for an hour,
+//! refetched at most once a minute for an unknown `kid`), which is asked only
+//! where no other has the key. Where there is no URL, a plugin may relay the
+//! key set it reads inside the cluster; the server learns it once the token has
+//! verified against a key it already trusted and the relayed set holds that
+//! same key. It then counts for tokens that name this plugin again, and no
+//! other. So a relay follows the cluster's key rotation, and could at most say
+//! who else is the plugin that sent it.
 
-use buckle_api::ClusterTrust;
+use crate::store::HostRecord;
+use buckle_api::{ClusterSpec, ClusterTrust};
+use buckle_core::Filter;
 use buckle_core::engine::Revision;
+use buckle_core::model::{Driver, FleetConfig};
 use buckle_core::selectors::admits_workload;
+use chrono::{DateTime, Utc};
 use jsonwebtoken::jwk::{Jwk, JwkSet};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The audience an executor's token must carry.
 pub const AUDIENCE: &str = "buckle";
 
+/// How far the clocks may be apart, in seconds.
+const LEEWAY: u64 = 30;
+
 const JWKS_TTL: Duration = Duration::from_secs(3600);
 const JWKS_REFETCH_INTERVAL: Duration = Duration::from_secs(60);
+/// How long an address that did not answer is left alone.
+const JWKS_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a token counts at most before it is checked again.
+const LONGEST: chrono::Duration = chrono::Duration::hours(24);
 
 const ACCEPTED_ALGORITHMS: &[jsonwebtoken::Algorithm] = &[
     jsonwebtoken::Algorithm::RS256,
@@ -42,152 +56,228 @@ const ACCEPTED_ALGORITHMS: &[jsonwebtoken::Algorithm] = &[
     jsonwebtoken::Algorithm::EdDSA,
 ];
 
-/// Where the key set learned from the executors of one cluster is kept:
-/// what a cluster's executor relays is trusted for that cluster alone, and
-/// only while the issuer is declared as it was.
-pub fn learned_key(c: &Candidate) -> String {
+/// Where the key set that `subject` relayed is kept. It goes with what the
+/// issuer was declared with.
+pub fn learned_key(issuer: &Issuer, subject: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut declared = Sha256::new();
-    for part in [&c.trust.jwks_url, &c.trust.keys, &c.trust.issuer] {
+    let trust = &issuer.trust;
+    for part in [&trust.jwks_url, &trust.keys, &trust.issuer] {
         let part = part.as_deref().unwrap_or_default();
         declared.update((part.len() as u64).to_le_bytes());
         declared.update(part);
     }
+    declared.update(subject);
     let digest = hex::encode(declared.finalize());
-    format!("trust/{}/{}/{}/jwks", c.cluster, c.issuer, &digest[..16])
+    format!("trust/{}/{}/jwks", issuer.name, &digest[..32])
 }
 
-/// Whether `host`, an executor inside a cluster, may still serve it: the
-/// job it proved to be is one that the cluster's declaration in `fleet`, or
-/// its `stored` spec when it has none, takes now.
-pub fn still_admitted(
-    host: &crate::store::HostRecord,
-    fleet: &buckle_core::model::FleetConfig,
-    stored: Option<&buckle_api::ClusterSpec>,
-) -> bool {
-    match (host.executor_of(), host.workload()) {
-        (Some(cluster), Some(job)) => takes(cluster, job, fleet, stored),
-        _ => false,
-    }
+/// The name of the issuer of a cluster that was added through the API. No
+/// issuer of the repository can have it.
+fn own_issuer(cluster: &str) -> String {
+    format!("target:{cluster}")
 }
 
-fn takes(
-    cluster: &str,
-    (issuer, subject): (&str, &str),
-    fleet: &buckle_core::model::FleetConfig,
-    stored: Option<&buckle_api::ClusterSpec>,
+/// Whether `served_by`, of a target of `driver` in `fleet`, takes the plugin on
+/// `host`.
+///
+/// A plugin that is known by a token has to be named, by issuer and subject: a
+/// selector written for hosts never lets one in by accident.
+pub fn takes(
+    served_by: Option<&Filter>,
+    driver: Driver,
+    host: &HostRecord,
+    fleet: &FleetConfig,
 ) -> bool {
-    match fleet.fleet.clusters.get(cluster) {
-        Some(declared) => {
-            fleet.fleet.issuers.contains_key(issuer)
-                && declared
-                    .served_by
-                    .as_ref()
-                    .is_some_and(|f| admits_workload(f, issuer, subject))
-        }
-        None => stored.is_some_and(|spec| {
-            spec.trust
-                .as_ref()
-                .is_some_and(|t| t.subjects(spec.kind).iter().any(|s| s == subject))
+    let Some(served_by) = served_by.filter(|_| host.offers(driver)) else {
+        return false;
+    };
+    match host.issuer.as_deref() {
+        None => crate::fleet::trust_context(host, fleet).matches(served_by),
+        Some(issuer) => host.workload().is_some_and(|(_, subject)| {
+            fleet.fleet.issuers.contains_key(issuer) && admits_workload(served_by, issuer, subject)
         }),
     }
 }
 
-/// A cluster that might accept a token of an issuer.
+/// Whether the plugin on `host` may serve `target`: its `served_by` in
+/// `fleet` takes the plugin. `stored` has what the store says of a cluster,
+/// which decides for one that `fleet` does not declare.
+pub fn serves(
+    host: &HostRecord,
+    target: &str,
+    fleet: &FleetConfig,
+    stored: impl Fn(&str) -> Option<ClusterSpec>,
+) -> bool {
+    if let Some(declared) = fleet.fleet.runners.get(target) {
+        return takes(declared.served_by.as_ref(), Driver::Terraform, host, fleet);
+    }
+    if let Some(declared) = fleet.fleet.clusters.get(target) {
+        return takes(
+            declared.served_by.as_ref(),
+            declared.kind.into(),
+            host,
+            fleet,
+        );
+    }
+    let Some(spec) = stored(target) else {
+        return false;
+    };
+    let driver = crate::targets::core_kind(spec.kind).into();
+    match host.issuer.as_deref() {
+        None => {
+            let executors = spec.executors.as_deref();
+            let executors = executors.and_then(|s| crate::fleet::stored_trust(s, fleet));
+            takes(executors.as_ref(), driver, host, fleet)
+        }
+        // A part of a cluster goes by the cluster's own trust.
+        Some(issuer) => {
+            let cluster = spec.cluster.as_deref().unwrap_or(target);
+            let trust = match spec.cluster.as_deref() {
+                Some(parent) => stored(parent).and_then(|p| Some((p.kind, p.trust?))),
+                None => spec.trust.map(|trust| (spec.kind, trust)),
+            };
+            host.offers(driver)
+                && issuer == own_issuer(cluster)
+                && host.workload().is_some_and(|(_, subject)| {
+                    trust.is_some_and(|(kind, t)| t.subjects(kind).iter().any(|s| s == subject))
+                })
+        }
+    }
+}
+
+/// The fleet of `revision`, or one without anything in it.
+pub fn fleet_of(revision: Option<&Revision>) -> Option<&FleetConfig> {
+    static EMPTY: std::sync::LazyLock<Option<FleetConfig>> =
+        std::sync::LazyLock::new(|| FleetConfig::parse("version: 3\n").ok());
+    revision.map(|r| &r.fleet).or(EMPTY.as_ref())
+}
+
+/// Every target that [`serves`] is true of.
+pub fn served(
+    host: &HostRecord,
+    fleet: &FleetConfig,
+    clusters: &BTreeMap<String, ClusterSpec>,
+) -> Vec<String> {
+    let declared = fleet
+        .fleet
+        .clusters
+        .keys()
+        .chain(fleet.fleet.runners.keys());
+    let all: BTreeSet<&String> = declared.chain(clusters.keys()).collect();
+    all.into_iter()
+        .filter(|t| serves(host, t, fleet, |id| clusters.get(id).cloned()))
+        .cloned()
+        .collect()
+}
+
+/// Every target that [`serves`] is true of in one of `revisions`.
+pub fn served_in_any(
+    host: &HostRecord,
+    revisions: &[Arc<Revision>],
+    clusters: &BTreeMap<String, ClusterSpec>,
+) -> BTreeSet<String> {
+    let fleets: Vec<&FleetConfig> = match revisions {
+        [] => fleet_of(None).into_iter().collect(),
+        all => all.iter().map(|r| &r.fleet).collect(),
+    };
+    let all = fleets.into_iter().flat_map(|f| served(host, f, clusters));
+    all.collect()
+}
+
+/// The ids of the keys in a JWKS document.
+pub fn key_ids(set: &str) -> Vec<String> {
+    let keys = parse(set).map(|set| set.keys).unwrap_or_default();
+    let ids = keys.into_iter().filter_map(|k| k.common.key_id);
+    ids.collect()
+}
+
+/// What the store says of each cluster among `targets`.
+pub fn specs(targets: &[HostRecord]) -> BTreeMap<String, ClusterSpec> {
+    let clusters = targets.iter().filter_map(|t| {
+        let spec = t.cluster.as_ref()?.spec.clone();
+        Some((t.id.clone(), spec))
+    });
+    clusters.collect()
+}
+
+/// An issuer whose tokens the server accepts.
 #[derive(Debug, Clone)]
-pub struct Candidate {
-    pub cluster: String,
-    /// What `plugin.issuer` reads: the issuer's name in `fleet.issuers`, or
-    /// `target:ID` for a cluster added through the API, which no name there
-    /// can be.
-    pub issuer: String,
+pub struct Issuer {
+    /// What `plugin.issuer` reads: its name in `fleet.issuers`, or
+    /// `target:ID` for a cluster added through the API.
+    pub name: String,
     pub trust: ClusterTrust,
-    pub accepts: Accepts,
-    /// The key set learned from its executors before (JWKS JSON).
+    /// The only ones that it may name, for a cluster added through the API.
+    pub subjects: Option<Vec<String>>,
+    /// The key set that the plugin relayed before (JWKS JSON).
     pub learned: Option<String>,
 }
 
-/// Whose tokens of its issuer a cluster accepts.
-#[derive(Debug, Clone)]
-pub enum Accepts {
-    Subjects(Vec<String>),
-    /// A target's `served_by`.
-    Plugins(buckle_core::Filter),
+/// The issuers that `revision` declares, and the one of each of `clusters` that
+/// was added through the API with a `trust` of its own.
+pub fn issuers(revision: Option<&Revision>, clusters: &[HostRecord]) -> Vec<Issuer> {
+    let declared = revision.into_iter().flat_map(|r| &r.fleet.fleet.issuers);
+    let declared = declared.map(|(name, issuer)| Issuer {
+        name: name.clone(),
+        trust: ClusterTrust {
+            jwks_url: issuer.jwks.clone(),
+            keys: issuer.keys_json(),
+            issuer: issuer.issuer.clone(),
+            subjects: Vec::new(),
+        },
+        subjects: None,
+        learned: None,
+    });
+    let own = clusters.iter().filter_map(|row| {
+        let info = row.cluster.as_ref().filter(|c| !c.declared)?;
+        let spec = &info.spec;
+        let trust = spec.trust.as_ref().filter(|_| spec.cluster.is_none())?;
+        Some(Issuer {
+            name: own_issuer(&row.id),
+            subjects: Some(trust.subjects(spec.kind)),
+            trust: (**trust).clone(),
+            learned: None,
+        })
+    });
+    declared.chain(own).collect()
 }
 
-impl Accepts {
-    fn admits(&self, issuer: &str, subject: &str) -> bool {
-        match self {
-            Accepts::Subjects(subjects) => subjects.iter().any(|s| s == subject),
-            Accepts::Plugins(served_by) => admits_workload(served_by, issuer, subject),
-        }
-    }
+/// Whom `token` names, by its own account: nothing is verified.
+pub fn claimed_subject(token: &str) -> Option<String> {
+    use base64::Engine as _;
+    let claims = token.split('.').nth(1)?;
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(claims);
+    subject(&serde_json::from_slice(&claims.ok()?).ok()?)
 }
 
-/// The clusters a token may be for: each that `revision` declares with each
-/// of its issuers, and each of `clusters` that was added through the API and
-/// has a `trust` of its own. Parts of a cluster are served by its executor.
-pub fn candidates(
-    revision: Option<&Revision>,
-    clusters: &[crate::store::HostRecord],
-) -> Vec<Candidate> {
-    let mut out = Vec::new();
-    if let Some(fleet) = revision.map(|r| &r.fleet.fleet) {
-        for (cluster, decl) in &fleet.clusters {
-            let (None, Some(served_by)) = (&decl.cluster, &decl.served_by) else {
-                continue;
-            };
-            out.extend(fleet.issuers.iter().map(|(name, issuer)| Candidate {
-                cluster: cluster.clone(),
-                issuer: name.clone(),
-                trust: ClusterTrust {
-                    jwks_url: issuer.jwks.clone(),
-                    keys: issuer.keys_json(),
-                    issuer: issuer.issuer.clone(),
-                    subjects: Vec::new(),
-                },
-                accepts: Accepts::Plugins(served_by.clone()),
-                learned: None,
-            }));
-        }
-    }
-    for row in clusters {
-        let Some(info) = &row.cluster else { continue };
-        if let (false, None, Some(trust)) = (info.declared, &info.spec.cluster, &info.spec.trust) {
-            out.push(Candidate {
-                cluster: row.id.clone(),
-                issuer: format!("target:{}", row.id),
-                accepts: Accepts::Subjects(trust.subjects(info.spec.kind)),
-                trust: (**trust).clone(),
-                learned: None,
-            });
-        }
-    }
-    out
-}
-
-/// A token one cluster accepted.
+/// Who presented a token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
-    pub cluster: String,
     pub issuer: String,
     pub subject: String,
-    /// A key set to remember and where ([`learned_key`]), when the executor
+    /// When the token stops counting.
+    pub until: DateTime<Utc>,
+    /// A key set to remember and where ([`learned_key`]), when the plugin
     /// relayed one that holds the key that verified its token and differs
     /// from what was learned before.
     pub learn: Option<(String, String)>,
 }
 
-struct Cached {
-    keys: JwkSet,
-    at: Instant,
+/// What an address said of its signing keys.
+#[derive(Default)]
+struct Address {
+    keys: Option<JwkSet>,
+    read: Option<Instant>,
+    /// When it was last asked for a key it did not have before.
+    forced: Option<Instant>,
+    failed: Option<Instant>,
 }
 
-/// Checks workload identity tokens against clusters' trust.
+/// Checks workload identity tokens against their issuers' keys.
 pub struct WorkloadTrust {
     http: reqwest::Client,
-    fetched: Mutex<HashMap<String, Cached>>,
-    forced: Mutex<HashMap<String, Instant>>,
+    addresses: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Address>>>>,
 }
 
 impl Default for WorkloadTrust {
@@ -197,18 +287,17 @@ impl Default for WorkloadTrust {
                 .timeout(Duration::from_secs(10))
                 .build()
                 .unwrap_or_default(),
-            fetched: Mutex::new(HashMap::new()),
-            forced: Mutex::new(HashMap::new()),
+            addresses: Mutex::new(HashMap::new()),
         }
     }
 }
 
 impl WorkloadTrust {
-    /// The one cluster among `candidates` that accepts `token`. `relayed` is
-    /// the key set the executor read inside its cluster.
+    /// Whose `token` is, going by `issuers`. `relayed` is the key set the
+    /// plugin read inside its cluster.
     pub async fn verify(
         &self,
-        candidates: &[Candidate],
+        issuers: &[Issuer],
         token: &str,
         relayed: Option<&str>,
     ) -> Result<Verified, String> {
@@ -225,18 +314,20 @@ impl WorkloadTrust {
         })?;
         let mut accepted = Vec::new();
         let mut refusals = Vec::new();
-        for c in candidates {
-            let Some(jwk) = self.key_for(c, &kid).await else {
-                continue;
-            };
-            match check(c, &jwk, header.alg, token) {
-                Ok(subject) => accepted.push((c, subject, jwk)),
-                Err(why) => refusals.push(format!("{}: {why}", c.cluster)),
+        for (issuer, jwk) in self.keys(issuers, &kid).await {
+            match check(issuer, &jwk, header.alg, token) {
+                Ok((subject, until)) => accepted.push((issuer, subject, until, jwk)),
+                Err(why) => refusals.push(format!("{}: {why}", issuer.name)),
             }
+        }
+        // The repository's issuers go before that of a cluster added through
+        // the API.
+        if accepted.iter().any(|(i, ..)| i.subjects.is_none()) {
+            accepted.retain(|(i, ..)| i.subjects.is_none());
         }
         match accepted.len() {
             0 if refusals.is_empty() => Err(
-                "No issuer that the fleet knows holds the key that signed this workload identity token."
+                "No issuer in `fleet.issuers` holds the key that signed this workload identity token."
                     .to_owned(),
             ),
             0 => Err(format!(
@@ -244,105 +335,88 @@ impl WorkloadTrust {
                 refusals.join("; ")
             )),
             1 => {
-                let (c, subject, jwk) = accepted.remove(0);
+                let (issuer, subject, until, jwk) = accepted.remove(0);
                 Ok(Verified {
-                    cluster: c.cluster.clone(),
-                    issuer: c.issuer.clone(),
+                    issuer: issuer.name.clone(),
+                    learn: learnable(
+                        relayed.filter(|_| issuer.trust.jwks_url.is_none()),
+                        &kid,
+                        &jwk,
+                        issuer.learned.as_deref(),
+                    )
+                    .map(|keys| (learned_key(issuer, &subject), keys)),
                     subject,
-                    learn: learnable(relayed, &kid, &jwk, c.learned.as_deref())
-                        .map(|keys| (learned_key(c), keys)),
+                    until,
                 })
             }
             _ => Err(format!(
-                "The workload identity token is accepted by several clusters ({}); let each cluster's executor have its own job or ServiceAccount, and name it in the cluster's `served_by`.",
+                "The workload identity token may be of several issuers ({}): they share its key. Declare the cluster once in `fleet.issuers`, or give each its own `issuer`.",
                 accepted
                     .iter()
-                    .map(|(c, ..)| c.cluster.as_str())
+                    .map(|(i, ..)| i.name.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
         }
     }
 
-    /// The key `kid` among the cluster's pinned, learned and fetched keys.
-    async fn key_for(&self, c: &Candidate, kid: &str) -> Option<Jwk> {
-        let local = [c.trust.keys.as_deref(), c.learned.as_deref()];
-        for set in local.into_iter().flatten() {
-            if let Some(k) = parse(set).and_then(|s| s.find(kid).cloned()) {
-                return Some(k);
-            }
+    /// The issuers that hold the key `kid`, with it: those that pinned or
+    /// learned it, or else those whose address has it.
+    async fn keys<'a>(&self, issuers: &'a [Issuer], kid: &str) -> Vec<(&'a Issuer, Jwk)> {
+        let held = issuers.iter().filter_map(|issuer| {
+            let sets = [issuer.trust.keys.as_deref(), issuer.learned.as_deref()];
+            let mut sets = sets.into_iter().flatten().filter_map(parse);
+            Some((issuer, sets.find_map(|set| set.find(kid).cloned())?))
+        });
+        let held: Vec<_> = held.collect();
+        if !held.is_empty() {
+            return held;
         }
-        let url = c.trust.jwks_url.as_deref()?;
-        if let Some(k) = self
-            .fetch(url, false)
-            .await
-            .and_then(|s| s.find(kid).cloned())
-        {
-            return Some(k);
-        }
-        if self.may_refetch(url) {
-            return self
-                .fetch(url, true)
-                .await
-                .and_then(|s| s.find(kid).cloned());
-        }
-        None
+        let asked = issuers.iter().map(|issuer| async move {
+            let url = issuer.trust.jwks_url.as_deref()?;
+            Some((issuer, self.fetched(url, kid).await?))
+        });
+        let asked = futures::future::join_all(asked).await;
+        asked.into_iter().flatten().collect()
     }
 
-    async fn fetch(&self, url: &str, force: bool) -> Option<JwkSet> {
-        if !force
-            && let Ok(cache) = self.fetched.lock()
-            && let Some(c) = cache.get(url)
-            && c.at.elapsed() < JWKS_TTL
+    /// The key `kid` at `url`, which one caller asks at a time.
+    async fn fetched(&self, url: &str, kid: &str) -> Option<Jwk> {
+        let address = {
+            let mut all = self.addresses.lock().ok()?;
+            all.entry(url.to_owned()).or_default().clone()
+        };
+        let mut address = address.lock().await;
+        let within = |at: Option<Instant>, limit| at.is_some_and(|at| at.elapsed() < limit);
+        let find = |keys: &Option<JwkSet>| keys.as_ref().and_then(|set| set.find(kid).cloned());
+        let fresh = within(address.read, JWKS_TTL);
+        let had = find(&address.keys);
+        // A stale set is better than none while the cluster is unreachable.
+        if fresh && had.is_some()
+            || fresh && within(address.forced, JWKS_REFETCH_INTERVAL)
+            || within(address.failed, JWKS_RETRY_INTERVAL)
         {
-            return Some(c.keys.clone());
+            return had;
+        }
+        if fresh {
+            address.forced = Some(Instant::now());
         }
         let got = async {
-            self.http
-                .get(url)
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<JwkSet>()
-                .await
-        }
-        .await;
-        match got {
+            let answer = self.http.get(url).send().await?.error_for_status()?;
+            answer.json::<JwkSet>().await
+        };
+        match got.await {
             Ok(keys) => {
-                if let Ok(mut cache) = self.fetched.lock() {
-                    cache.insert(
-                        url.to_owned(),
-                        Cached {
-                            keys: keys.clone(),
-                            at: Instant::now(),
-                        },
-                    );
-                }
-                Some(keys)
+                address.keys = Some(keys);
+                address.read = Some(Instant::now());
+                address.failed = None;
             }
             Err(err) => {
                 tracing::warn!(%url, error = %err, "could not read a cluster's signing keys");
-                // A stale set is better than none while the cluster is unreachable.
-                self.fetched
-                    .lock()
-                    .ok()
-                    .and_then(|c| c.get(url).map(|c| c.keys.clone()))
+                address.failed = Some(Instant::now());
             }
         }
-    }
-
-    fn may_refetch(&self, url: &str) -> bool {
-        let Ok(mut forced) = self.forced.lock() else {
-            return false;
-        };
-        let now = Instant::now();
-        match forced.get(url) {
-            Some(at) if now.duration_since(*at) < JWKS_REFETCH_INTERVAL => false,
-            _ => {
-                forced.insert(url.to_owned(), now);
-                true
-            }
-        }
+        find(&address.keys)
     }
 }
 
@@ -350,22 +424,23 @@ fn parse(set: &str) -> Option<JwkSet> {
     serde_json::from_str(set).ok()
 }
 
-/// The token's signature, audience, lifetime, issuer and subject against
-/// one cluster; `Ok` names the subject it accepted.
+/// Whom the token names and until when it counts, if its signature, audience,
+/// lifetime and issuer are as `issuer` has them.
 fn check(
-    c: &Candidate,
+    issuer: &Issuer,
     jwk: &Jwk,
     alg: jsonwebtoken::Algorithm,
     token: &str,
-) -> Result<String, String> {
+) -> Result<(String, DateTime<Utc>), String> {
     let key = jsonwebtoken::DecodingKey::from_jwk(jwk)
         .map_err(|_| "its signing key cannot be read".to_owned())?;
     let mut validation = jsonwebtoken::Validation::new(alg);
+    validation.leeway = LEEWAY;
     validation.set_audience(&[AUDIENCE]);
     validation.validate_exp = true;
     validation.validate_nbf = true;
     validation.set_required_spec_claims(&["exp", "aud"]);
-    if let Some(iss) = &c.trust.issuer {
+    if let Some(iss) = &issuer.trust.issuer {
         validation.set_issuer(&[iss]);
     }
     let claims = jsonwebtoken::decode::<serde_json::Map<String, serde_json::Value>>(
@@ -383,17 +458,15 @@ fn check(
     })?
     .claims;
     let subject = subject(&claims).ok_or_else(|| "the token names no subject".to_owned())?;
-    if c.accepts.admits(&c.issuer, &subject) {
-        Ok(subject)
-    } else {
-        Err(match &c.accepts {
-            Accepts::Subjects(_) => format!("'{subject}' is not one of its trusted subjects"),
-            Accepts::Plugins(_) => format!(
-                "its `served_by` does not select '{subject}' of the issuer '{}'",
-                c.issuer
-            ),
-        })
+    if let Some(only) = &issuer.subjects
+        && !only.contains(&subject)
+    {
+        return Err(format!("'{subject}' is not one of its trusted subjects"));
     }
+    let until = claims.get("exp").and_then(|e| e.as_f64());
+    let until = until.and_then(|e| DateTime::from_timestamp(e as i64 + LEEWAY as i64, 0));
+    let until = until.ok_or("the token's end cannot be read")?;
+    Ok((subject, until.min(Utc::now() + LONGEST)))
 }
 
 /// Who a token names: `namespace/job` for a Nomad workload identity, else

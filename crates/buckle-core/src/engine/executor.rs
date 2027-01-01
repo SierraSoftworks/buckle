@@ -263,6 +263,7 @@ pub(super) async fn apply_action(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take(),
+        cut: false,
     };
     tracing::info!(succeeded, changes = outcome.changes, "action finished");
     Ok(outcome)
@@ -1801,6 +1802,7 @@ impl<'a> Executor<'a> {
             started_at: Some(started_at),
             finished_at: Some(finished_at),
             reboot: self.reboot.lock().unwrap_or_else(|p| p.into_inner()).take(),
+            cut: false,
         };
         // For `buckle status`; never fails the apply.
         if let Err(e) = self.inputs.state.save_last_run(&outcome) {

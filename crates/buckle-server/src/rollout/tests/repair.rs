@@ -112,15 +112,15 @@ async fn a_repair_after_a_small_rollout_plans_everything() {
     let id = repair(&h, scope(Some("pi-1"), &[])).await.unwrap();
     complete(&h, &id).await;
     let plans = h.sent(|_, m| matches!(m, SMsg::Plan(_)));
-    let asked: Vec<String> = plans
+    let asked: Vec<Vec<String>> = plans
         .into_iter()
         .map(|(_, _, m)| match m {
-            SMsg::Plan(p) => p.select,
+            SMsg::Plan(p) => p.units,
             _ => unreachable!(),
         })
         .collect();
     assert!(
-        !asked.is_empty() && asked.iter().all(String::is_empty),
+        !asked.is_empty() && asked.iter().all(Vec::is_empty),
         "{asked:?}"
     );
 }
