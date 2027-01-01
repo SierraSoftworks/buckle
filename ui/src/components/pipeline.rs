@@ -3,8 +3,7 @@
 //! each stage drawn as a barrier, and the bake countdown on the stage header.
 //! Hover or focus a block for its target's card; press it to open the target
 //! (its page, or wherever `on_pick` shows it). A stage's hosts come first,
-//! as squares; its Terraform stacks follow as round blocks, then each
-//! cluster's workloads in a section under the cluster's name, as diamonds.
+//! then its Terraform stacks and each cluster's workloads, under a heading.
 //!
 //! The rollout page and the Overview draw the same pipeline: what either
 //! needs of the fleet and of the targets' runs, it hands over whole, and
@@ -12,9 +11,7 @@
 
 use std::rc::Rc;
 
-use buckle_api::{
-    Fleet, HostRolloutState, HostSummary, RolloutDetail, RolloutHost, State, TargetKind,
-};
+use buckle_api::{Fleet, HostRolloutState, HostSummary, RolloutDetail, RolloutHost, State};
 use chrono::{DateTime, Utc};
 use gloo_timers::callback::Timeout;
 use wasm_bindgen::JsCast;
@@ -290,7 +287,7 @@ pub fn pipeline(props: &PipelineProps) -> Html {
             </div>
             { card.unwrap_or_default() }
             if props.legend {
-                { legend(units().any(|h| !matches!(h.kind, TargetKind::Host | TargetKind::Stack)), units().any(|h| h.kind == TargetKind::Stack), units().any(|h| h.removal)) }
+                { legend(units().any(|h| h.removal)) }
             }
             if !p.duplicates.is_empty() {
                 <p class="pipeline__note muted">
@@ -306,7 +303,7 @@ fn target<'a>(props: &'a PipelineProps, h: &RolloutHost) -> Option<&'a HostSumma
     props.fleet.as_ref()?.targets().find(|t| t.id == h.host)
 }
 
-fn legend(has_cluster: bool, has_stack: bool, has_removal: bool) -> Html {
+fn legend(has_removal: bool) -> Html {
     let item = |class: Classes, label: &'static str| {
         html! {
             <li class="legend__item">
@@ -318,10 +315,8 @@ fn legend(has_cluster: bool, has_stack: bool, has_removal: bool) -> Html {
         <ul class="legend" aria-label="Block marks">
             { for State::ALL.iter().map(|s| item(classes!(state_class(*s)), s.label())) }
             { item(classes!("state--failed", "block--attention"), "rollback failed") }
-            if has_stack { { item(classes!("state--ok", "block--stack"), "stack") } }
-            if has_cluster { { item(classes!("state--ok", "block--cluster"), "workload") } }
             if has_removal {
-                { item(classes!("state--waiting", "block--cluster", "block--removal"), "removing") }
+                { item(classes!("state--waiting", "block--removal"), "removing") }
             }
         </ul>
     }
@@ -414,7 +409,6 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
         }
         _ => html! {},
     };
-    let style = format!("--per-row: {}", stage.per_row);
     html! {
         <section class={classes!("stage", phase.virtual_stage.then_some("stage--virtual"))}
             data-stage={phase.name.clone()} aria-label={format!("Stage {}", phase.name)}>
@@ -440,16 +434,27 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
             if stage.counts.total == 0 {
                 <p class="stage__empty muted">{ "Nothing to roll" }</p>
             }
+            { sections(stage, |h| block(h, props, on_pick)) }
+        </section>
+    }
+}
+
+/// A stage's blocks: its hosts, then its stacks and each cluster's workloads
+/// under a heading, which is what tells them apart.
+fn sections(stage: &Stage, block: impl Fn(&RolloutHost) -> Html) -> Html {
+    let style = format!("--per-row: {}", stage.per_row);
+    html! {
+        <>
             if !stage.targets.is_empty() {
                 <div class="stage__blocks" style={style.clone()} role="list">
-                    { for stage.targets.iter().map(|h| block(h, props, on_pick)) }
+                    { for stage.targets.iter().map(|h| block(h)) }
                 </div>
             }
             if !stage.stacks.is_empty() {
                 <div class="stage__cluster" data-testid="stage-stacks">
                     <RouteLink to={Route::Stacks} classes={classes!("stage__cluster-label")}>{ "Stacks" }</RouteLink>
                     <div class="stage__blocks" style={style.clone()} role="list" aria-label="Stacks">
-                        { for stage.stacks.iter().map(|h| block(h, props, on_pick)) }
+                        { for stage.stacks.iter().map(|h| block(h)) }
                     </div>
                 </div>
             }
@@ -459,18 +464,17 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
                         { c.cluster.to_owned() }
                     </RouteLink>
                     <div class="stage__blocks" style={style.clone()} role="list" aria-label={format!("Workloads on {}", c.cluster)}>
-                        { for c.units.iter().map(|h| block(h, props, on_pick)) }
+                        { for c.units.iter().map(|h| block(h)) }
                     </div>
                 </div>
             }) }
-        </section>
+        </>
     }
 }
 
 /// The fleet map's trailing stage: targets the rollout did not include
 /// (registered since, or not selected by any phase), by their own health.
 fn outside_column(stage: &Stage, props: &PipelineProps) -> Html {
-    let style = format!("--per-row: {}", stage.per_row);
     html! {
         <section class="stage stage--virtual stage--outside" data-stage={OUTSIDE_STAGE} aria-label="Not in this rollout">
             <header class="stage__head">
@@ -484,17 +488,15 @@ fn outside_column(stage: &Stage, props: &PipelineProps) -> Html {
                     <span>{ "registered since, or in no phase" }</span>
                 </div>
             </header>
-            <div class="stage__blocks" {style} role="list">
-                { for stage.hosts().map(|h| {
-                    let look = outside_block_look(h, target(props, h));
-                    html! {
-                        <RouteLink to={Route::unit(h)}
-                            classes={classes!(look.classes.clone())}
-                            label={format!("{}: {}", units::name(h), look.label)}
-                            data_host={h.host.clone()} data_state="outside" />
-                    }
-                }) }
-            </div>
+            { sections(stage, |h| {
+                let look = outside_block_look(h, target(props, h));
+                html! {
+                    <RouteLink to={Route::unit(h)}
+                        classes={classes!(look.classes)}
+                        label={format!("{}: {}", units::name(h), look.label)}
+                        data_host={h.host.clone()} data_state="outside" />
+                }
+            }) }
         </section>
     }
 }

@@ -42,14 +42,13 @@ a new rollout of the revision the fleet is already on, to correct drift or redo 
 ## 2. Watch the pipeline
 
 Every targeted agent sends a plan, then each phase applies in waves of `parallel` hosts. The
-pipeline shows each phase as a stage: its hosts first as square blocks, then its Terraform
-[stacks](../modules/stacks.md) as round ones, then a section per cluster (headed by the cluster's
-name) with each workload as a diamond, wrapping inside the stage. A unit is coloured by its state,
-also when its plan changes nothing or it is a stack with nothing new to plan (the stage counts
-those); one waiting for an earlier step, a need or its cluster's steward is hollow and says what it
-waits for on hover. An approval gate sits before each stage that needs one: approved, needs
-approval, or waiting. The health check between stages is drawn only when it holds the rollout
-(paused).
+pipeline shows each phase as a stage of blocks: its hosts first, then its Terraform
+[stacks](../modules/stacks.md), then each cluster's workloads, under a heading. A block shows its
+state alone, whatever it stands for, also when its plan changes nothing or it is a stack with
+nothing new to plan (the stage counts those). One waiting for an earlier step, a need or its
+cluster's steward is hollow and says what it waits for on hover. An approval gate sits before each
+stage that needs one: approved, needs approval, or waiting. The health check between stages is drawn
+only when it holds the rollout (paused).
 
 <Screenshot name="rollout-pipeline" alt="The rollout pipeline: stages with a block per host, and the gates between them" />
 

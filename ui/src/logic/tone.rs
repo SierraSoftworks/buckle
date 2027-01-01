@@ -132,15 +132,14 @@ pub fn standing_now(entry: &RolloutHost, host: Option<&HostSummary>) -> Status {
     Status::new(State::Failed, message)
 }
 
-/// The shape of a block that is not a host's, and what it stands for: a
-/// workload (or an old-style cluster row) is a diamond and a stack is
-/// round, so neither reads as a host.
-fn shape(entry: &RolloutHost) -> Option<(&'static str, &'static str)> {
+/// What a block that is not a host's stands for. It looks the same: the
+/// heading over it tells, and here its label.
+fn kind(entry: &RolloutHost) -> Option<&'static str> {
     use buckle_api::TargetKind as K;
     match entry.kind {
-        _ if super::units::is_placement(entry) => Some(("block--cluster", "workload")),
-        K::Cluster | K::Workload => Some(("block--cluster", "cluster")),
-        K::Stack => Some(("block--stack", "stack")),
+        _ if super::units::is_placement(entry) => Some("workload"),
+        K::Cluster | K::Workload => Some("cluster"),
+        K::Stack => Some("stack"),
         K::Host => None,
     }
 }
@@ -149,8 +148,7 @@ pub fn block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook 
     let standing = standing_now(entry, host);
     let mut classes = vec!["block", state_class(standing.state)];
     let mut label = in_words(&standing);
-    if let Some((class, kind)) = shape(entry) {
-        classes.push(class);
+    if let Some(kind) = kind(entry) {
         label = format!("{kind}, {label}");
     }
     if entry.removal {
@@ -197,8 +195,7 @@ pub fn outside_block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> Bl
     let standing = host.map(|h| h.standing.clone()).unwrap_or_default();
     let mut classes = vec!["block", state_class(standing.state)];
     let mut label = format!("not in this rollout, {}", in_words(&standing));
-    if let Some((class, kind)) = shape(entry) {
-        classes.push(class);
+    if let Some(kind) = kind(entry) {
         label = format!("{kind}, {label}");
     }
     // Only a host has a connection of its own.

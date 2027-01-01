@@ -29,12 +29,12 @@ describe("every page renders in demo mode", () => {
     const drawn = await page.locator(".overview__fleet a.block").count();
     const hosts = Number((await bar.locator(".fleet-bar__total").first().textContent()).match(/\d+/)[0]);
     // Workloads are drawn beside the hosts but are not counted with them.
-    const workloads = await page.locator(".overview__fleet a.block.block--cluster").count();
+    const workloads = await page.locator(".overview__fleet [data-cluster] a.block").count();
     // So are the stacks, those the rollout leaves out beside the rest.
-    const stacks = page.locator(".overview__fleet a.block.block--stack");
+    const stacks = page.locator(".overview__fleet [data-testid='stage-stacks'] a.block");
     assert.equal(drawn - workloads - (await stacks.count()), hosts, "every host in the fleet is on the map");
     for (const [stage, name] of [["cloud", "dns"], ["home", "backups"], ["not in this rollout", "grey-site"]]) {
-      await page.locator(`.overview__fleet .stage[data-stage="${stage}"] .block--stack[data-host="stack:${name}"]`).waitFor();
+      await page.locator(`.overview__fleet .stage[data-stage="${stage}"] .block[data-host="stack:${name}"]`).waitFor();
     }
     assert.ok(workloads >= 1, "workloads are on the map");
     assert.equal(await page.locator(".gitlog__item").count(), 5);

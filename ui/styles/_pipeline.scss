@@ -251,34 +251,6 @@
     opacity: 0.5;
   }
 
-  // A Terraform stack, round so it never reads as a host.
-  &--stack {
-    border-radius: 50%;
-  }
-
-  // A workload (or a cluster): a diamond about as wide as a host's square.
-  &--cluster {
-    --turn: 45deg;
-    --size: 0.8;
-
-    border-radius: 3px;
-    transform: rotate(var(--turn)) scale(var(--size));
-
-    &::before {
-      transform: rotate(calc(-1 * var(--turn)));
-    }
-
-    &.state--working {
-      --state-half: 45deg;
-    }
-
-    &:hover,
-    &:focus-visible,
-    &.block--selected {
-      transform: rotate(var(--turn)) scale(0.95);
-    }
-  }
-
   // A workload leaving the cluster: struck through, whatever its state.
   &--removal::after {
     content: "";
