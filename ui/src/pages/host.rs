@@ -4,7 +4,7 @@
 //! module by module and step by step (live while it applies, with any older
 //! run a pick away), and, for admins, the controls: server labels with a live preview of the
 //! groups and phase they produce, registration approval, pause and resume,
-//! agent upgrades, notes, and forget.
+//! agent upgrades, notes, and removal.
 
 use std::collections::BTreeMap;
 
@@ -52,7 +52,7 @@ enum Ask {
     Pause,
     Resume,
     Upgrade,
-    Forget,
+    Remove,
 }
 
 #[function_component(HostPage)]
@@ -172,7 +172,7 @@ pub fn host_page(props: &Props) -> Html {
                 navigator.clone(),
             );
             busy.set(true);
-            let forgot = what == Ask::Forget;
+            let removed = what == Ask::Remove;
             wasm_bindgen_futures::spawn_local(async move {
                 let result = match what {
                     Ask::Pause => api::host_action(&id, "pause").await.map(|_| {
@@ -192,16 +192,16 @@ pub fn host_page(props: &Props) -> Html {
                                 None => format!("{id} was asked to upgrade its agent."),
                             })
                     }
-                    Ask::Forget => api::forget_host(&id)
+                    Ask::Remove => api::remove_target(&id)
                         .await
-                        .map(|_| format!("{id} forgotten.")),
+                        .map(|_| format!("{id} removed.")),
                 };
                 busy.set(false);
                 match result {
                     Ok(message) => {
                         toast.ok(message);
                         ask.set(None);
-                        if forgot {
+                        if removed {
                             if let Some(n) = navigator {
                                 n.push(&Route::Hosts);
                             }
@@ -240,7 +240,7 @@ pub fn host_page(props: &Props) -> Html {
             checkable: h.connection == Connection::Online
                 && h.status != HostStatus::Pending
                 && h.applied_revision.is_some(),
-            forgettable: true,
+            removable: true,
         });
         let mut modules: Vec<MenuItem> = if can_act {
             action_items(
@@ -275,7 +275,7 @@ pub fn host_page(props: &Props) -> Html {
             }
             TargetAction::Pause => open(Ask::Pause),
             TargetAction::Resume => open(Ask::Resume),
-            TargetAction::Forget => open(Ask::Forget),
+            TargetAction::Remove => open(Ask::Remove),
         });
         html! { <SplitButton {items} menu_label="More host actions" testid="host-actions" /> }
     } else {
@@ -320,9 +320,9 @@ pub fn host_page(props: &Props) -> Html {
 </yewi::Field>
                 </> }, None)
             }
-            Ask::Forget => (format!("Forget {}", h.id), format!("Forget {}", h.id), true, html! { <>
-                <p>{ "Forgetting removes the host and its history from the server: facts, state, runs and health. Nothing on the host itself changes." }</p>
-                <p>{ "If the agent is still installed it can enrol again, and will need approving again." }</p>
+            Ask::Remove => (format!("Remove {}", h.id), format!("Remove {}", h.id), true, html! { <>
+                <p>{ "Removes the host and everything recorded about it: its state, changes, plans, runs and health. This cannot be undone. Nothing on the host itself changes." }</p>
+                <p>{ "If its agent connects again, it registers as a new host." }</p>
             </> }, Some(AttrValue::from(h.id.clone()))),
         };
         html! {
@@ -456,9 +456,8 @@ pub(super) fn check_row(c: &HostCheck, now: DateTime<Utc>) -> Html {
                         None => format!("revision {}", commit(&e.revision)),
                     };
                     let title = format!(
-                        "{label}: worst {}, last {} · {} {} from {} to {}",
-                        e.worst, e.status, e.readings,
-                        if e.readings == 1 { "reading" } else { "readings" },
+                        "{label}: worst {}, last {} · from {} to {}",
+                        e.worst, e.status,
                         timestamp(e.first_at), timestamp(e.last_at),
                     );
                     html! {

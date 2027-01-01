@@ -98,11 +98,11 @@ it is seven days old, when it could no longer be restored).
 
 The server sweeps its database hourly and returns the space it frees to the file system.
 
-- **Health readings**: stored as runs of identical readings, kept 30 days after last seen.
+- **Health**: a check is written when what it reads changes, and what it read before is kept 90 days.
 - **Facts**: the latest report per target only.
 - **Rollouts and runs**: after 90 days a finished rollout's plans and a run's outcome and step
-  events are dropped; the rows and their summaries stay. Each target's newest row, newest healthy
-  row and newest run keep everything.
+  events are dropped; the rows and their summaries stay for as long as the target does (see
+  [Removing a host](./hosts.md#removing-a-host)). What each unit last applied from keeps everything.
 
 The first start of a release with this sweep compacts the database once (a `VACUUM`), which needs
 free space for a copy of it.

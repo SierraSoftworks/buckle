@@ -1,15 +1,17 @@
-//! What each unit last applied on each target: one row per placement,
-//! overwritten. A rollout has work for a placement only when what it gives
-//! the unit differs from this.
+//! The current state of every unit on every target: one row per placement,
+//! overwritten. It holds what the unit last applied (a rollout has work for a
+//! placement only when what it gives the unit differs from that), and how it
+//! stands, worked out again by whoever writes something it follows from.
 
-use super::{db_error, parse_ts, ts};
+use super::{db_error, parse_ts_opt, ts};
+use buckle_api::{PlacementState, State, StateCount, Status, UnitState};
 use buckle_core::Result;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, params, params_from_iter};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// A unit as it last applied on a target. There is none from the moment an
-/// apply that changes it is sent until one succeeds: until then it may be
-/// anywhere between the two.
+/// A unit as it last applied on a target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacementRecord {
     /// The target's id (`stack:NAME` for a Terraform unit).
@@ -17,12 +19,14 @@ pub struct PlacementRecord {
     /// The unit's path, such as `host/web`.
     pub unit: String,
     /// The digest of what it was given; while that is unchanged there is
-    /// nothing to plan. Empty when it is not known.
+    /// nothing to plan. Empty when it is not known, as from the moment an
+    /// apply that changes it is sent until one succeeds.
     pub inputs: String,
     pub revision: String,
     /// The rollout that applied it.
     pub rollout: Option<String>,
-    pub at: DateTime<Utc>,
+    /// None until an apply first succeeds.
+    pub at: Option<DateTime<Utc>>,
 }
 
 /// Repository over `placements`.
@@ -53,13 +57,13 @@ impl<'c> Placements<'c> {
                         rollout: r.get(4)?,
                         at: Default::default(),
                     },
-                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             })
             .map_err(db_error)?;
         rows.map(|row| {
             let (mut record, at) = row.map_err(db_error)?;
-            record.at = parse_ts(&at)?;
+            record.at = parse_ts_opt(at)?;
             Ok(record)
         })
         .collect()
@@ -74,10 +78,12 @@ impl<'c> Placements<'c> {
         self.select("WHERE target = ?1 ORDER BY unit", [target])
     }
 
+    /// Writes what it last applied.
     pub fn put(&self, record: &PlacementRecord) -> Result<()> {
         self.conn
             .prepare_cached(&format!(
-                "INSERT OR REPLACE INTO placements ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+                "INSERT INTO placements ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (target, unit) DO UPDATE SET inputs = excluded.inputs, revision = excluded.revision, rollout = excluded.rollout, applied_at = excluded.applied_at"
             ))
             .and_then(|mut q| {
                 q.execute(params![
@@ -86,13 +92,148 @@ impl<'c> Placements<'c> {
                     record.inputs,
                     record.revision,
                     record.rollout,
-                    ts(record.at)
+                    record.at.map(ts)
                 ])
             })
             .map_err(db_error)?;
+        self.restate(&record.target, Some(&record.unit))
+    }
+
+    /// Keeps what the rollout says of it, until it has nothing to say.
+    pub fn tell(&self, target: &str, unit: &str, word: Option<&Status>) -> Result<()> {
+        self.conn
+            .prepare_cached(
+                "UPDATE placements SET row_state = ?3, row_message = ?4 WHERE target = ?1 AND unit = ?2",
+            )
+            .and_then(|mut q| {
+                q.execute(params![
+                    target,
+                    unit,
+                    word.map(|w| w.state as i64),
+                    word.map(|w| w.message.as_str())
+                ])
+            })
+            .map_err(db_error)?;
+        self.restate(target, Some(unit))
+    }
+
+    /// Works out how the units of `target` stand, from the most pressing of
+    /// what is known of each: all of them, or `unit` alone (its path, or its
+    /// name).
+    pub fn restate(&self, target: &str, unit: Option<&str>) -> Result<()> {
+        // Whether `unit` is null is asked here: in the SQL, no index would
+        // find one unit among a target's thousands.
+        let of = |sql: &str, column: &str| -> Result<HashMap<String, Vec<String>>> {
+            let (sql, args) = match unit {
+                Some(unit) => (
+                    format!("{sql} AND {column} = ?2"),
+                    vec![target, name_of(unit)],
+                ),
+                None => (sql.to_owned(), vec![target]),
+            };
+            let mut query = self.conn.prepare_cached(&sql).map_err(db_error)?;
+            let rows = query
+                .query_map(params_from_iter(args), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(db_error)?;
+            let mut out: HashMap<String, Vec<String>> = HashMap::new();
+            for row in rows {
+                let (unit, what) = row.map_err(db_error)?;
+                out.entry(unit).or_default().push(what);
+            }
+            Ok(out)
+        };
+        let paused = of(
+            "SELECT unit, note FROM paused_units WHERE target = ?1",
+            "unit",
+        )?;
+        let mut failing = of(
+            "SELECT module, check_name FROM health WHERE host = ?1 AND until IS NULL AND required AND status = 'fail'",
+            "module",
+        )?;
+        let drift = of(
+            "SELECT module, key FROM host_drift WHERE host_id = ?1",
+            "module",
+        )?;
+
+        type Row = (String, bool, i64, String, Option<i64>, Option<String>);
+        let rows: Vec<Row> = {
+            let only = match unit {
+                Some(path) if path.contains('/') => " AND unit = ?2",
+                Some(_) => " AND substr(unit, instr(unit, '/') + 1) = ?2",
+                None => "",
+            };
+            let mut query = self
+                .conn
+                .prepare_cached(&format!("SELECT unit, inputs != '', state, message, row_state, row_message FROM placements WHERE target = ?1{only}"))
+                .map_err(db_error)?;
+            let args = params_from_iter([Some(target), unit].into_iter().flatten());
+            let rows = query.query_map(args, |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            });
+            rows.and_then(Iterator::collect).map_err(db_error)?
+        };
+        for (path, known, state, message, row_state, row_message) in rows {
+            let unit = name_of(&path);
+            let now = if paused.contains_key(unit) {
+                Status::new(State::Off, "Paused")
+            } else if let Some(rank) = row_state {
+                Status::new(state_of(rank), row_message.unwrap_or_default())
+            } else if let Some(checks) = failing.get_mut(unit) {
+                checks.sort_unstable();
+                Status::new(State::Failed, format!("{} failing", checks.join(", ")))
+            } else if let Some(items) = drift.get(unit) {
+                let n = match items.len() {
+                    1 => "1 resource".to_owned(),
+                    n => format!("{n} resources"),
+                };
+                Status::new(State::NeedsYou, format!("{n} changed outside Buckle"))
+            } else if !known {
+                Status::new(State::Waiting, "Planned again by the next rollout")
+            } else {
+                Status::new(State::Ok, "In sync")
+            };
+            if (now.state as i64, &now.message) == (state, &message) {
+                continue;
+            }
+            self.conn
+                .prepare_cached(
+                    "UPDATE placements SET state = ?3, message = ?4 WHERE target = ?1 AND unit = ?2",
+                )
+                .and_then(|mut q| {
+                    q.execute(params![target, path, now.state as i64, now.message])
+                })
+                .map_err(db_error)?;
+        }
         Ok(())
     }
 
+    /// Works out how those stand that an upgrade found.
+    pub(super) fn restate_unsaid(&self) -> Result<()> {
+        let targets: Vec<String> = {
+            let mut query = self
+                .conn
+                .prepare("SELECT DISTINCT target FROM placements WHERE message = ''")
+                .map_err(db_error)?;
+            let rows = query.query_map([], |r| r.get(0));
+            rows.and_then(Iterator::collect).map_err(db_error)?
+        };
+        for target in targets {
+            self.restate(&target, None)?;
+        }
+        Ok(())
+    }
+
+    /// Drops the placement, and what its checks last read: they are read no
+    /// more.
     pub fn remove(&self, target: &str, unit: &str) -> Result<()> {
         self.conn
             .execute(
@@ -100,13 +241,395 @@ impl<'c> Placements<'c> {
                 [target, unit],
             )
             .map_err(db_error)?;
-        Ok(())
+        super::HealthEvents::new(self.conn).end(target, name_of(unit), None, Utc::now())
     }
+
+    /// Which of `units` (names) are on `target`; `None` where it is not known
+    /// what is.
+    pub fn placed(&self, target: &str, units: &BTreeSet<&str>) -> Result<Option<HashSet<String>>> {
+        let mut query = self
+            .conn
+            .prepare_cached("SELECT unit FROM placements WHERE target = ?1")
+            .map_err(db_error)?;
+        let rows = query.query_map([target], |r| r.get(0));
+        let all: Vec<String> = rows.and_then(Iterator::collect).map_err(db_error)?;
+        let names = all.iter().map(|unit| name_of(unit));
+        Ok((!all.is_empty()).then(|| {
+            let found = names.filter(|name| units.contains(name));
+            found.map(str::to_owned).collect()
+        }))
+    }
+
+    /// One page of what `query` asks for.
+    pub fn list(&self, query: &PlacementQuery) -> Result<StatePage<PlacementState>> {
+        let (filter, args) = query.filter();
+        let by_state = {
+            let sql =
+                format!("SELECT state, COUNT(*) FROM placements WHERE {filter} GROUP BY state");
+            let mut stmt = self.conn.prepare_cached(&sql).map_err(db_error)?;
+            let rows = stmt.query_map(params_from_iter(&args), |r| Ok((r.get(0)?, r.get(1)?)));
+            rows.and_then(Iterator::collect::<rusqlite::Result<Vec<(i64, u32)>>>)
+                .map_err(db_error)?
+        };
+        let counts = counts_of(by_state);
+        let (mut rest, mut args) = (filter, args);
+        if let Some(state) = query.state {
+            args.push((state as i64).into());
+            rest += &format!(" AND state = ?{}", args.len());
+        }
+        let order = match query.by_unit {
+            true => "unit, target",
+            false => "state, unit, target",
+        };
+        if let Some((state, unit, target)) = &query.after {
+            if !query.by_unit {
+                args.push((*state as i64).into());
+            }
+            args.push(unit.clone().into());
+            args.push(target.clone().into());
+            let n = args.len();
+            rest += &match query.by_unit {
+                true => format!(" AND (unit, target) > (?{}, ?{n})", n - 1),
+                false => format!(
+                    " AND (state, unit, target) > (?{}, ?{}, ?{n})",
+                    n - 2,
+                    n - 1
+                ),
+            };
+        }
+        args.push(i64::from(query.limit).into());
+        let n = args.len();
+        let items = self.states(
+            &format!("WHERE {rest} ORDER BY {order} LIMIT ?{n}"),
+            params_from_iter(&args),
+        )?;
+        Ok(StatePage { items, counts })
+    }
+
+    /// One page of the units that `query` asks for, each with its placements
+    /// counted. It stands as the most pressing of them.
+    pub fn units(&self, query: &PlacementQuery) -> Result<StatePage<UnitState>> {
+        let (filter, mut args) = query.filter();
+        // SQLite takes the message from the row that has the smallest state.
+        let units = format!(
+            "SELECT unit, MIN(state) AS worst, message, COUNT(*) AS n, SUM(state = 0), SUM(state = 1), SUM(state = 2), SUM(state = 3), SUM(state = 4), SUM(state = 5) FROM placements WHERE {filter} GROUP BY unit"
+        );
+        let counts = {
+            let sql = format!("SELECT worst, COUNT(*) FROM ({units}) GROUP BY worst");
+            let mut stmt = self.conn.prepare_cached(&sql).map_err(db_error)?;
+            let rows = stmt.query_map(params_from_iter(&args), |r| Ok((r.get(0)?, r.get(1)?)));
+            let rows = rows.and_then(Iterator::collect::<rusqlite::Result<Vec<(i64, u32)>>>);
+            counts_of(rows.map_err(db_error)?)
+        };
+        let mut rest = String::from("1");
+        if let Some(state) = query.state {
+            args.push((state as i64).into());
+            rest += &format!(" AND worst = ?{}", args.len());
+        }
+        if let Some((state, unit, _)) = &query.after {
+            args.push((*state as i64).into());
+            args.push(unit.clone().into());
+            let n = args.len();
+            rest += &format!(" AND (worst, unit) > (?{}, ?{n})", n - 1);
+        }
+        args.push(i64::from(query.limit).into());
+        let sql = format!(
+            "SELECT * FROM ({units}) WHERE {rest} ORDER BY worst, unit LIMIT ?{}",
+            args.len()
+        );
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(db_error)?;
+        let items = stmt
+            .query_map(params_from_iter(&args), |r| {
+                let mut counts = Vec::new();
+                for state in 0..6 {
+                    counts.push((state, r.get(4 + state as usize)?));
+                }
+                Ok(UnitState {
+                    unit: r.get(0)?,
+                    standing: Status::new(state_of(r.get(1)?), r.get::<_, String>(2)?),
+                    targets: r.get(3)?,
+                    counts: counts_of(counts),
+                })
+            })
+            .and_then(Iterator::collect)
+            .map_err(db_error)?;
+        Ok(StatePage { items, counts })
+    }
+
+    /// One placement as the lists have it.
+    pub fn state(&self, target: &str, unit: &str) -> Result<Option<PlacementState>> {
+        let rows = self.states("WHERE target = ?1 AND unit = ?2", [target, unit])?;
+        Ok(rows.into_iter().next())
+    }
+
+    fn states(&self, rest: &str, args: impl rusqlite::Params) -> Result<Vec<PlacementState>> {
+        let mut query = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT target, unit, state, message, revision, rollout, applied_at FROM placements {rest}"
+            ))
+            .map_err(db_error)?;
+        let rows = query
+            .query_map(args, |r| {
+                Ok((
+                    PlacementState {
+                        target: r.get(0)?,
+                        unit: r.get(1)?,
+                        standing: Status::new(state_of(r.get(2)?), r.get::<_, String>(3)?),
+                        revision: r.get(4)?,
+                        rollout_id: r.get(5)?,
+                        applied_at: Default::default(),
+                    },
+                    r.get::<_, Option<String>>(6)?,
+                ))
+            })
+            .map_err(db_error)?;
+        rows.map(|row| {
+            let (mut state, at) = row.map_err(db_error)?;
+            state.applied_at = parse_ts_opt(at)?;
+            Ok(state)
+        })
+        .collect()
+    }
+}
+
+/// What a list of placements is narrowed to.
+#[derive(Debug, Clone, Default)]
+pub struct PlacementQuery {
+    pub target: Option<String>,
+    /// A unit's path.
+    pub unit: Option<String>,
+    pub driver: Option<String>,
+    /// Part of the unit's path or the target's name.
+    pub text: Option<String>,
+    pub state: Option<State>,
+    /// By unit, in place of the most pressing first.
+    pub by_unit: bool,
+    /// The last one of the page before.
+    pub after: Option<(State, String, String)>,
+    pub limit: u32,
+}
+
+impl PlacementQuery {
+    /// What it narrows to but for the state, so that every state is counted.
+    fn filter(&self) -> (String, Vec<Value>) {
+        let mut sql = String::from("1");
+        let mut args: Vec<Value> = Vec::new();
+        let mut and = |clause: &str, arg: String| {
+            args.push(arg.into());
+            sql += &format!(" AND {}", clause.replace('?', &format!("?{}", args.len())));
+        };
+        if let Some(target) = &self.target {
+            and("target = ?", target.clone());
+        }
+        if let Some(unit) = &self.unit {
+            and("unit = ?", unit.clone());
+        }
+        if let Some(driver) = &self.driver {
+            and("unit >= ? || '/' AND unit < ? || '0'", driver.clone());
+        }
+        if let Some(text) = &self.text {
+            and("(instr(unit, ?) OR instr(target, ?))", text.to_lowercase());
+        }
+        (sql, args)
+    }
+}
+
+/// A page of placements or units, and how many of all that were asked for
+/// are in each state.
+#[derive(Debug, Clone, Default)]
+pub struct StatePage<T> {
+    pub items: Vec<T>,
+    pub counts: Vec<StateCount>,
+}
+
+fn counts_of(rows: impl IntoIterator<Item = (i64, u32)>) -> Vec<StateCount> {
+    rows.into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(state, count)| StateCount {
+            state: state_of(state),
+            count,
+        })
+        .collect()
+}
+
+/// The name in a unit's path.
+pub(super) fn name_of(unit: &str) -> &str {
+    unit.split_once('/').map_or(unit, |(_, name)| name)
+}
+
+fn state_of(rank: i64) -> State {
+    const ORDER: [State; 6] = [
+        State::Failed,
+        State::NeedsYou,
+        State::Working,
+        State::Waiting,
+        State::Ok,
+        State::Off,
+    ];
+    usize::try_from(rank)
+        .ok()
+        .and_then(|rank| ORDER.get(rank).copied())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MIGRATIONS, Store, db_error};
+    use super::*;
+    use crate::store::{HealthEventRecord, MIGRATIONS, Store};
+
+    fn placed(target: &str, unit: &str, inputs: &str) -> PlacementRecord {
+        PlacementRecord {
+            target: target.into(),
+            unit: unit.into(),
+            inputs: inputs.into(),
+            revision: "r1".into(),
+            rollout: None,
+            at: (!inputs.is_empty()).then(Utc::now),
+        }
+    }
+
+    async fn standing(store: &Store) -> (State, String) {
+        let found = store
+            .read(|db| db.placements().state("home", "nomad/web"))
+            .await
+            .unwrap();
+        let standing = found.unwrap().standing;
+        (standing.state, standing.message)
+    }
+
+    /// Each thing known of a placement shows until something more pressing
+    /// does, and again once that has gone.
+    #[tokio::test]
+    async fn a_placement_stands_as_the_most_pressing_thing_known_of_it() {
+        let store = Store::in_memory().await.unwrap();
+        store
+            .call(|db| db.placements().put(&placed("home", "nomad/web", "")))
+            .await
+            .unwrap();
+        assert_eq!(standing(&store).await.0, State::Waiting);
+        store
+            .call(|db| db.placements().put(&placed("home", "nomad/web", "digest")))
+            .await
+            .unwrap();
+        assert_eq!(standing(&store).await.0, State::Ok);
+
+        store
+            .call(|db| {
+                db.conn()
+                    .execute("INSERT INTO host_drift (host_id, module, kind, key, summary, detected_at) VALUES ('home', 'web', 'nomad.job', 'web', '', '')", [])
+                    .map_err(db_error)?;
+                db.placements().restate("home", Some("web"))
+            })
+            .await
+            .unwrap();
+        let (state, message) = standing(&store).await;
+        assert_eq!(state, State::NeedsYou);
+        assert!(message.contains("1 resource"), "{message}");
+
+        let reading = |status: &str| HealthEventRecord {
+            module: "web".into(),
+            check: "http".into(),
+            kind: "http".into(),
+            required: true,
+            scope: "drift".into(),
+            status: status.into(),
+            reason: None,
+            rollout: None,
+            revision: "r1".into(),
+            at: Utc::now(),
+            until: None,
+        };
+        let (fails, passes) = (reading("fail"), reading("pass"));
+        store
+            .call(move |db| db.health().record("home", false, &[fails]))
+            .await
+            .unwrap();
+        let (state, message) = standing(&store).await;
+        assert_eq!(state, State::Failed);
+        assert!(message.contains("http"), "{message}");
+
+        let applying = Status::new(State::Working, "Applying");
+        store
+            .call(move |db| db.placements().tell("home", "nomad/web", Some(&applying)))
+            .await
+            .unwrap();
+        assert_eq!(standing(&store).await.0, State::Working);
+
+        store
+            .call(move |db| {
+                db.placements().tell("home", "nomad/web", None)?;
+                db.health().record("home", false, &[passes])?;
+                db.drift().clear("home", ["web"])
+            })
+            .await
+            .unwrap();
+        assert_eq!(standing(&store).await.0, State::Ok);
+    }
+
+    /// Going from page to page shows each placement once, the most pressing
+    /// first, and counts them all on every page.
+    #[rstest::rstest]
+    #[case::placements(false)]
+    #[case::units(true)]
+    #[tokio::test]
+    async fn pages_show_each_once_the_most_pressing_first(#[case] units: bool) {
+        let store = Store::in_memory().await.unwrap();
+        store
+            .call(|db| {
+                for i in 0..25 {
+                    let unit = format!("nomad/app-{i:02}");
+                    db.placements().put(&placed("home", &unit, "digest"))?;
+                    if i % 5 == 0 {
+                        let failed = Status::new(State::Failed, "broke");
+                        db.placements().tell("home", &unit, Some(&failed))?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut query = PlacementQuery {
+            driver: Some("nomad".into()),
+            limit: 10,
+            ..Default::default()
+        };
+        let mut seen: Vec<(State, String)> = Vec::new();
+        loop {
+            let asked = query.clone();
+            let (page, counts) = store
+                .read(move |db| {
+                    Ok(match units {
+                        true => {
+                            let page = db.placements().units(&asked)?;
+                            let items = page.items.into_iter();
+                            let items = items.map(|u| (u.standing.state, u.unit, String::new()));
+                            (items.collect::<Vec<_>>(), page.counts)
+                        }
+                        false => {
+                            let page = db.placements().list(&asked)?;
+                            let items = page.items.into_iter();
+                            let items = items.map(|p| (p.standing.state, p.unit, p.target));
+                            (items.collect(), page.counts)
+                        }
+                    })
+                })
+                .await
+                .unwrap();
+            let counts: Vec<_> = counts.iter().map(|c| (c.state, c.count)).collect();
+            assert_eq!(counts, [(State::Failed, 5), (State::Ok, 20)]);
+            let Some(last) = page.last().cloned() else {
+                break;
+            };
+            seen.extend(page.into_iter().map(|(state, unit, _)| (state, unit)));
+            query.after = Some(last);
+        }
+        let mut sorted = seen.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(seen.len(), 25);
+        assert_eq!(seen, sorted);
+    }
 
     /// What a 2.x server's clusters run and its stacks last applied are
     /// known after the upgrade, so that the move to 3.0's layout can remove
@@ -126,14 +649,23 @@ INSERT INTO hosts (host_id, status, first_seen, kind, cluster, applied_revision)
     ('pi-1', 'active', '2026-01-01T00:00:00Z', 'host', NULL, 'r2'),
     ('stack:dns', 'active', '2026-01-01T00:00:00Z', 'stack', NULL, 'r2');
 INSERT INTO rollouts (id, revision, state, policy, started_at, triggered_by, detail) VALUES
+    ('nil', 'r0', 'completed', '{}', '2025-12-31T00:00:00Z', 'alice', '{"phases":[{"name":"p"},{"name":"q"}]}'),
     ('one', 'r1', 'completed', '{}', '2026-01-01T00:00:00Z', 'alice', '{}'),
     ('two', 'r2', 'completed', '{}', '2026-01-02T00:00:00Z', 'alice', '{"reapply":true}');
 INSERT INTO rollout_hosts (rollout, host, workload, phase, state, created_at, updated_at, detail) VALUES
+    ('nil', 'home', 'web', 'p', 'healthy', '2025-12-31T00:00:00Z', '2025-12-31T00:00:00Z', '{"phase_index":0,"plan_changes":0}'),
+    ('nil', 'home', 'old', 'q', 'healthy', '2025-12-31T00:00:00Z', '2025-12-31T00:00:00Z', '{"phase_index":1,"plan_changes":2}'),
     ('one', 'home', 'web', 'p', 'healthy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{}'),
     ('one', 'home', 'old', 'p', 'healthy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{}'),
     ('two', 'home', 'web', 'p', 'failed', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', '{}'),
     ('two', 'home', 'old', 'p', 'healthy', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', '{"removal":true}'),
     ('two', 'pi-1', '', 'p', 'healthy', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', '{}');
+UPDATE rollouts SET live = 0;
+INSERT INTO runs (run_id, host, rollout, revision, plan_digest, started_at, finished_at, outcome, changes) VALUES
+    ('idle', 'home', 'nil', 'r0', 'a', '2025-12-31T00:00:00Z', '2025-12-31T00:00:00Z', 'succeeded', 0),
+    ('busy', 'home', 'nil', 'r0', 'b', '2025-12-31T00:00:00Z', '2025-12-31T00:00:00Z', 'succeeded', 2),
+    ('last', 'home', 'one', 'r1', 'c', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'succeeded', 0);
+INSERT INTO run_events (run_id, key, seq, event, at) VALUES ('idle', 'k', 1, '{}', ''), ('busy', 'k', 1, '{}', '');
 INSERT INTO kv (key, value) VALUES
     ('stack.applied/dns', '{"inputs":"abc","at":"2026-01-02T00:00:00Z"}');
 "#,
@@ -161,15 +693,41 @@ INSERT INTO kv (key, value) VALUES
             ]
         );
         assert_eq!(left, None);
-        let repairs: Vec<Option<String>> = store
-            .call(|db| {
-                let sql = "SELECT json_extract(detail, '$.repair') FROM rollouts ORDER BY id";
-                let mut stmt = db.conn().prepare(sql).map_err(db_error)?;
-                let rows = stmt.query_map([], |r| r.get(0)).map_err(db_error)?;
-                rows.collect::<Result<_, _>>().map_err(db_error)
-            })
-            .await
-            .unwrap();
-        assert_eq!(repairs, [None, Some("{}".to_owned())]);
+        let strings = |sql: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .call(move |db| {
+                        let mut stmt = db.conn().prepare(sql).map_err(db_error)?;
+                        let rows = stmt.query_map([], |r| r.get(0)).map_err(db_error)?;
+                        rows.collect::<Result<Vec<Option<String>>, _>>()
+                            .map_err(db_error)
+                    })
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(Option::unwrap_or_default)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            strings("SELECT json_extract(detail, '$.repair') FROM rollouts ORDER BY id").await,
+            ["", "", "{}"]
+        );
+        // What changed nothing is a number, and the rest is history.
+        assert_eq!(
+            strings("SELECT rollout || '/' || workload FROM rollout_hosts WHERE rollout = 'nil'")
+                .await,
+            ["nil/old"]
+        );
+        assert_eq!(
+            strings("SELECT CAST(json_extract(value, '$.unchanged') AS TEXT) FROM rollouts, json_each(detail, '$.phases') WHERE rollouts.id = 'nil'").await,
+            ["1", "0"]
+        );
+        assert_eq!(
+            strings("SELECT run_id FROM runs ORDER BY run_id").await,
+            ["busy", "last"]
+        );
+        assert_eq!(strings("SELECT run_id FROM run_events").await, ["busy"]);
     }
 }

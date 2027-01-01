@@ -13,7 +13,7 @@
 
 use super::health::HEALTH_RETENTION;
 use super::{Store, db_error, ts};
-use crate::store::runs::RUNNING;
+use crate::store::{rollouts::ROWS_BEHIND, runs::RUNNING};
 use buckle_core::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
@@ -40,8 +40,9 @@ pub struct Swept {
 
 const TERMINAL: &str = "('completed', 'rolled_back', 'aborted', 'skipped')";
 
-/// Rows each target keeps whole: its newest row per workload, and its newest
-/// healthy one (what it last converged to).
+/// Rows each target keeps whole: its newest row per workload, its newest
+/// healthy one (what it last converged to), and those its placements were
+/// last applied by ([`ROWS_BEHIND`]).
 const KEPT_ROWS: &str = "SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY host, workload ORDER BY created_at DESC, rowid DESC) AS n FROM rollout_hosts) WHERE n = 1
      UNION SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY host, workload ORDER BY updated_at DESC, rowid DESC) AS n FROM rollout_hosts WHERE state = 'healthy') WHERE n = 1";
 
@@ -61,7 +62,7 @@ fn trim_rollouts(conn: &Connection, cutoff: DateTime<Utc>) -> Result<usize> {
              WHERE rollout IN (SELECT id FROM rollouts WHERE finished_at < ?1 AND state IN {TERMINAL}
                                AND NOT COALESCE(json_extract(detail, '$.stragglers_open'), 0))
                AND (plan IS NOT NULL OR json_type(detail, '$.earlier[0].plan') IS NOT NULL)
-               AND rowid NOT IN ({KEPT_ROWS})"
+               AND rowid NOT IN ({KEPT_ROWS} UNION {ROWS_BEHIND})"
         ),
         params![ts(cutoff)],
     )
@@ -119,6 +120,7 @@ impl Store {
         let cutoff = now - PAYLOAD_RETENTION;
         let (rollout_rows, plans) = self
             .transaction(move |db| {
+                db.hosts().purge_removed()?;
                 let rows = trim_rollouts(db.conn(), cutoff)?;
                 Ok((rows, super::plans::sweep(db.conn())?))
             })
@@ -242,8 +244,8 @@ mod tests {
 
     fn reading(at: DateTime<Utc>, check: &str) -> HealthEventRecord {
         HealthEventRecord {
-            host: "superseded".into(),
             rollout: None,
+            revision: "r".into(),
             scope: "drift".into(),
             module: "m".into(),
             check: check.into(),
@@ -252,6 +254,7 @@ mod tests {
             status: "pass".into(),
             reason: None,
             at,
+            until: None,
         }
     }
 
@@ -262,13 +265,12 @@ mod tests {
         store
             .call(move |db| {
                 seed(db.conn(), now);
-                db.health().record(
-                    "r",
-                    &[
-                        reading(now - HEALTH_RETENTION - chrono::Duration::days(1), "stale"),
-                        reading(now, "fresh"),
-                    ],
-                )
+                let old = now - HEALTH_RETENTION - chrono::Duration::days(1);
+                for (at, check) in [(old, "stale"), (old, "fresh"), (now, "fresh")] {
+                    db.health()
+                        .record("superseded", true, &[reading(at, check)])?;
+                }
+                Ok(())
             })
             .await
             .unwrap();
@@ -376,8 +378,10 @@ mod tests {
         store
             .call(move |db| {
                 let old = now - HEALTH_RETENTION - chrono::Duration::days(1);
-                let readings: Vec<_> = (0..2000).map(|i| reading(old, &format!("c{i}"))).collect();
-                db.health().record("r", &readings)
+                let readings: Vec<_> = (0..2001).map(|i| reading(old, &format!("c{i}"))).collect();
+                db.health().record("superseded", true, &readings)?;
+                db.health()
+                    .record("superseded", true, &[reading(old, "c0")])
             })
             .await
             .unwrap();

@@ -121,6 +121,28 @@
   &__empty {
     font-size: 0.8rem;
   }
+
+  // In place of the blocks, past a hundred of them.
+  &__counts {
+    display: grid;
+    gap: 0.35rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 0.85rem;
+
+    li {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    strong {
+      min-width: 2.5ch;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+  }
 }
 
 .gate {

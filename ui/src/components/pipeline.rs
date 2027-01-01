@@ -9,6 +9,7 @@
 //! needs of the fleet and of the targets' runs, it hands over whole, and
 //! which targets are drawn is decided here.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use buckle_api::{Fleet, HostRolloutState, HostSummary, RolloutDetail, RolloutHost, State};
@@ -24,7 +25,7 @@ use super::link::RouteLink;
 use super::meter::{Meter, stage_segments};
 use super::split_button::MenuItem;
 use super::stack_actions::use_stack_changes;
-use super::ui::Pill;
+use super::ui::{Pill, state_icon};
 use super::unit_card::{unit_card, unit_query};
 use crate::api;
 use crate::app::Route;
@@ -87,6 +88,9 @@ struct Shown {
     left: i32,
     top: i32,
 }
+
+/// The most blocks a stage draws.
+const MOST_BLOCKS: usize = 100;
 
 /// A card's width, where the pipeline has room for it.
 const CARD_WIDTH: f64 = 348.0;
@@ -389,8 +393,13 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
     if c.plan_pending > 0 {
         tally.push(format!("{} plan pending", c.plan_pending));
     }
-    if c.unchanged > 0 {
-        tally.push(format!("{} unchanged", c.unchanged));
+    // Those a plan found nothing for, and those left alone without one.
+    let unchanged = c.unchanged + phase.unchanged as usize;
+    if unchanged > 0 {
+        tally.push(format!("{unchanged} unchanged"));
+    }
+    if c.total == 0 {
+        tally.remove(0);
     }
     // The phase's own deadline, or while it has none, the latest of its
     // baking hosts': the stage is baked when its last host is, and a host
@@ -432,10 +441,29 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
                 </div>
             </header>
             if stage.counts.total == 0 {
-                <p class="stage__empty muted">{ "Nothing to roll" }</p>
+                <p class="stage__empty muted">{ "Nothing to change" }</p>
             }
-            { sections(stage, |h| block(h, props, on_pick)) }
+            if stage.counts.total > MOST_BLOCKS {
+                { state_counts(stage) }
+            } else {
+                { sections(stage, |h| block(h, props, on_pick)) }
+            }
         </section>
+    }
+}
+
+/// A stage's units by state, where there are too many to draw each.
+fn state_counts(stage: &Stage) -> Html {
+    let mut counts = BTreeMap::<State, usize>::new();
+    for h in stage.hosts() {
+        *counts.entry(h.standing.state).or_default() += 1;
+    }
+    html! {
+        <ul class="stage__counts" data-testid="stage-counts">
+            { for counts.into_iter().map(|(state, n)| html! {
+                <li>{ state_icon(state) }<strong>{ n }</strong>{ state.label() }</li>
+            }) }
+        </ul>
     }
 }
 
@@ -485,7 +513,7 @@ fn outside_column(stage: &Stage, props: &PipelineProps) -> Html {
                     <span>{ units::tally(&stage.hosts().collect::<Vec<_>>(), "", false) }</span>
                 </div>
                 <div class="stage__meta muted">
-                    <span>{ "registered since, or in no phase" }</span>
+                    <span>{ "nothing new for them, or in no phase" }</span>
                 </div>
             </header>
             { sections(stage, |h| {

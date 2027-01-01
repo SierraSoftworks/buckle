@@ -7,6 +7,7 @@ mod error;
 pub mod logger;
 pub mod oidc;
 mod overview;
+mod placements;
 mod ready;
 mod rollouts;
 mod routes;

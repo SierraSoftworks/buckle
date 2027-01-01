@@ -9,7 +9,7 @@ The host page shows its summary (platform, agent version, applied revision, grou
 host the server authenticated over the tailnet, its [verified tags](../units/fleet.md#trust)),
 operator notes, labels, health checks, drift and its latest run. Its actions are at the top right.
 
-<Screenshot name="host-actions" alt="A host's page header with its Pause, Upgrade agent and Forget actions" />
+<Screenshot name="host-actions" alt="A host's page header with its Pause, Upgrade agent and Remove actions" />
 
 | Action | What it does |
 |---|---|
@@ -17,7 +17,7 @@ operator notes, labels, health checks, drift and its latest run. Its actions are
 | **Pause…** / **Resume** | A paused host stays in the fleet but is excluded from rollouts and drift correction until resumed. |
 | **Upgrade agent…** | Installs another agent release ([Upgrading](./upgrading.md#agents)). |
 | **Actions** | Runs one of the [actions](../units/host.md#actions) its units declare (a cluster's: its [workloads'](../units/clusters.md#actions)); each unit's head in Health and Blueprint offers its own. |
-| **Forget…** | Removes the host and its history from the server. |
+| **Remove…** | Removes the host and its history from the server. |
 
 An action runs at once, or asks for a reason first when it is declared with `confirm: true`. It
 is refused while the host applies in a rollout, while it is paused or offline, and while another
@@ -115,11 +115,15 @@ a workload's head checks every placement and each placement row checks its own.
 for longer than `settle` makes the host unhealthy, which holds it at the next rollout's baseline
 (`health.baseline: hold`). The checks and their options are in [Health checks](../units/health.md).
 
-## Forgetting a host
+## Removing a host
 
-**Forget…** removes the host and its history from the server: facts, state, runs and health.
-Nothing on the host changes, so uninstall it first (or wipe the machine). If the agent is still
-installed it can enrol again, and needs approving again. The host's name must be typed to confirm.
+A host's history is kept for as long as the host is listed, though plans and run results go after
+90 days. **Remove…** deletes the host and everything recorded about it: its state, changes, plans,
+runs and health. The audit log keeps who removed it. The host's name must be typed to confirm, and
+it cannot be undone.
+
+Nothing on the host changes, so uninstall the agent first (or wipe the machine). One that connects
+again registers as a new host.
 
 To retire a host cleanly, skip or wait out any rollout it is in, stop and remove its agent, then
-forget it.
+remove it.

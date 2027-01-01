@@ -105,15 +105,8 @@ fn r_record(raw: RawRollout) -> Result<RolloutRecord> {
     })
 }
 
-/// The newest placement row of each workload on cluster `?1`, where it
-/// applied (baking or healthy). Each workload's newest row is one seek of
-/// `rollout_hosts_workload`, so the cost follows the workloads, not the
-/// rollout history (every health report and fleet view asks for it).
-const NEWEST_PLACEMENTS: &str = "FROM rollout_hosts WHERE rowid IN (\
-     SELECT (SELECT x.rowid FROM rollout_hosts x WHERE x.host = ?1 AND x.workload = w.workload \
-             ORDER BY x.created_at DESC, x.rowid DESC LIMIT 1) \
-     FROM (SELECT DISTINCT workload FROM rollout_hosts WHERE host = ?1 AND workload != '') w) \
-     AND state IN ('baking', 'healthy')";
+/// The rows that the placements (`p`) say they were last applied by.
+pub(super) const ROWS_BEHIND: &str = "SELECT h.rowid FROM placements p JOIN rollout_hosts h ON h.rollout = p.rollout AND h.host = p.target AND h.workload IN ('', substr(p.unit, instr(p.unit, '/') + 1)) WHERE 1";
 
 const H_COLUMNS: &str = "rollout, host, workload, phase, wave, state, plan_digest, plan, result, health, created_at, updated_at, detail";
 
@@ -612,16 +605,12 @@ impl Rollouts<'_> {
             .transpose()
     }
 
-    /// What a target last converged to, row by row: a host's (or a whole
-    /// cluster's) latest healthy row, and for a cluster rolled by placements
-    /// the latest healthy row of each workload, newest first.
-    pub fn latest_healthy_rows_for_host(&self, host: &str) -> Result<Vec<RolloutHostRecord>> {
+    /// The rows that put `host`'s placements where they are, newest first.
+    pub fn rows_behind(&self, host: &str) -> Result<Vec<RolloutHostRecord>> {
         let mut stmt = self
             .conn
-            .prepare(&format!(
-                "SELECT {H_COLUMNS} FROM rollout_hosts h WHERE host = ?1 AND state = 'healthy' \
-                 AND updated_at = (SELECT MAX(updated_at) FROM rollout_hosts x WHERE x.host = h.host AND x.workload = h.workload AND x.state = 'healthy') \
-                 ORDER BY updated_at DESC, rowid DESC"
+            .prepare_cached(&format!(
+                "SELECT {H_COLUMNS} FROM rollout_hosts WHERE rowid IN ({ROWS_BEHIND} AND p.target = ?1) AND state IN ('healthy', 'rolled_back') ORDER BY updated_at DESC, rowid DESC"
             ))
             .map_err(db_error)?;
         let rows = stmt
@@ -631,37 +620,6 @@ impl Rollouts<'_> {
             .map_err(db_error)?;
         rows.into_iter().map(h_record).collect()
     }
-
-    /// The workloads cluster `host` no longer runs: those whose newest
-    /// placement row is a removal that applied (baking or healthy). A
-    /// workload added back has a newer row and runs again.
-    pub fn removed_workloads(&self, host: &str) -> Result<std::collections::BTreeSet<String>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached(&format!("SELECT workload, detail {NEWEST_PLACEMENTS}"))
-            .map_err(db_error)?;
-        let rows = stmt
-            .query_map(params![host], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(db_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db_error)?;
-        let mut out = std::collections::BTreeSet::new();
-        for (workload, detail) in rows {
-            if from_json::<Removal>(&detail)?.removal {
-                out.insert(workload);
-            }
-        }
-        Ok(out)
-    }
-}
-
-/// The part of a row's checkpoint [`Rollouts::removed_workloads`] reads.
-#[derive(serde::Deserialize)]
-struct Removal {
-    #[serde(default)]
-    removal: bool,
 }
 
 #[cfg(test)]
@@ -705,72 +663,6 @@ pub(crate) mod tests {
                 ..Default::default()
             },
         }
-    }
-
-    /// A placement row of `workload` on cluster `c`, created `at` minutes in.
-    fn placement(
-        rollout: &str,
-        workload: &str,
-        state: HostPhase,
-        removal: bool,
-        at: i64,
-    ) -> RolloutHostRecord {
-        let mut h = host_row(rollout, "c", "r");
-        h.workload = workload.into();
-        h.state = state;
-        h.runtime.removal = removal;
-        h.created_at += chrono::Duration::minutes(at);
-        h
-    }
-
-    #[rstest::rstest]
-    #[case::applied_removal(vec![("w", HostPhase::Healthy, false, 0), ("w", HostPhase::Healthy, true, 1)], true)]
-    #[case::removal_baking(vec![("w", HostPhase::Baking, true, 0)], true)]
-    #[case::removal_not_applied(vec![("w", HostPhase::Planned, true, 0)], false)]
-    #[case::removal_failed(vec![("w", HostPhase::Failed, true, 0)], false)]
-    #[case::removal_rolled_back(vec![("w", HostPhase::RolledBack, true, 0)], false)]
-    #[case::added_back(vec![("w", HostPhase::Healthy, true, 0), ("w", HostPhase::Planned, false, 1)], false)]
-    #[case::never_removed(vec![("w", HostPhase::Healthy, false, 0)], false)]
-    #[tokio::test]
-    async fn a_workload_is_removed_once_its_newest_row_applied_a_removal(
-        #[case] rows: Vec<(&'static str, HostPhase, bool, i64)>,
-        #[case] removed: bool,
-    ) {
-        let store = Store::in_memory().await.unwrap();
-        let got = store
-            .call(move |db| {
-                for (i, (workload, state, removal, at)) in rows.into_iter().enumerate() {
-                    let id = format!("ro-{i}");
-                    db.rollouts()
-                        .save(&rollout(&id, "r", RolloutState::Rolling))?;
-                    db.rollouts()
-                        .save_host(&placement(&id, workload, state, removal, at))?;
-                }
-                db.rollouts().removed_workloads("c")
-            })
-            .await
-            .unwrap();
-        assert_eq!(got.contains("w"), removed, "{got:?}");
-    }
-
-    /// Health reports and fleet views look removed workloads up: the lookup
-    /// must seek each workload's newest row, never scan or sort the history.
-    #[tokio::test]
-    async fn newest_placements_are_found_by_index_not_by_scan() {
-        let store = Store::in_memory().await.unwrap();
-        let plan: Vec<String> = store
-            .call(|db| {
-                let query = format!("SELECT rowid {NEWEST_PLACEMENTS}");
-                crate::store::query_plan(db, &query, params!["c"])
-            })
-            .await
-            .unwrap();
-        assert!(
-            plan.iter().all(
-                |step| !step.contains("TEMP B-TREE") && !step.starts_with("SCAN rollout_hosts")
-            ),
-            "{plan:#?}"
-        );
     }
 
     #[tokio::test]

@@ -61,7 +61,7 @@ fn audit_fields() -> Rc<[QueryField]> {
             match *name {
                 "at" => field.description("When it happened: at > now() - 1h"),
                 "actor" => field.description("Who did it; controller and system are Buckle"),
-                "action" => field.description("What was done: rollout.approve, host.forget, …"),
+                "action" => field.description("What was done: rollout.approve, host.remove, …"),
                 "outcome" => field
                     .description("How it went")
                     .values(["success", "failure", "denied"].map(AttrValue::from)),

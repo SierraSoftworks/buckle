@@ -931,7 +931,7 @@ pub fn upgrade_host(id: &str, version: Option<&str>) -> Result<HostSummary, ApiE
     })
 }
 
-pub fn forget_host(id: &str) -> Result<(), ApiError> {
+pub fn remove_target(id: &str) -> Result<(), ApiError> {
     admin()?;
     with(|s| {
         let before = s.hosts.len();
@@ -942,9 +942,9 @@ pub fn forget_host(id: &str) -> Result<(), ApiError> {
         }
         s.record(
             &actor(),
-            "host.forget",
+            "host.remove",
             id,
-            format!("{} forgot {id}", actor()),
+            format!("{} removed {id} and its history", actor()),
         );
         Ok(())
     })

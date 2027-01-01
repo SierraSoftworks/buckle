@@ -1,5 +1,5 @@
 // Host management: the label editor previews where a host would land,
-// registration approval, agent upgrades and forgetting go through
+// registration approval, agent upgrades and removal go through
 // confirmations, and Add an agent walks through to a join command.
 
 import { describe, test } from "node:test";
@@ -75,7 +75,7 @@ describe("hosts table", () => {
   });
 });
 
-describe("registration and forgetting", () => {
+describe("registration and removal", () => {
   test("a pending registration is approved from the hosts page", async () => {
     const { page, close } = await open("/hosts");
     const banner = page.getByTestId("pending-registrations");
@@ -146,15 +146,15 @@ describe("registration and forgetting", () => {
     await close();
   });
 
-  test("forgetting a host needs its name typed", async () => {
+  test("removing a host needs its name typed", async () => {
     const { page, close } = await open("/hosts/lab-4");
-    await act(page.getByTestId("host-actions"), "Forget…");
-    const dialog = page.getByRole("alertdialog", { name: "Forget lab-4" });
-    const forget = dialog.getByRole("button", { name: "Forget lab-4" });
+    await act(page.getByTestId("host-actions"), "Remove…");
+    const dialog = page.getByRole("alertdialog", { name: "Remove lab-4" });
+    const remove = dialog.getByRole("button", { name: "Remove lab-4" });
     await dialog.getByRole("textbox", { name: /Type/ }).fill("lab-");
-    assert.ok(await forget.isDisabled());
+    assert.ok(await remove.isDisabled());
     await dialog.getByRole("textbox", { name: /Type/ }).fill("lab-4");
-    await forget.click();
+    await remove.click();
     assert.equal(await heading(page), "Hosts");
     await page.getByTestId("hosts-table").waitFor();
     assert.equal(await page.locator('tr[data-host="lab-4"]').count(), 0);
@@ -229,7 +229,7 @@ describe("actions", () => {
     const { face, menu } = await offered(actions);
     assert.equal(face, "Upgrade agent…", "an agent behind the server is upgraded first");
     assert.ok(menu.includes("Upgrade packages common") && menu.includes("Restart Nomad nomad"), menu.join(", "));
-    assert.equal(menu.at(-1), "Forget…");
+    assert.equal(menu.at(-1), "Remove…");
     await act(actions, "Upgrade packages common");
     await page.getByRole("status").filter({ hasText: "Upgrade packages started on lab-3" }).waitFor();
 

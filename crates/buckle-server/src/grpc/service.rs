@@ -1630,8 +1630,9 @@ impl FleetService {
                     .results
                     .iter()
                     .map(|r| HealthEventRecord {
-                        host: h.clone(),
                         rollout: None,
+                        revision: String::new(),
+                        until: None,
                         scope: scope.clone(),
                         module: r.module.clone(),
                         check: r.check.clone(),
@@ -1651,24 +1652,26 @@ impl FleetService {
                         at: now,
                     })
                     .collect();
-                let failing: Vec<(String, bool)> = report
-                    .results
-                    .iter()
-                    .map(|r| (r.module.clone(), r.required && !r.passed && !r.unknown))
-                    .collect();
+                // A drift pass reads every check there is, and so does any
+                // reading of a stack; a bake may read one unit's. Checks that
+                // could not run say so in place of the rest.
+                let whole = report.workload.is_empty()
+                    && (matches!(scope.as_str(), "drift" | "manual")
+                        || buckle_core::stacks::of_target(&h).is_some())
+                    && !events.iter().any(|e| e.kind == "agent");
                 let revision = report.revision.clone();
                 self.store
                     .call(move |db| {
                         // A workload whose removal applied is gone: a reading
                         // of it (one taken at the revision still applied while
                         // the rest of its rollout finishes) is not a failure.
-                        let removed = db.rollouts().removed_workloads(&h)?;
-                        events.retain(|e| !removed.contains(&e.module));
-                        let summary = if failing.iter().any(|(m, f)| *f && !removed.contains(m)) {
-                            HealthSummary::Failing
-                        } else {
-                            HealthSummary::Healthy
-                        };
+                        let placed = db
+                            .placements()
+                            .placed(&h, &events.iter().map(|e| e.module.as_str()).collect())?;
+                        events.retain(|e| {
+                            e.kind == "agent"
+                                || placed.as_ref().is_none_or(|p| p.contains(&e.module))
+                        });
                         // The readings belong to the epoch of the revision
                         // they ran against: its newest run's rollout.
                         let run = if revision.is_empty() {
@@ -1682,9 +1685,14 @@ impl FleetService {
                             _ => revision,
                         };
                         for e in &mut events {
-                            e.rollout = rollout.clone();
+                            e.rollout.clone_from(&rollout);
+                            e.revision.clone_from(&revision);
                         }
-                        db.health().record(&revision, &events)?;
+                        db.health().record(&h, whole, &events)?;
+                        let summary = match db.health().failing(&h)? {
+                            true => HealthSummary::Failing,
+                            false => HealthSummary::Healthy,
+                        };
                         db.hosts().set_health(&h, summary, now)
                     })
                     .await

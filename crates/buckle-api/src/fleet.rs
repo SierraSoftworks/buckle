@@ -454,7 +454,6 @@ pub struct CheckEpoch {
     pub worst: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    pub readings: u32,
     pub first_at: DateTime<Utc>,
     pub last_at: DateTime<Utc>,
 }

@@ -498,7 +498,7 @@ fn health_bucket(b: &Bucket<'_>, t0: DateTime<Utc>) -> Html {
                     if !c.reading.required { <span class="muted small">{ "informational" }</span> }
                     if let Some(reason) = &c.reading.reason { <span class="hbar__reason">{ reason.clone() }</span> }
                     if c.carried {
-                        <span class="muted small" title={timestamp(c.reading.at)}>{ format!("last read {}", since(c.reading.at, t0)) }</span>
+                        <span class="muted small" title={timestamp(c.reading.at)}>{ format!("since {}", since(c.reading.at, t0)) }</span>
                     }
                 </li>
             }) }

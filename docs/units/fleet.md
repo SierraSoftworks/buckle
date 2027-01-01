@@ -286,8 +286,9 @@ moves the lease to another qualifying host (an in-cluster agent keeps it while c
 
 Declared clusters appear on the UI's Clusters page and under `GET /api/v1/targets`, with their
 spec and seed labels following the repository. Operators can also create clusters that are not in
-the repository with `POST /api/v1/targets` (`kind: cluster`), and pause, relabel or forget those
-through the same routes as hosts.
+the repository with `POST /api/v1/targets` (`kind: cluster`), and pause, relabel or remove those
+through the same routes as hosts. A cluster taken out of `buckle.yaml` stays listed with its history
+until it is [removed](../operations/hosts.md#removing-a-host).
 
 ## Issuers
 

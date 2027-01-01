@@ -164,7 +164,7 @@ async fn a_stack_applies_before_what_reads_its_outputs() {
 }
 
 /// A stack is planned again only when something it is given changed, itself
-/// or through a stack it reads from; one that is not is shown as done.
+/// or through a stack it reads from; one that is not is counted.
 #[rstest]
 #[case::nothing("", &[])]
 #[case::its_files("vars: { ttl: 60 }\n", &["stack:cdn", "stack:dns"])]
@@ -197,22 +197,10 @@ async fn an_unchanged_stack_has_no_plan(#[case] dns: &str, #[case] planned: &[&s
     stacks.sort_unstable();
     assert_eq!(stacks, planned);
     let detail = view::detail(&record, &rows, &[], &[]);
-    let mut shown: Vec<(&str, buckle_api::HostRolloutState, bool)> = detail
-        .phases
-        .iter()
-        .flat_map(|p| &p.hosts)
-        .filter(|h| h.kind == TargetKind::Stack)
-        .map(|h| (h.host.as_str(), h.state, h.plan_changes == Some(0)))
-        .collect();
-    shown.sort_by_key(|(host, ..)| *host);
-    let unchanged = planned.is_empty();
-    assert_eq!(
-        shown,
-        ["stack:cdn", "stack:dns"].map(|s| (s, buckle_api::HostRolloutState::Healthy, unchanged))
-    );
-    let s = &detail.summary;
-    let targets = detail.phases.iter().map(|p| p.hosts.len()).sum::<usize>() as u32;
-    assert_eq!((s.hosts_total, s.hosts_done), (targets, targets));
+    let left: u32 = detail.phases.iter().map(|p| p.unchanged).sum();
+    let shown = detail.phases.iter().flat_map(|p| &p.hosts);
+    let shown = shown.filter(|h| h.kind == TargetKind::Stack).count();
+    assert_eq!((shown, left as usize), (planned.len(), 2 - planned.len()));
     for stack in ["stack:dns", "stack:cdn"] {
         let record = target(&h, stack).await.unwrap();
         assert_eq!(record.applied_revision.as_deref(), Some("r2"), "{stack}");

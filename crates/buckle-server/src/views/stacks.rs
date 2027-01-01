@@ -166,7 +166,7 @@ fn summary(
             false => Vec::new(),
         },
         drift_at: row.drift_at,
-        applied_at: applied.map(|a| a.at),
+        applied_at: applied.and_then(|a| a.at),
         applied_revision: row.applied_revision,
         state: record.latest.map(|v| StackStateRef {
             generation: v.generation,

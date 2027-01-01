@@ -347,6 +347,7 @@ impl Controller {
         let unit = buckle_core::model::UnitId::new(Driver::Terraform, name);
         self.applied
             .get(&buckle_core::stacks::target(name), &unit.to_string())
+            .filter(|applied| !applied.inputs.is_empty())
     }
 
     /// Row `hi` applied: a stack that was removed is there no more.
@@ -745,7 +746,7 @@ impl Controller {
         // interval after the stack was last known to match, whoever held it.
         let last = of_target(target)
             .and_then(|name| self.applied_stack(name))
-            .map(|a| a.at)
+            .and_then(|a| a.at)
             .max(record.drift_at);
         let now = self.now();
         let seconds = |seconds| prost_types::Duration { seconds, nanos: 0 };

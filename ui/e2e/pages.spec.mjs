@@ -369,7 +369,7 @@ describe("every page renders in demo mode", () => {
     await page.locator("tr[data-run] button", { hasText: "Report" }).last().click();
     await page.getByRole("button", { name: "Show the newest" }).waitFor();
     assert.match(await postgresql.getByTestId("workload-run").textContent(), /unchanged/);
-    assert.ok(!(await offered(page.getByTestId("cluster-actions"))).menu.includes("Forget…"), "declared in buckle.yaml");
+    assert.ok(!(await offered(page.getByTestId("cluster-actions"))).menu.includes("Remove…"), "declared in buckle.yaml");
     // A host address lands on the cluster's own page, and the reverse.
     await page.goto(page.url().replace("/clusters/home-nomad", "/hosts/home-nomad"));
     await page.waitForURL(/\/clusters\/home-nomad/);
@@ -398,7 +398,7 @@ describe("every page renders in demo mode", () => {
     assert.equal(await grafana.getAttribute("data-state"), "not-applied-yet");
     assert.match(await page.getByTestId("cluster-executors").textContent(), /No active agent matches/);
     // Added through the API, so it can be forgotten; a declared one cannot.
-    assert.ok((await offered(page.getByTestId("cluster-actions"))).menu.includes("Forget…"));
+    assert.ok((await offered(page.getByTestId("cluster-actions"))).menu.includes("Remove…"));
     await close();
   });
 

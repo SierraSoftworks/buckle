@@ -465,8 +465,8 @@ pub async fn upgrade_host(id: &str, version: Option<String>) -> Result<HostSumma
     .await
 }
 
-pub async fn forget_host(id: &str) -> Result<(), ApiError> {
-    demo!(demo_store::forget_host(id));
+pub async fn remove_target(id: &str) -> Result<(), ApiError> {
+    demo!(demo_store::remove_target(id));
     send::<()>(Method::Delete, &format!("/hosts/{}", enc(id)), None)
         .await
         .map(|_| ())

@@ -181,8 +181,9 @@ async fn a_host_fails_only_the_checks_it_still_runs() {
         .store
         .call(|db| {
             let reading = |check: &str| crate::store::HealthEventRecord {
-                host: "seer".into(),
                 rollout: None,
+                revision: "r1".into(),
+                until: None,
                 scope: "drift".into(),
                 module: "web".into(),
                 check: check.into(),
@@ -192,8 +193,8 @@ async fn a_host_fails_only_the_checks_it_still_runs() {
                 reason: None,
                 at: chrono::Utc::now(),
             };
-            db.health().record("r1", &[reading("old")])?;
-            db.health().record("r2", &[reading("new")])?;
+            db.health().record("seer", true, &[reading("old")])?;
+            db.health().record("seer", true, &[reading("new")])?;
             let mut host = db.hosts().get("seer")?.unwrap();
             host.health = buckle_api::HealthSummary::Failing;
             host.applied_revision = Some("r2".into());
@@ -668,10 +669,12 @@ async fn a_cluster_summary_names_its_executor_and_tallies_its_workloads() {
                 "seer",
             )?;
             db.health().record(
-                "r1",
+                "home-nomad",
+                true,
                 &[crate::store::HealthEventRecord {
-                    host: "home-nomad".into(),
                     rollout: None,
+                    revision: "r1".into(),
+                    until: None,
                     scope: "drift".into(),
                     module: "postgresql".into(),
                     check: "job".into(),
@@ -1207,14 +1210,46 @@ async fn admins_create_join_commands_through_tailscale_consent() {
     }
 }
 
+/// Everything recorded about a removed target goes, but for what a rollout
+/// under way still has of it, which goes once that has ended; who removed
+/// it stays on record.
 #[actix_web::test]
-async fn forgetting_a_host_closes_its_agent_session() {
+async fn removing_a_target_removes_its_history_and_closes_its_session() {
+    use crate::store::rollouts::tests::{host_row, rollout};
+    use buckle_api::RolloutState;
     let e = env(WebConfig {
         admin_acl: acl("true"),
         ..Default::default()
     })
     .await;
     add_host(&e.store, "pi-1", HostStatus::Active).await;
+    add_host(&e.store, "pi-2", HostStatus::Active).await;
+    e.store
+        .call(|db| {
+            for (id, state) in [
+                ("done", RolloutState::Completed),
+                ("going", RolloutState::Rolling),
+            ] {
+                db.rollouts().save(&rollout(id, "r1", state))?;
+                db.rollouts().save_host(&host_row(id, "pi-1", "r1"))?;
+                db.rollouts().save_host(&host_row(id, "pi-2", "r1"))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let rows = || async {
+        let counted = e.store.call(|db| {
+            db.conn()
+                .query_row(
+                    "SELECT COALESCE(group_concat(rollout), '') FROM rollout_hosts WHERE host = 'pi-1'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(crate::store::db_error)
+        });
+        counted.await.unwrap()
+    };
     let live = e.state.agent_sessions.register("pi-1", 1);
     let other = e.state.agent_sessions.register("pi-2", 2);
     let app = test::init_service(app(e.state.clone())).await;
@@ -1229,8 +1264,26 @@ async fn forgetting_a_host_closes_its_agent_session() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    assert!(live.is_cancelled(), "the forgotten host's stream is closed");
+    assert!(live.is_cancelled(), "the removed host's stream is closed");
     assert!(!other.is_cancelled());
+    assert_eq!(rows().await, "going");
+
+    e.store
+        .call(|db| {
+            db.rollouts()
+                .save(&rollout("going", "r1", RolloutState::Completed))
+        })
+        .await
+        .unwrap();
+    e.store.sweep(chrono::Utc::now()).await.unwrap();
+    assert_eq!(rows().await, "");
+    let kept = e.store.call(|db| {
+        let audit = db.audit().list(&Default::default())?.0;
+        Ok((db.rollouts().hosts("done")?.len(), audit))
+    });
+    let (others, audit) = kept.await.unwrap();
+    assert_eq!(others, 1, "another target's history is its own");
+    assert!(audit.iter().any(|a| a.action == "host.remove"));
 }
 
 async fn next_chunk(body: &mut actix_web::body::BoxBody) -> String {
@@ -4175,4 +4228,114 @@ async fn a_stack_is_unlocked_with_a_reason_and_its_name() {
             .iter()
             .any(|a| a.action == "stack.unlock" && a.message.contains("pi is gone"))
     );
+}
+
+/// A page that is open asks for what changed since it was last told, and is
+/// told that and no more; one that is too far behind starts over.
+#[actix_web::test]
+async fn an_open_page_receives_what_changed_since() {
+    use crate::store::PlacementRecord;
+    let e = env(WebConfig {
+        admin_acl: acl("true"),
+        ..Default::default()
+    })
+    .await;
+    let app = test::init_service(app(e.state.clone())).await;
+    let ask = async |since: &str| -> buckle_api::Changes {
+        let uri = format!("/api/v1/changes?since={since}");
+        let req = test::TestRequest::get().uri(&uri).to_request();
+        test::call_and_read_body_json(&app, req).await
+    };
+    let put = async |from: usize, to: usize| {
+        e.store
+            .transaction(move |db| {
+                for i in from..to {
+                    db.placements().put(&PlacementRecord {
+                        target: "home".into(),
+                        unit: format!("nomad/app-{i}"),
+                        inputs: "digest".into(),
+                        revision: "r1".into(),
+                        rollout: None,
+                        at: None,
+                    })?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    };
+    add_host(&e.store, "pi-1", HostStatus::Active).await;
+    add_host(&e.store, "pi-2", HostStatus::Active).await;
+    put(0, 3).await;
+    let start = ask("").await;
+    assert!(start.reset);
+
+    let quiet = ask(&start.next).await;
+    assert_eq!(
+        quiet,
+        buckle_api::Changes {
+            next: start.next.clone(),
+            ..Default::default()
+        }
+    );
+
+    put(3, 4).await;
+    e.store
+        .call(|db| {
+            db.placements().remove("home", "nomad/app-0")?;
+            db.hosts()
+                .set_labels("pi-1", &[("zone".to_owned(), "a".to_owned())].into())?;
+            db.hosts().delete("pi-2")
+        })
+        .await
+        .unwrap();
+    let moved = ask(&start.next).await;
+    assert!(!moved.reset);
+    let units: Vec<&str> = moved.placements.iter().map(|p| p.unit.as_str()).collect();
+    assert_eq!(units, ["nomad/app-3"]);
+    let targets: Vec<&str> = moved.targets.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(targets, ["pi-1"]);
+    assert_eq!(moved.gone.len(), 2, "{:?}", moved.gone);
+
+    put(10, 1000).await;
+    assert!(ask(&moved.next).await.reset);
+    assert!(ask("another-start.1").await.reset);
+}
+
+#[rstest::rstest]
+#[case::all("", 100, 130)]
+#[case::one_target("?target=home", 65, 65)]
+#[case::text("?q=app-7", 2, 2)]
+#[case::another_driver("?driver=kubernetes", 0, 0)]
+#[case::state("?state=failed", 0, 130)]
+#[actix_web::test]
+async fn placements_are_listed_a_page_at_a_time(
+    #[case] query: &str,
+    #[case] listed: usize,
+    #[case] counted: u32,
+) {
+    let e = env(WebConfig::default()).await;
+    e.store
+        .call(|db| {
+            for i in 0..130 {
+                db.placements().put(&crate::store::PlacementRecord {
+                    target: ["home", "away"][i % 2].into(),
+                    unit: format!("nomad/app-{}", 1000 + i / 2).replace("app-1007", "app-7"),
+                    inputs: "digest".into(),
+                    revision: "r1".into(),
+                    rollout: None,
+                    at: None,
+                })?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let app = test::init_service(app(e.state.clone())).await;
+    let uri = format!("/api/v1/placements{query}");
+    let req = test::TestRequest::get().uri(&uri).to_request();
+    let page: buckle_api::PlacementList = test::call_and_read_body_json(&app, req).await;
+    assert_eq!(page.items.len(), listed);
+    assert_eq!(page.next.is_some(), listed == 100);
+    assert_eq!(page.counts.iter().map(|c| c.count).sum::<u32>(), counted);
 }

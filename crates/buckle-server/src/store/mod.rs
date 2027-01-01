@@ -12,6 +12,7 @@
 mod approvals;
 mod audit;
 mod cache;
+mod changes;
 pub mod drift;
 mod health;
 mod hosts;
@@ -29,6 +30,7 @@ mod snapshot;
 
 pub use approvals::{ApprovalRecord, Approvals};
 pub use audit::{Audit, AuditFilter, NewAudit};
+pub use changes::{ChangeFeed, Changed};
 pub use drift::Drift;
 pub use health::{HEALTH_EPOCHS, HEALTH_RETENTION, HealthEventRecord, HealthEvents};
 pub(crate) use hosts::status_str as hosts_status_str;
@@ -36,7 +38,7 @@ pub use hosts::{HostRecord, Hosts, NewCluster, NewHost, WORKLOAD_AUTH_PREFIX};
 pub use kv::Kv;
 pub use notifications::Notifications;
 pub use paused::PausedUnits;
-pub use placements::{PlacementRecord, Placements};
+pub use placements::{PlacementQuery, PlacementRecord, Placements};
 pub use plans::{PlanDoc, Plans};
 pub use reports::AgentReports;
 pub use revisions::{RevisionRecord, Revisions};
@@ -518,9 +520,17 @@ CREATE TABLE placements (
     inputs TEXT NOT NULL,
     revision TEXT NOT NULL,
     rollout TEXT,
-    applied_at TEXT NOT NULL,
+    applied_at TEXT,
+    -- How it stands (the order of `buckle_api::State`), and what the rollout
+    -- changing it, or that last failed to, says of it.
+    state INTEGER NOT NULL DEFAULT 4,
+    message TEXT NOT NULL DEFAULT '',
+    row_state INTEGER,
+    row_message TEXT,
     PRIMARY KEY (target, unit)
 ) WITHOUT ROWID;
+CREATE INDEX placements_state ON placements(state, unit, target);
+CREATE INDEX placements_unit ON placements(unit, target, state);
 ALTER TABLE hosts ADD COLUMN settled_revision TEXT;
 INSERT INTO placements (target, unit, inputs, revision, applied_at)
 SELECT 'stack:' || k.name, 'terraform/' || k.name, json_extract(k.value, '$.inputs'), COALESCE(h.applied_revision, ''), json_extract(k.value, '$.at')
@@ -534,6 +544,120 @@ WHERE r.workload != '' AND json_valid(r.detail) AND NOT COALESCE(json_extract(r.
 AND r.rowid = (SELECT n.rowid FROM rollout_hosts n WHERE n.host = r.host AND n.workload = r.workload AND n.state IN ('baking', 'healthy') ORDER BY n.created_at DESC, n.rowid DESC LIMIT 1);
 UPDATE rollouts SET detail = json_remove(json_set(detail, '$.repair', json('{}')), '$.reapply')
 WHERE json_valid(detail) AND json_extract(detail, '$.reapply');
+
+-- A check's readings become the stretches in which it read the same. What it
+-- read under each recent rollout comes along; the raw readings do not.
+CREATE TABLE health (
+    id INTEGER PRIMARY KEY,
+    host TEXT NOT NULL,
+    module TEXT NOT NULL,
+    check_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    required INTEGER NOT NULL,
+    scope TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT,
+    rollout TEXT,
+    revision TEXT NOT NULL,
+    at TEXT NOT NULL,
+    until TEXT
+);
+INSERT INTO health (host, module, check_name, kind, required, scope, status, rollout, revision, at, until)
+SELECT host, module, check_name, kind, required, scope, worst, NULLIF(rollout, ''), revision, first_at, first_at
+FROM health_status WHERE worst != status;
+INSERT INTO health (host, module, check_name, kind, required, scope, status, reason, rollout, revision, at, until)
+SELECT host, module, check_name, kind, required, scope, status, reason, NULLIF(rollout, ''), revision, first_at,
+    CASE WHEN ROW_NUMBER() OVER (PARTITION BY host, module, check_name ORDER BY last_at DESC, rowid DESC) > 1 THEN last_at END
+FROM health_status;
+DROP TABLE health_status;
+DROP TABLE health_events;
+CREATE UNIQUE INDEX health_now ON health(host, module, check_name) WHERE until IS NULL;
+CREATE INDEX health_check ON health(host, module, check_name, at);
+CREATE INDEX health_host ON health(host, at);
+
+-- 2.x gave every target of a rollout a row, a plan and a run, changed or not.
+-- Those that changed nothing become the number beside the ones that did; the
+-- newest of each target stay, since they say what it is on.
+CREATE TEMP TABLE idle AS
+SELECT r.rowid AS row, r.rollout, CASE WHEN json_valid(r.detail) THEN json_extract(r.detail, '$.phase_index') END AS phase
+FROM rollout_hosts r JOIN rollouts o ON o.id = r.rollout AND o.live = 0
+WHERE r.state = 'healthy' AND json_valid(r.detail)
+AND json_extract(r.detail, '$.plan_changes') = 0 AND COALESCE(json_extract(r.detail, '$.plan_removals'), 0) = 0
+AND NOT COALESCE(json_extract(r.detail, '$.removal'), 0) AND json_type(r.detail, '$.earlier[0]') IS NULL
+AND r.rowid NOT IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY host, workload ORDER BY created_at DESC, rowid DESC) AS n FROM rollout_hosts) WHERE n = 1)
+AND r.rowid NOT IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY host, workload ORDER BY updated_at DESC, rowid DESC) AS n FROM rollout_hosts WHERE state = 'healthy') WHERE n = 1)
+AND NOT EXISTS (SELECT 1 FROM placements p WHERE p.target = r.host AND p.rollout = r.rollout AND p.unit LIKE '%/' || r.workload);
+CREATE INDEX temp.idle_rollout ON idle(rollout, phase);
+UPDATE rollouts SET detail = json_set(detail, '$.phases', json((
+    SELECT json_group_array(json(json_set(p.value, '$.unchanged', COALESCE(json_extract(p.value, '$.unchanged'), 0)
+        + (SELECT COUNT(*) FROM idle i WHERE i.rollout = rollouts.id AND i.phase = p.key))))
+    FROM json_each(rollouts.detail, '$.phases') p)))
+WHERE id IN (SELECT rollout FROM idle) AND json_valid(detail) AND json_type(detail, '$.phases') = 'array';
+DELETE FROM rollout_hosts WHERE rowid IN (SELECT row FROM idle);
+DROP TABLE idle;
+DELETE FROM runs WHERE outcome = 'succeeded' AND changes = 0 AND removals = 0 AND action IS NULL
+AND COALESCE(rollout, '') NOT IN (SELECT id FROM rollouts WHERE live = 1)
+AND id NOT IN (SELECT MAX(id) FROM runs GROUP BY host);
+DELETE FROM run_events WHERE run_id NOT IN (SELECT run_id FROM runs);
+DELETE FROM plans WHERE id NOT IN (
+    SELECT plan FROM rollout_hosts WHERE plan IS NOT NULL
+    UNION
+    SELECT json_extract(e.value, '$.plan') FROM rollout_hosts h, json_each(CASE WHEN json_valid(h.detail) THEN h.detail ELSE '{}' END, '$.earlier') e
+    WHERE json_extract(e.value, '$.plan') IS NOT NULL);
+
+-- The targets someone removed, until all that was recorded about them before
+-- then is gone: a rollout still under way keeps its row until it has ended.
+CREATE TABLE removed_targets (
+    id TEXT PRIMARY KEY NOT NULL,
+    at TEXT NOT NULL
+);
+
+-- What changed last, one row for each record that ever did: its number is
+-- what a page that has an older one asks from. (Written by DELETE and INSERT:
+-- the conflict clause of the statement that fires a trigger overrides its own.)
+CREATE TABLE changes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    part TEXT NOT NULL DEFAULT '',
+    UNIQUE (kind, id, part)
+);
+CREATE TRIGGER placements_added AFTER INSERT ON placements BEGIN
+    DELETE FROM changes WHERE kind = 'placement' AND id = NEW.target AND part = NEW.unit;
+    INSERT INTO changes (kind, id, part) VALUES ('placement', NEW.target, NEW.unit);
+END;
+CREATE TRIGGER placements_changed AFTER UPDATE ON placements
+WHEN (OLD.state, OLD.message, OLD.revision, OLD.rollout, OLD.applied_at) IS NOT (NEW.state, NEW.message, NEW.revision, NEW.rollout, NEW.applied_at) BEGIN
+    DELETE FROM changes WHERE kind = 'placement' AND id = NEW.target AND part = NEW.unit;
+    INSERT INTO changes (kind, id, part) VALUES ('placement', NEW.target, NEW.unit);
+END;
+CREATE TRIGGER placements_removed AFTER DELETE ON placements BEGIN
+    DELETE FROM changes WHERE kind = 'placement' AND id = OLD.target AND part = OLD.unit;
+    INSERT INTO changes (kind, id, part) VALUES ('placement', OLD.target, OLD.unit);
+END;
+CREATE TRIGGER hosts_added AFTER INSERT ON hosts BEGIN
+    DELETE FROM changes WHERE kind = 'target' AND id = NEW.host_id AND part = '';
+    INSERT INTO changes (kind, id) VALUES ('target', NEW.host_id);
+END;
+CREATE TRIGGER hosts_changed AFTER UPDATE ON hosts
+WHEN (OLD.agent_labels, OLD.labels, OLD.status, OLD.notes, OLD.agent_version, OLD.applied_revision, OLD.settled_revision, OLD.connection, OLD.health, OLD.drifted, OLD.cluster, OLD.stack, OLD.steward, OLD.reachable, OLD.reachable_error, OLD.verified_tags)
+  IS NOT (NEW.agent_labels, NEW.labels, NEW.status, NEW.notes, NEW.agent_version, NEW.applied_revision, NEW.settled_revision, NEW.connection, NEW.health, NEW.drifted, NEW.cluster, NEW.stack, NEW.steward, NEW.reachable, NEW.reachable_error, NEW.verified_tags) BEGIN
+    DELETE FROM changes WHERE kind = 'target' AND id = NEW.host_id AND part = '';
+    INSERT INTO changes (kind, id) VALUES ('target', NEW.host_id);
+END;
+CREATE TRIGGER hosts_removed AFTER DELETE ON hosts BEGIN
+    DELETE FROM changes WHERE kind = 'target' AND id = OLD.host_id AND part = '';
+    INSERT INTO changes (kind, id) VALUES ('target', OLD.host_id);
+END;
+CREATE TRIGGER rollouts_added AFTER INSERT ON rollouts BEGIN
+    DELETE FROM changes WHERE kind = 'rollout' AND id = NEW.id AND part = '';
+    INSERT INTO changes (kind, id) VALUES ('rollout', NEW.id);
+END;
+CREATE TRIGGER rollouts_changed AFTER UPDATE ON rollouts
+WHEN (OLD.state, OLD.detail, OLD.finished_at) IS NOT (NEW.state, NEW.detail, NEW.finished_at) BEGIN
+    DELETE FROM changes WHERE kind = 'rollout' AND id = NEW.id AND part = '';
+    INSERT INTO changes (kind, id) VALUES ('rollout', NEW.id);
+END;
 "#,
 ];
 
@@ -635,6 +759,10 @@ impl<'c> Db<'c> {
     }
 
     /// Health check results.
+    pub fn changes(&self) -> ChangeFeed<'c> {
+        ChangeFeed::new(self.conn)
+    }
+
     pub fn health(&self) -> HealthEvents<'c> {
         HealthEvents::new(self.conn)
     }
@@ -714,6 +842,9 @@ impl Store {
                 let restored = snapshot::prepare(&path, migrations.len() as i64)?;
                 let conn = connect(&path)?;
                 migrate(&conn, migrations)?;
+                if migrations.len() >= 24 {
+                    Placements::new(&conn).restate_unsaid()?;
+                }
                 incremental_vacuum(&conn)?;
                 Ok((conn, restored))
             })

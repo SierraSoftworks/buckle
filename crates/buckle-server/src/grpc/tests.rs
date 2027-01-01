@@ -1009,7 +1009,11 @@ async fn health_readings_belong_to_the_rollout_that_applied_their_revision() {
     .unwrap();
     let checks = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let checks = s.store.call(|db| db.health().checks("pi-1")).await.unwrap();
+            let checks = s
+                .store
+                .call(|db| db.health().checks("pi-1", None))
+                .await
+                .unwrap();
             if !checks.is_empty() {
                 return checks;
             }
@@ -1037,19 +1041,19 @@ async fn health_readings_belong_to_the_rollout_that_applied_their_revision() {
 /// as failures; the target's other readings still count.
 #[tokio::test]
 async fn readings_of_a_removed_workload_are_not_stored() {
-    use crate::store::rollouts::tests::{host_row, rollout};
     let s = server(Registration::Auto, None, vec![AgentAuth::Token]).await;
     let (tx, _stream, reply) = open(s.addr, hello("pi-1", "boot", "2.0.0")).await;
     expect_welcome(reply);
     s.store
         .call(|db| {
-            db.rollouts()
-                .save(&rollout("ro-1", "r2", buckle_api::RolloutState::Completed))?;
-            let mut row = host_row("ro-1", "pi-1", "r2");
-            row.workload = "gone".into();
-            row.state = crate::rollout::model::HostPhase::Healthy;
-            row.runtime.removal = true;
-            db.rollouts().save_host(&row)
+            db.placements().put(&crate::store::PlacementRecord {
+                target: "pi-1".into(),
+                unit: "nomad/kept".into(),
+                inputs: "digest".into(),
+                revision: "r1".into(),
+                rollout: None,
+                at: None,
+            })
         })
         .await
         .unwrap();
@@ -1074,7 +1078,11 @@ async fn readings_of_a_removed_workload_are_not_stored() {
     .unwrap();
     let checks = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let checks = s.store.call(|db| db.health().checks("pi-1")).await.unwrap();
+            let checks = s
+                .store
+                .call(|db| db.health().checks("pi-1", None))
+                .await
+                .unwrap();
             if !checks.is_empty() {
                 return checks;
             }
@@ -1143,7 +1151,11 @@ async fn a_suspended_module_is_named_in_the_welcome_and_its_checks_read_paused()
     .unwrap();
     let checks = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let checks = s.store.call(|db| db.health().checks("pi-1")).await.unwrap();
+            let checks = s
+                .store
+                .call(|db| db.health().checks("pi-1", None))
+                .await
+                .unwrap();
             if !checks.is_empty() {
                 return checks;
             }

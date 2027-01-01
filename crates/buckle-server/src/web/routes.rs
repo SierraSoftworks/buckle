@@ -3,7 +3,7 @@
 use super::auth::{self, Administrative, Authenticated};
 use super::{ApiError, AppState};
 use crate::rollout::Command;
-use crate::store::{AuditFilter, NewAudit, kv::keys};
+use crate::store::{AuditFilter, NewAudit, PlacementRecord, kv::keys};
 use actix_web::http::StatusCode;
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, web};
 use buckle_api::Stands as _;
@@ -14,7 +14,7 @@ use buckle_api::{
     TargetKind, UpgradeRequest,
 };
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,7 +37,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/hosts", web::get().to(hosts))
             .route("/hosts/{id}", web::get().to(host_detail))
             .route("/hosts/{id}", web::patch().to(host_patch))
-            .route("/hosts/{id}", web::delete().to(host_forget))
+            .route("/hosts/{id}", web::delete().to(host_remove))
             .route("/hosts/{id}/facts", web::get().to(host_facts))
             .route("/hosts/{id}/state", web::get().to(host_state))
             .route("/hosts/{id}/health", web::get().to(host_health))
@@ -57,7 +57,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/targets", web::post().to(target_create))
             .route("/targets/{id}", web::get().to(host_detail))
             .route("/targets/{id}", web::patch().to(host_patch))
-            .route("/targets/{id}", web::delete().to(host_forget))
+            .route("/targets/{id}", web::delete().to(host_remove))
             .route("/targets/{id}/executor", web::get().to(target_executor))
             .route("/targets/{id}/preview", web::post().to(host_preview))
             .route("/targets/{id}/steward", web::post().to(target_steward))
@@ -79,6 +79,9 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/rollouts", web::post().to(start_action_rollout))
             .route("/repairs", web::post().to(repair))
             .route("/actions", web::get().to(fleet_actions))
+            .route("/placements", web::get().to(placements))
+            .route("/changes", web::get().to(changes))
+            .route("/units", web::get().to(units))
             .route("/units/paused", web::get().to(paused_units))
             .route("/units/{verb}", web::post().to(units_action))
             .route("/actions/runs", web::get().to(action_runs))
@@ -120,6 +123,9 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 #[cfg(test)]
 pub const PROTECTED: &[(&str, &str)] = &[
     ("GET", "/api/v1/overview"),
+    ("GET", "/api/v1/placements"),
+    ("GET", "/api/v1/units"),
+    ("GET", "/api/v1/changes"),
     ("GET", "/api/v1/fleet"),
     ("GET", "/api/v1/attention"),
     ("GET", "/api/v1/hosts"),
@@ -490,17 +496,20 @@ async fn audit_action(
 }
 
 /// The summary rows of the targets of `kind` (`None`: hosts and clusters),
-/// with the reference revision's declared clusters synced first.
-async fn summaries_of(
+/// with the reference revision's declared clusters synced first; those in
+/// `only` alone, where it is given.
+pub(super) async fn summaries_of(
     state: &AppState,
     kind: Option<TargetKind>,
+    only: Option<&BTreeSet<String>>,
 ) -> Result<Vec<buckle_api::HostSummary>, ApiError> {
     let fleet = crate::views::reference_revision_synced(&state.store, &state.revisions).await;
     let upgrades = state.upgrades.all();
+    let only = only.cloned();
     Ok(state
         .store
         .read(move |db| {
-            let records = match kind {
+            let mut records = match kind {
                 Some(TargetKind::Host) => db.hosts().list()?,
                 Some(TargetKind::Cluster) => db.hosts().clusters()?,
                 // A placement is a rollout row, never a stored target.
@@ -508,6 +517,9 @@ async fn summaries_of(
                 Some(TargetKind::Stack) => db.hosts().stacks()?,
                 None => db.hosts().targets()?,
             };
+            if let Some(only) = &only {
+                records.retain(|r| only.contains(&r.id));
+            }
             let mut out = Vec::new();
             for h in records {
                 let facts = db.hosts().facts_or_null(&h.id)?;
@@ -531,7 +543,34 @@ async fn summaries_of(
 
 /// The summary rows of the hosts.
 async fn summaries(state: &AppState) -> Result<Vec<buckle_api::HostSummary>, ApiError> {
-    summaries_of(state, Some(TargetKind::Host)).await
+    summaries_of(state, Some(TargetKind::Host), None).await
+}
+
+/// `GET /placements`: each unit on each target, the most pressing first.
+async fn placements(
+    state: Data,
+    _: Authenticated,
+    q: web::Query<super::placements::ListQuery>,
+) -> ApiResult {
+    super::placements::placements(&state, q.into_inner()).await
+}
+
+/// `GET /units`: each unit, with its placements counted by state.
+async fn units(
+    state: Data,
+    _: Authenticated,
+    q: web::Query<super::placements::ListQuery>,
+) -> ApiResult {
+    super::placements::units(&state, q.into_inner()).await
+}
+
+/// `GET /changes?since=`: what changed since an open page last asked.
+async fn changes(
+    state: Data,
+    _: Authenticated,
+    q: web::Query<super::placements::SinceQuery>,
+) -> ApiResult {
+    super::placements::changes(&state, q).await
 }
 
 /// `GET /overview`: everything the Overview shows.
@@ -545,11 +584,11 @@ async fn fleet(state: Data, _: Authenticated) -> ApiResult {
 
 /// Every target with its standing, and what the fleet is on.
 pub(super) async fn fleet_of(state: &AppState) -> Result<Fleet, ApiError> {
-    let mut hosts = summaries_of(state, None).await?;
+    let mut hosts = summaries_of(state, None, None).await?;
     let clusters: Vec<_> = hosts
         .extract_if(.., |h| h.kind == TargetKind::Cluster)
         .collect();
-    let stacks = summaries_of(state, Some(TargetKind::Stack)).await?;
+    let stacks = summaries_of(state, Some(TargetKind::Stack), None).await?;
     let (stable, active) = state
         .store
         .read(|db| {
@@ -599,7 +638,7 @@ async fn hosts(state: Data, _: Authenticated) -> ApiResult {
 
 /// `GET /targets`: every target, hosts and clusters alike.
 async fn targets(state: Data, _: Authenticated) -> ApiResult {
-    Ok(HttpResponse::Ok().json(summaries_of(&state, None).await?))
+    Ok(HttpResponse::Ok().json(summaries_of(&state, None, None).await?))
 }
 
 /// `GET /stacks`: the Terraform stacks, and the runners that apply them.
@@ -831,37 +870,46 @@ fn audit_noun(kind: TargetKind) -> &'static str {
     }
 }
 
-/// The resources a target converged to, from the plans of its latest
-/// healthy rows (newest first: a cluster rolled by placements has one per
-/// workload, and a row from before placements covers the whole cluster, so
-/// a resource is taken from the first row that names it).
-fn resources(
-    db: &crate::store::Db<'_>,
-    rows: &[crate::store::RolloutHostRecord],
-) -> buckle_core::Result<Vec<ResourceSummary>> {
-    let mut seen = std::collections::HashSet::new();
+/// The resources a target converged to, from the plans that put each of its
+/// placements where it is (the first of them that names one: the newest), or
+/// where none is recorded yet, from its latest healthy row.
+fn resources(db: &crate::store::Db<'_>, target: &str) -> buckle_core::Result<Vec<ResourceSummary>> {
+    let placements = db.placements().of(target)?;
+    let placed: HashMap<&str, &PlacementRecord> = placements
+        .iter()
+        .filter_map(|p| Some((p.unit.split_once('/')?.1, p)))
+        .collect();
+    let mut rows = db.rollouts().rows_behind(target)?;
+    if placed.is_empty() {
+        rows.extend(db.rollouts().latest_healthy_for_host(target)?);
+    }
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for row in rows {
-        let Some(plan) = db.plans().read(row.plan.as_ref())? else {
-            continue;
-        };
-        for s in plan.steps() {
-            let id = (
-                s.resource.module.clone(),
-                s.resource.kind.clone(),
-                s.resource.key.clone(),
-            );
-            if !seen.insert(id) {
+        // A row that took several steps has a plan for each.
+        let earlier = row.runtime.earlier.iter().rev().map(|a| a.plan.as_ref());
+        for plan in std::iter::once(row.plan.as_ref()).chain(earlier) {
+            let Some(plan) = db.plans().read(plan)? else {
                 continue;
+            };
+            for s in plan.steps() {
+                let resource = &s.resource;
+                let placement = placed.get(resource.module.as_str());
+                let by = placement.map(|p| p.rollout.as_deref());
+                if !placed.is_empty() && by != Some(Some(row.rollout.as_str()))
+                    || !seen.insert(resource.clone())
+                {
+                    continue;
+                }
+                out.push(ResourceSummary {
+                    module: resource.module.clone(),
+                    kind: resource.kind.clone(),
+                    key: resource.key.clone(),
+                    revision: row.runtime.revision.clone(),
+                    applied_at: placement.and_then(|p| p.at).unwrap_or(row.updated_at),
+                    removal: format!("{:?}", s.removal).to_lowercase(),
+                });
             }
-            out.push(ResourceSummary {
-                module: s.resource.module.clone(),
-                kind: s.resource.kind.clone(),
-                key: s.resource.key.clone(),
-                revision: row.runtime.revision.clone(),
-                applied_at: row.updated_at,
-                removal: format!("{:?}", s.removal).to_lowercase(),
-            });
         }
     }
     Ok(out)
@@ -940,6 +988,12 @@ async fn stored_report(
     let health: Vec<HealthResultDto> = health
         .into_iter()
         .filter(|h| matches!(h.scope.as_str(), "bake" | "rollout" | "drift"))
+        // As it began to read so, and as it last did.
+        .flat_map(|h| {
+            let end = h.until.filter(|end| *end > h.at);
+            let last = end.map(|at| crate::store::HealthEventRecord { at, ..h.clone() });
+            [Some(h), last].into_iter().flatten()
+        })
         .map(health_dto)
         .collect();
     let mut report =
@@ -955,18 +1009,14 @@ async fn host_detail(state: Data, _: Authenticated, path: web::Path<String>) -> 
     let (paused_units, facts, resources, runs, health, checks, drift, latest, record) = state
         .store
         .read(move |db| {
-            let removed = db.rollouts().removed_workloads(&lookup)?;
-            let converged = db.rollouts().latest_healthy_rows_for_host(&lookup)?;
-            let mut resources = resources(db, &converged)?;
-            resources.retain(|r| !removed.contains(&r.module));
             Ok((
                 db.paused().of(&lookup)?,
                 db.hosts().latest_facts(&lookup)?,
-                resources,
+                resources(db, &lookup)?,
                 // Newest first, the run in progress included.
                 db.runs().page(&lookup, None, 20)?.0,
                 db.health().for_host(&lookup, 100)?,
-                crate::views::current_checks(db, &lookup)?,
+                db.health().checks(&lookup, None)?,
                 db.drift().for_host(&lookup)?,
                 db.runs().latest_for_host(&lookup)?,
                 db.hosts().target(&lookup)?,
@@ -1096,10 +1146,7 @@ async fn host_facts(state: Data, _: Authenticated, path: web::Path<String>) -> A
 async fn host_state(state: Data, _: Authenticated, path: web::Path<String>) -> ApiResult {
     let id = path.into_inner();
     summary_or_404(&state, &id).await?;
-    let converged = state
-        .store
-        .read(move |db| resources(db, &db.rollouts().latest_healthy_rows_for_host(&id)?))
-        .await?;
+    let converged = state.store.read(move |db| resources(db, &id)).await?;
     Ok(HttpResponse::Ok().json(converged))
 }
 
@@ -1284,7 +1331,7 @@ fn has_label(labels: &std::collections::BTreeMap<String, String>, key: &str) -> 
         .any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
 }
 
-async fn host_forget(state: Data, admin: Administrative, path: web::Path<String>) -> ApiResult {
+async fn host_remove(state: Data, admin: Administrative, path: web::Path<String>) -> ApiResult {
     let id = path.into_inner();
     let i2 = id.clone();
     let current = state
@@ -1299,12 +1346,16 @@ async fn host_forget(state: Data, admin: Administrative, path: web::Path<String>
     }
     if current.kind == TargetKind::Stack {
         return Err(ApiError::conflict(format!(
-            "The stack '{}' is declared in the repository; remove it there.",
+            "The stack '{}' still keeps state here; remove its unit from the repository, and it goes once it is destroyed.",
             crate::targets::stack_name(&current)
         )));
     }
     let i2 = id.clone();
-    if !state.store.call(move |db| db.hosts().delete(&i2)).await? {
+    let now = chrono::Utc::now();
+    let removed = state
+        .store
+        .transaction(move |db| db.hosts().remove(&i2, now));
+    if !removed.await? {
         return Err(ApiError::not_found(format!("No target '{id}'.")));
     }
     state.upgrades.forget(&id);
@@ -1312,16 +1363,16 @@ async fn host_forget(state: Data, admin: Administrative, path: web::Path<String>
     audit_action(
         &state,
         &actor,
-        &format!("{}.forget", audit_noun(current.kind)),
+        &format!("{}.remove", audit_noun(current.kind)),
         &id,
-        format!("{actor} forgot {id}"),
+        format!("{actor} removed {id} and its history"),
         None,
     )
     .await;
-    // A forgotten host keeps no session: its agent reconnects and, being
+    // A removed host keeps no session: its agent reconnects and, being
     // unknown, registers afresh.
     if state.agent_sessions.close(&id) {
-        tracing::info!(buckle.host = %id, "closed the session of a forgotten host");
+        tracing::info!(buckle.host = %id, "closed the session of a removed host");
     }
     state.controller.host_changed(&id);
     Ok(HttpResponse::NoContent().finish())

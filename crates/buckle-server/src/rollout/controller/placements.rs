@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::store::{HostRecord, PlacementRecord};
+use buckle_api::{State, Status};
 use buckle_core::engine::UnitInputs;
 use buckle_core::model::{Driver, UnitId};
 use buckle_core::plan::{Planned, ResourceKey};
@@ -63,6 +64,17 @@ impl Applied {
             .entry(record.target.clone())
             .or_default()
             .insert(record.unit.clone(), record);
+    }
+
+    /// What `unit` has of what it was given is not known from now on.
+    pub fn unsettle(&mut self, target: &str, unit: &str) {
+        let units = self.targets.get_mut(target);
+        if let Some(record) = units.and_then(|units| units.get_mut(unit))
+            && !record.inputs.is_empty()
+        {
+            record.inputs.clear();
+            self.dirty.insert((target.to_owned(), unit.to_owned()));
+        }
     }
 
     pub fn remove(&mut self, target: &str, unit: &str) {
@@ -379,19 +391,25 @@ impl Controller {
             }
             (Some(_), None) => false,
         };
-        if lost && self.applied.units(&c.host).next().is_some() {
+        let units: Vec<String> = self.applied.units(&c.host).map(str::to_owned).collect();
+        let settled = units.iter().any(|unit| !self.applied.is(&c.host, unit, ""));
+        if lost && settled {
             tracing::info!(buckle.host = %c.host, applied = ?c.applied_revision, known = ?c.known_revision, "the host is not on what it last applied; its next rollout plans all of it");
-            self.applied.forget(&c.host);
+            for unit in units {
+                self.applied.unsettle(&c.host, &unit);
+            }
         }
     }
 
     /// Row `hi`'s Apply goes out: the units it changes may be anywhere from
-    /// now on, so what they last applied no longer describes them.
+    /// now on, so what they last applied no longer describes them. One that
+    /// never applied here is a placement from now on, however it goes.
     pub(super) fn placements_applying(&mut self, ri: usize, hi: usize) {
         let row = &self.live[ri].hosts[hi];
         let (kind, target) = (row.runtime.kind, row.host.clone());
         let changed: Vec<String> = match (&row.runtime.planned, kind) {
-            (_, TargetKind::Stack) => self.applied.units(&target).map(str::to_owned).collect(),
+            (_, TargetKind::Stack) => buckle_core::stacks::of_target(&target)
+                .map_or_else(Vec::new, |name| vec![self.unit_path(kind, &target, name)]),
             (Some(planned), _) if !row.runtime.force_plan => planned
                 .iter()
                 .map(|unit| self.unit_path(kind, &target, unit))
@@ -399,9 +417,112 @@ impl Controller {
             (_, TargetKind::Workload) => vec![self.unit_path(kind, &target, &row.workload)],
             _ => self.applied.units(&target).map(str::to_owned).collect(),
         };
+        let action = self.live[ri].record.runtime.action.is_some();
         for unit in changed {
-            self.applied.remove(&target, &unit);
+            if self.applied.get(&target, &unit).is_some() {
+                self.applied.unsettle(&target, &unit);
+            } else if !action && unit.parse().is_ok_and(|u| self.live[ri].revision.has(&u)) {
+                let row = &self.live[ri].hosts[hi];
+                self.applied.put(PlacementRecord {
+                    target: target.clone(),
+                    unit,
+                    inputs: String::new(),
+                    revision: row.runtime.revision.clone(),
+                    rollout: Some(self.live[ri].record.id.clone()),
+                    at: None,
+                });
+            }
         }
+    }
+
+    /// Row `hi` as its units' placements have it: each one it changes, and
+    /// what it says of it while that is more than what is known of the unit
+    /// itself.
+    pub(super) fn words_of(&self, ri: usize, hi: usize) -> Vec<((String, String), Option<Status>)> {
+        let live = &self.live[ri];
+        let row = &live.hosts[hi];
+        let (kind, target) = (row.runtime.kind, row.host.clone());
+        let units: Vec<String> = match (kind, &row.runtime.planned, &row.runtime.units) {
+            (TargetKind::Workload, ..) => vec![row.workload.clone()],
+            (TargetKind::Stack, ..) => buckle_core::stacks::of_target(&target)
+                .map_or_else(Vec::new, |n| vec![n.to_owned()]),
+            (_, Some(planned), _) if !row.runtime.force_plan => planned.iter().cloned().collect(),
+            (_, _, Some(units)) => units.clone(),
+            _ => self
+                .applied
+                .units(&target)
+                .filter_map(|path| Some(path.split_once('/')?.1.to_owned()))
+                .collect(),
+        };
+        let action = live.record.runtime.action.is_some();
+        let over = live.record.is_terminal() && !live.record.runtime.stragglers_open;
+        let standing = {
+            let mut row = row.clone();
+            // They are of the whole row.
+            if units.len() > 1 {
+                row.runtime.plan_changes = None;
+                row.runtime.plan_removals = None;
+            }
+            view::host(&live.record, &row, &live.approvals).standing
+        };
+        let says = match row.state {
+            HostPhase::Healthy | HostPhase::Skipped => false,
+            _ if over => standing.state == State::Failed && !action,
+            _ => true,
+        };
+        units
+            .into_iter()
+            .map(|unit| {
+                // One unit's failure is not that of those beside it.
+                let other = standing.state == State::Failed
+                    && row
+                        .runtime
+                        .failed_module
+                        .as_ref()
+                        .is_some_and(|m| *m != unit);
+                let word = (says && !other).then(|| standing.clone());
+                ((target.clone(), self.unit_path(kind, &target, &unit)), word)
+            })
+            .collect()
+    }
+
+    /// What the rows changed since the last checkpoint say of their
+    /// placements, where it is not what was `said` before, or the placement
+    /// is written (`applied`) as well.
+    pub(super) fn words(
+        &self,
+        applied: &[((String, String), Option<PlacementRecord>)],
+    ) -> Vec<((String, String), Option<Status>)> {
+        // Of a unit in several rollouts, the newest under way has the say.
+        let several = self.live.len() > 1;
+        let mut words: BTreeMap<(String, String), ((bool, usize), Option<Status>)> =
+            BTreeMap::new();
+        if !self
+            .live
+            .iter()
+            .any(|l| l.dirty || !l.dirty_hosts.is_empty())
+        {
+            return Vec::new();
+        }
+        for (ri, live) in self.live.iter().enumerate() {
+            let weight = (!live.record.is_terminal(), ri);
+            for hi in 0..live.hosts.len() {
+                if !(several || live.dirty || live.dirty_hosts.contains(&hi)) {
+                    continue;
+                }
+                for (key, word) in self.words_of(ri, hi) {
+                    if words.get(&key).is_none_or(|(w, _)| *w <= weight) {
+                        words.insert(key, (weight, word));
+                    }
+                }
+            }
+        }
+        let written: BTreeSet<&(String, String)> = applied.iter().map(|(key, _)| key).collect();
+        words
+            .into_iter()
+            .map(|(key, (_, word))| (key, word))
+            .filter(|(key, word)| written.contains(key) || self.said.get(key) != Some(word))
+            .collect()
     }
 
     /// Row `hi` is done, and its units are on what its plans gave them.
@@ -441,7 +562,7 @@ impl Controller {
                 inputs,
                 revision: revision.clone(),
                 rollout: Some(rollout.clone()),
-                at,
+                at: Some(at),
             });
         }
     }

@@ -1036,6 +1036,8 @@ struct Controller {
     no_runner: HashMap<String, String>,
     /// What each unit last applied on each target.
     applied: placements::Applied,
+    /// What the last checkpoint had each placement's row say of it.
+    said: HashMap<(String, String), Option<buckle_api::Status>>,
     /// What drifted and may be repaired unasked.
     drifted: repair::Drifted,
     /// What a revision's units are made of, for the one last asked about.
@@ -1507,6 +1509,7 @@ impl Controller {
             stacks,
             no_runner: HashMap::new(),
             applied: placements::Applied::new(applied),
+            said: HashMap::new(),
             unit_inputs: None,
             destroyed: Vec::new(),
             drifted: Default::default(),
@@ -2873,6 +2876,8 @@ impl Controller {
         if record.is_none() {
             self.host_seen.remove(host);
             self.paused.retain(|(t, _)| t != host);
+            self.applied.forget(host);
+            self.said.retain(|(t, _), _| t != host);
             self.forget_host(host);
             return;
         }
@@ -2940,14 +2945,14 @@ impl Controller {
         }
     }
 
-    /// A forgotten host leaves every live rollout it has not finished:
+    /// A removed host leaves every live rollout it has not finished:
     /// skipped (it no longer exists, so it is neither waited for nor counted
     /// as a failure) and dropped from pending gates.
     fn forget_host(&mut self, host: &str) {
         self.clusters.remove(host);
-        // A forgotten cluster's lease ends; a forgotten host's leases move.
+        // A removed cluster's lease ends; a removed host's leases move.
         if self.executors.contains_key(host) {
-            self.set_steward(host, None, "controller", "the cluster was forgotten");
+            self.set_steward(host, None, "controller", "the cluster was removed");
         }
         self.leases_dirty = true;
         for ri in 0..self.live.len() {
@@ -2971,11 +2976,11 @@ impl Controller {
                 }
                 {
                     let h = &mut self.live[ri].hosts[hi];
-                    h.runtime.error = Some("the host was forgotten".into());
+                    h.runtime.error = Some("the host was removed".into());
                     h.runtime.disconnected_at = None;
                     h.runtime.request_id = None;
                 }
-                self.set_host_state(ri, hi, HostPhase::Skipped, "the host was forgotten");
+                self.set_host_state(ri, hi, HostPhase::Skipped, "the host was removed");
                 self.unpause_if_cleared(ri, "controller");
             }
         }
@@ -3537,7 +3542,7 @@ impl Controller {
     ) {
         // Suspending it stopped its jobs: it is not as it last applied.
         let path = self.unit_path(TargetKind::Workload, &record.id, unit);
-        self.applied.remove(&record.id, &path);
+        self.applied.unsettle(&record.id, &path);
         for ri in 0..self.live.len() {
             if self.live[ri].record.runtime.action.is_some() {
                 continue;
@@ -6295,6 +6300,13 @@ impl Controller {
             h.runtime.bake_asked_until = None;
         }
         self.set_host_state(ri, hi, HostPhase::Baking, &why);
+        let row = &self.live[ri].hosts[hi];
+        if row.runtime.removal && row.runtime.kind == TargetKind::Workload {
+            // It runs no more, and a late reading of its checks is no failure.
+            let (target, workload) = (row.host.clone(), row.workload.clone());
+            let path = self.unit_path(TargetKind::Workload, &target, &workload);
+            self.applied.remove(&target, &path);
+        }
         if self.reads_health(ri, hi) {
             self.send_bake_request(ri, hi, until);
         }
@@ -8546,7 +8558,7 @@ impl Controller {
                     return Ok(None);
                 };
                 let facts = db.hosts().facts_or_null(&c)?;
-                let checks = db.health().checks(&c)?;
+                let checks = db.health().current(&c)?;
                 Ok(Some((rec, facts, checks)))
             })
             .await;
@@ -9369,6 +9381,7 @@ impl Controller {
             .filter_map(|c| self.executors.get(c).map(|e| (c.clone(), e.clone())))
             .collect();
         let applied = self.applied.changes();
+        let words = self.words(&applied);
         let stewards: Vec<(String, Option<String>)> = self
             .stewards_dirty
             .iter()
@@ -9383,6 +9396,7 @@ impl Controller {
             && executors.is_empty()
             && converged.is_empty()
             && applied.is_empty()
+            && words.is_empty()
             && stewards.is_empty())
         {
             let (r2, h2, a2, n2, s2) = (
@@ -9392,6 +9406,7 @@ impl Controller {
                 runs.clone(),
                 stewards.clone(),
             );
+            let said = words.clone();
             let result = self
                 .store
                 .transaction(move |db| {
@@ -9419,6 +9434,9 @@ impl Controller {
                             Some(record) => db.placements().put(record)?,
                             None => db.placements().remove(target, unit)?,
                         }
+                    }
+                    for ((target, unit), word) in &words {
+                        db.placements().tell(target, unit, word.as_ref())?;
                     }
                     for (cluster, revision) in &converged {
                         db.hosts().set_applied_revision(cluster, revision)?;
@@ -9459,6 +9477,7 @@ impl Controller {
                     self.pending_clear.clear();
                     self.executors_dirty.clear();
                     self.applied.saved();
+                    self.said.extend(said);
                     for (cluster, _) in &stewards {
                         if let Some(host) =
                             crate::views::load_summary(&self.store, &self.revisions, cluster).await

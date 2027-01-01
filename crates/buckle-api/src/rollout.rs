@@ -318,9 +318,9 @@ pub struct RolloutPhase {
     /// when no `needs` edge crosses between its targets).
     #[serde(default = "one")]
     pub stages: u32,
-    /// How many of `hosts` finished without changing anything (their plan
-    /// had no changes and no removals, or they are stacks with nothing new
-    /// to plan): they are counted, not rolled.
+    /// How many more units the phase selects on its targets that the
+    /// rollout has nothing new for: they have no plan, and are not in
+    /// `hosts`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unchanged: u32,
 }

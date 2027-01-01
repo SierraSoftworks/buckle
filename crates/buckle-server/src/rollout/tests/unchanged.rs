@@ -1,6 +1,7 @@
 //! Rollouts leave alone what their commit did not change.
 
 use super::*;
+use buckle_api::State;
 use rstest::rstest;
 
 pub(super) const PHASES: &str = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.labels.tier == \"canary\"', approval: required }\n    - { name: all, select: 'true', parallel: 4 }\n";
@@ -203,6 +204,15 @@ async fn what_was_removed_is_forgotten() {
     assert_eq!(placements(&h, CLUSTER).await, [at("nomad/postgres", "r1")]);
 }
 
+/// How each unit stands on `target`, by what its current record says.
+async fn standing(h: &Harness, target: &str, unit: &str) -> buckle_api::State {
+    let (target, unit) = (target.to_owned(), unit.to_owned());
+    let found = h
+        .store
+        .read(move |db| db.placements().state(&target, &unit));
+    found.await.unwrap().unwrap().standing.state
+}
+
 /// A unit whose apply failed is planned again by the next rollout although
 /// that changes nothing of it; the rest stays alone.
 #[tokio::test(start_paused = true)]
@@ -215,6 +225,7 @@ async fn what_failed_to_apply_is_planned_again() {
         host(rows, "pi-1").state == HostPhase::Planned
     })
     .await;
+    assert_eq!(standing(&h, "pi-1", "host/web").await, State::NeedsYou);
     h.command(Command::Approve {
         target: None,
         rollout: id.clone(),
@@ -228,6 +239,8 @@ async fn what_failed_to_apply_is_planned_again() {
         host(rows, "pi-1").state == HostPhase::Failed
     })
     .await;
+    assert_eq!(standing(&h, "pi-1", "host/web").await, State::Failed);
+    assert_eq!(standing(&h, "pi-1", "host/app").await, State::Ok);
     h.command(Command::Abort {
         rollout: id.clone(),
         note: String::new(),
@@ -235,6 +248,7 @@ async fn what_failed_to_apply_is_planned_again() {
     .await
     .unwrap();
     h.script("pi-1", |s| s.apply_fail = None);
+    assert_eq!(standing(&h, "pi-1", "host/web").await, State::Failed);
 
     // Back to what ran before.
     revision(&h, "r3", &[]).await;
@@ -245,6 +259,7 @@ async fn what_failed_to_apply_is_planned_again() {
         rows[0].runtime.units.as_deref(),
         Some(&["web".to_owned()][..])
     );
+    assert_eq!(standing(&h, "pi-1", "host/web").await, State::Ok);
 }
 
 /// A host whose agent does not know of what it applied is planned whole.

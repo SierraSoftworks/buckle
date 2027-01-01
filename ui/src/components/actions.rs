@@ -71,7 +71,7 @@ pub fn action_items(
 /// A target's page head as split button items: its own actions (from
 /// [`crate::logic::controls::target_actions`], `primary` when the first is
 /// what its state calls for), then `extra` (its modules' actions), then
-/// Forget, set apart.
+/// Remove, set apart.
 pub fn target_items(
     actions: &[TargetAction],
     primary: bool,
@@ -81,20 +81,20 @@ pub fn target_items(
     let item = |i: usize, a: TargetAction| {
         let item = MenuItem::new(a.label(), onclick(a));
         match a {
-            TargetAction::Forget => item.danger(),
+            TargetAction::Remove => item.danger(),
             _ if i == 0 && primary => item.kind(super::Kind::Primary),
             _ => item,
         }
     };
-    let (own, forget): (Vec<_>, Vec<_>) = actions
+    let (own, remove): (Vec<_>, Vec<_>) = actions
         .iter()
         .copied()
         .enumerate()
-        .partition(|(_, a)| *a != TargetAction::Forget);
+        .partition(|(_, a)| *a != TargetAction::Remove);
     own.into_iter()
         .map(|(i, a)| item(i, a))
         .chain(extra)
-        .chain(forget.into_iter().map(|(i, a)| item(i, a)))
+        .chain(remove.into_iter().map(|(i, a)| item(i, a)))
         .collect()
 }
 

@@ -8,6 +8,7 @@
 //! stacks, and [`Hosts::target`] every kind.
 
 use super::cache::Caches;
+use super::kv::keys;
 use super::{db_error, from_json, parse_ts, parse_ts_opt, to_json, ts};
 use buckle_api::{
     ClusterInfo, Connection as LinkState, HealthSummary, HostStatus, StackInfo, TargetKind,
@@ -661,10 +662,11 @@ impl<'c> Hosts<'c> {
     }
 
     /// Forgets the target and everything known of its current state.
+    ///
+    /// What was recorded about its past stays: see [`Self::remove`].
     pub fn delete(&self, id: &str) -> Result<bool> {
         for (table, column) in [
-            ("health_events", "host"),
-            ("health_status", "host"),
+            ("health", "host"),
             ("host_facts", "host_id"),
             ("host_drift", "host_id"),
             ("paused_units", "target"),
@@ -681,6 +683,67 @@ impl<'c> Hosts<'c> {
             .execute("DELETE FROM hosts WHERE host_id = ?1", params![id])
             .map_err(db_error)?;
         Ok(n > 0)
+    }
+
+    /// Removes a target with everything there is about it; whether there was
+    /// one. What a rollout under way has of it goes once that has ended
+    /// ([`Self::purge_removed`]).
+    pub fn remove(&self, id: &str, at: DateTime<Utc>) -> Result<bool> {
+        if !self.delete(id)? {
+            return Ok(false);
+        }
+        self.conn
+            .execute(
+                "DELETE FROM kv WHERE key = ?1",
+                [format!("{}{id}", keys::EXECUTOR_PREFIX)],
+            )
+            .map_err(db_error)?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO removed_targets (id, at) VALUES (?1, ?2)",
+                params![id, ts(at)],
+            )
+            .map_err(db_error)?;
+        self.purge_removed()?;
+        Ok(true)
+    }
+
+    /// Drops the history of the targets that were removed. One that came
+    /// back under the same name keeps what it did since.
+    pub(super) fn purge_removed(&self) -> Result<()> {
+        const OVER: &str = "NOT IN (SELECT id FROM rollouts WHERE live = 1)";
+        let removed: Vec<(String, String)> = {
+            let mut query = self
+                .conn
+                .prepare("SELECT id, at FROM removed_targets")
+                .map_err(db_error)?;
+            let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)));
+            rows.and_then(Iterator::collect).map_err(db_error)?
+        };
+        if removed.is_empty() {
+            return Ok(());
+        }
+        for (id, at) in removed {
+            let of = params![id, at];
+            let runs = format!("host = ?1 AND started_at <= ?2 AND COALESCE(rollout, '') {OVER}");
+            for gone in [
+                format!(
+                    "DELETE FROM run_events WHERE run_id IN (SELECT run_id FROM runs WHERE {runs})"
+                ),
+                format!("DELETE FROM runs WHERE {runs}"),
+                format!(
+                    "DELETE FROM rollout_hosts WHERE host = ?1 AND created_at <= ?2 AND rollout {OVER}"
+                ),
+                "DELETE FROM removed_targets WHERE id = ?1 AND at = ?2
+                 AND NOT EXISTS (SELECT 1 FROM rollout_hosts WHERE host = ?1 AND created_at <= ?2)
+                 AND NOT EXISTS (SELECT 1 FROM runs WHERE host = ?1 AND started_at <= ?2)"
+                    .to_owned(),
+            ] {
+                self.conn.execute(&gone, of).map_err(db_error)?;
+            }
+        }
+        super::plans::sweep(self.conn)?;
+        Ok(())
     }
 
     /// Stores a target's facts document, replacing the one it held: only

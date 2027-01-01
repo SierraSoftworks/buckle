@@ -123,7 +123,7 @@ impl<'c> Drift<'c> {
                 params![host, flagged, ts(at)],
             )
             .map_err(db_error)?;
-        Ok(())
+        super::Placements::new(self.conn).restate(host, workload)
     }
 
     /// Forgets the drift of `units` on the host: an apply of them succeeded,
@@ -134,6 +134,7 @@ impl<'c> Drift<'c> {
                 .prepare_cached("DELETE FROM host_drift WHERE host_id = ?1 AND module = ?2")
                 .and_then(|mut q| q.execute([host, unit]))
                 .map_err(db_error)?;
+            super::Placements::new(self.conn).restate(host, Some(unit))?;
         }
         self.conn
             .execute(

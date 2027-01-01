@@ -40,7 +40,7 @@ pub struct Props {
 enum Ask {
     Pause,
     Resume,
-    Forget,
+    Remove,
     MoveSteward,
 }
 
@@ -192,9 +192,9 @@ pub fn cluster_page(props: &Props) -> Html {
                     Ask::Resume => api::host_action(&id, "resume")
                         .await
                         .map(|_| format!("{id} resumed.")),
-                    Ask::Forget => api::forget_host(&id)
+                    Ask::Remove => api::remove_target(&id)
                         .await
-                        .map(|_| format!("{id} forgotten.")),
+                        .map(|_| format!("{id} removed.")),
                     Ask::MoveSteward => api::move_steward(&id, &to, note)
                         .await
                         .map(|_| format!("{to} now holds {id}'s lease.")),
@@ -204,7 +204,7 @@ pub fn cluster_page(props: &Props) -> Html {
                     Ok(message) => {
                         toast.ok(message);
                         ask.set(None);
-                        if what == Ask::Forget {
+                        if what == Ask::Remove {
                             if let Some(n) = navigator {
                                 n.push(&Route::Clusters);
                             }
@@ -229,7 +229,7 @@ pub fn cluster_page(props: &Props) -> Html {
                     paused: c.status == HostStatus::Paused,
                     approval_wanted: review.is_some(),
                     checkable: steward_online && c.applied_revision.is_some(),
-                    forgettable: !declared,
+                    removable: !declared,
                     ..Default::default()
                 });
                 target_items(&own, primary, vec![crate::components::actions::audit_item(navigator.clone(), &c.id)], |a| match a {
@@ -246,7 +246,7 @@ pub fn cluster_page(props: &Props) -> Html {
                         Callback::from(move |_: MouseEvent| check.emit((vec![id.clone()], None)))
                     }
                     TargetAction::Resume => open(Ask::Resume),
-                    TargetAction::Forget => open(Ask::Forget),
+                    TargetAction::Remove => open(Ask::Remove),
                     TargetAction::Pause => open(Ask::Pause),
                     // Clusters have no registration or agent of their own.
                     TargetAction::ApproveRegistration | TargetAction::UpgradeAgent => Callback::noop(),
@@ -282,8 +282,8 @@ pub fn cluster_page(props: &Props) -> Html {
             Ask::Resume => (format!("Resume {}", c.id), html! {
                 <p>{ "The cluster rejoins rollouts." }</p>
             }, false, None),
-            Ask::Forget => (format!("Forget {}", c.id), html! { <>
-                <p>{ "Forgetting removes the cluster target and its history from the server: runs and health. Nothing in the cluster changes; its workloads keep running." }</p>
+            Ask::Remove => (format!("Remove {}", c.id), html! { <>
+                <p>{ "Removes the cluster and everything recorded about it: its state, changes, plans, runs and health. This cannot be undone. Nothing in the cluster changes, and its workloads keep running." }</p>
             </> }, true, Some(AttrValue::from(c.id.clone()))),
             Ask::MoveSteward => {
                 let chosen = (*steward_to).clone().or_else(|| candidates.first().cloned()).unwrap_or_default();

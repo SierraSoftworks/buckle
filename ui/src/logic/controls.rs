@@ -190,7 +190,7 @@ pub enum TargetAction {
     CheckDrift,
     Pause,
     Resume,
-    Forget,
+    Remove,
 }
 
 impl TargetAction {
@@ -202,7 +202,7 @@ impl TargetAction {
             TargetAction::CheckDrift => "Check drift",
             TargetAction::Pause => "Pause…",
             TargetAction::Resume => "Resume",
-            TargetAction::Forget => "Forget…",
+            TargetAction::Remove => "Remove…",
         }
     }
 }
@@ -221,11 +221,11 @@ pub struct TargetStanding {
     /// It can check for drift now: something is applied and its agent (a
     /// cluster's steward) is online.
     pub checkable: bool,
-    pub forgettable: bool,
+    pub removable: bool,
 }
 
 /// A target's own actions, the most likely first (the split button's face)
-/// and Forget last: approve its registration, then a rollout waiting on it,
+/// and Remove last: approve its registration, then a rollout waiting on it,
 /// then upgrade an agent that is behind, then resume, then check for drift
 /// (the routine choice, ahead of pausing), then pause. The second
 /// is whether the face is what the target's state calls for (a primary
@@ -241,7 +241,7 @@ pub fn head_actions(s: TargetStanding) -> (Vec<TargetAction>, bool) {
         (s.checkable, CheckDrift),
         (!s.paused, Pause),
         (s.upgradable && !upgrade_first, UpgradeAgent),
-        (s.forgettable, Forget),
+        (s.removable, Remove),
     ]
     .into_iter()
     .filter_map(|(on, a)| on.then_some(a))
@@ -489,7 +489,7 @@ mod tests {
         use TargetAction::*;
         let base = TargetStanding {
             upgradable: true,
-            forgettable: true,
+            removable: true,
             ..Default::default()
         };
         for (case, s, face, called_for) in [
@@ -555,7 +555,7 @@ mod tests {
             let (all, primary) = head_actions(s);
             assert_eq!(all.first(), Some(&face), "{case}");
             assert_eq!(primary, called_for, "{case}");
-            assert_eq!(all.last(), Some(&Forget), "{case}: forget comes last");
+            assert_eq!(all.last(), Some(&Remove), "{case}: removing comes last");
             assert_eq!(
                 all.iter().filter(|a| **a == UpgradeAgent).count(),
                 1,

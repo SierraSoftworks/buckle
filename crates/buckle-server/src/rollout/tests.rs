@@ -3594,10 +3594,10 @@ async fn a_plan_error_in_a_later_phase_is_charged_when_that_phase_starts() {
     assert!(hosts.iter().all(|x| x.state == HostPhase::Healthy));
 }
 
-/// Forgetting a host mid-rollout skips it (it is neither waited for nor a
+/// Removing a host mid-rollout skips it (it is neither waited for nor a
 /// failure), and when it registers again it is no longer excluded.
 #[tokio::test(start_paused = true)]
-async fn a_host_forgotten_mid_rollout_is_skipped_and_can_register_again() {
+async fn a_host_removed_mid_rollout_is_skipped_and_can_register_again() {
     let mut h = Harness::new().await;
     let policy = "  health: { bake: 30s }\n  phases:\n    - { name: web, select: 'true', parallel: 2, max_failures: 0 }\n";
     h.revision("r1", policy).await;
@@ -3613,7 +3613,7 @@ async fn a_host_forgotten_mid_rollout_is_skipped_and_can_register_again() {
     })
     .await;
     h.store
-        .call(|db| db.hosts().delete("a").map(|_| ()))
+        .call(|db| db.hosts().remove("a", chrono::Utc::now()).map(|_| ()))
         .await
         .unwrap();
     h.disconnect("a");
@@ -3621,7 +3621,7 @@ async fn a_host_forgotten_mid_rollout_is_skipped_and_can_register_again() {
     let (_, hosts) = h.wait_state(&id, RolloutState::Completed).await;
     let a = host(&hosts, "a");
     assert_eq!(a.state, HostPhase::Skipped);
-    assert!(a.runtime.error.as_deref().unwrap().contains("forgotten"));
+    assert!(a.runtime.error.as_deref().unwrap().contains("removed"));
 
     // It registers afresh (the gRPC layer tells the controller).
     h.enrol("a", "web").await;

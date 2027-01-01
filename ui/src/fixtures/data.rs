@@ -3046,7 +3046,6 @@ fn host_checks(results: &[HealthResultDto], host: &str) -> Vec<HostCheck> {
                     status: "pass".into(),
                     worst: worst.into(),
                     reason: None,
-                    readings: 40,
                     first_at: r.at - Duration::days(days),
                     last_at: r.at - Duration::days(days - 1),
                 };
@@ -3080,7 +3079,6 @@ fn host_checks(results: &[HealthResultDto], host: &str) -> Vec<HostCheck> {
                     status: r.status.clone(),
                     worst: r.status.clone(),
                     reason: r.reason.clone(),
-                    readings: 0,
                     first_at: r.at,
                     last_at: r.at,
                 },
@@ -3089,7 +3087,6 @@ fn host_checks(results: &[HealthResultDto], host: &str) -> Vec<HostCheck> {
         let e = &mut c.history[0];
         e.status = r.status.clone();
         e.reason = r.reason.clone();
-        e.readings += 1;
         e.last_at = r.at;
         if rank(&r.status) > rank(&e.worst) {
             e.worst = r.status.clone();
