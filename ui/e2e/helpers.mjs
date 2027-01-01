@@ -45,6 +45,9 @@ export async function open(path, { flags = "", viewport, colorScheme = "dark", a
     if (m.type() === "error" && !m.text().includes("integrity")) errors.push(m.text().split("\n")[0]);
   });
   await page.goto(url(path, flags));
+  // A web font that arrives late rewraps the page under the pointer: a test
+  // that hovers one row then finds the card of another.
+  await page.evaluate(() => Promise.all([...document.fonts].map((font) => font.load())));
   return {
     page,
     context,
