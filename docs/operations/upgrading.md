@@ -64,6 +64,8 @@ The repository moves by hand, in one commit.
   `trust` before the upgrade.
 - **An executor inside a cluster** is refused between the upgrade and the merge, since who may serve
   the cluster is written in the repository. It connects by itself once that is read.
+- **A Kubernetes steward lists the nodes**, which the role `view` leaves out: apply
+  [`buckle-nodes`](../agent/server.md#identity) to each cluster.
 - **The database** is rewritten on the first start, which needs free disk of about 2.3 times its
   size. The server snapshots it first and does not start the upgrade without one. What runs now and
   every run that changed something carry over.

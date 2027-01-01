@@ -298,6 +298,40 @@ fn what_a_plugin_says_arrives_as_it_was_said() {
     }
 }
 
+/// A target whose plugin says anything but that it is fine takes no work, and
+/// a state of one unit is no word on its target.
+#[rstest::rstest]
+#[case::fine(crate::v3::State::Ok, &[], Some((true, false)))]
+#[case::busy(crate::v3::State::Working, &[], Some((true, false)))]
+#[case::not_yet(crate::v3::State::Waiting, &[], Some((true, true)))]
+#[case::needs_someone(crate::v3::State::NeedsYou, &[], Some((true, true)))]
+#[case::broken(crate::v3::State::Failed, &[], Some((true, true)))]
+#[case::no_answer(crate::v3::State::Unknown, &[], Some((false, false)))]
+#[case::one_unit(crate::v3::State::Failed, &["web"], None)]
+fn a_targets_state_says_whether_it_takes_work(
+    #[case] state: crate::v3::State,
+    #[case] units: &[&str],
+    #[case] expected: Option<(bool, bool)>,
+) {
+    let said = crate::v3::FromPlugin {
+        message: Some(crate::v3::from_plugin::Message::Status(crate::v3::Status {
+            scope: Some(crate::v3::Scope {
+                driver: s("nomad"),
+                target: s("home"),
+                units: units.iter().map(|u| s(u)).collect(),
+            }),
+            state: state as i32,
+            ..Default::default()
+        })),
+    };
+    let got = convert::from_plugin(&names(), said);
+    let got = got.into_iter().find_map(|m| match m.msg {
+        Some(Said::TargetStatus(t)) => Some((t.reachable, t.waiting)),
+        _ => None,
+    });
+    assert_eq!(got, expected);
+}
+
 fn told((target, workload): (&str, &str), of: Option<ClusterTarget>) -> Vec<(bool, Told)> {
     let (target, workload) = (s(target), s(workload));
     let units = match target.is_empty() {

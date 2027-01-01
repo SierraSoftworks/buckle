@@ -751,7 +751,7 @@ impl<'c> Hosts<'c> {
                     } else {
                         "unreachable"
                     },
-                    error.filter(|_| !reachable),
+                    error.filter(|_| waiting.is_none()),
                     waiting.filter(|_| reachable),
                     machines.map(|m| to_json(&m)).transpose()?,
                 ],

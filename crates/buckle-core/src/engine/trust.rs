@@ -138,7 +138,7 @@ pub(super) fn validate_trust(report: &mut ValidationReport, fleet: &FleetConfig)
                             None,
                             &location,
                             format!(
-                                "takes only plugins that run on '{name}' itself (`fleet.issuers.{issuer}`): a bad rollout there can take away what would repair it; let in an agent outside of it too, as in `… || plugin.host == \"boundary\"`"
+                                "takes only plugins that `fleet.issuers.{issuer}` vouches for. If that is '{name}' itself, a bad rollout there can take away what would repair it: let in an agent outside of it too, as in `… || plugin.host == \"boundary\"`"
                             ),
                         );
                     }
@@ -177,7 +177,7 @@ pub(super) fn validate_trust(report: &mut ValidationReport, fleet: &FleetConfig)
 }
 
 /// Whether the tokens of `issuer` are given out by the cluster `target` to what
-/// runs there, as far as their names and addresses tell.
+/// runs there, unless their names and addresses tell that they are not.
 fn issues_for(fleet: &FleetConfig, issuer: &str, target: &str) -> bool {
     let Some(decl) = fleet.fleet.issuers.get(issuer) else {
         return false;
@@ -187,11 +187,21 @@ fn issues_for(fleet: &FleetConfig, issuer: &str, target: &str) -> bool {
     };
     let host = |address: &Option<String>| {
         let (_, rest) = address.as_deref()?.split_once("://")?;
-        let host = rest.split(['/', '?']).next().filter(|h| !h.is_empty())?;
-        Some(host.to_ascii_lowercase())
+        let host = rest.split(['/', '?']).next().unwrap_or_default();
+        // The steward's own machine, which says nothing of the cluster.
+        let local = ["localhost", "127.", "[::1]"];
+        let says = !host.is_empty() && !local.iter().any(|l| host.starts_with(l));
+        says.then(|| host.to_ascii_lowercase())
     };
-    let api = host(&cluster.api);
-    issuer == target || api.is_some() && [host(&decl.jwks), host(&decl.issuer)].contains(&api)
+    let signs: Vec<_> = [&decl.jwks, &decl.issuer]
+        .into_iter()
+        .filter_map(host)
+        .collect();
+    match host(&cluster.api) {
+        _ if issuer == target => true,
+        Some(api) if !signs.is_empty() => signs.contains(&api),
+        _ => !fleet.fleet.clusters.contains_key(issuer),
+    }
 }
 
 #[cfg(test)]
@@ -302,6 +312,11 @@ fleet:
     )]
     #[case::served_by_itself_by_address(
         "{ driver: nomad, served_by: 'plugin.issuer == \"home\" && plugin.subject == \"default/buckle\"', spec: { api: 'http://nomad:4646' } }\n  issuers: { home: { jwks: 'http://nomad:4646/jwks' } }",
+        0,
+        1
+    )]
+    #[case::served_by_who_knows(
+        "{ driver: nomad, served_by: 'plugin.issuer == \"home\" && plugin.subject == \"default/buckle\"' }\n  issuers: { home: { jwks: 'http://nomad:4646/jwks' } }",
         0,
         1
     )]

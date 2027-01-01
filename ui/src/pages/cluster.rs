@@ -26,7 +26,7 @@ use crate::components::{
 };
 use crate::hooks::{use_fetch, use_live_value, use_now};
 use crate::logic::controls::{TargetAction, TargetStanding, head_actions};
-use crate::logic::format::{commit, relative, relative_opt, timestamp};
+use crate::logic::format::{commit, count, relative, relative_opt, timestamp};
 use crate::logic::live::{apply_fleet, apply_host_detail};
 use crate::logic::run::newest_run;
 use crate::store::use_live;
@@ -333,6 +333,9 @@ pub fn cluster_page(props: &Props) -> Html {
                 None => match spec.as_ref().and_then(|s| s.cluster.clone()) {
                     Some(parent) => {
                         html! { <>{ "part of " }<RouteLink to={Route::Cluster { id: parent.clone() }} classes="mono">{ parent }</RouteLink></> }
+                    }
+                    None if !status.machines.is_empty() => {
+                        html! { <span>{ count(status.machines.len(), "machine", "machines") }{ ", as the cluster lists them" }</span> }
                     }
                     None => html! { <span class="muted">{ "none selected" }</span> },
                 },

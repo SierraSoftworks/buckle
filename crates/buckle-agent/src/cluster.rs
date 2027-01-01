@@ -247,6 +247,25 @@ pub struct Standing {
     pub waiting: Option<String>,
     /// What it runs on, by name; `None` when that could not be read.
     pub machines: Option<Vec<Machine>>,
+    /// Why that could not be read.
+    pub unread: Option<String>,
+}
+
+impl Standing {
+    /// By the nodes that the cluster lists, if it did.
+    fn of(nodes: buckle_core::Result<Vec<(String, bool)>>) -> Self {
+        let machine = |(name, available)| Machine { name, available };
+        match nodes {
+            Ok(nodes) => Self {
+                machines: Some(nodes.into_iter().map(machine).collect()),
+                ..Default::default()
+            },
+            Err(err) => Self {
+                unread: Some(format!("cannot list its nodes: {}", err.description())),
+                ..Default::default()
+            },
+        }
+    }
 }
 
 /// A machine of a cluster.

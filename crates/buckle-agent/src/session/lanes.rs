@@ -226,7 +226,7 @@ impl Drop for Watcher {
 
 /// How soon a cluster that cannot take work is asked again, since units wait for
 /// it.
-const UNREADY: Duration = Duration::from_secs(5);
+const UNREADY: Duration = Duration::from_secs(10);
 
 /// The watch a lease starts.
 struct Watch {
@@ -692,7 +692,7 @@ impl Lane {
                 }
                 Err(err) => {
                     tracing::warn!(target = %self.target, error = %err.description(), "the cluster's health could not be read");
-                    self.set_reachable(false, Some(err.description())).await;
+                    self.unread(err.description()).await;
                 }
             }
         }
@@ -790,14 +790,27 @@ impl Lane {
             }
             Err(err) => {
                 tracing::warn!(target = %self.target, error = %err.description(), "the cluster's drift pass could not plan");
-                self.set_reachable(false, Some(err.description())).await;
+                self.unread(err.description()).await;
             }
+        }
+    }
+
+    /// What runs on the cluster could not be read, which one that cannot take
+    /// work has said why already.
+    async fn unread(&mut self, error: String) {
+        let w = self.watch.as_ref();
+        match w.is_some_and(|w| w.standing.waiting.is_some()) {
+            true => self.set_reachable(true, None).await,
+            false => self.set_reachable(false, Some(error)).await,
         }
     }
 
     /// Records whether the cluster answers and reports a change.
     async fn set_reachable(&mut self, reachable: bool, error: Option<String>) {
         let Some(w) = &mut self.watch else { return };
+        if !reachable {
+            w.health_due = w.health_due.min(Instant::now() + UNREADY);
+        }
         if w.reachable == Some(reachable) {
             return;
         }

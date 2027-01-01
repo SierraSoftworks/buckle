@@ -395,7 +395,12 @@ and run health checks as `buckle:read`, which reads the objects and the index Co
 ```sh
 kubectl create clusterrolebinding buckle-deploy --clusterrole=cluster-admin --group=buckle:deploy
 kubectl create clusterrolebinding buckle-read --clusterrole=view --group=buckle:read
+kubectl create clusterrole buckle-nodes --verb=list --resource=nodes
+kubectl create clusterrolebinding buckle-nodes --clusterrole=buckle-nodes --group=buckle:read
 ```
+
+`view` leaves out nodes. Without `buckle-nodes` the target says that it cannot list its
+[machines](../units/fleet.md#machines-and-readiness), and goes by its `hosts` alone.
 
 #### Node operations
 

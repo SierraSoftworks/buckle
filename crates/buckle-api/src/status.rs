@@ -273,7 +273,7 @@ impl Stands for RolloutHost {
                     return say(w.reason.clone());
                 }
                 if self.kind != TargetKind::Host && self.executor.is_none() {
-                    return say("No agent can run it yet".into());
+                    return say(error.unwrap_or_else(|| "No agent can run it yet".into()));
                 }
                 say(match (self.state, self.changes()) {
                     (S::Planned, None) => "Planned".into(),
@@ -531,7 +531,11 @@ impl Stands for HostSummary {
                         m.unclear.join(" or ")
                     ),
                 ),
-                None => Status::new(State::Ok, "Healthy"),
+                // It answers, but not to everything asked.
+                None => match cluster.and_then(|c| c.reachable_error.as_deref()) {
+                    Some(why) => Status::new(State::Ok, format!("Healthy; {why}")),
+                    None => Status::new(State::Ok, "Healthy"),
+                },
             },
             (_, None) => Status::new(State::Waiting, "Nothing applied yet"),
             _ => Status::new(State::Waiting, "No health reading yet"),
@@ -667,6 +671,10 @@ mod tests {
     #[case::no_steward(
         json!({"kind": "workload", "workload": "loki"}),
         State::Waiting, "No agent can run it yet"
+    )]
+    #[case::no_steward_since(
+        json!({"kind": "workload", "workload": "loki", "error": "pi-1 went away"}),
+        State::Waiting, "pi-1 went away"
     )]
     #[case::draining(
         json!({"state": "applying", "nodes": [

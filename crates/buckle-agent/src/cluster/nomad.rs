@@ -584,24 +584,18 @@ impl ClusterDriver for NomadDriver {
             let nomad = self.clusters.nomad_as(access, Purpose::Read, None).await?;
             buckle_nomad::nodes::list(&nomad).await
         };
-        let machines = nodes.await.inspect_err(|err| {
-            tracing::debug!(target = %access.target, error = %err.description(), "could not list the cluster's nodes");
-        });
-        let machines = machines.ok().map(|nodes| {
-            let machine = |(name, available)| Machine { name, available };
-            nodes.into_iter().map(machine).collect::<Vec<_>>()
-        });
-        let none = |all: &Vec<Machine>| !all.iter().any(|m| m.available);
+        let says = Standing::of(nodes.await);
+        let nodes = says.machines.as_ref();
         let waiting = if leader.is_none_or(|l| l.is_empty()) {
             Some("Nomad has no leader")
-        } else if machines.as_ref().is_some_and(none) {
+        } else if nodes.is_some_and(|all| !all.iter().any(|m| m.available)) {
             Some("No Nomad node can take work")
         } else {
             None
         };
         Ok(Standing {
             waiting: waiting.map(str::to_owned),
-            machines,
+            ..says
         })
     }
 

@@ -449,19 +449,9 @@ impl ClusterDriver for KubernetesDriver {
             let (kube, _) = clusters.kube_as(access, Purpose::Read, None).await?;
             buckle_kube::nodes::list(&kube).await
         };
-        let machines = nodes.await.inspect_err(|err| {
-            tracing::debug!(target = %access.target, error = %err.description(), "could not list the cluster's nodes");
-        });
-        let machines = machines.ok().map(|nodes| {
-            let machine = |(name, available)| Machine { name, available };
-            nodes.into_iter().map(machine).collect::<Vec<_>>()
-        });
-        let none = |all: &Vec<Machine>| !all.is_empty() && !all.iter().any(|m| m.available);
-        let waiting = machines.as_ref().is_some_and(none);
-        Ok(Standing {
-            waiting: waiting.then(|| "No Kubernetes node can take work".to_owned()),
-            machines,
-        })
+        // An answering API takes work whatever its nodes do: what makes them
+        // ready may be a unit on the cluster, as its network is.
+        Ok(Standing::of(nodes.await))
     }
 
     /// Streams watch events for every kind the cluster's index lists for the

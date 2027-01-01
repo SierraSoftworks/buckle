@@ -725,6 +725,17 @@ pub struct NodeHold {
 }
 
 impl NodeHold {
+    /// Whether the rollout has the node out of scheduling.
+    pub fn is_out(&self) -> bool {
+        use buckle_api::RolloutNodeState as S;
+        matches!(
+            self.state,
+            S::Draining | S::Drained | S::Undraining | S::LeftDrained
+        )
+    }
+}
+
+impl NodeHold {
     /// Out of scheduling (or on its way) by the rollout's doing: handed
     /// back once the host is healthy.
     pub fn held(&self) -> bool {

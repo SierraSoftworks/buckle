@@ -784,6 +784,7 @@ dependencies = [
  "prost",
  "prost-types",
  "protoc-bin-vendored",
+ "rstest",
  "serde_json",
  "tokio",
  "tokio-stream",

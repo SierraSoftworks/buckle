@@ -869,6 +869,31 @@ pub(crate) fn some_of(names: &[String]) -> String {
     shown.join(", ")
 }
 
+/// Why cluster `t`, which has a steward if it is `led`, cannot take work, if
+/// it cannot. `out` names the machines that the rollout drained.
+pub(super) fn not_ready(
+    t: &crate::store::HostRecord,
+    led: bool,
+    out: &BTreeSet<String>,
+) -> Option<String> {
+    if t.reachable == Some(false) {
+        let error = t.reachable_error.clone();
+        return Some(error.unwrap_or_else(|| "it does not answer".to_owned()));
+    }
+    if t.reachable.is_none() && led {
+        return Some("its agent has yet to look at it".to_owned());
+    }
+    let taking = t.machines.iter().flatten().filter(|m| m.available);
+    let mut taking = taking.peekable();
+    if t.waiting.is_none()
+        && taking.peek().is_some()
+        && taking.all(|m| out.contains(&m.name.to_ascii_lowercase()))
+    {
+        return Some("this rollout drained its last machine".to_owned());
+    }
+    t.waiting.clone()
+}
+
 /// Counts a target that starts against the `parallel` of everything it
 /// runs.
 fn take_places(usage: &mut HashMap<String, Usage>, runs: &[String]) {
@@ -4150,6 +4175,10 @@ impl Controller {
                         self.live[ri].dirty = true;
                     }
                 }
+                for h in &mut self.live[ri].hosts {
+                    // Its cluster gets its time again.
+                    h.runtime.unready_since = None;
+                }
                 self.command_audit(
                     actor,
                     "rollout.resume",
@@ -7404,12 +7433,24 @@ impl Controller {
             .into_iter()
             .map(|c| (c.clone(), self.family(c, &live.revision.fleet)))
             .collect();
+        // A machine that the rollout itself took out of scheduling takes no
+        // work, whether or not the cluster has said so yet.
+        let out: BTreeSet<String> = live
+            .hosts
+            .iter()
+            .flat_map(|h| &h.runtime.nodes)
+            .filter(|n| n.is_out())
+            .flat_map(|n| std::iter::once(&n.node).chain(&n.aliases))
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        let led: BTreeSet<String> = self.executors.keys().cloned().collect();
         let unready = self.store.read(move |db| {
             let mut unready = BTreeMap::new();
             for (cluster, whole) in clusters {
                 let says = |id: &str| {
                     let target = db.hosts().target(id)?;
-                    Ok::<_, buckle_core::Error>(target.and_then(|t| t.waiting))
+                    let why = target.and_then(|t| not_ready(&t, led.contains(id), &out));
+                    Ok::<_, buckle_core::Error>(why)
                 };
                 let why = match says(&cluster)? {
                     Some(why) => Some(why),
@@ -7433,7 +7474,7 @@ impl Controller {
 
     /// Whether the cluster of row `hi`, which needs nothing else any more, can
     /// take its work. It gets as long as a host that is away does; after that
-    /// the row misses its phase.
+    /// the rollout stops on it, as what comes after goes by what ran here.
     fn ready(&mut self, ri: usize, hi: usize, unready: &BTreeMap<String, String>) -> Gate {
         let now = self.now();
         let h = &mut self.live[ri].hosts[hi];
@@ -7448,7 +7489,7 @@ impl Controller {
         let since = *h.runtime.unready_since.get_or_insert(now);
         let patience = chrono::Duration::from_std(self.options.disconnect_timeout);
         match now - since > patience.unwrap_or_default() {
-            true => Gate::Hold(why),
+            true => Gate::Blocked(why),
             false => Gate::Wait(why),
         }
     }
@@ -7974,8 +8015,8 @@ impl Controller {
 
     /// Whether the rows `upto` (the current phase's and earlier ones')
     /// cannot move without an operator: nothing is in flight, and every
-    /// target still to start waits for a failed one. Returns why, and a
-    /// target that waits.
+    /// target still to start waits for a failed one, or for one that does.
+    /// Returns why, and a target that waits.
     fn stalled(&self, ri: usize, upto: &[usize]) -> Option<(String, Option<String>)> {
         let mut blocked: Vec<(String, &str)> = Vec::new();
         for &hi in upto {
@@ -7998,6 +8039,12 @@ impl Controller {
                 {
                     blocked.push((view::row_key(h), w.reason.as_str()))
                 }
+                // It waits for a row that is one of these, so for as long as
+                // they do. A cluster's time to get ready runs out by itself.
+                Some(w)
+                    if w.kind == WaitKind::Needs
+                        && h.runtime.unready_since.is_none()
+                        && matches!(h.state, HostPhase::PlanPending | HostPhase::Planned) => {}
                 _ => return None,
             }
         }
@@ -9127,15 +9174,23 @@ impl Controller {
 
     // ------------------------------------------------------------ late admission
 
-    /// Admits targets that appeared since the freeze (enrolled, activated or
-    /// created) to a phase of rollout `ri` that has not started yet; the
-    /// phase's stages are laid out again around them. Anything matching a
-    /// phase already reached waits for the stragglers stage, as before.
+    /// The first phase of rollout `ri` that a target may still join: the next
+    /// one, or the current while a cluster in it is not ready, as what it
+    /// waits for may be its first machine.
+    fn joinable(&self, ri: usize) -> usize {
+        let live = &self.live[ri];
+        let current = live.record.runtime.current_phase;
+        let waits = |hi: &usize| live.hosts[*hi].runtime.unready_since.is_some();
+        current + usize::from(!live.phase_hosts(current).iter().any(waits))
+    }
+
     /// Admits targets that appeared since the freeze (`only` that host, or
-    /// every host) to a phase the rollout has not reached yet: the first
-    /// phase their selector names, when its index is above the current one.
-    /// Called when a host connects (its Hello labels are stored by then),
-    /// when a host's status or labels change, and when a phase ends.
+    /// every host) to the phase of rollout `ri` that their labels select, if
+    /// that one is still [`joinable`](Self::joinable); its stages are laid out
+    /// again around them. Anything that matches an earlier phase waits for the
+    /// stragglers stage. Called when a host connects (its Hello labels are
+    /// stored by then), when a host's status or labels change, and when a
+    /// phase ends.
     async fn admit_late_targets(&mut self, ri: usize, only: Option<&str>) {
         // An action and a repair run on the targets they were started for.
         let runtime = &self.live[ri].record.runtime;
@@ -9145,9 +9200,9 @@ impl Controller {
         {
             return;
         }
-        let current = self.live[ri].record.runtime.current_phase;
+        let from = self.joinable(ri);
         let phases = crate::fleet::effective_phases(&self.live[ri].record.policy);
-        if current + 1 >= phases.len() {
+        if from >= phases.len() {
             return;
         }
         let revision = self.live[ri].record.revision.clone();
@@ -9210,7 +9265,7 @@ impl Controller {
                     if !self.placement_work(&given, &rev, &ctx, host, &p, &going) {
                         continue;
                     }
-                    if let Some(pi) = p.phase.filter(|&pi| pi > current) {
+                    if let Some(pi) = p.phase.filter(|&pi| pi >= from) {
                         rows.push(placement_row(
                             &id,
                             &host.id,
@@ -9228,7 +9283,7 @@ impl Controller {
             let Some(pi) = crate::fleet::phase_for(&ctx, &phases) else {
                 continue;
             };
-            if pi <= current {
+            if pi < from {
                 continue;
             }
             let units = match host.kind {
@@ -10050,6 +10105,10 @@ impl Controller {
             self.live[ri].hosts[hi].runtime.error = Some(why);
             self.replan(ri, hi, actor);
         } else if state == HostPhase::PlanPending {
+            if from.is_none() {
+                // Only now can its cluster say whether it is ready.
+                self.live[ri].hosts[hi].runtime.opened = false;
+            }
             self.request_plan(ri, hi);
         }
     }

@@ -531,13 +531,17 @@ fn status(names: &Names, s: v3::Status) -> Option<v1::agent_message::Msg> {
     let state = s.state();
     let place = names.place(s.scope);
     let Some(step) = s.step else {
-        return (!place.target.is_empty()).then(|| {
+        // Of one unit, it is no word on the target.
+        return (!place.target.is_empty() && place.unit.is_empty()).then(|| {
             Msg::TargetStatus(v1::TargetStatus {
                 target: place.target,
                 reachable: state != v3::State::Unknown,
                 error: s.message,
                 at: s.at,
-                waiting: state == v3::State::Waiting,
+                waiting: matches!(
+                    state,
+                    v3::State::Waiting | v3::State::NeedsYou | v3::State::Failed
+                ),
                 machines: s.machines,
             })
         });
@@ -573,89 +577,92 @@ fn finished(names: &Names, f: v3::Finished) -> Option<v1::agent_message::Msg> {
             .map(|u| unit(driver, &u.unit))
             .collect()
     };
-    Some(match f.what? {
-        What::Applied(applied) => Msg::Result(v1::ApplyResult {
-            failed_module: named(|u| u.failed).into_iter().next().unwrap_or_default(),
-            rolled_back_modules: named(|u| u.rolled_back),
-            not_started_modules: named(|u| u.not_started),
-            stale_modules: named(|u| u.stale),
-            failed_checks: f
-                .units
-                .iter()
-                .flat_map(|u| {
-                    let name = unit(driver, &u.unit);
-                    u.failed_checks.iter().map(move |c| format!("{name}/{c}"))
-                })
-                .collect(),
-            revision: f.revision,
-            plan_digest: f.plan_digest,
-            succeeded: f.succeeded,
-            duration: f.duration,
-            changes: f.changes,
-            removals: f.removals,
-            applied_revision: applied.revision,
-            error: f.error,
-            outcome_json: f.detail,
-            report_id: f.report,
-            needs_attention: f.needs_you,
-            error_detail: f.error_detail.map(error_v1),
-            reboot: f.reboot.map(reboot_v1),
-            workload: place.workload(),
-            target: place.target,
-            local: f.origin.map(origin_v1),
-            run_id: f.run,
-        }),
-        What::Reverted(r) => Msg::Rollback(v1::LocalRollback {
-            modules: f.units.iter().map(|u| unit(driver, &u.unit)).collect(),
-            from_revision: r.from,
-            to_revision: f.revision,
-            reason: r.reason,
-            at: r.at,
-            evidence: results(driver, r.evidence),
-            succeeded: f.succeeded,
-            report_id: f.report,
-            rollback_error: f.error,
-            rollback_outcome_json: f.detail,
-        }),
-        What::Acted(a) => match a.action.as_str() {
-            UPGRADE => Msg::Upgrade(v1::UpgradeResult {
-                version: f.revision,
-                outcome: match (f.succeeded, a.summary.as_str()) {
-                    (false, _) => v1::UpgradeOutcome::Failed,
-                    (true, UP_TO_DATE) => v1::UpgradeOutcome::UpToDate,
-                    (true, _) => v1::UpgradeOutcome::Updated,
-                } as i32,
-                error: f.error,
-            }),
-            REBOOT if f.run.is_empty() => Msg::RebootFailed(v1::RebootFailed {
-                boot_id: f.reboot.unwrap_or_default().boot_id,
-                error: f.error,
-            }),
-            action if node_op(action).is_some() => Msg::NodeOperation(v1::NodeOperationDone {
-                op_id: f.run,
-                result: a.node.map(node_v1),
-                error: f.error,
-            }),
-            _ => Msg::Action(v1::ActionResult {
-                action_id: f.run,
-                module: place.unit.clone(),
-                action: a.action,
+    // A run that failed may have nothing to name.
+    Some(
+        match f.what.unwrap_or(What::Applied(v3::Applied::default())) {
+            What::Applied(applied) => Msg::Result(v1::ApplyResult {
+                failed_module: named(|u| u.failed).into_iter().next().unwrap_or_default(),
+                rolled_back_modules: named(|u| u.rolled_back),
+                not_started_modules: named(|u| u.not_started),
+                stale_modules: named(|u| u.stale),
+                failed_checks: f
+                    .units
+                    .iter()
+                    .flat_map(|u| {
+                        let name = unit(driver, &u.unit);
+                        u.failed_checks.iter().map(move |c| format!("{name}/{c}"))
+                    })
+                    .collect(),
                 revision: f.revision,
+                plan_digest: f.plan_digest,
                 succeeded: f.succeeded,
                 duration: f.duration,
-                summary: a.summary,
+                changes: f.changes,
+                removals: f.removals,
+                applied_revision: applied.revision,
                 error: f.error,
-                error_detail: f.error_detail.map(error_v1),
                 outcome_json: f.detail,
                 report_id: f.report,
-                plan_digest: f.plan_digest,
-                changes: f.changes,
+                needs_attention: f.needs_you,
+                error_detail: f.error_detail.map(error_v1),
                 reboot: f.reboot.map(reboot_v1),
                 workload: place.workload(),
                 target: place.target,
+                local: f.origin.map(origin_v1),
+                run_id: f.run,
             }),
+            What::Reverted(r) => Msg::Rollback(v1::LocalRollback {
+                modules: f.units.iter().map(|u| unit(driver, &u.unit)).collect(),
+                from_revision: r.from,
+                to_revision: f.revision,
+                reason: r.reason,
+                at: r.at,
+                evidence: results(driver, r.evidence),
+                succeeded: f.succeeded,
+                report_id: f.report,
+                rollback_error: f.error,
+                rollback_outcome_json: f.detail,
+            }),
+            What::Acted(a) => match a.action.as_str() {
+                UPGRADE => Msg::Upgrade(v1::UpgradeResult {
+                    version: f.revision,
+                    outcome: match (f.succeeded, a.summary.as_str()) {
+                        (false, _) => v1::UpgradeOutcome::Failed,
+                        (true, UP_TO_DATE) => v1::UpgradeOutcome::UpToDate,
+                        (true, _) => v1::UpgradeOutcome::Updated,
+                    } as i32,
+                    error: f.error,
+                }),
+                REBOOT if f.run.is_empty() => Msg::RebootFailed(v1::RebootFailed {
+                    boot_id: f.reboot.unwrap_or_default().boot_id,
+                    error: f.error,
+                }),
+                action if node_op(action).is_some() => Msg::NodeOperation(v1::NodeOperationDone {
+                    op_id: f.run,
+                    result: a.node.map(node_v1),
+                    error: f.error,
+                }),
+                _ => Msg::Action(v1::ActionResult {
+                    action_id: f.run,
+                    module: place.unit.clone(),
+                    action: a.action,
+                    revision: f.revision,
+                    succeeded: f.succeeded,
+                    duration: f.duration,
+                    summary: a.summary,
+                    error: f.error,
+                    error_detail: f.error_detail.map(error_v1),
+                    outcome_json: f.detail,
+                    report_id: f.report,
+                    plan_digest: f.plan_digest,
+                    changes: f.changes,
+                    reboot: f.reboot.map(reboot_v1),
+                    workload: place.workload(),
+                    target: place.target,
+                }),
+            },
         },
-    })
+    )
 }
 
 fn observed(names: &Names, o: v3::Observed) -> Vec<v1::agent_message::Msg> {

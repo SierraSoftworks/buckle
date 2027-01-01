@@ -772,7 +772,7 @@ pub fn report_to_proto(report: &Report) -> pb::AgentMessage {
             target: String::new(),
             reachable: *reachable,
             error: match reachable {
-                true => standing.waiting.clone(),
+                true => standing.waiting.clone().or(standing.unread.clone()),
                 false => error.clone(),
             }
             .unwrap_or_default(),

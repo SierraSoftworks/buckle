@@ -281,7 +281,8 @@ pub struct ClusterStatus {
     /// `None` until a steward reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reachable: Option<bool>,
-    /// Why the cluster is unreachable, when it is.
+    /// Why the cluster is unreachable, when it is, or what of it could not be
+    /// read although it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reachable_error: Option<String>,
     /// Why it cannot take work yet, when it answers and cannot.

@@ -109,6 +109,8 @@ struct Script {
     silent_node_ops: bool,
     /// As a runner: an Apply of a stack fails to plan, with this error.
     stack_apply_error: Option<String>,
+    /// As a steward: why the cluster cannot take work yet.
+    waiting: Option<String>,
 }
 
 /// A node as the fake scheduler sees it.
@@ -831,6 +833,27 @@ impl Harness {
                         applied_revision: r.revision,
                         ..Default::default()
                     })),
+                    SMsg::Lease(l) if l.cluster.is_some() => {
+                        // The RPC layer stores how the cluster stands.
+                        let target = l.target.clone();
+                        let asked = store.call(move |db| {
+                            let hosts = db.hosts();
+                            let known = hosts.get(&target)?.and_then(|t| t.reachable);
+                            match known {
+                                Some(_) => Ok(()),
+                                None => {
+                                    let why = s.waiting.as_deref();
+                                    hosts.set_reachable(&target, true, None, why, None)
+                                }
+                            }
+                        });
+                        asked.await.unwrap();
+                        reply(AMsg::TargetStatus(pb::TargetStatus {
+                            target: l.target,
+                            reachable: true,
+                            ..Default::default()
+                        }));
+                    }
                     _ => {}
                 }
             }
@@ -914,7 +937,14 @@ impl Harness {
             r.state,
             r.runtime.pause,
             h.iter()
-                .map(|h| (&h.host, &h.phase, h.state, &h.runtime.error))
+                .map(|h| (
+                    &h.host,
+                    &h.phase,
+                    h.state,
+                    &h.runtime.error,
+                    &h.runtime.waiting,
+                    h.runtime.step
+                ))
                 .collect::<Vec<_>>()
         );
     }
@@ -4928,7 +4958,8 @@ async fn says(h: &Harness, waiting: Option<&str>, machines: &[&str]) {
 
 /// A cluster says which machines it runs on, by names that its hosts need not
 /// know of, and a need on them means those. Its placements start once it can
-/// take work; if that takes too long they miss their phase.
+/// take work; if that takes too long the rollout stops, so that no later phase
+/// builds on them.
 #[rstest::rstest]
 #[case::it_gets_ready(true)]
 #[case::it_does_not(false)]
@@ -4960,16 +4991,93 @@ async fn a_cluster_lists_its_machines_and_has_to_be_ready(#[case] gets_ready: bo
     assert_eq!(on, ["n2"], "the machine that it runs on");
     assert_eq!(host(&hosts, CLUSTER).runtime.stage, 1);
 
-    if gets_ready {
-        says(&h, None, &["n2.home.example"]).await;
-        h.wait_state(&id, RolloutState::Completed).await;
-    } else {
-        h.wait(&id, "it misses the phase", |_, hs| {
-            let waiting = host(hs, CLUSTER).runtime.waiting.as_ref();
-            waiting.is_some_and(|w| w.kind == super::model::WaitKind::Hold)
+    if !gets_ready {
+        let (r, _) = h.wait_state(&id, RolloutState::Paused).await;
+        let said = r.runtime.pause.unwrap().reason;
+        assert!(said.contains(why), "{said}");
+        h.command(Command::Resume {
+            rollout: id.clone(),
+            note: String::new(),
         })
-        .await;
+        .await
+        .unwrap();
     }
+    says(&h, None, &["n2.home.example"]).await;
+    h.wait_state(&id, RolloutState::Completed).await;
+}
+
+/// A cluster with no machine yet waits for one, which joins the phase that
+/// waits when it enrols.
+#[tokio::test(start_paused = true)]
+async fn the_first_machine_of_a_new_cluster_joins_the_phase_that_waits_for_it() {
+    let mut h = Harness::new().await;
+    let targets =
+        NOMAD_CLUSTER.replace("plugin.labels.tier == \"nomad\"", "plugin.host == \"out\"");
+    assert_ne!(targets, NOMAD_CLUSTER);
+    h.revision_with("r1", ONE_PHASE_ALL, &targets, LAYERED)
+        .await;
+    h.enrol("out", "other").await;
+    let why = "No Nomad node can take work";
+    h.script("out", |s| s.waiting = Some(why.into()));
+    h.connect("out", None);
+    let id = h.start("r1").await;
+    h.wait(&id, "the cluster waits", |_, hs| {
+        let waiting = host(hs, CLUSTER).runtime.waiting.as_ref();
+        waiting.is_some_and(|w| w.reason.contains(why))
+    })
+    .await;
+
+    h.enrol("n1", "nomad").await;
+    h.handle.host_registered("n1");
+    h.connect("n1", None);
+    h.wait(&id, "the machine joins", |_, hs| {
+        hs.iter().any(|x| x.host == "n1" && x.phase == "all")
+    })
+    .await;
+    says(&h, None, &["n1"]).await;
+    let (_, hosts) = h.wait_state(&id, RolloutState::Completed).await;
+    assert!(hosts.iter().all(|x| x.state == HostPhase::Healthy));
+}
+
+/// A cluster that does not answer, or whose last machine the rollout itself
+/// drained, cannot take work, whatever it said last.
+#[rstest::rstest]
+#[case::ready(true, &[], None)]
+#[case::down(false, &[], Some("connection refused"))]
+#[case::drained_here(true, &["n1"], Some("drained"))]
+#[tokio::test(start_paused = true)]
+async fn what_keeps_a_cluster_from_taking_work(
+    #[case] reachable: bool,
+    #[case] out: &[&str],
+    #[case] expected: Option<&str>,
+) {
+    let mut h = Harness::new().await;
+    h.revision_with("r1", ONE_PHASE_ALL, NOMAD_CLUSTER, FLAT)
+        .await;
+    h.start("r1").await;
+    let machine = buckle_api::Machine {
+        name: "N1".into(),
+        available: true,
+        ..Default::default()
+    };
+    let record = h
+        .store
+        .call(move |db| {
+            let error = (!reachable).then_some("connection refused");
+            let hosts = db.hosts();
+            hosts.set_reachable(CLUSTER, reachable, error, None, Some(&[machine]))?;
+            hosts.target(CLUSTER)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let out = out.iter().map(|name| name.to_string()).collect();
+    let why = super::controller::not_ready(&record, true, &out);
+    assert_eq!(why.is_some(), expected.is_some(), "{why:?}");
+    assert!(
+        why.unwrap_or_default()
+            .contains(expected.unwrap_or_default())
+    );
 }
 
 /// An executor running inside the cluster speaks for it, though no
