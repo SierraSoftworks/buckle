@@ -131,8 +131,8 @@ the `PATH`.
 
 <KindReference registry="facts" kind="opentofu" />
 
-`version` and `path` of the OpenTofu the host would run [stacks](../units/terraform.md) with, or
-`null` when it has none. The server gives a stack only to hosts that serve its target with a version it can
+`version` and `path` of the OpenTofu the host would run [`terraform` units](../units/terraform.md) with, or
+`null` when it has none. The server gives one only to hosts that serve its target with a version it can
 use.
 
 ## script

@@ -22,7 +22,7 @@ without them. Destructive actions ask for the rollout, host or commit to be type
 
 The overview is the place to start. Everything in Buckle is in one of six states, each with its own
 mark and colour, followed by a sentence on why: **OK**, **Waiting**, **Working**, **Needs you**,
-**Failed** or **Off**. The top bar counts every host and workload by these; click a part to list
+**Failed** or **Off**. The top bar counts every unit on every target by these; click a part to list
 them. The **latest rollout** card is the same card as on Rollouts:
 the rollout's name and commit, then its state, what it changes, the stage it is in and its progress,
 with the decision it is waiting on at its top right.

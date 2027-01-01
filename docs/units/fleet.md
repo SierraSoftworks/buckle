@@ -300,10 +300,10 @@ The steward watches the cluster from one lane per lease, beside its own host's w
 - **reachability**: whether the cluster's API answers, shown on its page and reported as it
   changes.
 
-The cluster's page shows its steward; `POST /api/v1/targets/{id}/steward` with `{"host": …}`
+The cluster's page shows its steward under **Served by**, and **Serve from another agent…** or `POST /api/v1/targets/{id}/steward` with `{"host": …}`
 moves the lease to another qualifying host (an in-cluster agent keeps it while connected).
 
-Declared clusters appear on the UI's Clusters page and under `GET /api/v1/targets`, with their
+Declared clusters appear under **Targets** in the UI and `GET /api/v1/targets`, with their
 spec and seed labels following the repository. Operators can also create clusters that are not in
 the repository with `POST /api/v1/targets` (`kind: cluster`), and pause, relabel or remove those
 through the same routes as hosts. A cluster taken out of `buckle.yaml` stays listed with its history

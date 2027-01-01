@@ -35,7 +35,7 @@ according to `rollout.supersede`.
 A rollout plans only the units its commit changed, and those that a new label has since given to a
 target, changed there or taken from it. What was changed outside Buckle elsewhere stays as it is. **Repair…** puts it back to the stable revision:
 
-- **Where.** On the **Drift** panel of a host, cluster or stack for one unit or the target, and on
+- **Where.** On the **Drift** panel of a target or a `terraform` unit for one unit or the target, and on
   the stable revision's row for everything. `POST /api/v1/repairs` takes the same scope:
   `{"target": "pi-1", "units": ["host/sysctl"]}`, without `units` all of the target, `{}` everything.
 - **What it asks.** Each target shows what would change and waits for approval, unless the unit's
@@ -47,9 +47,9 @@ target, changed there or taken from it. What was changed outside Buckle elsewher
 ## 2. Watch the pipeline
 
 Every targeted agent sends a plan, then each phase applies in waves of `parallel` hosts. The
-pipeline shows each phase as a stage of blocks: its hosts first, then its Terraform
-[stacks](../units/terraform.md), then each cluster's workloads, under a heading. A block shows its
-state alone, whatever it stands for, also when its plan changes nothing or it is a stack with
+pipeline shows each phase as a stage of blocks: its hosts first, then its
+[`terraform`](../units/terraform.md) units, then each cluster's units, under a heading. A block shows its
+state alone, whatever it stands for, also when its plan changes nothing or it is a `terraform` unit with
 nothing new to plan (the stage counts those). One waiting for an earlier step, a need or its
 cluster's steward is hollow and says what it waits for on hover. An approval gate sits before each
 stage that needs one: approved, needs approval, or waiting. The health check between stages is drawn
@@ -76,22 +76,22 @@ A phase that exceeds `max_failures` stops according to `rollout.on_failure`; see
 
 ### Placements
 
-A cluster is rolled out one **placement** at a time: each unit the revision selects on it, a
-workload, is a row of its own (`cluster/workload`), planned, applied and baked on its own through
+A cluster is rolled out one **placement** at a time: each unit the revision selects on it
+is a row of its own (`cluster/workload`), planned, applied and baked on its own through
 the cluster's steward, and placed in the first phase whose selector matches the unit (`unit.*`) and
 its cluster (`target.*`). A phase
-selecting `'true'` takes the placements no earlier phase named. A workload the cluster's applied
+selecting `'true'` takes the placements no earlier phase named. A unit the cluster's applied
 revision ran that the new revision no longer selects there is a **removal** placement: it removes
-what the workload owned, after the placements that needed it (by the applied revision's `needs`),
+what the unit owned, after the placements that needed it (by the applied revision's `needs`),
 in the latest of their phases. The cluster is on the revision once every placement is
 (`rollout.target.converged`).
 
 While a connected host that could serve a cluster runs an agent that predates placements,
-the cluster is rolled as one row, as before: one plan covering every workload, one apply.
+the cluster is rolled as one row, as before: one plan covering every unit, one apply.
 
 The placement that runs the Buckle server itself is the exception to its labels: it joins the last
 phase and starts once every other target has applied and baked, since applying it restarts the
-server ([upgrading the server as a workload](./upgrading.md#as-a-workload-of-its-own-fleet)).
+server ([upgrading the server as a unit](./upgrading.md#as-a-unit-of-its-own-fleet)).
 
 ### Order inside a phase
 
@@ -138,8 +138,8 @@ says so under **Changes** on the rollout page: how many of its places are in fli
 failed target holds and how many targets queue behind it. `GET /api/v1/rollouts/{id}` carries the same as `limits`.
 
 **Failures.** A failed target keeps its place in its limits, blocks what needs it, and by default
-stops further targets that run the unit or workload that failed (`max_failures: 0`). Raise
-`max_failures` on the unit or workload (a count or a percentage of its targets) to let that many
+stops further targets that run the unit that failed (`max_failures: 0`). Raise
+`max_failures` on the unit (a count or a percentage of its targets) to let that many
 fail and the rest carry on; their dependents then miss the phase rather than block. The failure
 is charged to the unit whose task or check failed, or to what the plan changed when that cannot
 be told. The phase's own `max_failures` counts every failure as before. When nothing is running
@@ -147,7 +147,7 @@ and what remains waits on a failure, the rollout pauses naming it: retry or skip
 target, then resume. Under `on_failure: continue` the blocked targets miss the phase instead.
 
 **Needs outside the phase.** A need on a target in a **later phase** (or one no phase selects)
-cannot wait for it. `buckle validate` warns about such a workload `needs`; the target starts only
+cannot wait for it. `buckle validate` warns about such `needs` of a cluster's unit; the target starts only
 when what it needs is already running (a placement applied and healthy, a host connected), and
 otherwise misses its phase and converges in the stragglers stage. Under
 `rollout.dependencies.across_phases: refuse` the revision is rejected instead, and a target whose
@@ -175,12 +175,12 @@ agent. Upgrade the fleet's agents one revision before the first such `needs`.
 ## 3. Review and approve
 
 A phase with `approval: required` (or `if_destructive`, when a plan removes or deletes something)
-waits at its gate. The rollout's **Changes** section lists the units, workloads and stacks it changes, each
+waits at its gate. The rollout's **Changes** section lists the units it changes, each
 with how far it is and what it waits on. Open one to see:
 
 - **What changes**: each resource it changes, with its diff, and what the plan warns of. A failure
   comes first, with what it stops and a **Retry**. Where a template put a host value that differs per
-  host, it reads as a placeholder such as `«fact:target.id»`; hover it for the hosts' values. A stack
+  host, it reads as a placeholder such as `«fact:target.id»`; hover it for the hosts' values. A `terraform` unit
   lists the resources it creates, updates, replaces and deletes, by address.
 - **Progress**: how far each target is through those changes, and its health. Open one to see
   where each resource stands.
@@ -198,11 +198,11 @@ Secrets never appear in a plan: a rotated secret shows as a token such as
 
 Approve from the **Approve…** button at the top right of the rollout, or the split button of the
 overview's latest rollout card. It is disabled until every phase before it has finished, so an
-approval is never given blind. The dialog names the hosts, workloads and stacks, the destructive steps, the plan's
+approval is never given blind. The dialog names the hosts and units, the destructive steps, the plan's
 warnings, the hosts without a plan yet and the plan digests it binds; destructive steps must be acknowledged first, and the note goes
 into the audit log.
 
-A stack can also be approved alone, with **Approve…** where its plan is open under **Changes**; the
+A `terraform` unit can also be approved alone, with **Approve…** where its plan is open under **Changes**; the
 rest of its phase goes on waiting.
 
 <Screenshot name="rollout-approve" alt="The approval dialog with its summary, destructive-step acknowledgement and audit note" />
@@ -232,7 +232,7 @@ bake: 15m   # a run that changed nomad bakes for 15m
 | The run changed | The target bakes for |
 |---|---|
 | nothing | no time: it is healthy as soon as its result arrives |
-| units (or a workload) without their own `bake` | one health reading after the apply |
+| units without their own `bake` | one health reading after the apply |
 | a unit with a `bake` | the longest such `bake` (the row names the unit) |
 
 A failing required check is followed through `settle` either way. So a phase whose targets all come
@@ -303,14 +303,14 @@ available from a paused rollout.
 
 ## Action rollouts
 
-**Run action…** on the Hosts page runs one unit's [action](../units/host.md#actions)
+**Run action…** on **Targets** runs one unit's [action](../units/host.md#actions)
 across the fleet as a rollout: pick the action, and optionally narrow its hosts with a selector
-(`target.labels.role == "web"`). A workload's actions roll out from the Workloads pages instead: a
-row's menu on the Workloads list, or the head of the workload's page, runs one across every
-cluster running it (each placement row keeps its own, which runs on that cluster at once). The
+(`target.labels.role == "web"`). The actions of a unit on clusters roll out from the
+unit's own page: its head runs one across every cluster the unit is on (each target's row keeps
+its own, which runs on that cluster at once). The
 rollout follows the stable revision's phases as a revision's
 would, with the same approvals, waves of `parallel`, baseline and bake checks, failure budgets,
-pause and abort, and reboots. The action's unit or workload keeps its `parallel`, `max_failures`
+pause and abort, and reboots. The action's unit keeps its `parallel`, `max_failures`
 and `needs` too ([Order inside a phase](#order-inside-a-phase)): each target runs the action once,
 after what its unit needs on other targets, so a nightly reboot under `parallel: 1` takes one
 Ceph host at a time. Needs that form a cycle are dropped for an action rollout (audit
@@ -318,10 +318,10 @@ Ceph host at a time. Needs that form a cycle are dropped for an action rollout (
 
 - **Targets**: every active target whose applied revision offers the action and that the selector
   matches, frozen when the rollout starts. Each runs the action from the revision it runs.
-- **Workloads**: a workload's action moves each cluster as that workload's placement, one row per
+- **On clusters**: a unit's action moves each cluster as that unit's placement, one row per
   cluster, phased by `unit.*` and the cluster's `target.*` as a revision's placement
   would be. Through the API (`POST /api/v1/rollouts` with `workload: true`) the selector sees the
-  placement too: `unit.labels.tier == "web"` picks the clusters running such a workload.
+  placement too: `unit.labels.tier == "web"` picks the clusters running such a unit.
 - **Approval**: every target has the same plan (the action), so one approval covers a phase. An
   `if_destructive` phase asks for one when the action is declared with `confirm: true`.
 - **Ending**: the rollout completes without promoting anything, and has no stragglers stage. It
@@ -343,7 +343,7 @@ file's name is the schedule's.
 description: Upgrade the home hosts' packages early every Sunday.
 cron: "0 4 * * SUN"          # five fields, six with seconds, or @daily, @weekly, ...
 timezone: Europe/London       # IANA zone; UTC when absent
-unit: host/packages           # or `nomad/grafana`, for one of a workload's actions
+unit: host/packages           # or `nomad/grafana`, for an action on clusters
 action: upgrade-reboot
 select: 'target.groups contains "home"'   # optional, as Run action…'s selector
 approval: auto                # phases (default) | auto

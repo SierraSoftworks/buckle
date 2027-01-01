@@ -3,8 +3,7 @@
 A `nomad` or `kubernetes` unit is one thing a cluster runs: one or more Nomad jobs with their
 volumes, variables and policies, or a set of Kubernetes manifests with their secrets. It applies to
 the clusters in [`fleet.targets`](./fleet.md#targets), which Buckle reaches through the cluster's
-[steward](./fleet.md#stewards). The UI calls these units **workloads**, and one of them on one
-cluster a *placement*.
+[steward](./fleet.md#stewards). One unit on one cluster is a *placement*.
 
 ```yaml
 # nomad/paste/unit.yaml

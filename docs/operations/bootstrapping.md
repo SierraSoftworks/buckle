@@ -7,7 +7,7 @@ The server setup itself is in [Server and agents](../guide/fleet.md).
 
 ### Add an agent
 
-**Add an agent…** on the hosts page (admins only) builds the one command that installs Buckle on a
+**Add an agent…** on **Targets** (admins only) builds the one command that installs Buckle on a
 new host, joins it to the tailnet when the server can provision it, and enrols the agent.
 
 1. **Platform.** Linux and macOS get a `curl … | sudo sh` line, Windows a PowerShell one.
@@ -72,10 +72,10 @@ converges in one pass, in the right order.
 
 ## 2. Approve the registration
 
-With `agents.registration: approve`, a new host waits as **pending**. The hosts page and the
+With `agents.registration: approve`, a new host waits as **pending**. **Targets** and the
 overview both list it.
 
-<Screenshot name="hosts-pending" alt="The pending registrations banner on the hosts page" />
+<Screenshot name="hosts-pending" alt="The pending registrations banner on the Targets page" />
 
 Check that the name is one you expect, then **Approve…**. A host you do not recognise can be left
 pending, paused, or forgotten. A host missing a [reserved label](../units/fleet.md#trust) waits
