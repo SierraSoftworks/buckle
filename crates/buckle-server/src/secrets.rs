@@ -10,12 +10,13 @@ use crate::config::{EnvProviderConfig, SecretsConfig};
 use crate::stacks::Published;
 use buckle_core::engine::Revision;
 use buckle_core::secrets::providers::{ExecProvider, FileProvider, ScopedEnvProvider};
+use buckle_core::secrets::redact::Redactor;
 use buckle_core::secrets::sinks::TransportSink;
-use buckle_core::secrets::{InstallKey, Resolver, SecretStore};
+use buckle_core::secrets::{InstallKey, Resolver, Secret, SecretStore};
 use buckle_core::selectors::{HostContext, PluginIdentity};
 use buckle_core::stacks::OutputRef;
 use buckle_proto::v1::{SecretBundle, SecretValue};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// Resolves and scopes secrets for hosts.
@@ -31,7 +32,13 @@ pub struct ServerSecrets {
     /// What each workload of a revision mentions: a rollout asks once for
     /// every placement.
     mentioned: Arc<Mutex<Mentioned>>,
+    /// The last values that each secret had while this server ran, by its name:
+    /// one that was replaced may still be shown by what has it.
+    seen: Arc<Mutex<HashMap<String, VecDeque<Secret>>>>,
 }
+
+/// So many values of one secret are remembered.
+const SEEN: usize = 4;
 
 /// A revision's id, and the secrets its workloads mention by their path.
 type Mentioned = (String, HashMap<String, BTreeSet<String>>);
@@ -81,6 +88,7 @@ impl ServerSecrets {
             outputs: Published::in_memory(derive_from.clone()),
             key: derive_from,
             mentioned: Arc::default(),
+            seen: Arc::default(),
         }
     }
 
@@ -108,6 +116,19 @@ impl ServerSecrets {
         executor: &PluginIdentity,
         identity: Option<&str>,
     ) -> SecretBundle {
+        let (store, _) = self.on_cluster(revision, ctx, executor, identity).await;
+        Self::packed(&store)
+    }
+
+    /// As [`Self::for_cluster`], for the server to render them for `executor`.
+    /// With the names of those that have no value now.
+    pub async fn on_cluster(
+        &self,
+        revision: &Revision,
+        ctx: &HostContext,
+        executor: &PluginIdentity,
+        identity: Option<&str>,
+    ) -> (SecretStore, Vec<String>) {
         let mentioned = |workload: &buckle_core::engine::LoadedWorkload| {
             let mut known = self.mentioned.lock().unwrap();
             if known.0 != revision.id.0 {
@@ -123,7 +144,36 @@ impl ServerSecrets {
             buckle_core::engine::secret_names_for_cluster(revision, ctx, identity, mentioned);
         Self::cap(revision, executor, &mut names);
         let reads = buckle_core::engine::outputs_for_cluster(revision, ctx);
-        self.bundle(revision, &names, &reads).await
+        let store = self.store(revision, &names, &reads).await;
+        names.retain(|name| store.get(name).is_none());
+        (store, names.into_iter().collect())
+    }
+
+    /// What takes the values of `store` out of a text, and those that its secrets
+    /// and `missing` ones had before.
+    pub fn redactor(&self, store: &SecretStore, missing: &[String]) -> Redactor {
+        let seen = self.seen.lock().unwrap();
+        let named = store.iter().map(|secret| secret.name());
+        let named = named.chain(missing.iter().map(String::as_str));
+        let before = named.filter_map(|name| seen.get(name)).flatten();
+        Redactor::of(store.iter().chain(before), true)
+    }
+
+    /// Whether any value of the secret `name` is known, from now or before.
+    pub fn has_seen(&self, name: &str) -> bool {
+        self.seen.lock().unwrap().contains_key(name)
+    }
+
+    fn remember(&self, secret: &Secret) {
+        let mut seen = self.seen.lock().unwrap();
+        let values = seen.entry(secret.name().to_owned()).or_default();
+        if values
+            .iter()
+            .all(|value| value.fingerprint() != secret.fingerprint())
+        {
+            values.truncate(SEEN - 1);
+            values.push_front(secret.clone());
+        }
     }
 
     /// Drops from `names` the secrets whose `allow` does not select the
@@ -200,7 +250,10 @@ impl ServerSecrets {
                 continue;
             };
             match self.resolver.resolve_one(name, &reference.source).await {
-                Ok(secret) => store.insert(secret),
+                Ok(secret) => {
+                    self.remember(&secret);
+                    store.insert(secret)
+                }
                 Err(e) => {
                     tracing::warn!(secret = %name, error = %e, "a secret could not be resolved")
                 }
@@ -231,10 +284,12 @@ impl ServerSecrets {
         names: &BTreeSet<String>,
         reads: &BTreeSet<OutputRef>,
     ) -> SecretBundle {
+        Self::packed(&self.store(revision, names, reads).await)
+    }
+
+    fn packed(store: &SecretStore) -> SecretBundle {
         SecretBundle {
-            secrets: self
-                .store(revision, names, reads)
-                .await
+            secrets: store
                 .export(&TransportSink)
                 .into_iter()
                 .map(|(name, fingerprint, value)| SecretValue {

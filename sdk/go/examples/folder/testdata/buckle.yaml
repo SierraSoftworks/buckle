@@ -1,0 +1,10 @@
+version: 3
+fleet:
+  targets:
+    notes:
+      driver: folder
+      served_by: 'plugin.host == "folder"'
+      spec: { path: "{{ secrets.path }}" }
+secrets:
+  path: { env: FOLDER_PATH }
+  pin: { env: FOLDER_PIN }

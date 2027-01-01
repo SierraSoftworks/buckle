@@ -15,6 +15,7 @@ use buckle_api::{
     StackInfo, TargetKind,
 };
 use buckle_core::Result;
+use buckle_core::model::{Driver, Traits};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::BTreeMap;
@@ -80,6 +81,8 @@ pub struct HostRecord {
     pub drivers: Option<Vec<OfferedDriver>>,
     /// For a cluster: why it answers and cannot take work yet.
     pub waiting: Option<String>,
+    /// Whether that lasts until somebody does something about it.
+    pub needs_someone: bool,
     /// For a cluster: the machines that it runs on, by the names that it has
     /// for them. `None` until its steward could list them.
     pub machines: Option<Vec<Machine>>,
@@ -137,15 +140,16 @@ impl HostRecord {
             token_until: None,
             drivers,
             waiting: None,
+            needs_someone: false,
             machines: None,
         }
     }
 
     /// Whether the plugin manages the machine that it runs on. One that
-    /// proves itself with a token from a cluster does not: it runs no units of
-    /// its own, and only serves targets.
+    /// proves itself with a token from a cluster, or that has no `host` driver,
+    /// does not: it runs no units of its own, and only serves targets.
     pub fn has_machine(&self) -> bool {
-        self.issuer.is_none()
+        self.issuer.is_none() && self.offers(Driver::Host)
     }
 
     /// The issuer and subject of the token that the plugin proved itself
@@ -154,12 +158,31 @@ impl HostRecord {
         Some((self.issuer.as_deref()?, self.subject.as_deref()?))
     }
 
-    /// Whether the plugin offers `driver`, as far as it said.
-    pub fn offers(&self, driver: buckle_core::model::Driver) -> bool {
-        let named = |d: &OfferedDriver| d.name == driver.as_str();
-        self.drivers
-            .as_ref()
-            .is_none_or(|all| all.iter().any(named))
+    /// Whether the plugin offers `driver`. One that did not say has those that
+    /// come with Buckle.
+    pub fn offers(&self, driver: Driver) -> bool {
+        match &self.drivers {
+            Some(all) => all.iter().any(|d| d.name == driver.as_str()),
+            None => !matches!(driver, Driver::Outside(_)),
+        }
+    }
+
+    /// What the server does differently for the plugin's `driver`.
+    pub fn traits(&self, driver: Driver) -> Traits {
+        if !matches!(driver, Driver::Outside(_)) {
+            return driver.traits();
+        }
+        let mut offered = self.drivers.iter().flatten();
+        let Some(said) = offered.find(|d| d.name == driver.as_str()) else {
+            return Traits::default();
+        };
+        let has = |name: &str| said.traits.iter().any(|t| t == name);
+        Traits {
+            state: has("state"),
+            lock: has("lock"),
+            exact_approval: has("exact_approval"),
+            ..Traits::default()
+        }
     }
 
     /// Agent labels overlaid with server labels (server labels win).
@@ -347,8 +370,9 @@ impl RawHost {
             drifted: self.drifted,
             drift_at: parse_ts_opt(self.drift_at)?,
             steward: self.steward.filter(|s| !s.is_empty()),
+            needs_someone: self.reachable.as_deref() == Some(Answer::Stuck.as_str()),
             reachable: match self.reachable.as_deref() {
-                Some("reachable") => Some(true),
+                Some("reachable" | "stuck") => Some(true),
                 Some("unreachable") => Some(false),
                 _ => None,
             },
@@ -360,6 +384,34 @@ impl RawHost {
             waiting: self.waiting.filter(|w| !w.is_empty()),
             machines: self.machines.map(|m| from_json(&m)).transpose()?,
         })
+    }
+}
+
+/// What a target's API says to its steward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Reachable,
+    /// It answers, and takes no work until somebody does something about it.
+    Stuck,
+    Unreachable,
+}
+
+impl Answer {
+    fn as_str(self) -> &'static str {
+        match self {
+            Answer::Reachable => "reachable",
+            Answer::Stuck => "stuck",
+            Answer::Unreachable => "unreachable",
+        }
+    }
+}
+
+impl From<bool> for Answer {
+    fn from(reachable: bool) -> Self {
+        match reachable {
+            true => Answer::Reachable,
+            false => Answer::Unreachable,
+        }
     }
 }
 
@@ -742,23 +794,20 @@ impl<'c> Hosts<'c> {
     pub fn set_reachable(
         &self,
         id: &str,
-        reachable: bool,
+        answer: impl Into<Answer>,
         error: Option<&str>,
         waiting: Option<&str>,
         machines: Option<&[Machine]>,
     ) -> Result<()> {
+        let answer = answer.into();
         self.conn
             .execute(
                 "UPDATE hosts SET reachable = ?2, reachable_error = ?3, waiting = ?4, machines = COALESCE(?5, machines) WHERE host_id = ?1",
                 params![
                     id,
-                    if reachable {
-                        "reachable"
-                    } else {
-                        "unreachable"
-                    },
+                    answer.as_str(),
                     error.filter(|_| waiting.is_none()),
-                    waiting.filter(|_| reachable),
+                    waiting.filter(|_| answer != Answer::Unreachable),
                     machines.map(|m| to_json(&m)).transpose()?,
                 ],
             )
@@ -1096,8 +1145,8 @@ mod tests {
         let target = target.expect("the cluster is a target");
         assert_eq!(target.kind, TargetKind::Cluster);
         assert_eq!(
-            target.cluster.as_ref().map(|c| c.spec.kind),
-            Some(buckle_api::ClusterKind::Nomad)
+            target.cluster.as_ref().map(|c| &c.spec.kind),
+            Some(&buckle_api::ClusterKind::Nomad)
         );
         assert!(target.cluster.as_ref().is_some_and(|c| c.declared));
         assert_eq!(target.effective_labels()["site"], "home");

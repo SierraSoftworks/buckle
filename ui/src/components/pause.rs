@@ -140,7 +140,7 @@ pub fn use_unit_pause(on_done: Callback<()>) -> UnitPause {
             ),
             (false, true) => (
                 "Suspend",
-                "Its jobs on this cluster are stopped. Rollouts, repairs and actions then leave it alone here until it is resumed.",
+                "Its jobs on this cluster are stopped, if its driver runs any. Rollouts, repairs and actions then leave it alone here until it is resumed.",
             ),
             (true, false) => (
                 "Resume",

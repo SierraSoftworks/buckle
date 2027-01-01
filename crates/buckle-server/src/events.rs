@@ -44,6 +44,10 @@ impl EventBus {
 
     /// Tells the UI to read stack `name` again.
     pub fn stack_changed(&self, name: &str) {
+        // The record of another driver's unit.
+        if name.starts_with("_units/") {
+            return;
+        }
         self.publish(LiveEvent::StackChanged {
             stack: name.to_owned(),
         });

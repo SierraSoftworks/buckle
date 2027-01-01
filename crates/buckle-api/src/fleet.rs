@@ -124,6 +124,9 @@ pub struct HostSummary {
     /// `host` from servers that predate cluster targets.
     #[serde(default)]
     pub kind: crate::TargetKind,
+    /// A plugin that manages no machine, and only serves other targets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_machine: bool,
     /// The cluster half of a cluster target; absent for a host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<crate::ClusterInfo>,
@@ -509,6 +512,10 @@ pub struct Fleet {
     /// is, `GET /api/v1/stacks` says.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stacks: Vec<HostSummary>,
+    /// The plugins that are no target: they manage no machine, and serve
+    /// others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<HostSummary>,
     pub stable_revision: Option<String>,
     pub active_rollout: Option<String>,
     pub counts: FleetCounts,
@@ -520,6 +527,14 @@ pub struct Fleet {
     /// else the server's own. What an upgrade without a version installs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_agent_version: Option<String>,
+}
+
+impl HostSummary {
+    /// Whether it is a plugin and no target. One without a machine is listed
+    /// as a host only while it asks to join.
+    pub fn is_only_plugin(&self) -> bool {
+        self.no_machine && self.status != HostStatus::Pending
+    }
 }
 
 impl Fleet {

@@ -6,8 +6,27 @@
 //! [`filt_rs::Filter`]s; string fields that may contain `{{ }}` are kept as raw
 //! strings and rendered by the engine with the host's context.
 
+/// Written and read as its name.
+macro_rules! by_name {
+    ($ty:ty) => {
+        impl serde::Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                String::deserialize(d)?
+                    .parse()
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
 mod action_decl;
 mod cluster;
+mod outside;
 mod schedule;
 mod stack;
 mod target;
@@ -20,6 +39,7 @@ pub use cluster::{
     Bounds, ClusterDecl, ClusterIdentity, ClusterKind, ClusterPool, ClusterScope, ClusterWatch,
     DrainPolicy, NodeMaintenance, PoolChoice, yaml_scalar_text,
 };
+pub use outside::Outside;
 pub use schedule::{Parsed as ParsedSchedule, ScheduleApproval, ScheduleDecl};
 pub use stack::{
     RunnerDecl, StackApproval, StackConfig, StackIdentity, StackRemoval, StackTimeouts, StackWatch,

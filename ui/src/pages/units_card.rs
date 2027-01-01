@@ -110,7 +110,7 @@ pub(super) fn units_panel(props: &UnitsProps) -> Html {
         .count();
     let mut subtitle = format!(
         "What Buckle manages on this {}, how it reads and what {} did: {}",
-        if cluster { "cluster" } else { "host" },
+        if cluster { "target" } else { "host" },
         if older {
             "the run shown"
         } else {
@@ -414,7 +414,9 @@ fn unit_detail(
             <section aria-label={format!("Health of {}", r.name)}>
                 <h4 class="subhead">{ "Health" }</h4>
                 if checks.is_empty() {
-                    <p class="muted small">{ if of_cluster(d) {
+                    <p class="muted small">{ if of_plugin(d) {
+                        "Its driver has not said how it is yet."
+                    } else if of_cluster(d) {
                         "No checks read yet: its jobs are checked during rollouts and whenever the cluster's health is read."
                     } else {
                         "It declares no health checks, or none has been read yet."
@@ -441,7 +443,8 @@ fn unit_detail(
                 }
             </section>
             <section aria-label={format!("Resources of {}", r.name)}>
-                <h4 class="subhead">{ "Blueprint" }<span class="muted">{ format!(" · {}", count(resources.len(), "resource", "resources")) }</span></h4>
+                // A plugin says what it changes, and not what it leaves alone.
+                <h4 class="subhead">{ if of_plugin(d) { "Changed last" } else { "Blueprint" } }<span class="muted">{ format!(" · {}", count(resources.len(), "resource", "resources")) }</span></h4>
                 if resources.is_empty() {
                     <p class="muted small">{ "Nothing applied yet." }</p>
                 } else {
@@ -450,6 +453,12 @@ fn unit_detail(
             </section>
         </div>
     }
+}
+
+/// Whether the driver of target `d` is one that a plugin brought.
+fn of_plugin(d: &HostDetail) -> bool {
+    let cluster = d.summary.cluster.as_ref();
+    cluster.is_some_and(|c| matches!(c.spec.kind, buckle_api::ClusterKind::Outside(_)))
 }
 
 fn of_cluster(d: &HostDetail) -> bool {
@@ -579,6 +588,9 @@ fn unit_row(
 /// A unit's resources at a glance: how many, how many removal
 /// cleans up, and their worst state where it wants a look.
 fn resources_cell(d: &HostDetail, module: &str, run: Option<&RunReport>) -> Html {
+    if of_plugin(d) {
+        return html! { <span class="muted" title="What its driver manages, only the driver knows.">{ "—" }</span> };
+    }
     let own: Vec<ResourceSummary> = d
         .resources
         .iter()

@@ -116,7 +116,7 @@ but they join by enrolling and are not written here.
 fleet:
   targets:
     home:
-      driver: nomad                                 # nomad, kubernetes or terraform
+      driver: nomad                                 # nomad, kubernetes, terraform or a plugin's
       labels: { site: home }
       served_by: 'plugin.labels.role == "server"'   # which agents may plan and apply here
       needs: [host/nomad]                           # what every unit on it waits for
@@ -132,7 +132,7 @@ fleet:
 
 | Key | Description |
 |---|---|
-| `driver` | **Required.** `nomad`, `kubernetes` or `terraform`. |
+| `driver` | **Required.** `nomad`, `kubernetes`, `terraform`, or one that a [plugin](./plugins.md) brings. |
 | `description` | One line, shown in the UI. |
 | `labels` | Read as `target.labels.*`. A cluster's are seed labels, as an agent's are for a host: operators may add to them in the UI. |
 | `served_by` | **Required**, except on a [scoped target](#scoped-targets). Which agents may plan and apply on the target: a [trust selector](#trust). |

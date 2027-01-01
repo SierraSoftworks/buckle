@@ -349,7 +349,8 @@ impl buckle_core::task::ClusterCredentials for TaskCredentials {
         let login = match request.kind {
             _ if purpose == Purpose::Audience => Login::Token,
             buckle_core::model::ClusterKind::Kubernetes => Login::Kubernetes,
-            buckle_core::model::ClusterKind::Nomad => {
+            buckle_core::model::ClusterKind::Nomad
+            | buckle_core::model::ClusterKind::Outside(_) => {
                 let address = request
                     .api
                     .clone()

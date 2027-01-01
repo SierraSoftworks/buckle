@@ -21,6 +21,39 @@ pub(crate) fn record(unit: &str) -> String {
     format!("{PREFIX}{unit}")
 }
 
+/// The target that the unit is on.
+fn on(unit: &str) -> String {
+    match super::states::placed(unit) {
+        Some((_, target)) => target.to_owned(),
+        None => buckle_core::stacks::target(unit),
+    }
+}
+
+/// The locks of the outside unit at `path`, each with its target.
+pub fn of_unit(db: &crate::store::Db<'_>, path: &str) -> buckle_core::Result<Vec<(String, Lock)>> {
+    let prefix = record(&super::states::key(path, ""));
+    let held = db.kv().with_prefix(&prefix)?;
+    let locks = held.into_iter().filter_map(|(key, json)| {
+        let target = key.strip_prefix(&prefix)?.to_owned();
+        Some((target, serde_json::from_str(&json).ok()?))
+    });
+    Ok(locks.collect())
+}
+
+/// The outside units that have a state or a lock on `target`, by their keys.
+pub fn on_target(db: &crate::store::Db<'_>, target: &str) -> buckle_core::Result<Vec<String>> {
+    let mut keys = std::collections::BTreeSet::new();
+    for prefix in [PREFIX, super::states::KNOWN] {
+        for (record, _) in db.kv().with_prefix(&format!("{prefix}_units/"))? {
+            let key = &record[prefix.len()..];
+            if super::states::placed(key).is_some_and(|(_, on)| on == target) {
+                keys.insert(key.to_owned());
+            }
+        }
+    }
+    Ok(keys.into_iter().collect())
+}
+
 type Result<T> = std::result::Result<T, StateError>;
 
 /// The run that holds, or asks for, a unit's lock.
@@ -241,7 +274,7 @@ impl States {
 
     async fn mark(&self, unit: &str, holder: &Holder, mark: fn(&mut Lock)) -> Result<()> {
         let (key, holder) = (record(unit), holder.clone());
-        let target = buckle_core::stacks::target(unit);
+        let target = on(unit);
         let marked = self.store.call(move |db| {
             let Some(mut lock) = still_held(db, &key, &holder)? else {
                 return Ok(());
@@ -259,7 +292,11 @@ impl States {
         if lock.begun {
             return true;
         }
-        let target = buckle_core::stacks::target(unit);
+        // What a run of these does is marked as it is heard of.
+        if super::states::placed(unit).is_some() {
+            return false;
+        }
+        let target = on(unit);
         // The store keeps milliseconds.
         let since = lock.since - chrono::Duration::milliseconds(1);
         let run = self
@@ -361,7 +398,7 @@ impl States {
             detail: Some(serde_json::json!({ "lock": lock, "reason": reason })),
             trace_id: None,
         };
-        let target = buckle_core::stacks::target(unit);
+        let target = on(unit);
         self.store
             .call(move |db| {
                 db.kv().delete(&key)?;

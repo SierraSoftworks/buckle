@@ -18,6 +18,7 @@
 mod checks;
 mod context;
 mod executor;
+mod finished;
 mod graph;
 mod legacy;
 pub mod loader;
@@ -34,7 +35,9 @@ pub mod validate;
 #[cfg(test)]
 mod tests;
 
+pub use context::yaml_to_json;
 pub use context::{host_labels, layer_vars_over, merged_labels, render_vars};
+pub use finished::Finished;
 pub use legacy::is_old_layout;
 pub use planner::action_step_key;
 pub use stack_inputs::{StackInputs, hcl_string};
@@ -175,7 +178,7 @@ impl Revision {
         match unit.driver {
             Driver::Host => self.module(&unit.id).is_some(),
             Driver::Terraform => self.stack(&unit.id).is_some(),
-            Driver::Nomad | Driver::Kubernetes => self
+            Driver::Nomad | Driver::Kubernetes | Driver::Outside(_) => self
                 .workload(&unit.id)
                 .is_some_and(|w| w.config.path() == *unit),
         }

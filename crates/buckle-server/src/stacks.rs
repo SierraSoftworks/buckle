@@ -19,8 +19,9 @@ mod states;
 
 pub use history::{History, Recorded, Saved, recorded};
 pub use identity::{StackGrant, StackIssuer};
+pub(crate) use locks::on_target;
 pub(crate) use locks::record;
-pub use locks::{Holder, Lock};
+pub use locks::{Holder, Lock, of_unit};
 pub use objects::{Disk, Object, Objects, S3};
 pub use outputs::Published;
 pub use seal::Seal;

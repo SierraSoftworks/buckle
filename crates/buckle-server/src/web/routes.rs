@@ -85,6 +85,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/units", web::get().to(units))
             .route("/units/paused", web::get().to(paused_units))
             .route("/units/{driver}/{name}", web::get().to(unit))
+            .route("/units/{driver}/{name}/unlock", web::post().to(unit_unlock))
             .route("/units/{verb}", web::post().to(units_action))
             .route("/actions/runs", web::get().to(action_runs))
             .route("/stacks", web::get().to(stacks))
@@ -167,6 +168,7 @@ pub const PROTECTED: &[(&str, &str)] = &[
     ("GET", "/api/v1/units/paused"),
     ("POST", "/api/v1/units/suspend"),
     ("POST", "/api/v1/units/resume"),
+    ("POST", "/api/v1/units/notes/n/unlock"),
     ("GET", "/api/v1/schedules"),
     ("GET", "/api/v1/schedules/s"),
     ("GET", "/api/v1/rollouts/r"),
@@ -546,7 +548,9 @@ pub(super) async fn summaries_of(
 
 /// The summary rows of the hosts.
 async fn summaries(state: &AppState) -> Result<Vec<buckle_api::HostSummary>, ApiError> {
-    summaries_of(state, Some(TargetKind::Host), None).await
+    let mut hosts = summaries_of(state, Some(TargetKind::Host), None).await?;
+    hosts.retain(|h| !h.is_only_plugin());
+    Ok(hosts)
 }
 
 /// `GET /placements`: each unit on each target, the most pressing first.
@@ -570,6 +574,14 @@ async fn units(
 /// `GET /units/{driver}/{name}`: one unit, by what the repository says of it.
 async fn unit(state: Data, _: Authenticated, path: web::Path<(String, String)>) -> ApiResult {
     let (driver, name) = path.into_inner();
+    Ok(HttpResponse::Ok().json(unit_detail(&state, driver, name).await?))
+}
+
+async fn unit_detail(
+    state: &AppState,
+    driver: String,
+    name: String,
+) -> Result<buckle_api::UnitDetail, ApiError> {
     let missing = || ApiError::not_found(format!("No unit '{driver}/{name}'."));
     let id = buckle_core::model::UnitId {
         driver: driver.parse().map_err(|_| missing())?,
@@ -596,7 +608,56 @@ async fn unit(state: Data, _: Authenticated, path: web::Path<(String, String)>) 
         .store
         .read(move |db| crate::views::units::detail(db, revision.as_deref(), &id))
         .await?;
-    Ok(HttpResponse::Ok().json(found.ok_or_else(missing)?))
+    found.ok_or_else(missing)
+}
+
+/// `POST /units/{driver}/{name}/unlock`: takes the lock of a unit on one
+/// target away from a run that will not give it back.
+async fn unit_unlock(
+    state: Data,
+    admin: Administrative,
+    path: web::Path<(String, String)>,
+    body: web::Json<buckle_api::UnlockUnit>,
+) -> ApiResult {
+    let (driver, name) = path.into_inner();
+    let (unit, target) = (format!("{driver}/{name}"), body.target.trim());
+    let key = crate::stacks::key(&unit, target);
+    let by = (&admin.0, body.reason.as_str(), body.confirm.as_str());
+    if !unlock(&state, by, &name, &key).await? {
+        return Err(ApiError::conflict(format!(
+            "'{unit}' is not locked on '{target}'."
+        )));
+    }
+    state.events.stack_changed(&key);
+    Ok(HttpResponse::Ok().json(unit_detail(&state, driver, name).await?))
+}
+
+/// Takes the lock kept at `key` away on the word of an operator, who has to
+/// say why and to type `name`. Whether there was one.
+async fn unlock(
+    state: &AppState,
+    (user, reason, confirm): (&super::auth::Principal, &str, &str),
+    name: &str,
+    key: &str,
+) -> Result<bool, ApiError> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(ApiError::bad_request(
+            "Say how you know that the run is over; the audit log keeps it.",
+        ));
+    }
+    if confirm.trim() != name {
+        return Err(ApiError::bad_request(format!(
+            "Type the unit's name, {name}, to unlock it."
+        )));
+    }
+    let Some(stacks) = &state.stacks else {
+        return Ok(false);
+    };
+    let unlocked = stacks
+        .force_unlock(key, &user.actor(), reason, chrono::Utc::now())
+        .await;
+    Ok(unlocked.map_err(|e| ApiError::from(e.error))?.is_some())
 }
 
 /// `GET /changes?since=`: what changed since an open page last asked.
@@ -623,6 +684,7 @@ pub(super) async fn fleet_of(state: &AppState) -> Result<Fleet, ApiError> {
     let clusters: Vec<_> = hosts
         .extract_if(.., |h| h.kind == TargetKind::Cluster)
         .collect();
+    let plugins: Vec<_> = hosts.extract_if(.., |h| h.is_only_plugin()).collect();
     let stacks = summaries_of(state, Some(TargetKind::Stack), None).await?;
     let (stable, active) = state
         .store
@@ -650,6 +712,7 @@ pub(super) async fn fleet_of(state: &AppState) -> Result<Fleet, ApiError> {
         hosts,
         clusters,
         stacks,
+        plugins,
         stable_revision: stable,
         active_rollout: active,
         counts,
@@ -673,7 +736,9 @@ async fn hosts(state: Data, _: Authenticated) -> ApiResult {
 
 /// `GET /targets`: every target, hosts and clusters alike.
 async fn targets(state: Data, _: Authenticated) -> ApiResult {
-    Ok(HttpResponse::Ok().json(summaries_of(&state, None, None).await?))
+    let mut targets = summaries_of(&state, None, None).await?;
+    targets.retain(|t| !t.is_only_plugin());
+    Ok(HttpResponse::Ok().json(targets))
 }
 
 /// `GET /plugins`: who offers which drivers, and serves what.
@@ -721,25 +786,8 @@ async fn stack_unlock(
     body: web::Json<buckle_api::UnlockStack>,
 ) -> ApiResult {
     let name = path.into_inner();
-    let reason = body.reason.trim();
-    if reason.is_empty() {
-        return Err(ApiError::bad_request(
-            "Say how you know that the run is over; the audit log keeps it.",
-        ));
-    }
-    if body.confirm.trim() != name {
-        return Err(ApiError::bad_request(format!(
-            "Type the stack's name, {name}, to unlock it."
-        )));
-    }
-    let unlocked = match &state.stacks {
-        Some(stacks) => stacks
-            .force_unlock(&name, &admin.0.actor(), reason, chrono::Utc::now())
-            .await
-            .map_err(|e| ApiError::from(e.error))?,
-        None => None,
-    };
-    if unlocked.is_none() {
+    let by = (&admin.0, body.reason.as_str(), body.confirm.as_str());
+    if !unlock(&state, by, &name, &name).await? {
         return Err(ApiError::conflict(format!("'{name}' is not locked.")));
     }
     state.events.stack_changed(&name);
@@ -1442,6 +1490,10 @@ async fn host_remove(state: Data, admin: Administrative, path: web::Path<String>
             crate::targets::stack_name(&current)
         )));
     }
+    if let Some(states) = &state.stacks {
+        let archived = states.archive_target(&id).await;
+        archived.map_err(|e| ApiError::conflict(format!("'{id}' is not removed: {e}")))?;
+    }
     let i2 = id.clone();
     let now = chrono::Utc::now();
     let removed = state
@@ -1625,7 +1677,7 @@ async fn units_action(
         ));
     }
     // A unit by its path says itself what it runs on.
-    let path = unit.and_then(|u| u.parse::<buckle_core::model::UnitId>().ok());
+    let path = unit.and_then(buckle_core::model::UnitId::known);
     let (unit, workload) = match &path {
         Some(path) => (
             Some(path.id.as_str()),
@@ -1817,6 +1869,11 @@ async fn host_upgrade(
     use crate::upgrades::RequestError;
     let id = path.into_inner();
     let current = summary_or_404(&state, &id).await?;
+    if current.no_machine {
+        return Err(ApiError::conflict(format!(
+            "{id} is a plugin without a machine of its own here; upgrade it where it is deployed."
+        )));
+    }
     let version = body.and_then(|b| b.into_inner().version);
     let actor = admin.0.actor();
     let upgrade = state

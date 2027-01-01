@@ -25,6 +25,7 @@ pub mod machines;
 pub mod metrics;
 pub mod node_ops;
 pub mod notifications;
+pub mod plugin_kit;
 pub mod rollout;
 pub mod schedules;
 pub mod secrets;
@@ -310,8 +311,24 @@ pub async fn run_with(
         tracing::info!(store = %stacks.describe(), "keeping the state of stacks");
         tasks.push(tokio::spawn(stacks.clone().run(cancel.clone())));
     }
+    let schemas_changed = Arc::new(tokio::sync::Notify::new());
+    {
+        let (builder, changed, cancel) = (builder.clone(), schemas_changed.clone(), cancel.clone());
+        tasks.push(tokio::spawn(async move {
+            while cancel
+                .run_until_cancelled(changed.notified())
+                .await
+                .is_some()
+            {
+                if let Err(e) = builder.revalidate_tip().await {
+                    tracing::warn!(error = %e, "the newest commit could not be validated again");
+                }
+            }
+        }));
+    }
     let notify_clock = clock.clone();
     let fleet = grpc::FleetService {
+        schemas_changed,
         store: store.clone(),
         sessions: sessions.clone(),
         controller: controller.clone(),

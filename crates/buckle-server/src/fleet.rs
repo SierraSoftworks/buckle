@@ -22,8 +22,15 @@ pub fn labels_to_core(labels: &BTreeMap<String, String>) -> Labels {
 /// The labels selectors read for a host on `fleet`: what its agent reports
 /// without the keys the fleet reserves, with the labels set on the server
 /// overlaid. A reserved label so reads the server's value or null, never
-/// the agent's.
+/// the agent's. A target that `fleet` declares has the labels it is declared
+/// with there, whatever its row still says of another revision.
 pub fn effective_labels(host: &HostRecord, fleet: &FleetConfig) -> BTreeMap<String, String> {
+    if let (TargetKind::Cluster, Some(declared)) = (&host.kind, fleet.fleet.clusters.get(&host.id))
+    {
+        let mut out = declared.text_labels();
+        out.extend(host.labels.clone());
+        return out;
+    }
     let reserved = fleet.reserved_labels();
     let mut out: BTreeMap<String, String> = host
         .agent_labels
@@ -108,7 +115,7 @@ pub fn host_context(
 /// The selector context of a cluster target.
 pub fn cluster_context(
     id: &str,
-    kind: buckle_api::ClusterKind,
+    kind: &buckle_api::ClusterKind,
     labels: &BTreeMap<String, String>,
     fleet: &FleetConfig,
 ) -> HostContext {
@@ -124,7 +131,7 @@ pub fn cluster_context(
 
 /// `ctx` with the fleet's groups evaluated in declaration order, so a group
 /// may refer to earlier ones.
-fn with_groups(mut ctx: HostContext, fleet: &FleetConfig) -> HostContext {
+pub(crate) fn with_groups(mut ctx: HostContext, fleet: &FleetConfig) -> HostContext {
     let mut groups = Vec::new();
     for (name, filter) in &fleet.fleet.groups {
         if ctx.matches(filter) {
@@ -148,7 +155,10 @@ pub fn record_context(
 ) -> HostContext {
     match (&host.kind, &host.cluster) {
         (TargetKind::Cluster, Some(c)) => {
-            cluster_context(&host.id, c.spec.kind, &host.effective_labels(), fleet)
+            let declared = fleet.fleet.clusters.get(&host.id);
+            let kind = declared.map(|d| crate::targets::api_kind(d.kind));
+            let kind = kind.as_ref().unwrap_or(&c.spec.kind);
+            cluster_context(&host.id, kind, &effective_labels(host, fleet), fleet)
         }
         (TargetKind::Stack, _) => {
             let info = host.stack.clone().unwrap_or_default();

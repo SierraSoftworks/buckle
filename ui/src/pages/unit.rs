@@ -23,8 +23,9 @@ use crate::components::list::{show_more, stale};
 use crate::components::revision::RevisionAsk;
 use crate::components::ui::{StatusLine, facts_list};
 use crate::components::{
-    Empty, ErrorState, Loading, MenuItem, PageHead, Panel, Refresh, RouteLink, UnitActions, need,
-    use_actions, use_drift_check, use_revision_actions, use_unit_pause, use_unit_rollout,
+    Empty, ErrorState, Loading, MenuItem, PageHead, Panel, Refresh, RouteLink, UnitActions,
+    UnitLocks, need, use_actions, use_drift_check, use_revision_actions, use_unit_pause,
+    use_unit_rollout,
 };
 use crate::hooks::{Listed, pages_of, use_changes, use_fetch, use_live_value, use_more};
 use crate::logic::format::{commit, count, rollout_label};
@@ -231,6 +232,7 @@ fn unit_view(props: &ViewProps) -> Html {
             if !u.declared {
                 <p class="muted page__note" data-testid="not-declared">{ "The newest revision no longer has it. It stays where it is until a rollout removes it." }</p>
             }
+            <UnitLocks unit={u.unit.clone()} locks={u.locks.clone()} admin={auth.is_admin()} on_done={reload.clone()} />
             <Panel title="Details">{ details(u) }</Panel>
             { match (on.value(), &on.error) {
                 (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={on.reload.clone()} /> },

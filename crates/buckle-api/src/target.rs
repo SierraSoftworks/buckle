@@ -84,19 +84,41 @@ pub fn split_placement_key(key: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// The scheduler a cluster target speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// The driver of a target that is not a host and takes each unit by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
 pub enum ClusterKind {
     Nomad,
     Kubernetes,
+    /// One that a plugin outside Buckle brings, by its name.
+    Outside(String),
+}
+
+impl From<String> for ClusterKind {
+    fn from(name: String) -> Self {
+        match name.as_str() {
+            "nomad" => ClusterKind::Nomad,
+            "kubernetes" => ClusterKind::Kubernetes,
+            _ => ClusterKind::Outside(name),
+        }
+    }
+}
+
+impl From<ClusterKind> for String {
+    fn from(kind: ClusterKind) -> Self {
+        match kind {
+            ClusterKind::Outside(name) => name,
+            known => known.as_str().to_owned(),
+        }
+    }
 }
 
 impl ClusterKind {
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             ClusterKind::Nomad => "nomad",
             ClusterKind::Kubernetes => "kubernetes",
+            ClusterKind::Outside(name) => name,
         }
     }
 }
@@ -195,7 +217,7 @@ pub struct ClusterTrust {
 
 impl ClusterTrust {
     /// The subjects a token may name, with the kind's default.
-    pub fn subjects(&self, kind: ClusterKind) -> Vec<String> {
+    pub fn subjects(&self, kind: &ClusterKind) -> Vec<String> {
         if !self.subjects.is_empty() {
             return self.subjects.clone();
         }
@@ -204,6 +226,7 @@ impl ClusterTrust {
             ClusterKind::Kubernetes => {
                 "system:serviceaccount:buckle-system:buckle-executor".to_owned()
             }
+            ClusterKind::Outside(_) => return Vec::new(),
         }]
     }
 }
@@ -258,7 +281,7 @@ impl ClusterSpec {
                 let base = base.strip_suffix("/ui").unwrap_or(base);
                 Some(format!("{base}/ui/jobs/{name}@{ns}"))
             }
-            ClusterKind::Kubernetes => None,
+            ClusterKind::Kubernetes | ClusterKind::Outside(_) => None,
         }
     }
 }
@@ -292,6 +315,9 @@ pub struct ClusterStatus {
     /// Why it cannot take work yet, when it answers and cannot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<String>,
+    /// Whether that lasts until somebody does something about it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_someone: bool,
     /// The machines that it runs on, as its driver lists them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub machines: Vec<Machine>,

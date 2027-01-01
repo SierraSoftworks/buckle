@@ -71,7 +71,7 @@ impl TestServer {
             "listen: {{ grpc: \"127.0.0.1:0\", http: \"127.0.0.1:0\", tls: {{ mode: auto }} }}\n\
              data_dir: {data}\n\
              source: {{ path: {source} }}\n\
-             agents:\n  auth: [token]\n  bootstrap_token: {BOOTSTRAP_TOKEN}\n  registration: {registration}\n  minimum_agent_version: \"2.0.0-dev\"\n  disconnect_timeout: {timeout}ms\n\
+             agents:\n  auth: [token, workload_identity]\n  bootstrap_token: {BOOTSTRAP_TOKEN}\n  registration: {registration}\n  minimum_agent_version: \"2.0.0-dev\"\n  disconnect_timeout: {timeout}ms\n\
              web: {{ admin_acl: 'true' }}\n\
              stacks: {{ state: {{ store: disk }} }}\n\
              secrets: {{ providers: {{ file: {{ root: {secrets} }} }} }}\n",

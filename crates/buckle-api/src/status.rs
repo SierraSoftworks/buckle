@@ -504,11 +504,23 @@ impl Stands for HostSummary {
             let why = first_said([c.reachable_error.as_deref()]);
             return Status::new(State::Failed, why.unwrap_or("Cannot be reached"));
         }
-        if let Some(why) = cluster.and_then(|c| c.waiting.as_deref()) {
-            return Status::new(State::Waiting, why);
+        if let Some(c) = cluster
+            && let Some(why) = c.waiting.as_deref()
+        {
+            let state = match c.needs_someone {
+                true => State::NeedsYou,
+                false => State::Waiting,
+            };
+            return Status::new(state, why);
         }
         if cluster.is_some_and(|c| c.workloads > 0 && c.executor.is_none()) {
-            return Status::new(State::NeedsYou, "No agent serves it");
+            let why = match self.cluster.as_ref().map(|c| &c.spec.kind) {
+                Some(crate::ClusterKind::Outside(driver)) => format!(
+                    "No connected plugin has the driver `{driver}` and is selected by its `served_by`"
+                ),
+                _ => "No agent serves it".to_owned(),
+            };
+            return Status::new(State::NeedsYou, why);
         }
         if let Some(failing) = failing("Health checks failing") {
             let also = match self.drifted {

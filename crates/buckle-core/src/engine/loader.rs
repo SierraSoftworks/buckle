@@ -4,11 +4,13 @@
 use super::{LoadedModule, LoadedWorkload, Revision};
 use crate::error::HumanizableResult;
 use crate::model::{
-    Driver, FleetConfig, ModuleConfig, ScheduleDecl, StackConfig, UnitId, WorkloadConfig,
+    ClusterKind, Driver, FleetConfig, ModuleConfig, ScheduleDecl, StackConfig, UnitId,
+    WorkloadConfig,
 };
 use crate::plan::RevisionId;
 use crate::task::DirSource;
 use sha2::{Digest as _, Sha256};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -122,7 +124,13 @@ pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
     let mut workloads = Vec::new();
     let mut stacks = Vec::new();
     let mut problems: Vec<String> = Vec::new();
-    for driver in Driver::ALL {
+    // Those of other programs are the ones that a target names.
+    let outside = fleet.fleet.clusters.values().filter_map(|c| match c.kind {
+        ClusterKind::Outside(_) => Some(Driver::from(c.kind)),
+        ClusterKind::Nomad | ClusterKind::Kubernetes => None,
+    });
+    let drivers: BTreeSet<Driver> = Driver::ALL.into_iter().chain(outside).collect();
+    for &driver in &drivers {
         let parent = root.join(driver.as_str());
         for file in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
             let path = file.path();
@@ -168,7 +176,7 @@ pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
                         source: Arc::new(DirSource::new(dir)),
                     });
                 }),
-                Driver::Nomad | Driver::Kubernetes => driver
+                Driver::Nomad | Driver::Kubernetes | Driver::Outside(_) => driver
                     .cluster()
                     .map_or(Ok(None), |kind| {
                         WorkloadConfig::parse(kind, &name, &yaml).map(Some)
@@ -183,7 +191,7 @@ pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
         }
     }
     for folder in folders(root) {
-        if folder.parse::<Driver>().is_ok() {
+        if drivers.iter().any(|d| d.as_str() == folder) {
             continue;
         }
         let stray = folders(&root.join(&folder))
@@ -191,7 +199,7 @@ pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
             .find(|id| root.join(&folder).join(id).join(UNIT_FILE).is_file());
         if let Some(id) = stray {
             problems.push(format!(
-                "{folder}/{id}/{UNIT_FILE} is not in a driver's folder ({})",
+                "{folder}/{id}/{UNIT_FILE} is not in a driver's folder ({}), and no target in buckle.yaml has `driver: {folder}`",
                 Driver::names()
             ));
         }

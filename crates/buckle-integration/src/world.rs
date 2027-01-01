@@ -4,6 +4,7 @@
 use crate::agent::{AgentSpec, AgentView, Reports, RunningAgent};
 use crate::api::{Api, Journal, Sse};
 use crate::fleet::{self, Fleet};
+use crate::plugin::{Notes, Plugin};
 use crate::proxy::Proxy;
 use crate::server::{ServerPaths, ServerSettings, TestServer};
 use crate::{WAIT, eventually};
@@ -170,6 +171,27 @@ impl World {
             },
         )
         .await
+    }
+
+    /// Starts the plugin `name`, which manages `system`.
+    pub fn plugin(&self, name: &str, system: Arc<Notes>) -> Plugin {
+        Plugin::start(name, self.proxy.addr(), &self.fingerprint, system)
+    }
+
+    /// Starts the plugin `name` whose program is `binary`, configured by its
+    /// environment as the SDKs have it. It is killed when dropped.
+    pub fn plugin_program(&self, name: &str, binary: &std::path::Path) -> tokio::process::Child {
+        let identity = self.dir.path().join(format!("{name}.jwt"));
+        std::fs::write(&identity, crate::plugin::identity(name)).expect("an identity");
+        tokio::process::Command::new(binary)
+            .env("BUCKLE_SERVER", format!("https://{}", self.proxy.addr()))
+            .env("BUCKLE_CA_FINGERPRINT", &self.fingerprint)
+            .env("BUCKLE_NAME", name)
+            .env("BUCKLE_IDENTITY_FILE", identity)
+            .env("BUCKLE_STATE_DIR", self.dir.path().join(name))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("the plugin starts")
     }
 
     // ------------------------------------------------------------ agents

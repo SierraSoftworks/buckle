@@ -296,6 +296,7 @@ fn unserved(c: &HostSummary) -> Option<AttentionItem> {
     let status = c.cluster_status.as_ref()?;
     let lost = status.reachable == Some(false)
         || status.outdated_agent.is_some()
+        || status.needs_someone
         || status.waiting.is_none() && status.executor.is_none() && status.workloads > 0;
     (lost && c.status == HostStatus::Active).then(|| {
         let why = c.status();
@@ -743,6 +744,7 @@ mod tests {
         HostSummary {
             id: id.into(),
             kind: TargetKind::Host,
+            no_machine: false,
             cluster: None,
             cluster_status: None,
             failing: Vec::new(),

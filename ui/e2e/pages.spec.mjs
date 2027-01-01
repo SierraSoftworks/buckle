@@ -350,6 +350,21 @@ describe("every page renders in demo mode", () => {
     await close();
   });
 
+  test("a unit whose last apply was cut off is unlocked from its page, with a reason", async () => {
+    const { page, close } = await open("/units/nomad/paste", { flags: "unit=locked" });
+    const note = page.getByTestId("unit-locked");
+    assert.match(await note.textContent(), /Its last apply on \S+ was cut off/);
+    await note.getByRole("button", { name: "Unlock…" }).click();
+    const dialog = page.getByRole("alertdialog");
+    const confirm = dialog.getByRole("button", { name: "Unlock paste" });
+    await dialog.getByRole("textbox", { name: /Reason/ }).fill("looked at it");
+    assert.ok(await confirm.isDisabled(), "its name is asked for");
+    await dialog.getByRole("textbox").last().fill("paste");
+    await confirm.click();
+    await eventually(async () => assert.equal(await note.count(), 0));
+    await close();
+  });
+
   test("a Terraform target lists the agents that can serve it and its units", async () => {
     const { page, close } = await open("/targets/home");
     await page.getByTestId("terraform-target").waitFor();

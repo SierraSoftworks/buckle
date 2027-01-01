@@ -314,6 +314,7 @@ pub fn hosts(now: DateTime<Utc>) -> Vec<HostSummary> {
                 standing: Default::default(),
                 id: s.id.clone(),
                 kind: Default::default(),
+                no_machine: false,
                 cluster: None,
                 status: if pending {
                     HostStatus::Pending
@@ -2458,6 +2459,7 @@ pub fn clusters(now: DateTime<Utc>) -> Vec<HostSummary> {
                 standing: Default::default(),
                 id: id.into(),
                 kind: buckle_api::TargetKind::Cluster,
+                no_machine: false,
                 cluster: Some(buckle_api::ClusterInfo { spec, declared }),
                 status: HostStatus::Active,
                 connection: Connection::Offline,

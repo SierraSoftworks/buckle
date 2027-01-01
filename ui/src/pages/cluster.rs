@@ -60,7 +60,7 @@ pub fn cluster_page(props: &Props) -> Html {
     let busy = use_state(|| false);
     let error = use_state(|| None::<String>);
     let picked = use_state_eq(|| None::<String>);
-    // The agent that "Serve from another agent…" picks.
+    // The agent that if outside { "Serve from another plugin…" } else { "Serve from another agent…" } picks.
     let serve_from = use_state_eq(|| None::<String>);
     {
         let picked = picked.clone();
@@ -105,8 +105,11 @@ pub fn cluster_page(props: &Props) -> Html {
     let info = c.cluster.clone();
     let declared = info.as_ref().is_some_and(|i| i.declared);
     let status = c.cluster_status.clone().unwrap_or_default();
-    let hosts: Vec<HostSummary> = fleet.as_ref().map(|f| f.hosts.clone()).unwrap_or_default();
-    let by_id: BTreeMap<&str, &HostSummary> = hosts.iter().map(|h| (h.id.as_str(), h)).collect();
+    let by_id: BTreeMap<&str, &HostSummary> = fleet
+        .iter()
+        .flat_map(|f| f.hosts.iter().chain(&f.plugins))
+        .map(|h| (h.id.as_str(), h))
+        .collect();
     let active = fleet.as_ref().and_then(|f| f.active_rollout.clone());
     // Actions run on an active cluster through its steward, while it is
     // connected, and only for admins.
@@ -244,6 +247,11 @@ pub fn cluster_page(props: &Props) -> Html {
         .as_ref()
         .map(|i| i.spec.kind.as_str())
         .unwrap_or("cluster");
+    // A plugin's driver says itself what its targets are.
+    let outside = matches!(
+        info.as_ref().map(|i| &i.spec.kind),
+        Some(buckle_api::ClusterKind::Outside(_))
+    );
     let subtitle = html! {
         <div class="rollout-meta">
             <StatusLine of={c.standing.clone()} />
@@ -257,13 +265,13 @@ pub fn cluster_page(props: &Props) -> Html {
     let dialog = ask.as_ref().map(|a| {
         let (title, body, danger, typed): (String, Html, bool, Option<AttrValue>) = match a {
             Ask::Pause => (format!("Pause {}", c.id), html! {
-                <p>{ "A paused cluster stays listed but rollouts leave it out until it is resumed. Its units keep running." }</p>
+                <p>{ "A paused target stays listed but rollouts leave it out until it is resumed. Its units keep running." }</p>
             }, false, None),
             Ask::Resume => (format!("Resume {}", c.id), html! {
-                <p>{ "The cluster rejoins rollouts." }</p>
+                <p>{ "It rejoins rollouts." }</p>
             }, false, None),
             Ask::Remove => (format!("Remove {}", c.id), html! { <>
-                <p>{ "Removes the cluster and everything recorded about it: its state, changes, plans, runs and health. This cannot be undone. Nothing in the cluster changes, and its units keep running." }</p>
+                <p>{ "Removes the target and everything recorded about it: its state, changes, plans, runs and health. This cannot be undone. Nothing on the target itself changes, and its units keep running." }</p>
             </> }, true, Some(AttrValue::from(c.id.clone()))),
             Ask::ServeFrom => {
                 let chosen = (*serve_from).clone().or_else(|| candidates.first().cloned()).unwrap_or_default();
@@ -271,8 +279,8 @@ pub fn cluster_page(props: &Props) -> Html {
                     let serve_from = serve_from.clone();
                     Callback::from(move |value: String| serve_from.set(Some(value)))
                 };
-                ("Serve from another agent".to_owned(), html! { <>
-                    <p>{ format!("One agent serves {} at a time: it watches it and applies its units. The one that does now finishes what it is applying first.", c.id) }</p>
+                (format!("Serve from another {}", if outside { "plugin" } else { "agent" }), html! { <>
+                    <p>{ format!("One serves {} at a time: it watches it and applies its units. The one that does now finishes what it is applying first.", c.id) }</p>
                     <yewi::Field label="Serve it from">
                         <yewi::NativeSelect on_change={onchange} value={chosen.clone()} attrs={yewi::attrs! { "data-testid" => "serve-from" }}
                             options={candidates.iter().map(|h| (AttrValue::from(h.clone()), AttrValue::from(h.clone()))).collect::<std::rc::Rc<[_]>>()} />
@@ -289,9 +297,9 @@ pub fn cluster_page(props: &Props) -> Html {
     });
 
     let spec = info.as_ref().map(|i| i.spec.clone());
-    let summary = crate::components::ui::facts_list(vec![
+    let facts = vec![
         (
-            "Cluster",
+            "Driver",
             html! { <>
                 { kind.to_string() }
                 if let Some(d) = spec.as_ref().map(|s| s.description.clone()).filter(|d| !d.is_empty()) {
@@ -321,8 +329,8 @@ pub fn cluster_page(props: &Props) -> Html {
                     (true, Some(true)) => html! {
                         <span class="cell-sub muted" title={status.watched_at.map(timestamp)}>
                             { match status.watched_at {
-                                Some(at) => format!("reaches the cluster · watched {}", relative(at, now)),
-                                None => "reaches the cluster".to_owned(),
+                                Some(at) => format!("reaches it · watched {}", relative(at, now)),
+                                None => "reaches it".to_owned(),
                             } }
                         </span>
                     },
@@ -330,7 +338,7 @@ pub fn cluster_page(props: &Props) -> Html {
                     (true, Some(false)) => html! {
                         if let Some(e) = &status.reachable_error { <span class="cell-sub muted">{ e.clone() }</span> }
                     },
-                    (true, None) => html! { <span class="cell-sub muted">{ "has not reported the cluster yet" }</span> },
+                    (true, None) => html! { <span class="cell-sub muted">{ "has not reported it yet" }</span> },
                     (false, _) => html! {},
                 } }
                 if let Some(sel) = spec.as_ref().and_then(|s| s.executors.clone()) {
@@ -367,18 +375,25 @@ pub fn cluster_page(props: &Props) -> Html {
             "Drift checked",
             html! { <span title={c.drift_at.map(timestamp)} data-testid="drift-at">{ relative_opt(c.drift_at, now) }</span> },
         ),
-    ]);
+    ];
+    let told = |label: &str| match label {
+        "API" => !outside,
+        "Machines" => !outside || !status.machines.is_empty(),
+        _ => true,
+    };
+    let facts = facts.into_iter().filter(|(label, _)| told(label)).collect();
+    let summary = crate::components::ui::facts_list(facts);
 
     let executors = html! {
         <div class="serving" data-testid="serving">
-            <h3 class="subhead">{ "Agents that can serve it" }</h3>
+            <h3 class="subhead">{ if outside { "Plugins that can serve it" } else { "Agents that can serve it" } }</h3>
             if d.executors.is_empty() {
                 <p class="muted small">{ match spec.as_ref().and_then(|s| s.executors.clone()) {
-                    Some(sel) => html! { <>{ "No active agent matches " }<code class="mono">{ sel }</code>{ ": its units wait, and its actions cannot run." }</> },
+                    Some(sel) => html! { <>{ "None that is active matches " }<code class="mono">{ sel }</code>{ ": its units wait, and its actions cannot run." }</> },
                     None => html! { "Its served_by selects none: its units wait, and its actions cannot run." },
                 } }</p>
             } else {
-                <p class="muted small">{ "Those that its served_by selects. One does at a time: it watches the cluster and applies its units." }</p>
+                <p class="muted small">{ "Those that its served_by selects. One does at a time: it watches the target and applies its units." }</p>
                 <ul class="serving__list">
                     { for d.executors.iter().map(|e| {
                         let host = by_id.get(e.as_str()).copied();
@@ -429,7 +444,7 @@ pub fn cluster_page(props: &Props) -> Html {
                     subtitle="What differs from the revision applied here" />
             }
             if d.partial {
-                <p class="muted" data-testid="partial">{ "This cluster has too many units to show what each one manages here. Open one for that." }</p>
+                <p class="muted" data-testid="partial">{ "This target has too many units to show what each one manages here. Open one for that." }</p>
             }
             <UnitsPanel detail={d.clone()} on_action={on_action.clone()} on_check_drift={on_check_drift.clone()} newest={newest.clone()} picked={(*picked).clone()}
                 on_pause={admin.then(|| unit_pause.on_ask.clone())} reachable={can_act}
@@ -490,14 +505,14 @@ fn serving_cell(
                 html! { <span class="text-warn">{ format!("none: {old} is too old for this server") }</span> }
             }
             None => {
-                html! { <span class="muted" title="No connected agent that its served_by selects.">{ "no agent yet" }</span> }
+                html! { <span class="muted" title="None that its served_by selects is connected.">{ "none yet" }</span> }
             }
         };
     };
     html! { <>
         <HostLink id={agent.to_owned()} host={hosts.get(agent).map(|h| (*h).clone())} {now} classes={classes!("mono")} />
         if status.reachable == Some(false) {
-            <span class="cell-sub text-warn" title={status.reachable_error.clone()}>{ "cannot reach the cluster" }</span>
+            <span class="cell-sub text-warn" title={status.reachable_error.clone()}>{ "cannot reach it" }</span>
         }
     </> }
 }

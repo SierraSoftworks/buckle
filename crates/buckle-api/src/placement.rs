@@ -108,6 +108,28 @@ pub struct UnitDetail {
     /// What an operator can have it do.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<crate::ActionInfo>,
+    /// Where a run holds it, for a driver that locks each unit on its target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<UnitLock>,
+}
+
+/// The run that may change a unit on one target, to the exclusion of others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitLock {
+    pub target: String,
+    #[serde(flatten)]
+    pub lock: crate::StackLock,
+}
+
+/// `POST /api/v1/units/{driver}/{name}/unlock`: takes the lock away from the
+/// run that holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlockUnit {
+    pub target: String,
+    /// How the operator knows that the run is over, for the audit log.
+    pub reason: String,
+    /// The unit's name, typed out.
+    pub confirm: String,
 }
 
 /// What changed since a page last asked (`GET /changes?since=`).

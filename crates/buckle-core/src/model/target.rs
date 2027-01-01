@@ -247,8 +247,51 @@ pub(super) fn sort(targets: IndexMap<String, TargetDecl>) -> crate::Result<Targe
                     watch: spec.watch.unwrap_or_default(),
                     pools: spec.pools,
                     maintenance: spec.maintenance,
+                    spec: None,
                 };
                 specs.insert(name, (cluster, written.0, written.1));
+            }
+            Driver::Outside(outside) => {
+                if !spec.is_mapping() {
+                    return Err(fail(
+                        &name,
+                        "has a `spec` that is not a set of keys and values".into(),
+                    ));
+                }
+                if decl.hosts.is_some() {
+                    return Err(fail(
+                        &name,
+                        format!("sets `hosts`, which the {driver} driver has no use for"),
+                    ));
+                }
+                // The likeliest reason for a name that nobody knows is a typo.
+                if decl.served_by.is_none() {
+                    return Err(fail(
+                        &name,
+                        format!(
+                            "has the driver `{driver}`, which does not come with Buckle ({} do); set `served_by` to the plugin that brings it",
+                            Driver::names()
+                        ),
+                    ));
+                }
+                let target = ClusterDecl {
+                    kind: super::ClusterKind::Outside(outside),
+                    description: decl.description,
+                    labels: decl.labels,
+                    served_by: decl.served_by,
+                    needs: decl.needs,
+                    hosts: None,
+                    api: None,
+                    ui: None,
+                    identity: Default::default(),
+                    cluster: None,
+                    scope: Default::default(),
+                    watch: Default::default(),
+                    pools: Vec::new(),
+                    maintenance: None,
+                    spec: Some(crate::engine::yaml_to_json(&spec)),
+                };
+                out.clusters.insert(name, target);
             }
         }
     }

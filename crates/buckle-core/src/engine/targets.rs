@@ -5,7 +5,7 @@
 //! checks as `buckle validate`.
 
 use super::graph::Graph;
-use super::validate::{Texts, ValidationReport, secret_references, yaml_strings};
+use super::validate::{Texts, ValidationReport, json_strings, secret_references, yaml_strings};
 use super::{LoadedWorkload, Revision};
 use crate::model::{
     AcrossPhases, ClusterDecl, Driver, Need, ResourceKind, UnitId, selector_labels,
@@ -53,17 +53,14 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
         if let Some(when) = &cfg.when {
             texts.selector(&mut report, Some(name), &format!("{file} when"), when.raw());
         }
-        if revision
-            .workloads
-            .iter()
-            .any(|o| o.config.name == cfg.name && o.config.kind < cfg.kind)
-        {
+        let mut others = revision.workloads.iter().map(|o| &o.config);
+        if let Some(other) = others.find(|o| o.name == cfg.name && o.kind < cfg.kind) {
             report.error(
                 Some(name),
                 &file,
                 format!(
-                    "has the id of `{}/{name}`; until Buckle stores units by their path, nomad and kubernetes units cannot share one",
-                    crate::model::ClusterKind::Nomad
+                    "has the id of `{}`; until Buckle stores units by their path, units of two drivers on targets cannot share one",
+                    other.path()
                 ),
             );
         }
@@ -90,7 +87,15 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
             }
         }
 
-        if cfg.resources.is_empty() {
+        if let Some(spec) = &cfg.spec {
+            let mut strings = Vec::new();
+            json_strings(spec, &mut strings);
+            let location = format!("{file} spec");
+            for s in strings {
+                texts.secrets(&mut report, Some(name), &location, s);
+                texts.template(&mut report, Some(name), &location, s);
+            }
+        } else if cfg.resources.is_empty() {
             report.warning(
                 Some(name),
                 &file,
@@ -403,9 +408,9 @@ pub(super) fn check_need(
         Driver::Host | Driver::Terraform => report.error(
             owner,
             file,
-            format!("needs `{need}`, but only a nomad or kubernetes unit can be waited for on one target; write `{unit}`"),
+            format!("needs `{need}`, but a {} unit cannot be waited for on one target; write `{unit}`", unit.driver),
         ),
-        Driver::Nomad | Driver::Kubernetes if !fleet.clusters.contains_key(target) => report.warning(
+        _ if !fleet.clusters.contains_key(target) => report.warning(
             owner,
             file,
             format!(
@@ -496,6 +501,15 @@ fn validate_cluster(
     }
     for need in &decl.needs {
         check_need(report, revision, None, &location, need);
+    }
+    if let Some(spec) = &decl.spec {
+        let mut strings = Vec::new();
+        json_strings(spec, &mut strings);
+        let location = format!("{location}.spec");
+        for s in strings {
+            texts.secrets(report, None, &location, s);
+            texts.template(report, None, &location, s);
+        }
     }
     if let Some(hosts) = &decl.hosts {
         texts.selector(report, None, &format!("{location}.hosts"), hosts.raw());
@@ -763,6 +777,9 @@ fleet:
         super::super::loader::load_dir(dir.path(), RevisionId::new("t")).unwrap()
     }
 
+    const OUTSIDE_FLEET: &str =
+        "version: 3\nfleet:\n  targets:\n    lan: { driver: notes, served_by: 'true' }\n";
+
     fn errors(files: &[(&str, &str)]) -> Vec<String> {
         let rev = load(files);
         validate_targets(&rev)
@@ -807,7 +824,7 @@ fleet:
     )]
     #[case::placement_of_a_host_unit(
         &[("buckle.yaml", FLEET), ("host/m/unit.yaml", "needs: ['host/n@home-nomad']\n"), ("host/n/unit.yaml", "")],
-        "can be waited for on one target"
+        "cannot be waited for on one target"
     )]
     #[case::target_needs_what_is_missing(
         &[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    c: { driver: nomad, needs: [host/nomad] }\n")],
@@ -936,6 +953,18 @@ fleet:
     #[case::cluster_workload_inside_a_scope(
         &[("buckle.yaml", SCOPED_FLEET), ("nomad/a/unit.yaml", "when: 'target.id == \"nomad\"'\nspec:\n  namespace: edge\n  resources: [a.nomad.hcl]\n"), ("nomad/a/a.nomad.hcl", "job {}")],
         "which belongs to the scoped target 'public'"
+    )]
+    #[case::secret_of_an_outside_target(
+        &[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    lan: { driver: notes, served_by: 'true', spec: { key: '{{ secrets.nope }}' } }\n")],
+        "nope"
+    )]
+    #[case::template_of_an_outside_unit(
+        &[("buckle.yaml", OUTSIDE_FLEET), ("notes/a/unit.yaml", "spec: { text: '{{ vars.x' }\n")],
+        "notes/a/unit.yaml spec"
+    )]
+    #[case::one_id_for_two_drivers(
+        &[("buckle.yaml", OUTSIDE_FLEET), ("notes/a/unit.yaml", ""), ("nomad/a/unit.yaml", "")],
+        "cannot share one"
     )]
     #[case::a_group_nobody_declares(
         &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "when: 'target.groups contains \"nomda\"'\n")],

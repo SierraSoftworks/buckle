@@ -78,12 +78,17 @@ pub fn render(
             "{target} is a scoped target; its cluster's executor serves it."
         ));
     }
+    if let ClusterKind::Outside(driver) = &spec.kind {
+        return Err(format!(
+            "{target} is served by a plugin for the {driver} driver, which its author says how to run."
+        ));
+    }
     if spec.kind == ClusterKind::Kubernetes {
         return Ok(kubernetes(target, spec, fleet, settings, server_version));
     }
     let mut trust = trust(target, spec, fleet);
     let subject = trust
-        .subjects(spec.kind)
+        .subjects(&spec.kind)
         .into_iter()
         .next()
         .unwrap_or_default();
@@ -159,7 +164,7 @@ fn kubernetes(
 ) -> ExecutorSpec {
     let mut trust = trust(target, spec, fleet);
     let subject = trust
-        .subjects(spec.kind)
+        .subjects(&spec.kind)
         .into_iter()
         .next()
         .unwrap_or_default();

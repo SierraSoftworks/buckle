@@ -608,7 +608,8 @@ pub struct DispatchSpec {
     pub payload: Option<String>,
 }
 
-/// The `unit.yaml` of a `nomad` or `kubernetes` unit.
+/// The `unit.yaml` of a unit that each of its targets takes by itself: a
+/// `nomad` or `kubernetes` unit, or one of an outside driver.
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkloadConfig {
     /// The driver it is a unit of.
@@ -664,6 +665,9 @@ pub struct WorkloadConfig {
     /// action kinds (`dispatch`).
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub actions: IndexMap<String, super::ActionDecl>,
+    /// The `spec` of an outside driver's unit, as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec: Option<serde_json::Value>,
 }
 
 impl WorkloadConfig {

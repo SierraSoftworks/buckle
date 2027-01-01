@@ -205,6 +205,7 @@ fn only_hosts_say() -> Vec<Said> {
                 name: s("host"),
                 version: s("3.0.0"),
                 traits: Some(Default::default()),
+                ..Default::default()
             }],
             ..Default::default()
         }),
@@ -261,6 +262,7 @@ fn only_hosts_say() -> Vec<Said> {
             at: at(),
             waiting: false,
             machines: None,
+            needs_someone: false,
         }),
         Said::TargetStatus(TargetStatus {
             target: s("home"),
@@ -274,6 +276,7 @@ fn only_hosts_say() -> Vec<Said> {
                     available: false,
                 }],
             }),
+            needs_someone: true,
         }),
         event(HOST, "nginx"),
         event(HOST, ""),
@@ -434,6 +437,7 @@ fn told((target, workload): (&str, &str), of: Option<ClusterTarget>) -> Vec<(boo
                         drift: took(),
                     }),
                     drift_in: took(),
+                    units: Vec::new(),
                 }),
             },
         ),

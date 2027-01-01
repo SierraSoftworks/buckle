@@ -629,7 +629,7 @@ async fn compile(
     ctx: &HostContext,
 ) -> buckle_core::Result<buckle_kube::Workload> {
     let cfg = &w.config;
-    let (templater, ctx, _) = workload_templating(revision, w, ctx)?;
+    let (templater, ctx, _) = w.templating(revision, ctx)?;
 
     let read = async |file: &str| -> buckle_core::Result<String> {
         let bytes = w.source.read(Path::new(file)).await?.ok_or_else(|| {

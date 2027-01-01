@@ -105,6 +105,7 @@ hcl-rs = "0.20.0"
 actix-web = { version = "4.18", default-features = false, features = ["macros", "compress-brotli", "compress-gzip", "cookies", "unicode"] }
 gix = { version = "0.90.0", features = ["blocking-http-transport-reqwest-rust-tls", "blocking-network-client", "revision", "worktree-mutation", "interrupt"] }
 include_dir = "0.7.4"
+jsonschema = { version = "0.68.0", default-features = false }
 jsonwebtoken = { version = "11.1", default-features = false, features = ["rust_crypto"] }
 rusty-s3 = "0.12.0"
 rusqlite = { version = "0.44", features = ["bundled", "chrono"] }

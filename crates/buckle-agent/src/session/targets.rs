@@ -10,6 +10,7 @@ use crate::cluster::{Assignment, ClusterDriver, Job, TargetSpec};
 use crate::driver::{Act, Approval, Cx};
 use crate::transport::grpc::set_parent_from_traceparent;
 use crate::transport::{Instruction, WireCluster, WireSecret};
+use buckle_core::model::ClusterKind;
 use buckle_core::plan::RevisionId;
 use buckle_core::secrets::InstallKey;
 use std::sync::Arc;
@@ -268,9 +269,15 @@ impl Shared {
 
 /// The cluster as the server described it.
 pub(super) fn target_spec(cluster: &WireCluster) -> buckle_core::Result<TargetSpec> {
-    let kind = cluster.kind.parse().map_err(|e: String| {
+    let kind: ClusterKind = cluster.kind.parse().map_err(|e: String| {
         buckle_core::error::system(e, &["Upgrade this agent to match the server."])
     })?;
+    if let ClusterKind::Outside(_) = kind {
+        return Err(buckle_core::error::user(
+            format!("This agent has no {kind} driver."),
+            &["Let the plugin that has it serve the target (`served_by` in buckle.yaml)."],
+        ));
+    }
     let identity = buckle_core::model::ClusterIdentity::parse(&cluster.identity)
         .map_err(|e| buckle_core::error::system(e, &["Upgrade this agent to match the server."]))?;
     let fingerprints = InstallKey::from_slice(&cluster.fingerprint_key).ok_or_else(|| {

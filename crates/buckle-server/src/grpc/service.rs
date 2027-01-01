@@ -10,7 +10,7 @@ use crate::events::EventBus;
 use crate::rollout::{Connected, ControllerHandle, HostLink, Sessions};
 use crate::secrets::ServerSecrets;
 use crate::source::cache::RevisionCache;
-use crate::store::{HealthEventRecord, NewAudit, NewHost, RunRecord, Store};
+use crate::store::{Answer, HealthEventRecord, NewAudit, NewHost, RunRecord, Store};
 use buckle_api::Stands as _;
 use buckle_api::{
     Connection as LinkState, HealthSummary, HostStatus, LiveEvent, Machine, OfferedDriver,
@@ -70,6 +70,8 @@ pub struct FleetService {
     /// Signs the tokens stacks' runs sign in to a cloud with; `None` when
     /// server.yaml does not say where clouds read its keys.
     pub stack_identity: Option<Arc<crate::stacks::StackIssuer>>,
+    /// Told when a plugin says something else of what its units may say.
+    pub schemas_changed: Arc<tokio::sync::Notify>,
 }
 
 /// How a plugin that no target takes stands.
@@ -162,6 +164,14 @@ impl Admitted {
     fn refused(reason: impl Into<String>) -> Result<Self, (String, bool)> {
         Err((reason.into(), false))
     }
+}
+
+/// Whether it is an agent of Buckle, whose version says what it can do: one
+/// that offers a driver of Buckle's, or does not say what it offers.
+fn is_agent(hello: &Hello) -> bool {
+    let ours = buckle_core::model::Driver::ALL;
+    let builtin = |d: &buckle_proto::v3::Driver| ours.iter().any(|o| o.as_str() == d.name);
+    hello.drivers.is_empty() || hello.drivers.iter().any(builtin)
 }
 
 /// The drivers that `hello` offers, or `None` when it names none.
@@ -391,7 +401,7 @@ impl FleetService {
     }
 
     /// Whether revisions `a` and `b` give cluster unit `name` the same.
-    async fn same_unit(&self, name: &str, a: &str, b: &str) -> bool {
+    pub(super) async fn same_unit(&self, name: &str, a: &str, b: &str) -> bool {
         let (Ok(a), Ok(b)) = (self.revisions.load(a).await, self.revisions.load(b).await) else {
             return false;
         };
@@ -1121,7 +1131,7 @@ impl FleetService {
             .map_err(|e| (e.description().to_string(), true))?;
         // The token of a plugin in a cluster is for its session's calls: a new
         // session takes the cluster's word again.
-        if existing.as_ref().is_some_and(|host| !host.has_machine()) {
+        if existing.as_ref().is_some_and(|host| host.issuer.is_some()) {
             return Err((
                 "A plugin that proves itself by its cluster's token needs that to connect.".into(),
                 false,
@@ -1837,13 +1847,16 @@ impl FleetService {
         }
         match &msg {
             agent_message::Msg::Result(r) if r.cut && !r.run_id.is_empty() => {
-                self.run_cut(host, &target, &r.run_id).await
+                self.run_cut(host, &target, &r.workload, &r.run_id).await
             }
-            agent_message::Msg::Plan(buckle_proto::v1::PlanResult { run_id, .. })
-            | agent_message::Msg::Result(buckle_proto::v1::ApplyResult { run_id, .. })
-                if !run_id.is_empty() =>
-            {
-                self.run_over(host, &target, run_id).await
+            agent_message::Msg::Plan(buckle_proto::v1::PlanResult {
+                run_id, workload, ..
+            })
+            | agent_message::Msg::Result(buckle_proto::v1::ApplyResult {
+                run_id, workload, ..
+            }) if !run_id.is_empty() => self.run_over(host, &target, workload, run_id).await,
+            agent_message::Msg::Apply(e) if e.action_id.is_empty() => {
+                self.run_begins(host, &target, &e.workload).await
             }
             _ => {}
         }
@@ -2333,8 +2346,12 @@ impl FleetService {
                             };
                             named.map(machine).collect::<Vec<_>>()
                         });
+                        let answer = match s.needs_someone {
+                            true => Answer::Stuck,
+                            false => s.reachable.into(),
+                        };
                         let hosts = db.hosts();
-                        hosts.set_reachable(&h, s.reachable, said, waiting, machines.as_deref())
+                        hosts.set_reachable(&h, answer, said, waiting, machines.as_deref())
                     })
                     .await
                     .map(|()| true)
@@ -2578,7 +2595,7 @@ async fn file_chunks(path: std::path::PathBuf, digest: String) -> Result<ChunkSt
 }
 
 /// `bytes` as a stream of chunks, of which there is always one.
-pub(super) fn chunks(bytes: &[u8], digest: String) -> ChunkStream {
+pub(crate) fn chunks(bytes: &[u8], digest: String) -> ChunkStream {
     let total = bytes.len() as u64;
     let mut chunks: Vec<Chunk> = bytes
         .chunks(CHUNK)
@@ -2673,6 +2690,7 @@ impl FleetService {
         // Before anything is written: a refused old agent must be able to
         // enrol once it has been upgraded.
         if let Some(min) = &self.agents.minimum_agent_version
+            && is_agent(&hello)
             && !auth::version_at_least(&hello.agent_version, min)
         {
             return Ok(Response::new(rejected(
@@ -2712,6 +2730,12 @@ impl FleetService {
                 return Ok(Response::new(rejected(reason, retry)));
             }
         };
+        let brought = offered(&hello).unwrap_or_default();
+        let kept = self.keep_schemas(&authed.host, &hello.drivers, brought);
+        if let Err(reason) = kept.await {
+            tracing::warn!(peer = ?peer, host = %authed.host, %reason, "plugin rejected");
+            return Ok(Response::new(rejected(reason, false)));
+        }
         let host = authed.host.clone();
         let now = self.now();
         let (abandoned, known) = {
@@ -2959,6 +2983,27 @@ impl Backend for FleetService {
             .await;
         tracing::info!(buckle.host = %host, requested = req.names.len(), granted = bundle.secrets.len(), "secrets fetched");
         Ok(Response::new(bundle))
+    }
+
+    async fn explained(
+        &self,
+        request: Request<buckle_proto::v3::FromPlugin>,
+    ) -> buckle_proto::v3::FromPlugin {
+        self.in_full(request).await
+    }
+
+    async fn answered(
+        &self,
+        request: Request<buckle_proto::v3::ToPlugin>,
+    ) -> Option<buckle_proto::v3::FromPlugin> {
+        self.kept(request).await
+    }
+
+    async fn rendered(
+        &self,
+        request: Request<buckle_proto::v3::Ref>,
+    ) -> Result<buckle_proto::v3::RenderedUnit, Status> {
+        self.render(request).await
     }
 
     async fn state(

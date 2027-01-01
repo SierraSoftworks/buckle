@@ -63,7 +63,11 @@ fn spec(c: &v1::ClusterTarget) -> String {
 
 fn target(c: v1::ClusterTarget) -> v3::Target {
     v3::Target {
-        spec: spec(&c),
+        // The fields are those of the built-in drivers.
+        spec: match c.kind.as_str() {
+            super::HOST | super::TERRAFORM | "nomad" | "kubernetes" => spec(&c),
+            _ => String::new(),
+        },
         paused: paths(&c.kind, &c.paused_workloads),
         labels: c.labels,
         fingerprint_key: c.fingerprint_key,
@@ -310,8 +314,10 @@ impl Assigned {
                     work.target = Some(target(cluster));
                 }
                 let watch = l.watch.unwrap_or_default();
+                let scope = names.scope(&l.target, &[""; 0]);
                 To::Lease(v3::Lease {
-                    scope: Some(names.scope(&l.target, &[""; 0])),
+                    units: paths(&scope.driver, &l.units),
+                    scope: Some(scope),
                     work: Some(work),
                     health_every: watch.health,
                     drift_every: watch.drift,
@@ -455,6 +461,8 @@ pub fn from_plugin(names: &Names, message: v3::FromPlugin) -> Vec<v1::AgentMessa
     let messages = match message.message {
         None | Some(From::Ask(_)) => Vec::new(),
         Some(From::Register(r)) => vec![Msg::Hello(hello(r))],
+        // A comparison that failed says nothing of what drifted.
+        Some(From::Planned(p)) if p.drift && !p.error.is_empty() => Vec::new(),
         Some(From::Planned(p)) => vec![planned(names, p)],
         Some(From::Status(s)) => status(names, s).into_iter().collect(),
         Some(From::Finished(f)) => finished(names, f).into_iter().collect(),
@@ -543,6 +551,7 @@ fn status(names: &Names, s: v3::Status) -> Option<v1::agent_message::Msg> {
                     v3::State::Waiting | v3::State::NeedsYou | v3::State::Failed
                 ),
                 machines: s.machines,
+                needs_someone: matches!(state, v3::State::NeedsYou | v3::State::Failed),
             })
         });
     };
@@ -763,6 +772,7 @@ pub fn to_server(names: &Names, message: v1::AgentMessage) -> Option<v3::FromPlu
                 repaired: Vec::new(),
                 scope: Some(scope),
                 run: p.run_id,
+                steps: Vec::new(),
             })
         }
         Msg::Drift(d) => {
@@ -807,6 +817,7 @@ pub fn to_server(names: &Names, message: v1::AgentMessage) -> Option<v3::FromPlu
             at: s.at,
             state: match (s.reachable, s.waiting) {
                 (true, false) => v3::State::Ok,
+                (true, true) if s.needs_someone => v3::State::NeedsYou,
                 (true, true) => v3::State::Waiting,
                 (false, _) => v3::State::Unknown,
             } as i32,
@@ -984,6 +995,7 @@ fn applied(names: &Names, r: v1::ApplyResult) -> v3::Finished {
         what: Some(v3::finished::What::Applied(v3::Applied {
             revision: r.applied_revision,
         })),
+        steps: Vec::new(),
     }
 }
 
@@ -1050,6 +1062,7 @@ pub fn from_server(names: &Names, message: v3::ToPlugin) -> Vec<v1::ServerMessag
                         drift: l.drift_every,
                     }),
                     drift_in: l.drift_in,
+                    units: units(&place.driver, &l.units),
                 }));
                 messages
             }

@@ -201,6 +201,7 @@ async fn server_signing(
         "2.3.0",
     ));
     let service = FleetService {
+        schemas_changed: Default::default(),
         store: store.clone(),
         sessions: sessions.clone(),
         controller,
@@ -2692,6 +2693,8 @@ fn plugin_hello(host: &str, job: &str, seconds: i64) -> AgentMessage {
     let mut hello = workload_hello(host, &mint(&CLUSTER, "k1", &claims));
     if let Some(agent_message::Msg::Hello(h)) = &mut hello.msg {
         h.drivers = vec![buckle_proto::v3::Driver {
+            unit_schema: String::new(),
+            target_schema: String::new(),
             name: "nomad".into(),
             version: "3.1".into(),
             traits: Some(buckle_proto::v3::Traits {

@@ -35,6 +35,7 @@ pub mod timeline;
 pub mod toast;
 pub mod ui;
 pub mod unit_card;
+pub mod unit_locks;
 
 pub use actions::{
     ActionsButton, action_items, drift_item, target_items, use_actions, use_drift_check,
@@ -64,3 +65,4 @@ pub use split_button::{MenuItem, SplitButton};
 pub use stack_actions::{StackButton, use_stack_actions, use_stack_changes};
 pub use toast::{ToastHost, use_toast};
 pub use ui::{Button, Empty, ErrorState, Kind, Loading, PageHead, Panel, Pill, Refresh, TraceLink};
+pub use unit_locks::UnitLocks;

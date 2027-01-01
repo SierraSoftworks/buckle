@@ -23,6 +23,13 @@
 // Finished is sent. The server takes the unit's lock before it sends Apply, and
 // gives it back with Finished, or with the Planned that refuses the Apply.
 //
+// A driver that does not come with Buckle is spared the repository's layout and
+// its templates:
+// * Read with `rendered` gives it a unit with every template and secret filled
+//   in. The fields that are JSON of Buckle's own, each called `detail`, stay
+//   empty: it says what it plans, and what came of it, in `steps`.
+// * It is sent work for one unit at a time, on a target that it was leased.
+//
 // Beside that:
 // * The calls beside the session carry the metadata `x-buckle-token`: the token
 //   that the plugin has, or else the one in its Welcome, which a plugin with an
@@ -91,7 +98,8 @@ message Scope {
   // unit without it, too.
   string driver = 1;
   string target = 2;
-  // None means everything on the target.
+  // By path, such as `docker/web`, as in every `unit` of these messages. None
+  // means everything on the target.
   repeated string units = 3;
 }
 
@@ -107,13 +115,15 @@ message Work {
   Secrets secrets = 4;
   // How the target is reached. None for a host.
   Target target = 5;
-  // The units go away with this work, and what they made with them.
+  // The units go away with this work, and what they made with them. They may be
+  // gone from the revision: Read then gives each as it was applied last.
   bool remove = 6;
 }
 
 message Target {
   // As JSON, what its driver has to know of the target's `spec`: `api`,
-  // `identity`, `namespaces` and `excluded_namespaces`, where they are set.
+  // `identity`, `namespaces` and `excluded_namespaces`, where they are set. Of
+  // a driver that does not come with Buckle, Read gives it with `rendered`.
   string spec = 1;
   map<string, string> labels = 2;
   // Keys the fingerprints of secret values, which plans show in their place.
@@ -164,11 +174,15 @@ message Driver {
   string name = 1;
   string version = 2;
   Traits traits = 3;
+  // JSON Schemas of the `spec` of its units and of its targets, which the server
+  // checks every commit with. None: anything goes.
+  string unit_schema = 4;
+  string target_schema = 5;
 }
 
 // What the server does differently for a driver. Everything else is the
-// driver's own business. It knows this of the drivers that come with Buckle;
-// what another driver says here is shown, and not acted on yet.
+// driver's own business. It knows this of the drivers that come with Buckle. Of
+// another it acts on `state`, `lock` and `exact_approval`, and shows the rest.
 message Traits {
   // One run covers everything on the target. Otherwise each unit has its own.
   bool whole_target = 1;
@@ -184,7 +198,8 @@ message Traits {
   bool machines = 6;
   // Takes a machine out of use, and back, when its host asks.
   bool drains = 7;
-  // Renders the templates of its units, as every driver has to so far.
+  // Renders the templates of its units itself. Only drivers that come with Buckle
+  // do.
   bool renders = 8;
   // An approval holds for the very plan that was shown, and not for another
   // that means to do the same.
@@ -204,7 +219,10 @@ message Machine {
 
 message Planned {
   Scope scope = 1;
+  // The one that `work` named: an answer for another is not taken.
   string revision = 2;
+  // Says what would be done, and to which unit of which target: two plans of one
+  // digest are the same plan.
   string digest = 3;
   // Of what the plan means to do, which an approval holds on to when only
   // incidental details change.
@@ -230,6 +248,36 @@ message Planned {
   // what the target plans now, and the server has it approved. Without one, the
   // target could not be planned, and the Apply has failed.
   string run = 14;
+  // What it would do, in order, where `detail` does not say. The server counts
+  // `changes`, `removals` and `destructive` by these, and makes
+  // `approval_digest` where it is left out. None, and no error: everything is as
+  // it should be.
+  repeated Change steps = 15;
+}
+
+// One thing that a plan would do. Secret values that the server gave out are
+// taken out of its texts.
+message Change {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_CREATE = 1;
+    KIND_UPDATE = 2;
+    // Deleted and made anew.
+    KIND_REPLACE = 3;
+    KIND_DELETE = 4;
+    // Anything else, such as a command.
+    KIND_RUN = 5;
+  }
+  // What it is done to, by kind and name: `network[iot]`. No two steps of a plan
+  // have the same, and it does not change from one plan to the next.
+  string id = 1;
+  Kind kind = 2;
+  // One line.
+  string summary = 3;
+  // What would be different: lines that begin with `-` or `+`, or with a space
+  // where they only show the place. That of a deletion is not shown. A run has
+  // none: what it does is all in `summary`.
+  string diff = 4;
 }
 
 message UnitError {
@@ -284,6 +332,7 @@ message Step {
   string revision = 2;
   string plan_digest = 3;
   string id = 4;
+  // `running`, `changed`, `unchanged`, `failed` or `skipped`.
   string state = 5;
   Error error = 6;
   // The event as JSON.
@@ -345,6 +394,11 @@ message Finished {
   // run did last. If that had begun, its unit's lock stays until somebody has
   // looked and unlocks it.
   bool cut = 20;
+
+  // What became of each step, where `detail` does not say. Of one that is not
+  // here: that it was done, if the run succeeded, and else that it was not
+  // begun.
+  repeated Step steps = 21;
 }
 
 message UnitResult {
@@ -478,6 +532,8 @@ message Lease {
   Scope scope = 1;
   // With the revision that the target is on, if any.
   Work work = 2;
+  // How often to report the health of its units, and to look for drift. None:
+  // as often as the plugin sees fit.
   google.protobuf.Duration health_every = 3;
   google.protobuf.Duration drift_every = 4;
   // When to look for drift first, where that is not one interval from now.
@@ -486,12 +542,17 @@ message Lease {
   // session, after which the server gives it again, or to another plugin.
   bool ended = 6;
   string reason = 7;
+  // The units that are on it, by path, for a driver that does not come with
+  // Buckle. It is sent again when they change.
+  repeated string units = 8;
 }
 
-// Answered with Planned.
+// Answered with Planned. Of a driver that does not come with Buckle, each unit
+// is planned by itself.
 message Plan {
   Scope scope = 1;
-  // None to compare the target with what was applied to it last.
+  // None to compare the target with what was applied to it last: that is what a
+  // Read of no revision gives.
   Work work = 2;
 }
 
@@ -525,7 +586,9 @@ message Back {
   string reason = 1;
 }
 
-// Answered with Observed: once, or again and again until a time.
+// Answered with Observed: once, or again and again until a time. A baseline
+// leaves out what the first apply is yet to make: a check that fails before
+// anything was changed asks for an approval.
 message Check {
   string run = 1;
   Scope scope = 2;
@@ -590,14 +653,17 @@ message Node {
 
 message Ref {
   // None means the one the fleet has settled on. Until it has, which is before
-  // the first rollout is done, name the one in hand.
+  // the first rollout is done, name the one in hand. Of what is rendered, none
+  // means the unit as it was applied last, and a target as the newest revision
+  // in force that has it. One that is not in force any more can't be read.
   string revision = 1;
   oneof what {
     Files files = 2;
     SecretNames secrets = 3;
     Newest state = 4;
+    Rendered rendered = 7;
   }
-  // For a unit's state or secrets.
+  // For a unit's state or secrets, or what is rendered of it.
   string target = 5;
   string unit = 6;
 }
@@ -608,6 +674,24 @@ message Files {}
 // These secrets, or all that `unit` uses, as an encoded Secrets message.
 message SecretNames {
   repeated string names = 1;
+}
+
+// What the plugin is given of its target and, where one is named, of a unit on
+// it, as an encoded RenderedUnit. It holds the values of secrets.
+message Rendered {}
+
+message RenderedUnit {
+  // The `spec` of the target, and that of the unit, as JSON.
+  string target = 1;
+  string spec = 2;
+  // The files beside the unit.yaml. One that was a template has lost its `.j2`.
+  repeated File files = 3;
+}
+
+message File {
+  // From the unit's folder, with `/` in between.
+  string path = 1;
+  bytes data = 2;
 }
 
 // The newest version of the unit's state, as the driver wrote it. No data means

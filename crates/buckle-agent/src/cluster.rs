@@ -312,7 +312,8 @@ impl Clusters {
 
     pub(crate) fn of(&self, kind: ClusterKind) -> &Arc<dyn ClusterDriver> {
         match kind {
-            ClusterKind::Nomad => &self.nomad,
+            // `target_spec` refuses an outside one.
+            ClusterKind::Nomad | ClusterKind::Outside(_) => &self.nomad,
             ClusterKind::Kubernetes => &self.kubernetes,
         }
     }
@@ -595,30 +596,6 @@ fn order(selected: Vec<&LoadedWorkload>) -> Vec<&LoadedWorkload> {
         rest = later;
     }
     out
-}
-
-/// A templater over `w`'s templates and the workload's context with its
-/// vars rendered.
-fn workload_templating(
-    revision: &Revision,
-    w: &LoadedWorkload,
-    ctx: &HostContext,
-) -> buckle_core::Result<(Templater, HostContext, buckle_core::selectors::Vars)> {
-    let cfg = &w.config;
-    let ctx = ctx.in_unit(cfg.scope());
-    let mut templater = Templater::new();
-    for (path, source) in &w.templates {
-        templater.add_template(path.to_string_lossy().into_owned(), source.clone())?;
-    }
-    let raw = buckle_core::engine::layer_vars_over(
-        revision,
-        &cfg.vars,
-        &buckle_core::selectors::Vars::new(),
-        &ctx,
-    )?;
-    let vars = buckle_core::engine::render_vars(raw, &cfg.name, &templater, &ctx)?;
-    let ctx = ctx.with_vars(vars.clone());
-    Ok((templater, ctx, vars))
 }
 
 /// A `config` entry's items as the executor writes them, on either scheduler:

@@ -161,6 +161,7 @@ fn driver_to_proto(driver: buckle_core::model::Driver, version: &str) -> buckle_
             renders: t.renders,
             exact_approval: t.exact_approval,
         }),
+        ..Default::default()
     }
 }
 
@@ -780,6 +781,7 @@ pub fn report_to_proto(report: &Report) -> pb::AgentMessage {
             .unwrap_or_default(),
             at: Some(timestamp(chrono::Utc::now())),
             waiting: *reachable && standing.waiting.is_some(),
+            needs_someone: false,
             machines: standing.machines.as_deref().map(machines_to_proto),
         }),
         Report::For {

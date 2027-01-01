@@ -7,6 +7,7 @@ pub mod agent;
 pub mod catalog;
 pub mod install;
 pub mod local;
+pub mod plugin;
 pub mod server;
 pub mod stack;
 pub mod update;
@@ -59,6 +60,8 @@ pub enum Command {
     /// The former spelling of `up` (`install agent`), kept for existing scripts.
     #[command(hide = true)]
     Install(install::InstallArgs),
+    /// Try out a plugin that you write.
+    Plugin(plugin::PluginArgs),
     /// List the task kinds, fact providers and health checks built into this binary.
     Catalog(catalog::CatalogArgs),
     /// Update this binary to the latest release.
@@ -85,8 +88,27 @@ pub async fn run(cli: Cli) -> buckle_core::Result<i32> {
         Command::Server(args) => server::run(args).await,
         Command::Up(args) => install::up(args).await,
         Command::Install(args) => install::run(args).await,
+        Command::Plugin(args) => plugin::run(args).await,
         Command::Catalog(args) => catalog::run(args),
         Command::Update(args) => update::run(args).await,
+    }
+}
+
+/// Waits for SIGINT or SIGTERM.
+pub async fn shutdown_requested() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = term.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ctrl_c.await;
     }
 }
 
@@ -95,21 +117,7 @@ pub fn shutdown_token() -> tokio_util::sync::CancellationToken {
     let token = tokio_util::sync::CancellationToken::new();
     let trip = token.clone();
     tokio::spawn(async move {
-        let ctrl_c = tokio::signal::ctrl_c();
-        #[cfg(unix)]
-        {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("SIGTERM handler");
-            tokio::select! {
-                _ = ctrl_c => {},
-                _ = term.recv() => {},
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = ctrl_c.await;
-        }
+        shutdown_requested().await;
         tracing::warn!("shutdown requested");
         trip.cancel();
     });

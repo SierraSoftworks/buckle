@@ -138,6 +138,7 @@ mod tests {
             standing: Default::default(),
             id: id.into(),
             kind: Default::default(),
+            no_machine: false,
             cluster: None,
             status: HostStatus::Active,
             connection: Connection::Online,

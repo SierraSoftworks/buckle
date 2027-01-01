@@ -47,6 +47,7 @@ fn targeted_assign(target: &str, kind: &str, revision: &str, digest: &str) -> SM
 
 fn lease(target: &str, kind: &str, applied: &str, health: u64, drift: u64) -> SMsg {
     SMsg::Lease(pb::Lease {
+        units: Vec::new(),
         target: target.into(),
         cluster: Some(cluster(kind)),
         applied_revision: applied.into(),

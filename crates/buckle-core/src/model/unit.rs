@@ -7,7 +7,7 @@
 
 use super::{
     ActionDecl, ApprovalPolicy, ClusterKind, Disrupts, FailureBudget, HealthDecl, Items,
-    ModuleConfig, ModuleFacts, Parallelism, RemovalConfig, RemovalPolicy, ResourceEntry,
+    ModuleConfig, ModuleFacts, Outside, Parallelism, RemovalConfig, RemovalPolicy, ResourceEntry,
     StackApproval, StackConfig, StackIdentity, StackRemoval, StackTimeouts, StackWatch, TaskDecl,
     WorkloadConfig, WorkloadRemoval, WorkloadTimeouts,
 };
@@ -17,17 +17,20 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// The drivers built into Buckle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// What knows one kind of system, and its units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Driver {
     Host,
     Nomad,
     Kubernetes,
     Terraform,
+    /// Brought by a plugin that is not part of Buckle.
+    Outside(Outside),
 }
+by_name!(Driver);
 
 impl Driver {
+    /// Those built into Buckle.
     pub const ALL: [Driver; 4] = [
         Driver::Host,
         Driver::Nomad,
@@ -42,15 +45,17 @@ impl Driver {
             Driver::Nomad => "nomad",
             Driver::Kubernetes => "kubernetes",
             Driver::Terraform => "terraform",
+            Driver::Outside(driver) => driver.as_str(),
         }
     }
 
-    /// The names, for messages.
+    /// The names of those built in, for messages.
     pub fn names() -> String {
         Self::ALL.map(Driver::as_str).join(", ")
     }
 
-    /// What the server does differently for it.
+    /// What the server does differently for it. What an outside driver says
+    /// of itself is not known here.
     pub fn traits(self) -> Traits {
         let none = Traits::default();
         match self {
@@ -72,14 +77,17 @@ impl Driver {
                 exact_approval: true,
                 ..none
             },
+            Driver::Outside(_) => none,
         }
     }
 
-    /// The scheduler, for a driver of clusters.
+    /// The kind of cluster, for a driver of targets that are not hosts and
+    /// take each unit by itself.
     pub fn cluster(self) -> Option<ClusterKind> {
         match self {
             Driver::Nomad => Some(ClusterKind::Nomad),
             Driver::Kubernetes => Some(ClusterKind::Kubernetes),
+            Driver::Outside(driver) => Some(ClusterKind::Outside(driver)),
             Driver::Host | Driver::Terraform => None,
         }
     }
@@ -124,6 +132,7 @@ impl From<ClusterKind> for Driver {
         match kind {
             ClusterKind::Nomad => Driver::Nomad,
             ClusterKind::Kubernetes => Driver::Kubernetes,
+            ClusterKind::Outside(driver) => Driver::Outside(driver),
         }
     }
 }
@@ -134,13 +143,23 @@ impl std::fmt::Display for Driver {
     }
 }
 
+impl Driver {
+    /// The driver called `name`, for what somebody asks about: see
+    /// [`Outside::known`].
+    pub fn known(name: &str) -> Option<Self> {
+        let built_in = Self::ALL.into_iter().find(|d| d.as_str() == name);
+        built_in.or_else(|| Outside::known(name).map(Self::Outside))
+    }
+}
+
 impl std::str::FromStr for Driver {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|d| d.as_str() == s)
-            .ok_or_else(|| format!("'{s}' is not a driver; expected {}", Self::names()))
+        match Self::ALL.into_iter().find(|d| d.as_str() == s) {
+            Some(driver) => Ok(driver),
+            None if s == "k8s" => Err("the driver of Kubernetes is called `kubernetes`".to_owned()),
+            None => Outside::named(s).map(Self::Outside),
+        }
     }
 }
 
@@ -168,6 +187,16 @@ impl UnitId {
 impl std::fmt::Display for UnitId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/{}", self.driver, self.id)
+    }
+}
+
+impl UnitId {
+    /// The unit at `path`, for what somebody asks about: see
+    /// [`Driver::known`].
+    pub fn known(path: &str) -> Option<Self> {
+        let (driver, _) = path.trim().split_once('/')?;
+        Driver::known(driver)?;
+        path.parse().ok()
     }
 }
 
@@ -411,6 +440,38 @@ struct Unit<S> {
     spec: S,
 }
 
+impl<S> Unit<S> {
+    /// The same unit with another `spec`.
+    fn with<T>(self, spec: T) -> Unit<T> {
+        Unit {
+            description: self.description,
+            labels: self.labels,
+            when: self.when,
+            needs: self.needs,
+            vars: self.vars,
+            approval: self.approval,
+            parallel: self.parallel,
+            max_failures: self.max_failures,
+            bake: self.bake,
+            drift: self.drift,
+            health: self.health,
+            removal: self.removal,
+            spec,
+        }
+    }
+}
+
+/// `spec` of a unit whose driver is not built in: read by its plugin alone.
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+struct Spec(serde_yaml::Value);
+
+impl Default for Spec {
+    fn default() -> Self {
+        Self(serde_yaml::Value::Mapping(Default::default()))
+    }
+}
+
 /// `spec` of a `host` unit.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -618,9 +679,30 @@ fn handler(raw: &str) -> Result<String, String> {
 }
 
 impl WorkloadConfig {
-    /// Reads the `unit.yaml` of a `nomad` or `kubernetes` unit.
+    /// Reads the `unit.yaml` of a unit that is not `host` or `terraform`.
     pub fn parse(kind: ClusterKind, id: &str, yaml: &str) -> crate::Result<Self> {
         let path = UnitId::new(kind.into(), id);
+        if let ClusterKind::Outside(_) = kind {
+            let mut unit: Unit<Spec> = parse(&path, yaml)?;
+            if unit.removal == Some(UnitRemoval::Purge) {
+                return Err(refuse(
+                    &path,
+                    "`removal: purge` is for the nomad, kubernetes and terraform drivers; what a plugin removes is up to the plugin, so a unit of its driver takes `remove` or `keep`",
+                ));
+            }
+            if !unit.health.is_empty() {
+                return Err(refuse(
+                    &path,
+                    "`health` is for the drivers that come with Buckle; a unit of a plugin's driver is as healthy as the plugin says",
+                ));
+            }
+            let spec = std::mem::take(&mut unit.spec);
+            let ours = unit.with(ClusterUnitSpec::default());
+            return Ok(WorkloadConfig {
+                spec: Some(crate::engine::yaml_to_json(&spec.0)),
+                ..Self::of(kind, id, ours)
+            });
+        }
         let unit: Unit<ClusterUnitSpec> = parse(&path, yaml)?;
         if let Some(entry) = unit
             .spec
@@ -636,7 +718,11 @@ impl WorkloadConfig {
                 ),
             ));
         }
-        Ok(WorkloadConfig {
+        Ok(Self::of(kind, id, unit))
+    }
+
+    fn of(kind: ClusterKind, id: &str, unit: Unit<ClusterUnitSpec>) -> Self {
+        WorkloadConfig {
             kind,
             name: id.to_owned(),
             description: unit.description,
@@ -661,7 +747,8 @@ impl WorkloadConfig {
             timeouts: unit.spec.timeouts,
             restart_on: unit.spec.restart_on,
             actions: unit.spec.actions,
-        })
+            spec: None,
+        }
     }
 
     pub fn path(&self) -> UnitId {
@@ -760,6 +847,7 @@ mod tests {
     #[rstest]
     #[case("nomad/grafana", Need::unit(Driver::Nomad, "grafana"))]
     #[case("host/docker", Need::unit(Driver::Host, "docker"))]
+    #[case("docker/web", Need::unit("docker".parse().unwrap(), "web"))]
     #[case("group: k3s-servers", Need::Group("k3s-servers".into()))]
     #[case(
         "nomad/vault@home",
@@ -776,7 +864,7 @@ mod tests {
     #[case::module("module:docker", "host/docker")]
     #[case::workload("workload:vault:home", "nomad/vault@home")]
     #[case::stack("stack:dns", "terraform/dns")]
-    #[case::driver("docker/web", "not a driver")]
+    #[case::driver("Docker/web", "cannot name a driver")]
     #[case::deep("nomad/a/b", "not a unit")]
     #[case::no_target("nomad/a@", "no target")]
     #[case::no_group("group:", "no group")]
@@ -807,6 +895,20 @@ mod tests {
         assert_eq!(host.removal.policy, Some(RemovalPolicy::Leave));
         assert_eq!(nomad.removal, WorkloadRemoval::Keep);
         assert_eq!(terraform.removal, StackRemoval::Keep);
+    }
+
+    /// No plugin is told to purge, so none may be asked to.
+    #[rstest]
+    #[case("remove", Some(WorkloadRemoval::Stop))]
+    #[case("keep", Some(WorkloadRemoval::Keep))]
+    #[case("purge", None)]
+    fn a_plugins_unit_is_removed_or_kept(
+        #[case] removal: &str,
+        #[case] expected: Option<WorkloadRemoval>,
+    ) {
+        let kind = ClusterKind::Outside(Outside::named("docker").unwrap());
+        let unit = WorkloadConfig::parse(kind, "web", &format!("removal: {removal}\n"));
+        assert_eq!(unit.ok().map(|unit| unit.removal), expected);
     }
 
     #[test]

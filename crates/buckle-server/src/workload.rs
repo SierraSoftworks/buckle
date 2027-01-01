@@ -123,7 +123,7 @@ pub fn serves(
     let Some(spec) = stored(target) else {
         return false;
     };
-    let driver = crate::targets::core_kind(spec.kind).into();
+    let driver = crate::targets::core_kind(&spec.kind).into();
     match host.issuer.as_deref() {
         None => {
             let executors = spec.executors.as_deref();
@@ -140,7 +140,7 @@ pub fn serves(
             host.offers(driver)
                 && issuer == own_issuer(cluster)
                 && host.workload().is_some_and(|(_, subject)| {
-                    trust.is_some_and(|(kind, t)| t.subjects(kind).iter().any(|s| s == subject))
+                    trust.is_some_and(|(kind, t)| t.subjects(&kind).iter().any(|s| s == subject))
                 })
         }
     }
@@ -235,7 +235,7 @@ pub fn issuers(revision: Option<&Revision>, clusters: &[HostRecord]) -> Vec<Issu
         let trust = spec.trust.as_ref().filter(|_| spec.cluster.is_none())?;
         Some(Issuer {
             name: own_issuer(&row.id),
-            subjects: Some(trust.subjects(spec.kind)),
+            subjects: Some(trust.subjects(&spec.kind)),
             trust: (**trust).clone(),
             learned: None,
         })

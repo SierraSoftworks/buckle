@@ -962,6 +962,7 @@ mod tests {
                 summary("stack:dns", K::Stack),
                 summary("stack:cdn", K::Stack),
             ],
+            plugins: vec![],
             stable_revision: None,
             active_rollout: None,
             counts: Default::default(),

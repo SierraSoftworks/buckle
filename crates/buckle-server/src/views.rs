@@ -125,6 +125,7 @@ pub fn host_summary(
     HostSummary {
         id: host.id.clone(),
         kind: host.kind,
+        no_machine: host.kind == buckle_api::TargetKind::Host && !host.has_machine(),
         cluster: host.cluster.clone(),
         status: host.status,
         standing: Default::default(),
@@ -275,6 +276,7 @@ pub fn cluster_status(
         reachable: host.reachable,
         reachable_error: host.reachable_error.clone(),
         waiting: host.waiting.clone(),
+        needs_someone: host.needs_someone,
         machines: machines(db, host)?,
         watched_at: host.health_at,
         workloads,

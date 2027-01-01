@@ -857,6 +857,79 @@
         "usage": "buckle up [OPTIONS]"
       },
       {
+        "about": "Run a plugin against a test server that checks what a real one relies on: that planning changes nothing, that only an approved plan is applied, that no result is lost, and more. It makes the units of a test repository on the system that the repository names, kills the plugin while it applies one, and removes them all again. Don't point it at a system that is in use",
+        "args": [
+          {
+            "default": null,
+            "env": null,
+            "flag": "--config",
+            "help": "The configuration directory (containing buckle.yaml) with the targets and units to try. A secret with an `env` source has the value of that variable where it is set; every other is made up",
+            "options": [],
+            "repeatable": false,
+            "required": true,
+            "short": "-c",
+            "value": "DIR"
+          },
+          {
+            "default": null,
+            "env": null,
+            "flag": "--then",
+            "help": "The same directory after a change, to try whether units are changed as well as they are made",
+            "options": [],
+            "repeatable": false,
+            "required": false,
+            "short": null,
+            "value": "DIR"
+          },
+          {
+            "default": null,
+            "env": null,
+            "flag": "--remove-existing",
+            "help": "Remove units of the test repository that are on the system before it starts. Without this, nothing is done where there are any",
+            "options": [],
+            "repeatable": false,
+            "required": false,
+            "short": null,
+            "value": null
+          },
+          {
+            "default": "30",
+            "env": null,
+            "flag": "--timeout",
+            "help": "How many seconds the plugin may take for one answer",
+            "options": [],
+            "repeatable": false,
+            "required": false,
+            "short": null,
+            "value": "SECONDS"
+          },
+          {
+            "default": null,
+            "env": null,
+            "flag": "--log",
+            "help": "Show what the plugin logs, also where nothing is wrong",
+            "options": [],
+            "repeatable": false,
+            "required": false,
+            "short": null,
+            "value": null
+          },
+          {
+            "default": null,
+            "env": null,
+            "flag": "<PROGRAM>",
+            "help": "The plugin's program and its arguments. It finds the server in the variables that the SDKs read: BUCKLE_SERVER, BUCKLE_TOKEN, BUCKLE_NAME and BUCKLE_STATE_DIR",
+            "options": [],
+            "repeatable": true,
+            "required": true,
+            "short": null,
+            "value": null
+          }
+        ],
+        "path": "plugin test",
+        "usage": "buckle plugin test [OPTIONS] --config <DIR> <PROGRAM>..."
+      },
+      {
         "about": "List the task kinds, fact providers and health checks built into this binary",
         "args": [
           {

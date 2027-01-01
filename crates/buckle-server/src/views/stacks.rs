@@ -142,6 +142,18 @@ fn rollouts(db: &Db<'_>) -> buckle_core::Result<BTreeMap<String, StackRollout>> 
     Ok(out)
 }
 
+/// `lock` as the API has it; `online` is whether its holder is connected.
+pub(super) fn shown_lock(lock: crate::stacks::Lock, online: bool) -> StackLock {
+    StackLock {
+        online,
+        host: lock.holder.host,
+        operation: lock.operation,
+        since: lock.since,
+        finished: lock.finished,
+        unsure: lock.unsure,
+    }
+}
+
 fn summary(
     db: &Db<'_>,
     row: HostRecord,
@@ -182,13 +194,9 @@ fn summary(
             serial: v.serial,
         }),
         resources: record.history.resources.map(|r| r.len() as u32),
-        lock: record.lock.map(|l| StackLock {
-            online: online(&l.holder.host),
-            host: l.holder.host,
-            operation: l.operation,
-            since: l.since,
-            finished: l.finished,
-            unsure: l.unsure,
+        lock: record.lock.map(|l| {
+            let online = online(&l.holder.host);
+            shown_lock(l, online)
         }),
         host: row.steward,
         waiting,

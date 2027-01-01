@@ -40,6 +40,8 @@ pub(super) struct State {
     pub schedules: Vec<buckle_api::ScheduleDetail>,
     pub revisions: Vec<RevisionSummary>,
     pub audit: Vec<AuditEntry>,
+    /// The unit that `unit=locked` holds was unlocked.
+    pub unlocked: bool,
     /// Events the demo produced, for the live provider to deliver.
     pub outbox: Vec<LiveEvent>,
     /// How far `?demo&live` has moved pi-4's run on.
@@ -78,6 +80,7 @@ impl State {
             data::schedules(now, &rollouts)
         };
         Self {
+            unlocked: false,
             hosts,
             clusters,
             details,
@@ -379,6 +382,7 @@ pub fn fleet() -> Result<Fleet, ApiError> {
                 .filter(|d| d.summary.kind == buckle_api::TargetKind::Stack)
                 .map(|d| d.summary.clone())
                 .collect(),
+            plugins: Vec::new(),
             stable_revision: s
                 .revisions
                 .iter()
@@ -634,6 +638,14 @@ pub fn unit(driver: &str, name: &str) -> Result<UnitDetail, ApiError> {
             manages: view.map(|w| w.resources.clone()).unwrap_or_default(),
             removal: view.map(|w| w.removal.clone()),
             actions,
+            locks: match super::flag("unit").as_deref() {
+                Some("locked") if driver != "host" && !s.unlocked => details
+                    .iter()
+                    .take(1)
+                    .map(|d| lock(&d.summary.id))
+                    .collect(),
+                _ => vec![],
+            },
         })
     })
 }
@@ -1214,6 +1226,38 @@ pub fn unlock_stack(name: &str, reason: &str) -> Result<buckle_api::StackDetail,
         stack_changed(s, name).map(|_| ())
     })?;
     stack(name)
+}
+
+/// What a run that `pi-1` lost left on `target`.
+fn lock(target: &str) -> buckle_api::UnitLock {
+    buckle_api::UnitLock {
+        target: target.to_owned(),
+        lock: buckle_api::StackLock {
+            host: "pi-1".into(),
+            operation: "apply".into(),
+            since: Utc::now() - chrono::Duration::minutes(26),
+            finished: false,
+            online: true,
+            unsure: true,
+        },
+    }
+}
+
+pub fn unlock_unit(path: &str, target: &str, reason: &str) -> Result<UnitDetail, ApiError> {
+    admin()?;
+    with(|s| {
+        if std::mem::replace(&mut s.unlocked, true) {
+            return Err(ApiError::Conflict(format!(
+                "'{path}' is not locked on '{target}'."
+            )));
+        }
+        let who = actor();
+        let message = format!("{who} unlocked {path} on {target}: {reason}");
+        s.record(&who, "stack.unlock", path, message);
+        Ok(())
+    })?;
+    let (driver, name) = path.split_once('/').unwrap_or_default();
+    unit(driver, name)
 }
 
 pub fn upgrade_host(id: &str, version: Option<&str>) -> Result<HostSummary, ApiError> {
