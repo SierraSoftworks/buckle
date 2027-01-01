@@ -201,8 +201,7 @@ impl Notifier {
                 for h in db.hosts().targets()? {
                     let facts = db.hosts().facts_or_null(&h.id)?;
                     let mut s = crate::views::host_summary(&h, &facts, fleet.as_deref());
-                    s.cluster_status =
-                        crate::views::cluster_status(db, &h, &facts, fleet.as_deref())?;
+                    crate::views::detail_summary(db, &h, &facts, fleet.as_deref(), &mut s)?;
                     if s.kind == TargetKind::Host {
                         checks.push((h.id.clone(), db.health().checks(&h.id, None)?));
                     }

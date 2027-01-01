@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use buckle_api::{
-    HealthSummary, HostRolloutState, LiveEvent, PlanGroup, StackOutputView, StackReader,
-    StackReaderKind, StackSummary, State, TargetKind,
+    HealthSummary, HostRolloutState, LiveEvent, PlanGroup, StackOutputView, StackSummary, State,
+    TargetKind,
 };
 use serde_json::Value;
 
@@ -15,6 +15,8 @@ use super::units;
 /// What there is to do about a stack; how it stands is its `standing`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum What {
+    /// The host lost the run that holds its lock, and what it changed.
+    Cut,
     /// The run that holds its lock lost its host.
     Stranded,
     NeedsApproval,
@@ -23,11 +25,6 @@ pub enum What {
     Drifted,
     /// Nothing of its own.
     Settled,
-}
-
-/// Whether a person is asked for something, or something went wrong.
-pub fn attention(s: &StackSummary) -> bool {
-    s.standing.state <= State::NeedsYou
 }
 
 /// `4 resources changed outside Buckle`.
@@ -42,7 +39,9 @@ pub fn drift_text(n: usize) -> String {
 pub fn what(s: &StackSummary) -> What {
     use HostRolloutState as S;
     let entry = s.rollout.as_ref().map(|r| &r.entry);
-    if s.lock.as_ref().is_some_and(|l| !l.online && !l.finished) {
+    if s.lock.as_ref().is_some_and(|l| l.unsure) {
+        What::Cut
+    } else if s.lock.as_ref().is_some_and(|l| !l.online && !l.finished) {
         What::Stranded
     } else if entry.is_some_and(|e| e.needs_approval && e.standing.state == State::NeedsYou) {
         What::NeedsApproval
@@ -91,7 +90,7 @@ pub fn actions(s: &StackSummary) -> Vec<StackAction> {
     let mut out = Vec::new();
     match what(s) {
         What::NeedsApproval => out.push(A::Approve),
-        What::Stranded => out.push(A::Unlock),
+        What::Cut | What::Stranded => out.push(A::Unlock),
         What::Drifted => out.push(A::Repair),
         _ => {}
     }
@@ -100,9 +99,6 @@ pub fn actions(s: &StackSummary) -> Vec<StackAction> {
     }
     if checkable {
         out.push(A::CheckDrift);
-    }
-    if s.applied_revision.is_some() && s.rollout.is_none() && !out.contains(&A::Repair) {
-        out.push(A::Repair);
     }
     // A lock is taken away only where nothing says its run is going on.
     if s.lock.as_ref().is_some_and(|l| l.finished) {
@@ -119,13 +115,6 @@ pub fn changes_stacks(event: &LiveEvent) -> bool {
         LiveEvent::RolloutChanged { rollout } => super::tone::rollout_finished(rollout.state),
         _ => false,
     }
-}
-
-pub fn search_matches(s: &StackSummary, q: &str) -> bool {
-    let q = q.trim().to_lowercase();
-    [&s.name, &s.info.description, &s.info.runner]
-        .into_iter()
-        .any(|t| t.to_lowercase().contains(&q))
 }
 
 /// A resource, by its address inside its module.
@@ -291,23 +280,6 @@ fn write_list(out: &mut String, items: &[Value], depth: usize) {
     out.push_str(&format!("{}]", "  ".repeat(depth)));
 }
 
-/// `stack git-tool-site, workload ghost`.
-pub fn readers_text(readers: &[StackReader]) -> String {
-    let parts: Vec<String> = readers
-        .iter()
-        .map(|r| format!("{} {}", reader_kind(r.kind), r.name))
-        .collect();
-    parts.join(", ")
-}
-
-pub fn reader_kind(kind: StackReaderKind) -> &'static str {
-    match kind {
-        StackReaderKind::Stack => "stack",
-        StackReaderKind::Module => "host unit",
-        StackReaderKind::Workload => "workload",
-    }
-}
-
 /// Whether the stack has published `o`.
 pub fn published(o: &StackOutputView) -> bool {
     o.value.is_some() || o.fingerprint.is_some()
@@ -322,6 +294,7 @@ mod tests {
 
     fn stack() -> StackSummary {
         StackSummary {
+            listed: None,
             standing: Default::default(),
             name: "dns".into(),
             info: StackInfo {
@@ -355,6 +328,7 @@ mod tests {
             since: Utc::now(),
             finished,
             online,
+            unsure: false,
         })
     }
 
@@ -373,21 +347,26 @@ mod tests {
             drift: vec![drift],
             ..stack()
         };
-        let cases: [(StackSummary, Change, What, StackAction); 6] = [
-            (stack(), |_| {}, What::Settled, StackAction::CheckDrift),
+        let cases: [(StackSummary, Change, What, Option<StackAction>); 6] = [
+            (
+                stack(),
+                |_| {},
+                What::Settled,
+                Some(StackAction::CheckDrift),
+            ),
             (
                 stack(),
                 |s| s.lock = lock(true, false),
                 What::Settled,
-                StackAction::CheckDrift,
+                Some(StackAction::CheckDrift),
             ),
             (
                 drifted.clone(),
                 |s| s.lock = lock(false, false),
                 What::Stranded,
-                StackAction::Unlock,
+                Some(StackAction::Unlock),
             ),
-            (drifted, |_| {}, What::Drifted, StackAction::Repair),
+            (drifted, |_| {}, What::Drifted, Some(StackAction::Repair)),
             (
                 stack(),
                 |s| {
@@ -395,19 +374,19 @@ mod tests {
                     s.applied_revision = None;
                 },
                 What::Settled,
-                StackAction::PushState,
+                Some(StackAction::PushState),
             ),
             (
                 stack(),
                 |s| s.waiting = Some("pi-1 is offline".into()),
                 What::Settled,
-                StackAction::Repair,
+                None,
             ),
         ];
         for (mut s, change, what, first) in cases {
             change(&mut s);
             assert_eq!(super::what(&s), what);
-            assert_eq!(actions(&s).first(), Some(&first), "{what:?}");
+            assert_eq!(actions(&s).first().copied(), first, "{what:?}");
         }
     }
 

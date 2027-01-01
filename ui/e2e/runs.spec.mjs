@@ -13,21 +13,21 @@ const module = (scope, name) => scope.locator(`.run-module[data-module="${name}"
 // On the host page the run lives in the Units card: a row per module
 // with what the run did to it, opened to its steps.
 const card = (page) => page.locator("#units");
-const row = (scope, name) => scope.locator(`tr[data-module="${name}"]`);
+const row = (scope, name) => scope.locator(`tr[data-unit="host/${name}"]`);
 const detail = (scope, name) => scope.locator(`tr[data-detail-of="${name}"]`);
-const ran = (scope, name) => row(scope, name).getByTestId("workload-run");
+const ran = (scope, name) => row(scope, name).getByTestId("unit-run");
 
 describe("a host's latest run", () => {
   test("lists every module with what the run did, and opens a failed module on its error", async () => {
-    const { page, close } = await open("/hosts/pi-5");
+    const { page, close } = await open("/targets/pi-5");
     assert.equal(await heading(page), "pi-5");
     const report = card(page);
     await report.locator(".run").waitFor();
     assert.equal(await report.locator(".run").getAttribute("data-state"), "failed");
 
-    // The run's modules first, in plan order, with their states.
-    const modules = await report.locator("tr[data-module]").evaluateAll((els) => els.map((e) => e.dataset.module));
-    assert.deepEqual(modules.slice(0, 5), ["common", "tailscale", "docker", "nomad", "otel_ebpf_profiler"]);
+    // What failed first, then the run's modules in plan order, with their states.
+    const modules = await report.locator("tr[data-unit]").evaluateAll((els) => els.map((e) => e.dataset.unit.split("/")[1]));
+    assert.deepEqual(modules.slice(0, 5), ["nomad", "common", "tailscale", "docker", "otel_ebpf_profiler"]);
     const states = {};
     for (const m of modules.slice(0, 5)) states[m] = await ran(report, m).getAttribute("data-run-state");
     assert.deepEqual(states, {
@@ -72,7 +72,7 @@ describe("a host's latest run", () => {
   });
 
   test("opens and closes a module", async () => {
-    const { page, close } = await open("/hosts/pi-5");
+    const { page, close } = await open("/targets/pi-5");
     const report = card(page);
     await report.locator(".run").waitFor();
     await row(report, "common").click();
@@ -85,7 +85,7 @@ describe("a host's latest run", () => {
   });
 
   test("loads an older run from the picker, and goes back to the newest", async () => {
-    const { page, close } = await open("/hosts/pi-5");
+    const { page, close } = await open("/targets/pi-5");
     const report = card(page);
     await report.locator(".run").waitFor();
     const picker = page.getByLabel("Run to show");
@@ -109,7 +109,7 @@ describe("a host's latest run", () => {
   });
 
   test("a run started on the host itself is marked local with who ran it, and is not the run the card follows", async () => {
-    const { page, close } = await open("/hosts/pi-3");
+    const { page, close } = await open("/targets/pi-3");
     const report = card(page);
     await report.locator(".run").waitFor();
     assert.notEqual(await report.locator(".run").getAttribute("data-run"), "local-pi-3", "the fleet's latest apply shows first");
@@ -127,7 +127,7 @@ describe("a host's latest run", () => {
   });
 
   test("blocked steps make a run that needs attention, with the reason as a warning", async () => {
-    const { page, close } = await open("/hosts/edge-1");
+    const { page, close } = await open("/targets/edge-1");
     const report = card(page);
     await report.locator(".run").waitFor();
     assert.equal(await report.locator(".run").getAttribute("data-state"), "needs-attention");
@@ -140,7 +140,7 @@ describe("a host's latest run", () => {
   });
 
   test("a run list that cannot be read says so, and the run still shows", async () => {
-    const { page, close } = await open("/hosts/pi-5", { flags: "runs=fail" });
+    const { page, close } = await open("/targets/pi-5", { flags: "runs=fail" });
     const report = card(page);
     await report.locator(".run").waitFor();
     const error = report.getByRole("alert").filter({ hasText: "The runs could not be listed." });
@@ -151,14 +151,14 @@ describe("a host's latest run", () => {
   });
 
   test("a host without runs says so", async () => {
-    const { page, close } = await open("/hosts/rpi-new");
-    await card(page).getByText("Nothing managed yet").waitFor();
+    const { page, close } = await open("/targets/rpi-new");
+    await card(page).getByText("No units").waitFor();
     await page.getByText("No runs yet").waitFor();
     await close();
   });
 
   test("shows each module's health over the run, worst per slice, with the checks on hover", async () => {
-    const { page, close } = await open("/hosts/pi-1");
+    const { page, close } = await open("/targets/pi-1");
     // The bar sits in the module's run cell, beside its changes.
     const cell = ran(card(page), "nomad");
     const nomad = cell.locator(".hbar");
@@ -235,7 +235,7 @@ describe("a host's run in a rollout", () => {
 
 describe("live run updates", () => {
   test("the host page follows the run step by step until it succeeds", async () => {
-    const { page, close } = await open("/hosts/pi-4", { flags: "live" });
+    const { page, close } = await open("/targets/pi-4", { flags: "live" });
     const report = card(page);
     await report.locator(".run").waitFor();
     // The module being applied is open.

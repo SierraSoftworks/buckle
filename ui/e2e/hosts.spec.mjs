@@ -7,7 +7,7 @@ import { act, assert, eventually, heading, offered, open } from "./helpers.mjs";
 
 describe("host labels", () => {
   test("the preview of groups and phase follows the labels as they are typed", async () => {
-    const { page, close } = await open("/hosts/pi-2");
+    const { page, close } = await open("/targets/pi-2");
     assert.equal(await heading(page), "pi-2");
     const phase = page.getByTestId("preview-phase");
     await eventually(async () => assert.equal((await phase.textContent()).trim(), "home"));
@@ -42,7 +42,7 @@ describe("host labels", () => {
 
 describe("host notes", () => {
   test("notes save themselves once typing pauses, and when the box loses focus", async () => {
-    const { page, close } = await open("/hosts/pi-2");
+    const { page, close } = await open("/targets/pi-2");
     const notes = page.getByRole("textbox", { name: "Notes" });
     const status = page.getByTestId("notes-status");
     await notes.fill("Swapped the SD card.");
@@ -52,7 +52,7 @@ describe("host notes", () => {
     await eventually(async () => assert.match(await status.textContent(), /^Saved$/));
     // Typing left unsaved is saved on the way out, and is there on the way back.
     await notes.pressSequentially(" Done.", { delay: 20 });
-    await page.getByRole("link", { name: "Hosts" }).first().click();
+    await page.getByRole("link", { name: "Targets" }).first().click();
     await page.locator('tr[data-host="pi-2"]').getByRole("link", { name: "pi-2", exact: true }).click();
     await eventually(async () =>
       assert.equal(await page.getByRole("textbox", { name: "Notes" }).inputValue(), "Swapped the SD card. Again. Done."),
@@ -63,7 +63,7 @@ describe("host notes", () => {
 
 describe("hosts table", () => {
   test("a host's name summarises it on hover, and its row opens it", async () => {
-    const { page, close } = await open("/hosts");
+    const { page, close } = await open("/targets");
     const row = page.locator('tr[data-host="hz-3"]');
     await row.getByRole("link", { name: "hz-3", exact: true }).hover();
     const card = page.getByTestId("host-card");
@@ -76,8 +76,8 @@ describe("hosts table", () => {
 });
 
 describe("registration and removal", () => {
-  test("a pending registration is approved from the hosts page", async () => {
-    const { page, close } = await open("/hosts");
+  test("a pending registration is approved from the targets page", async () => {
+    const { page, close } = await open("/targets");
     const banner = page.getByTestId("pending-registrations");
     await banner.getByRole("button", { name: "Approve…" }).click();
     // The fleet reserves `zone`: the server sets it, and the host needs one to join.
@@ -98,7 +98,7 @@ describe("registration and removal", () => {
   });
 
   test("a host shows what the server verified of it, and a reserved label changes but never goes", async () => {
-    const { page, close } = await open("/hosts/pi-2");
+    const { page, close } = await open("/targets/pi-2");
     assert.match(await page.getByTestId("verified-tags").textContent(), /tag:buckle/);
     const zone = page.getByRole("textbox", { name: "Reserved label zone" });
     assert.equal(await zone.inputValue(), "internal");
@@ -114,7 +114,7 @@ describe("registration and removal", () => {
   });
 
   test("a pending host says which reserved label it still needs", async () => {
-    const { page, close } = await open("/hosts/rpi-new");
+    const { page, close } = await open("/targets/rpi-new");
     const row = page.getByTestId("reserved-labels").locator('[data-label="zone"]');
     assert.equal(await row.getAttribute("data-set"), "false");
     assert.match(await row.textContent(), /needs a value/);
@@ -123,7 +123,7 @@ describe("registration and removal", () => {
   });
 
   test("an agent upgrade is asked for and shown on the host", async () => {
-    const { page, close } = await open("/hosts/lab-3");
+    const { page, close } = await open("/targets/lab-3");
     await page.getByRole("button", { name: "Upgrade agent…" }).click();
     const dialog = page.getByRole("alertdialog", { name: "Upgrade lab-3's agent" });
     assert.equal(await dialog.getByRole("textbox", { name: "Version" }).inputValue(), "2.0.0-dev.5");
@@ -133,8 +133,8 @@ describe("registration and removal", () => {
     await close();
   });
 
-  test("every agent behind the server is upgraded from the hosts page", async () => {
-    const { page, close } = await open("/hosts");
+  test("every agent behind the server is upgraded from the targets page", async () => {
+    const { page, close } = await open("/targets");
     await page.getByRole("button", { name: "Upgrade all agents…" }).click();
     const dialog = page.getByRole("alertdialog", { name: "Upgrade agents to 2.0.0-dev.5" });
     assert.match(await dialog.getByTestId("upgrade-all-hosts").textContent(), /lab-3 from 2\.0\.0-dev\.3/);
@@ -147,7 +147,7 @@ describe("registration and removal", () => {
   });
 
   test("removing a host needs its name typed", async () => {
-    const { page, close } = await open("/hosts/lab-4");
+    const { page, close } = await open("/targets/lab-4");
     await act(page.getByTestId("host-actions"), "Remove…");
     const dialog = page.getByRole("alertdialog", { name: "Remove lab-4" });
     const remove = dialog.getByRole("button", { name: "Remove lab-4" });
@@ -155,8 +155,8 @@ describe("registration and removal", () => {
     assert.ok(await remove.isDisabled());
     await dialog.getByRole("textbox", { name: /Type/ }).fill("lab-4");
     await remove.click();
-    assert.equal(await heading(page), "Hosts");
-    await page.getByTestId("hosts-table").waitFor();
+    assert.equal(await heading(page), "Targets");
+    await page.getByTestId("targets-table").waitFor();
     assert.equal(await page.locator('tr[data-host="lab-4"]').count(), 0);
     await close();
   });
@@ -164,8 +164,8 @@ describe("registration and removal", () => {
 
 describe("add an agent", () => {
   test("the wizard turns a platform, method and labels into a join command", async () => {
-    const { page, close } = await open("/hosts");
-    await act(page.getByTestId("hosts-actions"), "Add an agent…");
+    const { page, close } = await open("/targets");
+    await act(page.getByTestId("targets-actions"), "Add an agent…");
     const wizard = page.getByRole("dialog", { name: "Add an agent" });
     const next = wizard.getByRole("button", { name: "Next" });
     assert.ok(await next.isDisabled(), "a platform is chosen first");
@@ -195,15 +195,15 @@ describe("add an agent", () => {
   });
 
   test("over Tailscale the command joins the tailnet with the chosen tags", async () => {
-    const { page, close } = await open("/hosts");
-    await act(page.getByTestId("hosts-actions"), "Add an agent…");
+    const { page, close } = await open("/targets");
+    await act(page.getByTestId("targets-actions"), "Add an agent…");
     const wizard = page.getByRole("dialog", { name: "Add an agent" });
     await wizard.getByRole("radio", { name: /Linux/ }).click();
     await wizard.getByRole("button", { name: "Next" }).click();
     await wizard.getByRole("button", { name: "tag:edge" }).click();
     await wizard.getByLabel("Reserved label zone").fill("public");
     await wizard.getByRole("button", { name: "Continue in Tailscale" }).click();
-    // The demo's consent returns at once, as Tailscale would to /hosts?join=….
+    // The demo's consent returns at once, as Tailscale would to /targets?join=….
     const command = await wizard.getByTestId("join-command").textContent();
     for (const want of [/install\.sh \| sudo sh/, /--tailscale-auth-key/, /tag:buckle,tag:edge/]) assert.match(command, want);
     assert.match(page.url(), /join=demo-linux/);
@@ -213,17 +213,17 @@ describe("add an agent", () => {
   });
 
   test("viewers are not offered the wizard", async () => {
-    const { page, close } = await open("/hosts", { flags: "role=viewer" });
-    await page.getByTestId("hosts-table").waitFor();
-    assert.equal(await page.getByTestId("hosts-actions").count(), 0);
+    const { page, close } = await open("/targets", { flags: "role=viewer" });
+    await page.getByTestId("targets-table").waitFor();
+    assert.equal(await page.getByTestId("targets-actions").count(), 0);
     await close();
   });
 });
 
 describe("actions", () => {
   test("an action runs at once, and one asking for confirmation takes a reason first", async () => {
-    const { page, close } = await open("/hosts/lab-3");
-    // The host's head lists its modules' actions in a section, each named
+    const { page, close } = await open("/targets/lab-3");
+    // The host's head lists its units' actions in a section, each named
     // first with its module after it.
     const actions = page.getByTestId("host-actions");
     const { face, menu } = await offered(actions);
@@ -251,12 +251,12 @@ describe("actions", () => {
 
 describe("action rollouts", () => {
   test("Run action… on Hosts picks a module action and its hosts, and opens the rollout it starts", async () => {
-    const { page, close } = await open("/hosts");
-    await act(page.getByTestId("hosts-actions"), "Run action…");
+    const { page, close } = await open("/targets");
+    await act(page.getByTestId("targets-actions"), "Run action…");
     const dialog = page.getByRole("alertdialog", { name: "Run a unit's action across hosts" });
     const action = dialog.getByRole("combobox", { name: "Action" });
     await eventually(async () => assert.ok((await action.locator("option").count()) > 0));
-    // Workloads' actions run from the Workloads pages instead.
+    // The actions of a cluster's units run from their own pages instead.
     const options = await action.locator("option").allTextContents();
     assert.ok(options.every((o) => !/^(atuin|paste|postgresql) ·/.test(o)), options.join(", "));
     await action.selectOption({ label: "common · Upgrade packages" });
@@ -269,28 +269,20 @@ describe("action rollouts", () => {
     await close();
   });
 
-  test("Clusters offer no fleet-wide Run action", async () => {
-    const { page, close } = await open("/clusters");
-    const { face, menu } = await offered(page.getByTestId("clusters-actions"));
-    assert.ok(![face, ...menu].includes("Run action…"));
-    await close();
-  });
-
   for (const [path, split] of [
-    ["/workloads", (page) => page.getByTestId("workload-actions-paste")],
-    ["/workloads/paste", (page) => page.getByTestId("workload-actions")],
+    ["/units/nomad/paste", (page) => page.getByTestId("unit-actions")],
   ]) {
-    test(`a workload's action rolls out across its placements from ${path}`, async () => {
+    test(`a unit's action rolls out to each of its targets from ${path}`, async () => {
       const { page, close } = await open(path);
       const { face, menu } = await offered(split(page));
       assert.equal(face, "Restart…");
       assert.ok(menu.includes("Stop…"), menu.join(", "));
       await act(split(page), "Restart…");
-      const dialog = page.getByRole("alertdialog", { name: "Restart paste on every cluster" });
+      const dialog = page.getByRole("alertdialog", { name: "Restart nomad/paste on every target" });
       await eventually(async () =>
-        assert.match(await dialog.getByTestId("workload-rollout-targets").textContent(), /Runs on .*home-nomad/),
+        assert.match(await dialog.getByTestId("unit-rollout-targets").textContent(), /Runs on .*home-nomad/),
       );
-      await dialog.getByRole("button", { name: /^Run Restart on \d+ clusters?$/ }).click();
+      await dialog.getByRole("button", { name: /^Run Restart on \d+ targets?$/ }).click();
       await page.getByTestId("rollout-action").waitFor();
       assert.match(await page.getByTestId("rollout-action").textContent(), /Restart/);
       await close();
@@ -298,7 +290,7 @@ describe("action rollouts", () => {
   }
 
   test("a Nomad task action asks where it runs and runs there, without a note", async () => {
-    const { page, close } = await open("/workloads/postgresql?cluster=home-nomad");
+    const { page, close } = await open("/units/nomad/postgresql?target=home-nomad");
     await act(page.getByTestId("actions-home-nomad-postgresql"), "vacuum…");
     const dialog = page.getByRole("alertdialog", { name: "vacuum on home-nomad" });
     const picker = dialog.getByTestId("action-instances");
@@ -310,19 +302,19 @@ describe("action rollouts", () => {
   });
 
   test("a placement's row still runs its action on that cluster alone", async () => {
-    const { page, close } = await open("/workloads/paste?cluster=home-nomad");
+    const { page, close } = await open("/units/nomad/paste?target=home-nomad");
     const { face } = await offered(page.getByTestId("actions-home-nomad-paste"));
     assert.equal(face, "Restart");
     await close();
   });
 });
 
-describe("suspending a module or a workload", () => {
+describe("suspending a unit", () => {
   const toast = (page, text) => page.getByRole("status").filter({ hasText: text }).waitFor();
 
-  test("a module is suspended with a reason and a review day, reads as suspended, and is resumed", async () => {
-    const { page, close } = await open("/hosts/pi-2");
-    const row = page.locator('tr[data-module="nomad"]');
+  test("a host's unit is suspended with a reason and a review day, reads as suspended, and is resumed", async () => {
+    const { page, close } = await open("/targets/pi-2");
+    const row = page.locator('tr[data-unit="host/nomad"]');
     const actions = page.getByTestId("actions-nomad");
     const head = async () => (await offered(page.getByTestId("host-actions"))).menu.some((m) => m.startsWith("Restart Nomad"));
     assert.ok(await head(), "its action is offered while it runs");
@@ -356,23 +348,23 @@ describe("suspending a module or a workload", () => {
     await close();
   });
 
-  test("a workload is suspended on one cluster from its row there", async () => {
-    const { page, close } = await open("/clusters/home-nomad");
-    await act(page.getByTestId("workloads").getByTestId("actions-paste"), "Suspend…");
+  test("a cluster's unit is suspended on one cluster from its row there", async () => {
+    const { page, close } = await open("/targets/home-nomad");
+    await act(page.getByTestId("units").getByTestId("actions-paste"), "Suspend…");
     const dialog = page.getByRole("alertdialog", { name: "Suspend paste on home-nomad" });
     assert.match(await dialog.textContent(), /Its jobs on this cluster are stopped/);
     await dialog.getByRole("textbox", { name: /Reason/ }).fill("CVE in the image");
     await dialog.getByRole("button", { name: "Suspend", exact: true }).click();
     await toast(page, "paste is suspended on home-nomad.");
-    const row = page.locator('tr[data-workload="paste"]');
+    const row = page.locator('tr[data-unit="nomad/paste"]');
     await eventually(async () => assert.equal(await row.getAttribute("data-state"), "suspended"));
     // Its page shows the placement the same way, with the others untouched.
-    await row.getByRole("link", { name: "paste", exact: true }).click();
+    await row.getByRole("link", { name: "nomad/paste", exact: true }).click();
     const placements = page.getByTestId("placements");
     await eventually(async () =>
-      assert.equal(await placements.locator('tr[data-workload="paste"][data-host="home-nomad"]').getAttribute("data-state"), "suspended"),
+      assert.equal(await placements.locator('tr[data-unit="nomad/paste"][data-host="home-nomad"]').getAttribute("data-state"), "suspended"),
     );
-    assert.notEqual(await placements.locator('tr[data-workload="paste"][data-host="lab-nomad"]').getAttribute("data-state"), "suspended");
+    assert.notEqual(await placements.locator('tr[data-unit="nomad/paste"][data-host="lab-nomad"]').getAttribute("data-state"), "suspended");
     await close();
   });
 
@@ -381,15 +373,15 @@ describe("suspending a module or a workload", () => {
     const unit = page.getByTestId("suspended-units").locator('tr[data-unit="backup"][data-host="lab-2"]');
     const text = await unit.textContent();
     for (const want of [/backup target is being migrated/, /ada@example\.com/, /review on \d{4}-\d\d-\d\d/]) assert.match(text, want);
-    await unit.getByRole("link", { name: "backup", exact: true }).click();
-    assert.equal(await heading(page), "lab-2");
-    assert.equal(await page.locator('tr[data-module="backup"]').getAttribute("data-state"), "suspended");
+    await unit.getByRole("link", { name: "host/backup", exact: true }).click();
+    assert.equal(await heading(page), "host/backup");
+    assert.equal(await page.locator('tr[data-unit="host/backup"][data-host="lab-2"]').getAttribute("data-state"), "suspended");
     await close();
   });
 
   test("viewers see what is suspended, without the controls", async () => {
-    const { page, close } = await open("/hosts/lab-2", { flags: "role=viewer" });
-    const row = page.locator('tr[data-module="backup"]');
+    const { page, close } = await open("/targets/lab-2", { flags: "role=viewer" });
+    const row = page.locator('tr[data-unit="host/backup"]');
     assert.equal(await row.getAttribute("data-state"), "suspended");
     assert.equal(await page.getByTestId("actions-backup").count(), 0);
     await close();
@@ -400,10 +392,10 @@ describe("drift checks", () => {
   const toast = (page, text) => page.getByRole("status").filter({ hasText: text }).waitFor();
 
   for (const [path, split, name] of [
-    ["/hosts/pi-1", "host-actions", "pi-1"],
-    ["/clusters/home-nomad", "cluster-actions", "home-nomad"],
+    ["/targets/pi-1", "host-actions", "pi-1"],
+    ["/targets/home-nomad", "cluster-actions", "home-nomad"],
   ]) {
-    test(`${name}'s head checks it for drift, and its summary says when`, async () => {
+    test(`${name}'s head checks it for drift, and its details say when`, async () => {
       const { page, close } = await open(path);
       const actions = page.getByTestId(split);
       await act(actions, "Check drift");
@@ -413,19 +405,19 @@ describe("drift checks", () => {
     });
   }
 
-  test("a workload is checked on every placement from its head, or on one from its row", async () => {
-    const { page, close } = await open("/workloads/paste?cluster=home-nomad");
+  test("a unit is checked on every target from its head, or on one from its row", async () => {
+    const { page, close } = await open("/units/nomad/paste?target=home-nomad");
     const asked = page.getByRole("status").filter({ hasText: /Asked (home-nomad|\d+ clusters) to check paste for drift\./ });
-    await act(page.getByTestId("workload-actions"), "Check drift");
+    await act(page.getByTestId("unit-actions"), "Check drift");
     await asked.first().waitFor();
     await act(page.getByTestId("actions-home-nomad-paste"), "Check drift");
     await eventually(async () => assert.equal(await asked.count(), 2));
     await close();
   });
 
-  test("a cluster's workload rows check their own placement", async () => {
-    const { page, close } = await open("/clusters/home-nomad");
-    await act(page.getByTestId("workloads").getByTestId("actions-paste"), "Check drift");
+  test("a cluster's rows check their own unit", async () => {
+    const { page, close } = await open("/targets/home-nomad");
+    await act(page.getByTestId("units").getByTestId("actions-paste"), "Check drift");
     await toast(page, "Asked home-nomad to check paste for drift.");
     await close();
   });

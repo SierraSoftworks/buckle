@@ -66,8 +66,10 @@ impl Controller {
         if let Some(scope) = &live.record.runtime.repair {
             selected.retain(|(stack, _)| {
                 let name = &stack.config.name;
-                scope.covers(&buckle_core::stacks::target(name), name)
-                    && self.applied_stack(name).is_some()
+                scope.covers(
+                    &buckle_core::stacks::target(name),
+                    &stack.config.path().to_string(),
+                ) && self.applied_stack(name).is_some()
             });
             out.untargeted.retain(|target| scope.covers_target(target));
             let rows = selected

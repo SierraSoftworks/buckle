@@ -65,6 +65,11 @@ pub fn drift_panel(props: &DriftPanelProps) -> Html {
     }
 }
 
+/// Each resource of a unit that differs, with how.
+pub fn drift_items(drift: &[DriftItem], now: DateTime<Utc>) -> Html {
+    html! { <>{ for drift.iter().map(|i| item(i, now)) }</> }
+}
+
 fn item(item: &DriftItem, now: DateTime<Utc>) -> Html {
     html! {
         <div class="drift">

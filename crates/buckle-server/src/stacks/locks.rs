@@ -17,7 +17,7 @@ const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 pub(super) const PREFIX: &str = "stack.lock/";
 
 /// Where the unit's lock is kept.
-pub(super) fn record(unit: &str) -> String {
+pub(crate) fn record(unit: &str) -> String {
     format!("{PREFIX}{unit}")
 }
 
@@ -241,12 +241,14 @@ impl States {
 
     async fn mark(&self, unit: &str, holder: &Holder, mark: fn(&mut Lock)) -> Result<()> {
         let (key, holder) = (record(unit), holder.clone());
+        let target = buckle_core::stacks::target(unit);
         let marked = self.store.call(move |db| {
             let Some(mut lock) = still_held(db, &key, &holder)? else {
                 return Ok(());
             };
             mark(&mut lock);
-            db.kv().set(&key, &encode(&lock))
+            db.kv().set(&key, &encode(&lock))?;
+            db.placements().restate(&target, None)
         });
         Ok(marked.await?)
     }
@@ -359,9 +361,11 @@ impl States {
             detail: Some(serde_json::json!({ "lock": lock, "reason": reason })),
             trace_id: None,
         };
+        let target = buckle_core::stacks::target(unit);
         self.store
             .call(move |db| {
                 db.kv().delete(&key)?;
+                db.placements().restate(&target, None)?;
                 db.audit().add(&entry)
             })
             .await?;

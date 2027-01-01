@@ -1,5 +1,5 @@
-//! A Terraform stack's page: where it stands (and what keeps it there, as a
-//! banner), who runs it, where its state is, what it needs and what needs
+//! A Terraform unit's page: where it stands (and what keeps it there, as a
+//! banner), who serves it, where its state is, what it needs and what needs
 //! it; what it publishes, each output with what reads it; what it manages,
 //! by module, with what the rollout in progress would do to each; the runs
 //! that changed its state; and its recent runs, each opening to its report.
@@ -7,16 +7,15 @@
 use std::collections::BTreeMap;
 
 use buckle_api::{
-    HostDetail, StackDetail, StackOutputView, StackReader, StackReaderKind, StackRemoval,
-    StackState, StackSummary,
+    HostDetail, StackDetail, StackOutputView, StackRemoval, StackState, StackSummary,
 };
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 
 use super::host::{NotesEditor, check_row, runs};
-use super::stacks::rollout_link;
 use crate::api::{self, ApiError};
 use crate::app::{Route, use_auth};
+use crate::components::list::stale;
 use crate::components::revision::RevisionAsk;
 use crate::components::ui::{Badge, HoverTip, Note, NoteKind, StatusLine, facts_list};
 use crate::components::{
@@ -24,32 +23,45 @@ use crate::components::{
     RunReportView, StackButton, icons, need, use_stack_actions, use_stack_changes,
 };
 use crate::hooks::{RunSource, use_fetch, use_live_value, use_now, use_run_report};
-use crate::logic::format::{commit, config_duration, count, relative, timestamp};
+use crate::logic::format::{commit, config_duration, count, relative, rollout_label, timestamp};
 use crate::logic::live::{apply_fleet, apply_host_detail};
 use crate::logic::stacks::{
-    ModuleResources, StackAction, What, by_module, drift_text, hcl, planned, published,
-    reader_kind, readers_text, what,
+    ModuleResources, StackAction, What, by_module, drift_text, hcl, planned, published, what,
 };
 use crate::logic::units::stack_target;
+use crate::pages::target::of_terraform;
 
 #[derive(Properties, PartialEq)]
 pub struct Props {
     pub name: String,
 }
 
-#[function_component(StackPage)]
-pub fn stack_page(props: &Props) -> Html {
+#[function_component(TerraformPage)]
+pub fn terraform_page(props: &Props) -> Html {
     let now = use_now(15);
     let auth = use_auth();
     let target = stack_target(&props.name);
+    let path = format!("terraform/{}", props.name);
     let data = use_fetch(
         props.name.clone(),
         |name| async move { api::stack(&name).await },
     );
     use_stack_changes(&data);
-    let record = use_fetch(target.clone(), |id| async move { api::host(&id).await });
+    // The server has a record of it once an agent worked on it.
+    let worked = data.value().is_some_and(|d| d.summary.host.is_some());
+    let record = use_fetch(worked.then(|| target.clone()), |id| async move {
+        match id {
+            Some(id) => api::host(&id).await.map(Some),
+            None => Ok(None),
+        }
+    });
     use_stack_changes(&record);
-    let record = use_live_value(&record, apply_host_detail);
+    let record = use_live_value(&record, |d: &mut Option<HostDetail>, e| {
+        if let Some(d) = d {
+            apply_host_detail(d, e)
+        }
+    })
+    .flatten();
     let fleet = use_fetch((), |_| api::fleet());
     let fleet = use_live_value(&fleet, apply_fleet);
     // Its plan in the rollout in progress, fetched again with a new one.
@@ -71,13 +83,17 @@ pub fn stack_page(props: &Props) -> Html {
         });
     }
 
-    let Some(d) = data.value() else {
+    let missing = matches!(&data.error, Some(ApiError::NotFound(_)));
+    let Some(d) = data.value().filter(|_| !missing) else {
         return html! {
             <div class="page">
-                <PageHead title={props.name.clone()} />
+                <PageHead title={path.clone()} />
                 { match &data.error {
+                    Some(_) if missing => html! {
+                        <Empty title="No such unit" message="The repository has no unit at this path, and nothing of it is left." />
+                    },
                     Some(e) => html! { <ErrorState error={e.clone()} retry={data.reload.clone()} /> },
-                    None => html! { <Loading label="Loading the stack…" /> },
+                    None => html! { <Loading label="Loading the unit…" /> },
                 } }
             </div>
         };
@@ -96,18 +112,17 @@ pub fn stack_page(props: &Props) -> Html {
     });
     let subtitle = html! {
         <div class="rollout-meta">
-            <Badge>{ "stack" }</Badge>
             <StatusLine of={s.standing.clone()} />
             <span class="muted">
                 if s.rollout.is_some() { { rollout_link(s) }{ " · " } }
-                { format!("runs on {}", s.info.runner) }
+                { "on " }<RouteLink to={Route::target(&s.info.runner)} query={of_terraform()} classes="mono">{ s.info.runner.clone() }</RouteLink>
             </span>
         </div>
     };
     let page_actions = html! { <>
         <Refresh loading={data.loading} reload={data.reload.clone()} />
         if admin {
-            <StackButton stack={s.clone()} on_ask={actions.on_ask.clone()} testid="stack-actions" />
+            <StackButton stack={s.clone()} on_ask={actions.on_ask.clone()} testid="unit-actions" />
         } else {
             { crate::components::actions::audit_link(&target) }
         }
@@ -118,12 +133,13 @@ pub fn stack_page(props: &Props) -> Html {
         .unwrap_or_default();
 
     html! {
-        <div class="page page--wide stack-page" data-testid="stack-page">
-            <PageHead title={s.name.clone()} {subtitle} actions={page_actions} />
+        <div class="page page--wide stack-page" data-testid="unit-page">
+            <PageHead title={path} {subtitle} actions={page_actions} />
+            { stale(&data) }
             { banner(s, now) }
             if !s.drift.is_empty() { { drift(s, now, on_repair) } }
             <div class="grid grid--host">
-                <Panel title="Summary" class="panel--sections">
+                <Panel title="Details" class="panel--sections">
                     { summary(d, host, now) }
                     <NotesEditor id={target.clone()} notes={s.notes.clone()} {admin} on_saved={data.reload.clone()} embedded=true />
                 </Panel>
@@ -152,15 +168,21 @@ pub fn stack_page(props: &Props) -> Html {
 /// What keeps the stack where it is, where that calls for someone.
 fn banner(s: &StackSummary, now: DateTime<Utc>) -> Html {
     match (what(s), &s.lock, &s.waiting) {
+        (What::Cut, Some(lock), _) => html! {
+            <Note kind={NoteKind::Danger} testid="tf-locked">
+                <strong>{ format!("Its last {} was cut off.", lock.operation) }</strong>
+                { format!(" {} lost it after it had begun, {}, so what it changed may be missing from the state. Look at the run below and at what it manages, then unlock it: the next plan compares the two.", lock.host, relative(lock.since, now)) }
+            </Note>
+        },
         (What::Stranded, Some(lock), _) => html! {
-            <Note kind={NoteKind::Danger} testid="stack-locked">
+            <Note kind={NoteKind::Danger} testid="tf-locked">
                 <strong>{ format!("{} went offline during an {}.", lock.host, lock.operation) }</strong>
-                { format!(" It took the lock {}, and no other host runs the stack until that is released. When the host returns, it hands over the state it kept and the lock is released. Unlock the stack only if the host is gone for good.", relative(lock.since, now)) }
+                { format!(" It took the lock {}, and no other agent works on the unit until that is released. When the host returns, it hands over the state it kept and the lock is released. Unlock it only if the host is gone for good.", relative(lock.since, now)) }
             </Note>
         },
         (What::Settled, _, Some(why)) => html! {
-            <Note kind={NoteKind::Warn} testid="stack-waiting">
-                <strong>{ "No host can run it." }</strong>{ format!(" {why}.") }
+            <Note kind={NoteKind::Warn} testid="tf-waiting">
+                <strong>{ "No agent can serve it." }</strong>{ format!(" {why}.") }
             </Note>
         },
         _ => html! {},
@@ -174,7 +196,7 @@ fn drift(s: &StackSummary, now: DateTime<Utc>, on_repair: Option<Callback<Revisi
         .unwrap_or_default();
     html! {
         <DriftPanel target={stack_target(&s.name)} drift={s.drift.clone()} {now} {on_repair} subtitle={checked}>
-            <Note kind={NoteKind::Warn} testid="stack-drift">
+            <Note kind={NoteKind::Warn} testid="tf-drift">
                 <strong>{ format!("{}.", drift_text(s.drift.len())) }</strong>
                 { format!(" It stays as it is until someone repairs it, or changes terraform/{} to match.", s.name) }
             </Note>
@@ -191,21 +213,15 @@ fn listed(items: impl IntoIterator<Item = Html>) -> Html {
     html! { { for items.enumerate().map(|(i, item)| html! { <>if i > 0 { { ", " } }{ item }</> }) } }
 }
 
-/// What reads or needs a stack: a link where it has a page.
-fn reader(r: &StackReader) -> Html {
-    named(r.kind, &r.name)
-}
-
-fn named(kind: StackReaderKind, name: &str) -> Html {
-    let name = name.to_owned();
-    let to = match kind {
-        StackReaderKind::Stack => Route::Stack { name: name.clone() },
-        StackReaderKind::Workload => Route::Workload { name: name.clone() },
-        StackReaderKind::Module => {
-            return html! { <span class="mono" title="a host unit">{ name }</span> };
-        }
+/// The rollout that it is in, as a link.
+fn rollout_link(s: &StackSummary) -> Html {
+    let Some(r) = &s.rollout else {
+        return html! {};
     };
-    html! { <RouteLink {to} classes="mono" title={reader_kind(kind)}>{ name }</RouteLink> }
+    html! { <>
+        { "in " }
+        <RouteLink to={Route::rollout(&r.id)}>{ format!("rollout {}", rollout_label(&r.id)) }</RouteLink>
+    </> }
 }
 
 fn summary(d: &StackDetail, host: Option<buckle_api::HostSummary>, now: DateTime<Utc>) -> Html {
@@ -213,13 +229,16 @@ fn summary(d: &StackDetail, host: Option<buckle_api::HostSummary>, now: DateTime
     let sub = |text: String| html! { <span class="cell-sub">{ text }</span> };
     let mut rows = vec![
         (
-            "Runner",
+            "Target",
+            html! { <RouteLink to={Route::target(&s.info.runner)} query={of_terraform()} classes="mono">{ s.info.runner.clone() }</RouteLink> },
+        ),
+        (
+            "Served by",
             html! { <>
-                <span class="mono">{ s.info.runner.clone() }</span>
                 { match &s.host {
-                    Some(id) => html! { <>{ " · " }<HostLink id={id.clone()} {host} {now} classes={classes!("mono")} /></> },
-                    None if s.waiting.is_some() => html! { <span class="muted">{ " · no host can run it now" }</span> },
-                    None => html! { <span class="muted">{ " · not run yet" }</span> },
+                    Some(id) => html! { <HostLink id={id.clone()} {host} {now} classes={classes!("mono")} /> },
+                    None if s.waiting.is_some() => html! { <span class="muted">{ "no agent can now" }</span> },
+                    None => html! { <span class="muted">{ "not run yet" }</span> },
                 } }
                 if !s.info.runner_hosts.is_empty() {
                     <span class="cell-sub">{ "chosen from " }<code class="mono small">{ s.info.runner_hosts.clone() }</code></span>
@@ -258,7 +277,7 @@ fn summary(d: &StackDetail, host: Option<buckle_api::HostSummary>, now: DateTime
             },
         ),
         ("Needs", listed(d.needs.iter().map(|n| need(n)))),
-        ("Needed by", listed(d.needed_by.iter().map(reader))),
+        ("Needed by", listed(d.needed_by.iter().map(|n| need(n)))),
         (
             "Drift",
             html! { <span title={s.drift_at.map(timestamp)} data-testid="drift-at">
@@ -280,7 +299,7 @@ fn summary(d: &StackDetail, host: Option<buckle_api::HostSummary>, now: DateTime
         ),
     ];
     if !s.info.description.is_empty() {
-        rows.insert(0, ("Stack", html! { { s.info.description.clone() } }));
+        rows.insert(0, ("About", html! { { s.info.description.clone() } }));
     }
     facts_list(rows)
 }
@@ -290,7 +309,7 @@ fn outputs(outputs: &[StackOutputView]) -> Html {
         return html! { <p class="muted">{ "It publishes nothing, and nothing reads from it." }</p> };
     }
     html! {
-        <dl class="outputs" data-testid="stack-outputs">
+        <dl class="outputs" data-testid="tf-outputs">
             { for outputs.iter().map(|o| html! {
                 <div class="outputs__row" data-output={o.name.clone()}>
                     <dt class="outputs__name">{ o.name.clone() }</dt>
@@ -307,13 +326,13 @@ fn outputs(outputs: &[StackOutputView]) -> Html {
                         }
                     </dd>
                     if !o.readers.is_empty() {
-                        <HoverTip label={format!("Read by {}", readers_text(&o.readers))} tip={html! { <>
+                        <HoverTip label={format!("Read by {}", o.readers.join(", "))} tip={html! { <>
                             <span class="muted small">{ "Read by" }</span>
                             <ul class="outputs__readers">
-                                { for o.readers.iter().map(|r| html! { <li><span class="muted">{ reader_kind(r.kind) }</span>{ " " }<span class="mono">{ r.name.clone() }</span></li> }) }
+                                { for o.readers.iter().map(|r| html! { <li class="mono">{ r.clone() }</li> }) }
                             </ul>
                         </> }}>
-                            <span class="outputs__link">{ icons::link() }<span class="visually-hidden">{ format!("read by {}", readers_text(&o.readers)) }</span></span>
+                            <span class="outputs__link">{ icons::link() }<span class="visually-hidden">{ format!("read by {}", o.readers.join(", ")) }</span></span>
                         </HoverTip>
                     }
                 </div>
@@ -369,7 +388,7 @@ fn resources(props: &ResourcesProps) -> Html {
                 attrs={yewi::attrs! { "aria-label" => "Find a resource" }} />
         }}>
             if modules.is_empty() { <p class="muted">{ "No resource matches." }</p> }
-            <div class="stack-resources" data-testid="stack-resources">
+            <div class="stack-resources" data-testid="tf-resources">
                 { for modules.into_iter().map(|m| {
                     let key = format!("{}/{searching}", m.module);
                     let open = searching || m.resources.iter().any(|r| props.planned.contains_key(&r.address));
@@ -388,7 +407,7 @@ struct ModuleProps {
     open: bool,
 }
 
-/// A module's resources, in the page only while it is open: a stack can
+/// A module's resources, in the page only while it is open: a unit can
 /// have thousands.
 #[function_component(Module)]
 fn module(props: &ModuleProps) -> Html {
@@ -448,7 +467,7 @@ fn states(d: &StackDetail, now: DateTime<Utc>) -> Html {
     };
     html! {
         <Panel title="State versions" subtitle="Every version is kept in the store">
-            <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true compact=true attrs={yewi::attrs! { "data-testid" => "stack-states" }}>
+            <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true compact=true attrs={yewi::attrs! { "data-testid" => "tf-states" }}>
                 <thead><tr>
                     <th scope="col">{ "Version" }</th>
                     <th scope="col">{ "Written" }</th>
@@ -489,7 +508,7 @@ fn stack_runs(props: &RunsProps) -> Html {
         <Panel title="Recent runs">
             { runs(&props.record, props.now, props.picked.clone(), &show) }
             if props.picked.is_some() {
-                <div class="stack-run" data-testid="stack-run">
+                <div class="stack-run" data-testid="tf-run">
                     { match (&feed.report, &feed.error) {
                         (Some(report), _) => html! { <RunReportView report={report.clone()} /> },
                         (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={feed.reload.clone()} /> },

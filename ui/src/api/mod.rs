@@ -20,11 +20,12 @@ pub mod sse;
 use std::cell::RefCell;
 
 use buckle_api::{
-    ActionRequest, ActionStarted, ApproveRequest, AuditEntry, ContinueRequest, CreateTarget,
-    CsrfToken, ErrorBody, ExecutorSpec, Fleet, HostDetail, HostPatch, HostPreview, HostSummary,
-    JoinOptions, JoinRequest, JoinTicket, Me, Overview, Page, PlanGroup, RejectRequest,
-    RevisionSummary, RolloutDetail, RolloutRuns, RolloutSummary, RunReport, RunSummary,
-    StackDetail, StackList, StartActionRollout, StartRollout, UnlockStack, UpgradeRequest,
+    ActionRequest, ActionStarted, ApproveRequest, AuditEntry, Changes, ContinueRequest,
+    CreateTarget, CsrfToken, ErrorBody, ExecutorSpec, Fleet, HostDetail, HostPatch, HostPreview,
+    HostSummary, JoinOptions, JoinRequest, JoinTicket, Me, Overview, Page, PlacementList,
+    PlanGroup, Plugin, RejectRequest, RevisionSummary, RolloutDetail, RolloutRuns, RolloutSummary,
+    RunReport, RunSummary, StackDetail, StackList, StartActionRollout, StartRollout, State,
+    UnitDetail, UnitList, UnlockStack, UpgradeRequest,
 };
 use gloo_net::http::{Request, RequestBuilder, Response};
 use serde::Serialize;
@@ -33,6 +34,7 @@ use serde::de::DeserializeOwned;
 use crate::fixtures::demo;
 #[cfg(debug_assertions)]
 use crate::fixtures::store as demo_store;
+use crate::logic::tone::slug;
 use crate::util::enc;
 
 pub const BASE: &str = "/api/v1";
@@ -264,6 +266,76 @@ pub async fn overview() -> Result<Overview, ApiError> {
 pub async fn fleet() -> Result<Fleet, ApiError> {
     demo!(demo_store::fleet());
     get("/fleet").await
+}
+
+/// What changed since an earlier answer's `next` (`GET /changes`).
+pub async fn changes(since: &str) -> Result<Changes, ApiError> {
+    demo!(demo_store::changes());
+    get(&format!("/changes{}", query_of(&[("since", since)]))).await
+}
+
+/// A page of units (`GET /units`), narrowed to part of a name, a driver and
+/// a state.
+pub async fn units(
+    q: &str,
+    driver: &str,
+    target: &str,
+    state: Option<State>,
+    after: Option<&str>,
+) -> Result<UnitList, ApiError> {
+    demo!(demo_store::units(q, driver, target, state, after));
+    let state = state.map(|s| slug(s).replace('-', "_")).unwrap_or_default();
+    let query = query_of(&[
+        ("q", q),
+        ("driver", driver),
+        ("target", target),
+        ("state", &state),
+        ("after", after.unwrap_or_default()),
+    ]);
+    get(&format!("/units{query}")).await
+}
+
+/// One unit, by its path's two parts.
+pub async fn unit(driver: &str, name: &str) -> Result<UnitDetail, ApiError> {
+    demo!(demo_store::unit(driver, name));
+    get(&format!("/units/{}/{}", enc(driver), enc(name))).await
+}
+
+/// Where the unit at `path` is, a page at a time, or on `target` alone.
+pub async fn placements(
+    path: &str,
+    target: &str,
+    after: Option<&str>,
+) -> Result<PlacementList, ApiError> {
+    demo!(demo_store::placements(path, target, after));
+    let query = query_of(&[
+        ("unit", path),
+        ("target", target),
+        ("after", after.unwrap_or_default()),
+    ]);
+    get(&format!("/placements{query}")).await
+}
+
+/// A target's detail, of one of its units alone.
+pub async fn target_unit(id: &str, name: &str) -> Result<HostDetail, ApiError> {
+    demo!(demo_store::target_unit(id, name));
+    get(&format!("/targets/{}?unit={}", enc(id), enc(name))).await
+}
+
+/// The processes that offer drivers.
+pub async fn plugins() -> Result<Vec<Plugin>, ApiError> {
+    demo!(demo_store::plugins());
+    get("/plugins").await
+}
+
+/// `?a=b&c=d` of what is given.
+fn query_of(pairs: &[(&str, &str)]) -> String {
+    let given = pairs.iter().filter(|(_, v)| !v.is_empty());
+    let given: Vec<String> = given.map(|(k, v)| format!("{k}={}", enc(v))).collect();
+    match given.is_empty() {
+        true => String::new(),
+        false => format!("?{}", given.join("&")),
+    }
 }
 
 /// What needs attention, worst first: the bell's list, as webhooks get it.

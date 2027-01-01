@@ -11,12 +11,8 @@ use super::split_button::MenuItem;
 use super::ui::Badge;
 use super::{Confirm, Kind, Pill, use_toast};
 use crate::api;
-use crate::hooks::Fetch;
 use crate::logic::format::timestamp;
-use crate::logic::pause::{
-    Offer, PauseAsk, attribution, changes_units, review_at, review_due, review_text,
-};
-use crate::store::use_live;
+use crate::logic::pause::{Offer, PauseAsk, attribution, review_at, review_due, review_text};
 
 /// A row's Suspend… or Resume… item, set apart from its actions.
 pub fn pause_item(offer: Offer, workload: bool, onclick: Callback<()>) -> MenuItem {
@@ -48,26 +44,6 @@ pub fn suspended_pill(p: &PausedUnit, now: DateTime<Utc>) -> Html {
         State::Off
     };
     html! { <Pill {state} label="suspended" {title} /> }
-}
-
-/// Fetches `fetch` again once a unit was suspended or resumed anywhere
-/// after it was fetched (by another operator, or the API), so what a page
-/// shows of suspended units stays current.
-#[hook]
-pub fn use_unit_changes<T: 'static>(fetch: &Fetch<T>) {
-    let live = use_live();
-    let changed = fetch.data.as_ref().is_some_and(|d| {
-        live.log
-            .since(d.0)
-            .is_some_and(|events| events.iter().any(|e| changes_units(e)))
-    });
-    let reload = fetch.reload.clone();
-    use_effect_with(changed, move |changed| {
-        if *changed {
-            reload.emit(());
-        }
-        || ()
-    });
 }
 
 /// A page's Suspend and Resume: what a click on a row's item does, and the
@@ -160,11 +136,11 @@ pub fn use_unit_pause(on_done: Callback<()>) -> UnitPause {
         let (verb, what) = match (resume, a.workload) {
             (false, false) => (
                 "Suspend",
-                "Rollouts, drift correction and actions leave the unit alone on this host until it is resumed, and its checks read paused and gate nothing. Its '@suspend' hook runs first, when the unit declares one.",
+                "Rollouts, repairs and actions leave the unit alone on this host until it is resumed, and its checks read paused and gate nothing. Its '@suspend' hook runs first, when the unit declares one.",
             ),
             (false, true) => (
                 "Suspend",
-                "Its jobs on this cluster are stopped. Rollouts, drift correction and actions then leave the workload alone here until it is resumed.",
+                "Its jobs on this cluster are stopped. Rollouts, repairs and actions then leave it alone here until it is resumed.",
             ),
             (true, false) => (
                 "Resume",
@@ -172,7 +148,7 @@ pub fn use_unit_pause(on_done: Callback<()>) -> UnitPause {
             ),
             (true, true) => (
                 "Resume",
-                "The pause lifts, and the workload is applied here again in the stragglers stage of the stable revision's rollout.",
+                "The pause lifts, and the unit is applied here again in the stragglers stage of the stable revision's rollout.",
             ),
         };
         html! {
@@ -181,8 +157,7 @@ pub fn use_unit_pause(on_done: Callback<()>) -> UnitPause {
                 note_placeholder={if resume { "Why it can run again" } else { "Why, shown with it while it is suspended" }}
                 busy={*busy} error={(*error).clone()} on_confirm={confirm} on_cancel={cancel}>
                 <p>
-                    <Badge mono=true>{ a.unit.clone() }</Badge>{ " " }
-                    <Badge>{ if a.workload { "workload" } else { "unit" } }</Badge>
+                    <Badge mono=true>{ a.unit.clone() }</Badge>
                 </p>
                 if let Some(p) = &a.paused {
                     <p data-testid="pause-note">

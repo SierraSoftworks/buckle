@@ -76,6 +76,8 @@ impl Status {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Area {
     pub name: String,
+    /// The unit, by its path (`nomad/web`).
+    pub path: String,
     /// What changes, in one line.
     pub summary: String,
     pub needs: Vec<String>,
@@ -350,6 +352,9 @@ pub fn areas(d: &RolloutDetail, runs: &Runs, wanting: &[&str]) -> Areas {
             );
             Some(Area {
                 name: name.to_owned(),
+                path: units
+                    .first()
+                    .map_or_else(|| name.to_owned(), |(h, _)| units::path_in(h, name)),
                 summary: summary(
                     name,
                     x.module.or(on_the_way.as_ref()),

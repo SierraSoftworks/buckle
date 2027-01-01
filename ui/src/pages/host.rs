@@ -1,5 +1,4 @@
-//! Host detail (design §12): the facts tree, the host's blueprint (what
-//! Buckle manages there, module by module), each health check's current
+//! A host's page: the facts tree, its units, each health check's current
 //! reading and its worst in recent rollouts, drift diffs, the latest run
 //! module by module and step by step (live while it applies, with any older
 //! run a pick away), and, for admins, the controls: server labels with a live preview of the
@@ -19,17 +18,17 @@ use yew::prelude::*;
 use crate::components::ui::{Note, NoteKind};
 use yew_router::prelude::*;
 
-use super::modules_card::ModulesPanel;
+use super::units_card::UnitsPanel;
 use crate::api::{self, ApiError};
 use crate::app::{Route, use_auth};
 use crate::components::{
-    Button, Confirm, DriftPanel, Empty, ErrorBlock, ErrorState, JsonTree, Kind, Loading, MenuItem,
-    PageHead, Panel, Pill, Refresh, RouteLink, SplitButton, TraceLink, action_items,
+    Button, Confirm, DriftPanel, Empty, ErrorBlock, JsonTree, Kind, MenuItem, PageHead, Panel,
+    Pill, Refresh, RouteLink, SplitButton, TraceLink, action_items,
     changes::{RunChanges, Took},
     target_items, use_drift_check, use_host_approval, use_revision_actions, use_target_actions,
-    use_toast, use_unit_changes, use_unit_pause,
+    use_toast, use_unit_pause,
 };
-use crate::hooks::{use_debounced, use_fetch, use_live_value, use_now};
+use crate::hooks::{Fetch, use_debounced, use_fetch, use_live_value, use_now};
 use crate::logic::controls::{TargetAction, TargetStanding, head_actions};
 use crate::logic::fleet::agents_behind;
 use crate::logic::format::{
@@ -45,6 +44,7 @@ use crate::store::use_live;
 #[derive(Properties, PartialEq)]
 pub struct Props {
     pub id: String,
+    pub detail: Fetch<HostDetail>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -61,8 +61,7 @@ pub fn host_page(props: &Props) -> Html {
     let auth = use_auth();
     let toast = use_toast();
     let navigator = use_navigator();
-    let detail = use_fetch(props.id.clone(), |id| async move { api::host(&id).await });
-    use_unit_changes(&detail);
+    let detail = props.detail.clone();
     let live = use_live_value(&detail, apply_host_detail);
     let fleet = use_fetch((), |_| api::fleet());
     let fleet = use_live_value(&fleet, apply_fleet);
@@ -116,21 +115,9 @@ pub fn host_page(props: &Props) -> Html {
     });
 
     let Some(d) = live else {
-        return html! {
-            <div class="page">
-                <PageHead title={props.id.clone()} />
-                { match &detail.error {
-                    Some(e) => html! { <ErrorState error={e.clone()} retry={detail.reload.clone()} /> },
-                    None => html! { <Loading label="Loading the host…" /> },
-                } }
-            </div>
-        };
+        return html! {};
     };
     let h = &d.summary;
-    // A cluster has a page of its own.
-    if h.kind == buckle_api::TargetKind::Cluster {
-        return html! { <Redirect<Route> to={Route::Cluster { id: h.id.clone() }} /> };
-    }
     let admin = auth.is_admin();
 
     let open = |a: Ask| {
@@ -203,7 +190,7 @@ pub fn host_page(props: &Props) -> Html {
                         ask.set(None);
                         if removed {
                             if let Some(n) = navigator {
-                                n.push(&Route::Hosts);
+                                n.push(&Route::Targets);
                             }
                         } else {
                             reload.emit(());
@@ -223,7 +210,12 @@ pub fn host_page(props: &Props) -> Html {
     let on_action = target_actions.on_action.clone();
     // Actions run on an active, online target, and only for admins.
     let can_act = admin && h.status == HostStatus::Active && h.connection == Connection::Online;
-    let module_actions = can_act.then(|| on_action.clone());
+    let unit_actions = can_act.then(|| on_action.clone());
+
+    let on_check_drift = (can_act && h.applied_revision.is_some()).then(|| {
+        let (check, id) = (check_drift.clone(), h.id.clone());
+        Callback::from(move |unit: String| check.emit((vec![id.clone()], Some(unit))))
+    });
 
     let refresh = html! { <Refresh loading={detail.loading} reload={detail.reload.clone()} /> };
     let actions = if admin {
@@ -287,12 +279,12 @@ pub fn host_page(props: &Props) -> Html {
     let subtitle = html! {
         <div class="rollout-meta">
             <StatusLine of={h.standing.clone()} />
-            // The clusters whose lease it holds.
+            // What else its agent serves.
             { for fleet.as_ref().into_iter().flat_map(|f| &f.clusters).filter(|c| {
                 c.cluster_status.as_ref().and_then(|s| s.steward.as_deref()) == Some(h.id.as_str())
             }).map(|c| html! {
-                <RouteLink to={Route::Cluster { id: c.id.clone() }} classes={classes!("pill-link")}>
-                    <Badge title={format!("It holds {}'s lease: it watches the cluster and runs its workloads and actions.", c.id)}>{ format!("stewards {}", c.id) }</Badge>
+                <RouteLink to={Route::target(&c.id)} classes={classes!("pill-link")}>
+                    <Badge title={format!("Its agent watches {} and applies its units.", c.id)}>{ format!("serves {}", c.id) }</Badge>
                 </RouteLink>
             }) }
             <span class="muted">{ format!("{} · last seen {}", if offline { "agent offline" } else { "agent online" }, relative_opt(h.last_seen, now)) }</span>
@@ -343,7 +335,7 @@ pub fn host_page(props: &Props) -> Html {
         <div class="page page--wide">
             <PageHead title={h.id.clone()} {subtitle} {actions} />
             <div class="grid grid--host">
-                <Panel title="Summary" class="panel--sections">
+                <Panel title="Details" class="panel--sections">
                     { crate::components::ui::facts_list(vec![
                         ("Platform", html! { { format!("{} · {}", h.platform.clone().unwrap_or_default(), h.arch.clone().unwrap_or_default()) } }),
                         ("Agent", agent_version(h.agent_version.as_deref(), h.upgrade.as_ref(), desired.as_deref(), now)),
@@ -380,8 +372,9 @@ pub fn host_page(props: &Props) -> Html {
             if d.partial {
                 <p class="muted" data-testid="partial">{ "This host has too many units to show what each one manages here." }</p>
             }
-            <ModulesPanel detail={d.clone()} on_action={module_actions.clone()} newest={newest.clone()} picked={(*picked).clone()}
+            <UnitsPanel detail={d.clone()} on_action={unit_actions.clone()} {on_check_drift} newest={newest.clone()} picked={(*picked).clone()}
                 on_pause={admin.then(|| unit_pause.on_ask.clone())} reachable={can_act}
+                on_repair={admin.then(|| repairs.open.clone())}
                 on_pick={{ let picked = picked.clone(); Callback::from(move |run| picked.set(run)) }} />
             <Panel title="Recent runs">{ runs(&d, now, shown, &{
                 let picked = picked.clone();

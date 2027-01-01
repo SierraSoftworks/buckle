@@ -3,6 +3,7 @@
 pub mod plugins;
 mod report;
 pub mod stacks;
+pub mod units;
 
 pub use report::{
     error_view, event_key, finished_progress, outcome_error, pending_report, progress, run_report,
@@ -36,6 +37,11 @@ pub async fn reference_revision(store: &Store, revisions: &RevisionCache) -> Opt
     if let Some(r) = stable_revision(store, revisions).await {
         return Some(r);
     }
+    newest_revision(store, revisions).await
+}
+
+/// The newest valid revision, whether or not a rollout has finished with it.
+pub async fn newest_revision(store: &Store, revisions: &RevisionCache) -> Option<Arc<Revision>> {
     let list = store.read(|db| db.revisions().list(20, 0)).await.ok()?;
     let valid = list
         .into_iter()
@@ -145,6 +151,7 @@ pub fn host_summary(
         notes: host.notes.clone(),
         upgrade: None,
         failing: Vec::new(),
+        failed: Vec::new(),
         cluster_status: None,
     }
 }
@@ -184,6 +191,7 @@ pub fn detail_summary(
     summary: &mut HostSummary,
 ) -> buckle_core::Result<()> {
     summary.cluster_status = cluster_status(db, host, facts, fleet)?;
+    summary.failed = db.placements().failed(&host.id)?;
     if host.kind == buckle_api::TargetKind::Host
         && host.health == buckle_api::HealthSummary::Failing
     {

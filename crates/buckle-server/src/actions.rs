@@ -5,7 +5,7 @@
 
 use crate::store::HostRecord;
 use buckle_api::{ActionInfo, TargetKind};
-use buckle_core::engine::Revision;
+use buckle_core::engine::{LoadedModule, LoadedWorkload, Revision};
 use std::sync::Arc;
 
 /// The actions `record` offers at `revision`, in module order: a
@@ -22,25 +22,7 @@ pub fn list(
                 .modules
                 .iter()
                 .filter(|m| selected.contains(&m.config.name))
-                .flat_map(|m| {
-                    // `@suspend` and `@resume` run only through Suspend
-                    // and Resume.
-                    let own = m
-                        .config
-                        .actions
-                        .iter()
-                        .filter(|(name, _)| !buckle_core::model::reserved_action(name));
-                    own.map(|(name, decl)| ActionInfo {
-                        module: m.config.name.clone(),
-                        name: name.clone(),
-                        label: decl.label(name).to_owned(),
-                        kind: decl.task.kind.clone(),
-                        description: decl.description.clone(),
-                        confirm: decl.confirm,
-                        implicit: false,
-                        instances: None,
-                    })
-                })
+                .flat_map(of_host_unit)
                 .collect()
         }
         TargetKind::Stack => Vec::new(),
@@ -48,56 +30,81 @@ pub fn list(
             let ctx = crate::fleet::record_context(record, facts, &revision.fleet);
             buckle_core::engine::selected_workloads(revision, &ctx)
                 .into_iter()
-                .flat_map(|w| {
-                    let module = w.config.name.clone();
-                    let implicit = w.config.implicit_actions().iter().map({
-                        let module = module.clone();
-                        move |i| ActionInfo {
-                            module: module.clone(),
-                            name: i.name.to_owned(),
-                            label: i.label.to_owned(),
-                            kind: i.name.to_owned(),
-                            description: Some(i.description.to_owned()),
-                            confirm: i.confirm,
-                            implicit: true,
-                            instances: None,
-                        }
-                    });
-                    let task = w.task_actions.iter().map({
-                        let module = module.clone();
-                        move |t| ActionInfo {
-                            module: module.clone(),
-                            name: t.name.clone(),
-                            label: t.name.clone(),
-                            kind: buckle_core::engine::task_actions::KIND.to_owned(),
-                            description: Some(t.description()),
-                            confirm: false,
-                            implicit: true,
-                            instances: t.choice.then_some(match t.instances {
-                                buckle_core::engine::task_actions::Instances::Any => {
-                                    buckle_api::ActionInstances::Any
-                                }
-                                buckle_core::engine::task_actions::Instances::All => {
-                                    buckle_api::ActionInstances::All
-                                }
-                            }),
-                        }
-                    });
-                    let extra = w.config.actions.iter().map(move |(name, decl)| ActionInfo {
-                        module: module.clone(),
-                        name: name.clone(),
-                        label: decl.label(name).to_owned(),
-                        kind: decl.task.kind.clone(),
-                        description: decl.description.clone(),
-                        confirm: decl.confirm,
-                        implicit: false,
-                        instances: None,
-                    });
-                    implicit.chain(task).chain(extra).collect::<Vec<_>>()
-                })
+                .flat_map(of_workload)
                 .collect()
         }
     }
+}
+
+/// What a host's unit offers, wherever it is.
+pub fn of_host_unit(m: &LoadedModule) -> Vec<ActionInfo> {
+    // `@suspend` and `@resume` run only through Suspend
+    // and Resume.
+    let own = m
+        .config
+        .actions
+        .iter()
+        .filter(|(name, _)| !buckle_core::model::reserved_action(name));
+    own.map(|(name, decl)| ActionInfo {
+        module: m.config.name.clone(),
+        name: name.clone(),
+        label: decl.label(name).to_owned(),
+        kind: decl.task.kind.clone(),
+        description: decl.description.clone(),
+        confirm: decl.confirm,
+        implicit: false,
+        instances: None,
+    })
+    .collect()
+}
+
+/// The same for a unit of a cluster.
+pub fn of_workload(w: &LoadedWorkload) -> Vec<ActionInfo> {
+    let module = w.config.name.clone();
+    let implicit = w.config.implicit_actions().iter().map({
+        let module = module.clone();
+        move |i| ActionInfo {
+            module: module.clone(),
+            name: i.name.to_owned(),
+            label: i.label.to_owned(),
+            kind: i.name.to_owned(),
+            description: Some(i.description.to_owned()),
+            confirm: i.confirm,
+            implicit: true,
+            instances: None,
+        }
+    });
+    let task = w.task_actions.iter().map({
+        let module = module.clone();
+        move |t| ActionInfo {
+            module: module.clone(),
+            name: t.name.clone(),
+            label: t.name.clone(),
+            kind: buckle_core::engine::task_actions::KIND.to_owned(),
+            description: Some(t.description()),
+            confirm: false,
+            implicit: true,
+            instances: t.choice.then_some(match t.instances {
+                buckle_core::engine::task_actions::Instances::Any => {
+                    buckle_api::ActionInstances::Any
+                }
+                buckle_core::engine::task_actions::Instances::All => {
+                    buckle_api::ActionInstances::All
+                }
+            }),
+        }
+    });
+    let extra = w.config.actions.iter().map(move |(name, decl)| ActionInfo {
+        module: module.clone(),
+        name: name.clone(),
+        label: decl.label(name).to_owned(),
+        kind: decl.task.kind.clone(),
+        description: decl.description.clone(),
+        confirm: decl.confirm,
+        implicit: false,
+        instances: None,
+    });
+    implicit.chain(task).chain(extra).collect::<Vec<_>>()
 }
 
 /// What suspending and resuming a unit runs besides pausing it.

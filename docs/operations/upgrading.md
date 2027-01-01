@@ -121,12 +121,12 @@ controller runs, the agent listener serves) and `503` naming what cannot. It nee
 the scheduler's health check at it, so that a version that starts but cannot serve its fleet fails
 its deployment.
 
-### As a workload of its own fleet
+### As a unit of its own fleet
 
-The server can run as a [workload](../units/clusters.md) of a cluster it manages: its version is
+The server can run as a [unit](../units/clusters.md) on a cluster it manages: its version is
 then a line in Git, and an upgrade is a commit that rolls out like any other.
 
-- **It knows its placement.** Buckle stamps the jobs it applies with their target and workload, and
+- **It knows its placement.** Buckle stamps the jobs it applies with their target and unit, and
   Nomad passes those to the task, so nothing is configured. Elsewhere, set `BUCKLE_SERVER_TARGET`
   and `BUCKLE_SERVER_WORKLOAD` in the server's environment.
 - **It goes last and alone.** Applying that placement restarts the server, so a rollout moves it to

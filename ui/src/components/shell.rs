@@ -36,11 +36,9 @@ const NAV: &[NavItem] = &[
         yi::CHART_NO_AXES_COLUMN_DECREASING,
         Route::Rollouts,
     ),
+    ("Units", icons::UNIT, Route::Units),
+    ("Targets", yi::TARGET, Route::Targets),
     ("Schedules", yi::ALARM_CLOCK, Route::Schedules),
-    ("Hosts", yi::SERVER, Route::Hosts),
-    ("Workloads", icons::WORKLOAD, Route::Workloads),
-    ("Clusters", yi::WAYPOINTS, Route::Clusters),
-    ("Stacks", yi::LAYERS, Route::Stacks),
     ("Audit", yi::SCROLL_TEXT, Route::Audit),
 ];
 
@@ -50,10 +48,8 @@ pub const DOCS_URL: &str = "https://buckle.sierrasoftworks.com";
 fn section(route: &Route) -> Route {
     match route {
         Route::Rollout { .. } => Route::Rollouts,
-        Route::Host { .. } => Route::Hosts,
-        Route::Cluster { .. } => Route::Clusters,
-        Route::Workload { .. } => Route::Workloads,
-        Route::Stack { .. } => Route::Stacks,
+        Route::Unit { .. } => Route::Units,
+        Route::Target { .. } => Route::Targets,
         Route::Schedule { .. } => Route::Schedules,
         other => other.clone(),
     }

@@ -116,11 +116,11 @@ fn jwks_url(kind: ClusterKind, api: &str) -> String {
 fn executor_view(kind: ClusterKind, spec: &ExecutorSpec) -> Html {
     let intro = match kind {
         ClusterKind::Nomad => format!(
-            "Run these with a Nomad management token. The executor enrols as {} once the job starts.",
+            "Run these with a Nomad management token. The agent enrols as {} once the job starts.",
             spec.host_id
         ),
         ClusterKind::Kubernetes => format!(
-            "Run these with cluster-admin credentials. The executor enrols as {} once its pod starts.",
+            "Run these with cluster-admin credentials. The agent enrols as {} once its pod starts.",
             spec.host_id
         ),
     };
@@ -259,13 +259,13 @@ pub fn add_cluster(props: &AddClusterProps) -> Html {
                                             { kind_choice(ClusterKind::Kubernetes, "Kubernetes") }
                                         </div>
                 </yewi::Field>
-                                    <yewi::Field label="API" hint={html! { { "As its executor reaches it. Leave blank for the executor's local default." } }}>
+                                    <yewi::Field label="API" hint={html! { { "As the agent that serves it reaches it. Leave blank for that agent's local default." } }}>
                     <yewi::TextInput mono=true placeholder={api_hint} value={(*api_url).clone()} on_input={text(&api_url)} />
                 </yewi::Field>
-                                    <yewi::Field group=true label="Executor">
-                                        <div class="wizard__choices wizard__choices--two" role="radiogroup" aria-label="Executor">
-                                            { choice(Executor::Hosts, "Hosts of the fleet", "Hosts near the cluster apply its workloads with a token Buckle issues.") }
-                                            { choice(Executor::Inside, "Inside the cluster", "A job or pod in the cluster applies them with its workload identity.") }
+                                    <yewi::Field group=true label="Served by">
+                                        <div class="wizard__choices wizard__choices--two" role="radiogroup" aria-label="Served by">
+                                            { choice(Executor::Hosts, "Hosts of the fleet", "An agent near the cluster applies its units with a token Buckle issues.") }
+                                            { choice(Executor::Inside, "Inside the cluster", "An agent in a job or pod applies them, known by its workload identity.") }
                                         </div>
                 </yewi::Field>
                                     if *executor == Executor::Hosts {
@@ -288,10 +288,10 @@ pub fn add_cluster(props: &AddClusterProps) -> Html {
         Some(name) => {
             let body = match (*executor, &*spec) {
                 (Executor::Hosts, _) => html! {
-                    <p>{ format!("{name} was added. Workloads selecting it are applied through its executors from the next rollout.") }</p>
+                    <p>{ format!("{name} was added. Units that select it are applied from the next rollout.") }</p>
                 },
                 (Executor::Inside, None) => {
-                    html! { <Loading label="Rendering the executor job…" /> }
+                    html! { <Loading label="Rendering the agent's job…" /> }
                 }
                 (Executor::Inside, Some(Err(e))) => {
                     html! { <Note kind={NoteKind::Danger}>{ e.clone() }</Note> }

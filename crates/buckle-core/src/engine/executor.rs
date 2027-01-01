@@ -1342,6 +1342,7 @@ impl<'a> Executor<'a> {
         let mut plan_errors: Vec<String> = Vec::new();
         // Modules that finished with blocked steps: the run needs attention.
         let mut blocked_modules: Vec<String> = Vec::new();
+        let mut unmoved: Vec<String> = Vec::new();
         // Orphans of deferred modules, known once they are planned.
         let mut late_removals: Vec<(crate::plan::Removal, super::planner::RichRemoval)> =
             Vec::new();
@@ -1483,8 +1484,19 @@ impl<'a> Executor<'a> {
                 if run.failed {
                     s.failed_modules.insert(name.clone(), revision.clone());
                 } else {
-                    s.failed_modules.remove(&name);
-                    s.module_revisions.insert(name.clone(), revision.clone());
+                    let failed = s.failed_modules.remove(&name).is_some();
+                    let at = s.module_revisions.get(&name);
+                    if !failed
+                        && run.outcome.changes == 0
+                        && at.is_some_and(|at| s.applied_revision.as_ref() == Some(at))
+                    {
+                        // Until the rest of the run succeeds the host stays
+                        // at the revision it was on, and drift is looked for
+                        // against that one.
+                        unmoved.push(name.clone());
+                    } else {
+                        s.module_revisions.insert(name.clone(), revision.clone());
+                    }
                 }
             });
             if run.failed {
@@ -1721,6 +1733,9 @@ impl<'a> Executor<'a> {
             s.facts = facts;
             if succeeded {
                 s.applied_revision = Some(revision.clone());
+                for name in &unmoved {
+                    s.module_revisions.insert(name.clone(), revision.clone());
+                }
                 // Forget modules that are neither selected nor own anything.
                 let owners: BTreeSet<String> =
                     s.resources.values().map(|r| r.key.module.clone()).collect();

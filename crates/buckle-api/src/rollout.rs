@@ -74,6 +74,10 @@ pub struct RolloutHost {
     /// `host` names. Each placement is its own row (`kind: workload`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload: Option<String>,
+    /// The path of the unit that the row is about (`nomad/web`); none for a
+    /// host's row, which has all of its units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     pub phase: String,
     pub wave: Option<u32>,
     pub state: HostRolloutState,
@@ -397,7 +401,8 @@ impl RolloutSummary {
 }
 
 /// What a repair puts back: the `units` of `target`, all of them when none
-/// is named, or everything there is without a target.
+/// is named. Without a target, the `units` (by path) wherever they are, or
+/// everything there is.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairScope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -411,17 +416,23 @@ impl RepairScope {
         self.target.as_deref().is_none_or(|t| t == target)
     }
 
-    pub fn covers(&self, target: &str, unit: &str) -> bool {
+    /// Whether the unit at `path` on `target` is among them, which may name it
+    /// with or without its driver.
+    pub fn covers(&self, target: &str, path: &str) -> bool {
+        let name = path.split_once('/').map_or(path, |(_, name)| name);
         self.covers_target(target)
-            && (self.units.is_empty() || self.units.iter().any(|u| u == unit))
+            && (self.units.is_empty() || self.units.iter().any(|u| u == path || u == name))
     }
 }
 
-/// `app on pi-1`, `pi-1`, or `everything`.
+/// `app on pi-1`, `pi-1`, `host/app` wherever it is, or `everything`.
 impl std::fmt::Display for RepairScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Some(target) = &self.target else {
-            return f.write_str("everything");
+            return match self.units.as_slice() {
+                [] => f.write_str("everything"),
+                units => f.write_str(&units.join(", ")),
+            };
         };
         // A stack is a target of its own, with itself as its one unit.
         if let Some(stack) = target.strip_prefix("stack:") {

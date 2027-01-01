@@ -4,19 +4,18 @@ pub mod add_agent;
 pub mod add_cluster;
 pub mod audit;
 pub mod cluster;
-pub mod clusters;
 pub mod host;
-pub mod hosts;
-mod modules_card;
 pub mod overview;
 pub mod rollout;
 pub mod rollouts;
 pub mod schedule;
 pub mod schedules;
-pub mod stack;
-pub mod stacks;
-pub mod workload;
-pub mod workloads;
+pub mod target;
+pub mod targets;
+pub mod terraform;
+pub mod unit;
+pub mod units;
+mod units_card;
 
 use yew::prelude::*;
 

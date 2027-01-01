@@ -3775,6 +3775,38 @@ async fn drift_after_a_failed_run_neither_undoes_succeeded_modules_nor_retries_t
     assert_eq!(store.load().unwrap().resources.len(), 4);
 }
 
+/// The units that a failed run found as they should be stay at the revision
+/// that the host is on, so what drifts of them is still found.
+#[tokio::test]
+async fn drift_after_a_failed_run_is_found_in_what_the_run_did_not_change() {
+    let sys = FakeSystem::new();
+    let store = Arc::new(MemoryStateStore::default());
+    let modules = |rev: &str| {
+        let mut modules = drift_modules(rev, "dr-same");
+        modules.retain(|m| m.config.name == "b");
+        let same =
+            "spec:\n  tasks: [ { test.file: { path: /dr/a, content: one, run: dr-same } } ]\n";
+        modules.insert(0, module("a", same));
+        modules
+    };
+    let r1 = revision("r1", FLEET, modules("r1"));
+    let on = |r| inputs_with_store(r, &sys, store.clone()).with_parallelism(1);
+    let (outcome, _) = apply(&on(r1.clone())).await;
+    assert!(outcome.succeeded, "{outcome:#?}");
+    let (outcome, _) = apply(&on(revision("r2", FLEET, modules("r2")))).await;
+    assert_eq!(status_of(&outcome, "a"), ModuleStatus::Unchanged);
+    assert_eq!(status_of(&outcome, "b"), ModuleStatus::Failed);
+
+    sys.write_atomic(Path::new("/dr/a"), b"hand edit", &FilePerms::mode(0o644))
+        .await
+        .unwrap();
+    let (plan, _) = Engine::drift(&on(r1).with_drift(true).with_removals(false))
+        .await
+        .unwrap();
+    let drifted: Vec<&str> = plan.drifted_units().into_keys().collect();
+    assert_eq!(drifted, ["a"], "{:#?}", plan.held);
+}
+
 #[tokio::test]
 async fn drift_corrects_modules_applied_at_its_revision() {
     let sys = FakeSystem::new();

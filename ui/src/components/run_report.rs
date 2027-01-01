@@ -96,7 +96,7 @@ pub fn run_report(props: &RunReportProps) -> Html {
 
     let body = if r.modules.is_empty() && r.removals.is_empty() {
         html! { <p class="muted">{ if props.workloads {
-            "Nothing was selected for this cluster: the run had no workloads to apply."
+            "Nothing was selected for this cluster: the run had no units to apply."
         } else {
             "Nothing was selected for this host: the run had no units to apply."
         } }</p> }
@@ -105,7 +105,7 @@ pub fn run_report(props: &RunReportProps) -> Html {
     } else {
         html! { <>
             if !modules.is_empty() {
-                <ol class="run-modules" aria-label={if props.workloads { "Workloads in plan order" } else { "Modules in plan order" }}>
+                <ol class="run-modules" aria-label={"Units in plan order"}>
                     { for modules.iter().map(|m| {
                         let open = is_open(m);
                         let toggle = {
@@ -138,7 +138,7 @@ pub fn run_report(props: &RunReportProps) -> Html {
 
     html! {
         <div class="run" data-run={r.id.clone()} data-state={run_label(r.state).replace(' ', "-")}>
-            { summary(r, now, props.in_rollout, if props.workloads { "workloads" } else { "units" }) }
+            { summary(r, now, props.in_rollout, "units") }
             <ErrorBlock error={r.error.clone()} context={AttrValue::from("The run")} />
             if !r.modules.is_empty() {
                 <div class="run__toolbar">

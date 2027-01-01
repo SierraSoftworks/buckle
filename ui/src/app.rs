@@ -20,22 +20,14 @@ pub enum Route {
     Rollouts,
     #[at("/rollouts/:id")]
     Rollout { id: String },
-    #[at("/hosts")]
-    Hosts,
-    #[at("/hosts/:id")]
-    Host { id: String },
-    #[at("/workloads")]
-    Workloads,
-    #[at("/workloads/:name")]
-    Workload { name: String },
-    #[at("/clusters")]
-    Clusters,
-    #[at("/clusters/:id")]
-    Cluster { id: String },
-    #[at("/stacks")]
-    Stacks,
-    #[at("/stacks/:name")]
-    Stack { name: String },
+    #[at("/units")]
+    Units,
+    #[at("/units/:driver/:name")]
+    Unit { driver: String, name: String },
+    #[at("/targets")]
+    Targets,
+    #[at("/targets/:id")]
+    Target { id: String },
     #[at("/schedules")]
     Schedules,
     #[at("/schedules/:name")]
@@ -50,25 +42,32 @@ pub enum Route {
 }
 
 impl Route {
-    /// A target's page: a cluster's or a stack's own, else the host's.
-    pub fn target(id: &str, kind: buckle_api::TargetKind) -> Route {
-        match kind {
-            buckle_api::TargetKind::Cluster | buckle_api::TargetKind::Workload => {
-                Route::Cluster { id: id.to_owned() }
-            }
-            buckle_api::TargetKind::Stack => Route::Stack {
-                name: crate::logic::units::stack_name(id).to_owned(),
-            },
-            buckle_api::TargetKind::Host => Route::Host { id: id.to_owned() },
+    /// The page of a target, or of the Terraform unit that `stack:NAME`
+    /// stands for.
+    pub fn target(id: &str) -> Route {
+        match id.strip_prefix(crate::logic::units::STACK_PREFIX) {
+            Some(name) => Route::path(&format!("terraform/{name}")),
+            None => Route::Target { id: id.to_owned() },
         }
     }
 
-    /// A rollout unit's page: a placement opens its workload, else the
-    /// target's own page.
+    /// The page of the unit at `path` (`nomad/web`).
+    pub fn path(path: &str) -> Route {
+        match path.split_once('/') {
+            Some((driver, name)) => Route::Unit {
+                driver: driver.to_owned(),
+                name: name.to_owned(),
+            },
+            None => Route::Units,
+        }
+    }
+
+    /// What a rollout's row is about: its unit, or the target whose units it
+    /// has.
     pub fn unit(entry: &buckle_api::RolloutHost) -> Route {
-        match &entry.workload {
-            Some(name) => Route::Workload { name: name.clone() },
-            None => Route::target(&entry.host, entry.kind),
+        match &entry.unit {
+            Some(path) => Route::path(path),
+            None => Route::target(&entry.host),
         }
     }
 
@@ -206,14 +205,10 @@ fn switch(route: Route) -> Html {
         Route::Overview => html! { <pages::overview::OverviewPage /> },
         Route::Rollouts => html! { <pages::rollouts::Rollouts /> },
         Route::Rollout { id } => html! { <pages::rollout::RolloutPage {id} /> },
-        Route::Hosts => html! { <pages::hosts::Hosts /> },
-        Route::Host { id } => html! { <pages::host::HostPage {id} /> },
-        Route::Workloads => html! { <pages::workloads::Workloads /> },
-        Route::Workload { name } => html! { <pages::workload::WorkloadPage {name} /> },
-        Route::Clusters => html! { <pages::clusters::Clusters /> },
-        Route::Cluster { id } => html! { <pages::cluster::ClusterPage {id} /> },
-        Route::Stacks => html! { <pages::stacks::Stacks /> },
-        Route::Stack { name } => html! { <pages::stack::StackPage {name} /> },
+        Route::Units => html! { <pages::units::Units /> },
+        Route::Unit { driver, name } => html! { <pages::unit::UnitPage {driver} {name} /> },
+        Route::Targets => html! { <pages::targets::Targets /> },
+        Route::Target { id } => html! { <pages::target::TargetPage {id} /> },
         // Revisions and rollouts are one history now.
         Route::Schedules => html! { <pages::schedules::Schedules /> },
         Route::Schedule { name } => html! { <pages::schedule::SchedulePage {name} /> },

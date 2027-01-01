@@ -55,7 +55,7 @@ The agent holds one gRPC stream open to the server and reconnects with backoff (
   phase) and on every drift pass;
 - keeps the fleet's stable revision cached, so it can roll a unit back without the server;
 - speaks for the clusters the server leases to it, each in a lane of its own beside the host's
-  work: it plans and applies their workloads and, while it holds the lease, watches them (health
+  work: it plans and applies their units and, while it holds the lease, watches them (health
   when the cluster changes, drift every interval, reachability) until the server releases it. See
   [Stewards](../units/fleet.md#stewards).
 

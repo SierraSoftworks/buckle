@@ -420,6 +420,7 @@ mod tests {
             health,
             health_at: None,
             drifted: false,
+            failed: vec![],
             drift_at: None,
             first_seen: Utc::now(),
             last_seen: None,
@@ -478,6 +479,7 @@ mod tests {
             kind: Default::default(),
             step: 0,
             workload: None,
+            unit: None,
             executor: None,
             bake: None,
             preview: false,
@@ -644,6 +646,8 @@ mod tests {
                 unreachable!()
             };
             let mut overview = Overview {
+                units: vec![],
+                targets: vec![],
                 fleet: Fleet {
                     hosts: vec![],
                     clusters: vec![],
@@ -853,6 +857,8 @@ mod tests {
             executors: vec![],
             actions: vec![],
             paused_units: vec![],
+            placements: vec![],
+            unit_count: 0,
         };
         let event = LiveEvent::RunProgress {
             progress: RunProgress {

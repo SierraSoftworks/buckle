@@ -1,11 +1,11 @@
-//! The card both target pages share: what Buckle manages there, workload by
-//! workload on a cluster and module by module on a host, each row with how
-//! it reads now and what a run did to it, and opened, its checks, that
-//! run's steps and its resources.
+//! The card that the pages of hosts and clusters share: the units there, each
+//! row with how it stands now and what a run did to it, and opened, its
+//! checks, that run's steps and its resources. A unit's own page shows the
+//! same row for each target that it is on.
 
 use buckle_api::{
     ActionInfo, DriftItem, HostCheck, HostDetail, ModuleReport, ModuleState, RemovalReport,
-    ResourceSummary, RunReport, RunSummary, State,
+    RepairScope, ResourceSummary, RunReport, RunSummary, State, Status, TargetKind,
 };
 use yew::prelude::*;
 
@@ -15,8 +15,10 @@ use crate::app::Route;
 use crate::components::RouteLink;
 use crate::components::blueprint::resource_steps;
 use crate::components::changes::Took;
+use crate::components::drift::drift_items;
+use crate::components::revision::RevisionAsk;
 use crate::components::run_report::{health_bar, module_steps, removal_steps, run_summary};
-use crate::components::ui::state_icon;
+use crate::components::ui::StatusLine;
 use crate::components::{
     ActionsButton, Button, Changes, Empty, ErrorBlock, ErrorState, Kind, Loading, Panel, Pill,
     suspended_pill,
@@ -24,31 +26,31 @@ use crate::components::{
 use crate::hooks::{RunSource, use_fetch, use_now, use_run_report};
 use crate::logic::actions::of_module;
 use crate::logic::blueprint::blueprint;
-use crate::logic::clusters::{WorkloadRow, WorkloadState, module_rows, workload_rows};
+use crate::logic::clusters::{WorkloadRow, WorkloadState, standing_of, unit_rows};
 use crate::logic::format::{commit, count, millis, relative, timestamp};
 use crate::logic::pause::{PauseAsk, attribution, offer, review_text};
 use crate::logic::run::{
     elapsed_ms, expanded_by_default, follow_run_list, module_label, module_slug, module_tally,
     resource_module, run_finished, run_label,
 };
+use crate::logic::units::path_on;
 use crate::store::use_live;
 
 #[derive(Properties, PartialEq)]
-pub(super) struct ModulesProps {
+pub(super) struct UnitsProps {
     pub detail: HostDetail,
-    /// A cluster's workloads, else a host's modules.
-    #[prop_or_default]
-    pub cluster: bool,
-    /// Set where the operator may run the workloads' actions.
+    /// Set where the operator may run the units' actions.
     pub on_action: Option<Callback<ActionInfo>>,
-    /// Set where the operator may check a workload's placement for drift
-    /// (named by the click).
+    /// Set where the operator may check one unit for drift, which the click
+    /// names.
     #[prop_or_default]
     pub on_check_drift: Option<Callback<String>>,
-    /// Set where the operator may suspend a module or workload, and resume
-    /// one.
+    /// Set where the operator may suspend a unit, and resume one.
     #[prop_or_default]
     pub on_pause: Option<Callback<PauseAsk>>,
+    /// Set where the operator may have a drifted unit repaired.
+    #[prop_or_default]
+    pub on_repair: Option<Callback<RevisionAsk>>,
     /// Whether the target can take a new pause: it is active and its agent
     /// (a cluster's steward) is connected.
     #[prop_or_default]
@@ -60,20 +62,14 @@ pub(super) struct ModulesProps {
     pub on_pick: Callback<Option<String>>,
 }
 
-/// What Buckle manages on a target, workload by workload on a cluster and
-/// module by module on a host: how each reads now, what the run shown did
-/// to it and its resources at a glance. A row opens (rendered only once
-/// opened) to its checks, that run's steps and its resources, a cluster's
-/// jobs linked into its UI.
-#[function_component(ModulesPanel)]
-pub(super) fn modules_panel(props: &ModulesProps) -> Html {
-    let cluster = props.cluster;
-    let (one, many) = if cluster {
-        ("workload", "workloads")
-    } else {
-        ("unit", "units")
-    };
+/// The units on a target: how each stands now, what the run shown did to it
+/// and its resources at a glance. A row opens (rendered only once opened) to
+/// its checks, that run's steps and its resources, a cluster's jobs linked
+/// into its UI.
+#[function_component(UnitsPanel)]
+pub(super) fn units_panel(props: &UnitsProps) -> Html {
     let d = &props.detail;
+    let cluster = of_cluster(d);
     let shown = props.picked.clone().or_else(|| props.newest.clone());
     let older = props.picked.is_some() && props.picked != props.newest;
     let feed = use_run_report(
@@ -96,11 +92,14 @@ pub(super) fn modules_panel(props: &ModulesProps) -> Html {
             || ()
         });
     }
-    let rows = if cluster {
-        workload_rows(d, d.latest_run.as_ref())
-    } else {
-        module_rows(d, run.or(d.latest_run.as_ref()))
-    };
+    let mut rows = unit_rows(d, run.filter(|_| !cluster).or(d.latest_run.as_ref()));
+    // What wants a look first; the rest keep their order, also while a run
+    // goes through them.
+    rows.sort_by_key(|r| {
+        let state = standing_of(d, &r.name).map(|s| s.state);
+        state.filter(|s| *s <= State::NeedsYou).unwrap_or(State::Ok)
+    });
+    let total = rows.len().max(d.unit_count as usize);
     let failing = rows
         .iter()
         .filter(|r| r.state == WorkloadState::Failing)
@@ -117,22 +116,19 @@ pub(super) fn modules_panel(props: &ModulesProps) -> Html {
         } else {
             "the latest run"
         },
-        count(rows.len(), one, many)
+        count(total, "unit", "units")
     );
     if failing > 0 {
         subtitle.push_str(&format!(" · {failing} failing"));
     }
     if deploying > 0 {
-        subtitle.push_str(&format!(
-            " · {deploying} {}",
-            if cluster { "deploying" } else { "applying" }
-        ));
+        subtitle.push_str(&format!(" · {deploying} applying"));
     }
     let head = match (&shown, run, &feed.error) {
         (None, _, _) => html! {},
         (Some(_), Some(r), _) => html! {
-            <div class="run workloads__run" data-run={r.id.clone()} data-state={run_label(r.state).replace(' ', "-")}>
-                { run_summary(r, now, many) }
+            <div class="run units__run" data-run={r.id.clone()} data-state={run_label(r.state).replace(' ', "-")}>
+                { run_summary(r, now, "units") }
                 <ErrorBlock error={r.error.clone()} context={AttrValue::from("The run")} />
             </div>
         },
@@ -151,17 +147,18 @@ pub(super) fn modules_panel(props: &ModulesProps) -> Html {
     let removals: Vec<&RemovalReport> =
         run.map(|r| r.removals.iter().collect()).unwrap_or_default();
     let body = if rows.is_empty() {
-        if cluster {
-            html! { <Empty title="No workloads" message="The revision selects no workloads for this cluster. Add a unit of its driver, such as nomad/NAME/unit.yaml, whose `when` matches it." /> }
+        let message = if cluster {
+            "The newest revision has none for it. A unit of its driver, such as nomad/NAME/unit.yaml, comes here where its `when` matches this cluster."
         } else {
-            html! { <Empty title="Nothing managed yet" message="Units appear once a revision has been applied." /> }
-        }
+            "Units appear once a revision has been applied."
+        };
+        html! { <Empty title="No units" {message} /> }
     } else {
         html! {
-            <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true class="table--workloads" attrs={yewi::attrs! { "data-testid" => many }}>
+            <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true class="table--units" attrs={yewi::attrs! { "data-testid" => "units" }}>
                     <thead><tr>
-                        <th scope="col">{ if cluster { "Workload" } else { "Unit" } }</th>
-                        <th scope="col">{ "Health" }</th>
+                        <th scope="col">{ "Unit" }</th>
+                        <th scope="col">{ "Status" }</th>
                         <th scope="col">{ if older { "This run" } else { "Latest run" } }</th>
                         <th scope="col">{ "Resources" }</th>
                         <th scope="col">{ "Applied" }</th>
@@ -200,13 +197,13 @@ pub(super) fn modules_panel(props: &ModulesProps) -> Html {
                                 .filter(|x| resource_module(&x.resource) == Some(r.name.as_str()))
                                 .collect();
                             html! { <>
-                                { workload_row(d, r, cluster, false, module, run, is_open, toggle, now, live,
+                                { unit_row(d, r, false, module, run, is_open, toggle, now, live,
                                     row_actions(d, r, props.on_action.as_ref(), props.on_check_drift.as_ref().map(|c| { let n = r.name.clone(); c.reform(move |_| n.clone()) }),
-                                        props.on_pause.as_ref().map(|p| (p, props.reachable)), format!("actions-{}", r.name))) }
+                                        props.on_pause.as_ref().map(|p| (p, props.reachable)), props.on_repair.as_ref(), format!("actions-{}", r.name))) }
                                 if is_open {
                                     <tr class="yi-table__detail" key={format!("{}-detail", r.name)} data-detail-of={r.name.clone()}>
                                         <td colspan="6">
-                                            { workload_detail(d, r, cluster, module, &gone, run, now, live) }
+                                            { unit_detail(d, r, false, module, &gone, run, now, live) }
                                         </td>
                                     </tr>
                                 }
@@ -216,21 +213,31 @@ pub(super) fn modules_panel(props: &ModulesProps) -> Html {
             </yewi::SimpleTable>
         }
     };
+    let rest = (total > rows.len()).then(|| {
+        html! {
+            <p class="list-more" data-testid="all-units">
+                <span class="muted small">{ format!("The {} most pressing of {total}", rows.len()) }</span>
+                <RouteLink to={Route::Units} query={vec![("target".to_owned(), d.summary.id.clone())]}>{ "All of its units" }</RouteLink>
+            </p>
+        }
+    });
     html! {
-        <Panel title={if cluster { "Workloads" } else { "Units" }} id={many}
+        <Panel title="Units" id="units"
             {subtitle} actions={html! { <>{ back.unwrap_or_default() }{ picker }</> }}>
             { head }
             { body }
+            { rest.unwrap_or_default() }
         </Panel>
     }
 }
 
 #[derive(Properties, PartialEq)]
 pub(super) struct PlacementProps {
-    /// The cluster.
+    /// The target, with what it says of the unit.
     pub detail: HostDetail,
-    pub workload: String,
-    /// Set where the operator may run the workload's actions there.
+    /// The unit's name.
+    pub unit: String,
+    /// Set where the operator may run the unit's actions there.
     pub on_action: Option<Callback<ActionInfo>>,
     /// Set where the operator may check the placement for drift.
     #[prop_or_default]
@@ -238,15 +245,18 @@ pub(super) struct PlacementProps {
     /// Set where the operator may suspend the placement, and resume it.
     #[prop_or_default]
     pub on_pause: Option<Callback<PauseAsk>>,
-    /// Whether the cluster can take a new pause.
+    /// Set where the operator may have a drifted unit repaired.
+    #[prop_or_default]
+    pub on_repair: Option<Callback<RevisionAsk>>,
+    /// Whether the target can take a new pause.
     #[prop_or_default]
     pub reachable: bool,
-    /// Opened at first (the cluster the page was opened for).
+    /// Opened at first (the target the page was opened for).
     #[prop_or_default]
     pub focus: bool,
 }
 
-/// A row's split button: its module's actions where the operator may run
+/// A row's split button: repairing it where it drifted, its module's actions where the operator may run
 /// them, then checking it for drift, then suspending or resuming it, each
 /// where offered; nothing when none is. A suspended unit keeps only Resume:
 /// everything else leaves it alone.
@@ -256,9 +266,18 @@ fn row_actions(
     on_action: Option<&Callback<ActionInfo>>,
     on_check_drift: Option<Callback<()>>,
     on_pause: Option<(&Callback<PauseAsk>, bool)>,
+    on_repair: Option<&Callback<RevisionAsk>>,
     testid: String,
 ) -> Option<Html> {
-    let workload = d.summary.kind != buckle_api::TargetKind::Host;
+    let drifted = r.paused.is_none() && d.drift.iter().any(|x| x.module == r.name);
+    let on_repair = on_repair.filter(|_| drifted).map(|ask| {
+        let scope = RepairScope {
+            target: Some(d.summary.id.clone()),
+            units: vec![path_on(&d.summary, &r.name)],
+        };
+        ask.reform(move |()| RevisionAsk::Repair(scope.clone()))
+    });
+    let workload = of_cluster(d);
     let pause = on_pause.and_then(|(ask, reachable)| {
         let offer = offer(r.paused.is_some(), reachable)?;
         let asked = PauseAsk {
@@ -273,7 +292,7 @@ fn row_actions(
         Some(_) => (None, None),
         None => (on_action, on_check_drift),
     };
-    if on_action.is_none() && on_check_drift.is_none() && pause.is_none() {
+    if on_action.is_none() && on_check_drift.is_none() && pause.is_none() && on_repair.is_none() {
         return None;
     }
     let actions = on_action
@@ -281,13 +300,12 @@ fn row_actions(
         .unwrap_or_default();
     let on_run = on_action.cloned().unwrap_or_default();
     Some(html! {
-        <ActionsButton {actions} {on_run} {on_check_drift} {pause} {testid} />
+        <ActionsButton {actions} {on_run} {on_repair} {on_check_drift} {pause} {testid} />
     })
 }
 
-/// One placement of a workload as a row of its page's Placements table:
-/// the cluster's Workloads row for it, on the cluster's newest run, opening
-/// to the same checks, steps and resources.
+/// A unit on one target as a row of its page: the target's own row for it, on
+/// the target's newest run, opening to the same checks, steps and resources.
 #[function_component(PlacementRow)]
 pub(super) fn placement_row(props: &PlacementProps) -> Html {
     let d = &props.detail;
@@ -302,9 +320,9 @@ pub(super) fn placement_row(props: &PlacementProps) -> Html {
     let live = run.is_some_and(|r| !run_finished(r.state));
     let now = use_now(if live { 1 } else { 30 });
     let opened = use_state_eq(|| None::<bool>);
-    let Some(r) = workload_rows(d, d.latest_run.as_ref())
+    let Some(r) = unit_rows(d, d.latest_run.as_ref())
         .into_iter()
-        .find(|r| r.name == props.workload)
+        .find(|r| r.name == props.unit)
     else {
         return html! {};
     };
@@ -341,25 +359,27 @@ pub(super) fn placement_row(props: &PlacementProps) -> Html {
         props.on_action.as_ref(),
         props.on_check_drift.clone(),
         props.on_pause.as_ref().map(|p| (p, props.reachable)),
+        props.on_repair.as_ref(),
         format!("actions-{}-{}", d.summary.id, r.name),
     );
     html! { <>
-        { workload_row(d, &r, true, true, module, run, is_open, toggle, now, live, actions) }
+        { unit_row(d, &r, true, module, run, is_open, toggle, now, live, actions) }
         if is_open {
             <tr class="yi-table__detail" key={format!("{}-detail", d.summary.id)} data-detail-of={r.name.clone()} data-host={d.summary.id.clone()}>
-                <td colspan="6">{ workload_detail(d, &r, true, module, &gone, run, now, live) }</td>
+                <td colspan="6">{ unit_detail(d, &r, true, module, &gone, run, now, live) }</td>
             </tr>
         }
     </> }
 }
 
-/// An opened workload: its checks with their history, what the run shown
+/// An opened unit: what differs there (a target's page has that in a panel
+/// of its own, so on a unit's page, `placement`, alone), its checks with their history, what the run shown
 /// did to it, and the resources Buckle manages for it.
 #[allow(clippy::too_many_arguments)]
-fn workload_detail(
+fn unit_detail(
     d: &HostDetail,
     r: &WorkloadRow,
-    cluster: bool,
+    placement: bool,
     module: Option<&ModuleReport>,
     removals: &[&RemovalReport],
     run: Option<&RunReport>,
@@ -384,11 +404,17 @@ fn workload_detail(
         .cloned()
         .collect();
     html! {
-        <div class="workload-detail" data-testid="workload-detail">
+        <div class="unit-detail" data-testid="unit-detail">
+            if placement && !drift.is_empty() {
+                <section aria-label={format!("Drift of {}", r.name)} data-testid="unit-drift">
+                    <h4 class="subhead">{ "Changed outside Buckle" }</h4>
+                    { drift_items(&drift, now) }
+                </section>
+            }
             <section aria-label={format!("Health of {}", r.name)}>
                 <h4 class="subhead">{ "Health" }</h4>
                 if checks.is_empty() {
-                    <p class="muted small">{ if cluster {
+                    <p class="muted small">{ if of_cluster(d) {
                         "No checks read yet: its jobs are checked during rollouts and whenever the cluster's health is read."
                     } else {
                         "It declares no health checks, or none has been read yet."
@@ -426,38 +452,37 @@ fn workload_detail(
     }
 }
 
-pub(super) fn state_pill(
-    r: &WorkloadRow,
-    cluster: bool,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Html {
-    match r.state {
-        WorkloadState::Failing => {
-            html! { <Pill state={State::Failed} label="failing" title={r.reason.clone()} /> }
-        }
-        WorkloadState::Deploying => {
-            html! { <Pill state={State::Working} label={if cluster { "deploying" } else { "applying" }} /> }
-        }
-        WorkloadState::Suspended => match &r.paused {
-            Some(p) => suspended_pill(p, now),
-            None => html! { <Pill state={State::Off} label="suspended" /> },
-        },
-        // The norm, said quietly.
-        WorkloadState::Running | WorkloadState::NotApplied => {
-            let label = match r.state {
-                WorkloadState::Running if r.checks.1 > 0 => "healthy",
-                state => state.label(),
-            };
-            html! { <span class="standing muted">{ state_icon(r.state.into()) }{ label }</span> }
-        }
-    }
+fn of_cluster(d: &HostDetail) -> bool {
+    d.summary.kind != TargetKind::Host
+}
+
+/// How a unit stands on a target: as the server says it, but for what the
+/// page knows sooner (that a run is at it now) or can say more of (who
+/// suspended it).
+fn standing(d: &HostDetail, r: &WorkloadRow, now: chrono::DateTime<chrono::Utc>) -> Html {
+    let said = match (r.state, &r.paused) {
+        (WorkloadState::Suspended, Some(p)) => return suspended_pill(p, now),
+        (WorkloadState::Deploying, _) => None,
+        _ => standing_of(d, &r.name),
+    };
+    let of = said.unwrap_or_else(|| {
+        let message = match (r.state, &r.reason) {
+            (WorkloadState::Failing, Some(reason)) => reason,
+            (WorkloadState::Deploying, _) => "Being applied",
+            (WorkloadState::NotApplied, _) => "Not applied yet",
+            (WorkloadState::Running, _) => "Applied",
+            (WorkloadState::Failing, _) => "A check fails",
+            (WorkloadState::Suspended, _) => "Suspended",
+        };
+        Status::new(r.state.into(), message)
+    });
+    html! { <StatusLine {of} /> }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn workload_row(
+fn unit_row(
     d: &HostDetail,
     r: &WorkloadRow,
-    cluster: bool,
     placement: bool,
     module: Option<&ModuleReport>,
     run: Option<&RunReport>,
@@ -467,37 +492,30 @@ fn workload_row(
     live: bool,
     actions: Option<Html>,
 ) -> Html {
+    let path = path_on(&d.summary, &r.name);
     html! {
         <tr key={r.name.clone()} class={classes!("yi-table__row", "yi-table__row--clickable", open.then_some("yi-table__row--expanded"))}
             id={placement.then(|| format!("on-{}", d.summary.id))} data-host={placement.then(|| d.summary.id.clone())}
-            data-workload={cluster.then(|| r.name.clone())} data-module={(!cluster).then(|| r.name.clone())}
+            data-unit={path.clone()}
             data-state={r.state.label().replace(' ', "-")} onclick={toggle.clone()}>
             <td>
                 if placement {
-                    <RouteLink to={Route::Cluster { id: d.summary.id.clone() }} classes={classes!("mono", "strong")}>{ d.summary.id.clone() }</RouteLink>
-                    { match d.summary.cluster_status.as_ref().and_then(|s| s.steward.clone()) {
-                        Some(e) => html! { <span class="cell-sub muted" title="its steward: the agent holding the cluster's lease">{ format!("via {e}") }</span> },
-                        None => html! { <span class="cell-sub muted">{ "no steward yet" }</span> },
-                    } }
-                } else if cluster {
-                    <RouteLink to={Route::Workload { name: r.name.clone() }} query={vec![("cluster".to_owned(), d.summary.id.clone())]}
-                        classes={classes!("mono", "strong")}>{ r.name.clone() }</RouteLink>
+                    <RouteLink to={Route::target(&d.summary.id)} classes={classes!("mono", "strong")}>{ d.summary.id.clone() }</RouteLink>
+                    if of_cluster(d) {
+                        <span class="cell-sub">{ match d.summary.cluster_status.as_ref().and_then(|s| s.steward.as_ref()) {
+                            Some(agent) => format!("served by {agent}"),
+                            None => "no agent serves it".to_owned(),
+                        } }</span>
+                    }
                 } else {
-                    <span class="mono strong">{ r.name.clone() }</span>
+                    <RouteLink to={Route::path(&path)} query={vec![("target".to_owned(), d.summary.id.clone())]}
+                        classes={classes!("mono", "strong")}>{ path.clone() }</RouteLink>
                 }
                 if !placement && !r.description.is_empty() { <span class="cell-sub">{ r.description.clone() }</span> }
                 if !placement && !r.needs.is_empty() { <span class="cell-sub">{ format!("needs {}", r.needs.join(", ")) }</span> }
             </td>
-            <td>
-                if d.partial && r.state == WorkloadState::NotApplied {
-                    // The detail leaves out what would say that it was.
-                    <span class="muted">{ "\u{2013}" }</span>
-                } else {
-                    { state_pill(r, cluster, now) }
-                }
-                if let (WorkloadState::Failing, Some(reason)) = (r.state, &r.reason) {
-                    <span class="cell-sub">{ reason.clone() }</span>
-                }
+            <td class="cell-state">
+                { standing(d, r, now) }
                 if let Some(p) = &r.paused {
                     <span class="cell-sub" data-testid="suspended-note">{ p.note.clone() }</span>
                     <span class="cell-sub muted">
@@ -505,10 +523,10 @@ fn workload_row(
                         if let Some(review) = review_text(p, now) { { format!(" · {review}") } }
                     </span>
                 } else if r.checks.1 > 0 && r.state != WorkloadState::Failing {
-                    <span class="cell-sub muted" data-testid="workload-checks">{ format!("{} of {} passing", r.checks.0, count(r.checks.1, "check", "checks")) }</span>
+                    <span class="cell-sub muted" data-testid="unit-checks">{ format!("{} of {} passing", r.checks.0, count(r.checks.1, "check", "checks")) }</span>
                 }
             </td>
-            <td data-testid="workload-run" data-run-state={module.map(|m| module_slug(m.state))}>
+            <td data-testid="unit-run" data-run-state={module.map(|m| module_slug(m.state))}>
                 // Even lines: its state and how long, what it changed and how
                 // it read meanwhile, then any deploy progress.
                 <div class="run-cell">
@@ -531,7 +549,7 @@ fn workload_row(
                         None => html! { <span class="muted">{ "—" }</span> },
                     } }
                     if let Some(p) = &r.progress {
-                        <span class="run-cell__progress mono" data-testid="workload-progress">{ p.clone() }</span>
+                        <span class="run-cell__progress mono" data-testid="unit-progress">{ p.clone() }</span>
                     }
                 </div>
             </td>
@@ -558,7 +576,7 @@ fn workload_row(
     }
 }
 
-/// A module or workload's resources at a glance: how many, how many removal
+/// A unit's resources at a glance: how many, how many removal
 /// cleans up, and their worst state where it wants a look.
 fn resources_cell(d: &HostDetail, module: &str, run: Option<&RunReport>) -> Html {
     let own: Vec<ResourceSummary> = d
@@ -585,7 +603,7 @@ fn resources_cell(d: &HostDetail, module: &str, run: Option<&RunReport>) -> Html
         if state.is_problem() {
             { " " }<Pill state={state.state()} label={state.label()} />
         }
-        <span class="cell-sub muted" title="Deleted from the host if the revision drops them">{ format!("{} tagged for cleanup", m.cleanup()) }</span>
+        <span class="cell-sub muted" title="Deleted if the revision drops them">{ format!("{} tagged for cleanup", m.cleanup()) }</span>
     </> }
 }
 

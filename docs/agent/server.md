@@ -13,7 +13,7 @@ for the API and UI (`listen.http`, conventionally `7701`). It shuts down gracefu
 
 `GET /readyz` on the HTTP port says whether the server can do its work, for a scheduler's health
 check; see [upgrading](../operations/upgrading.md#readiness), which also covers the database
-snapshot an upgrade keeps and running the server as a workload of its own fleet.
+snapshot an upgrade keeps and running the server as a unit of its own fleet.
 
 ## server.yaml
 
@@ -192,7 +192,7 @@ name such an agent, by `plugin.issuer` and `plugin.subject`; one written for hos
 Its session ends with the token. The agent presents a renewed one from `token_file` within the
 session, so a scheduler that renews the file in time keeps it connected. An enrolled `host_id`
 belongs to one issuer and subject: after renaming the job or service account, forget the old one on
-the Hosts page or choose another `host_id`.
+**Targets** or choose another `host_id`.
 
 A server that cannot reach the cluster pins the issuer's `keys`, without a `jwks`. The agent relays the key set it
 reads inside the cluster (`workload_identity.jwks_url`), and the server keeps it once the token has
@@ -201,7 +201,7 @@ rotation, for that one agent only, and a changed declaration starts from its own
 set it brings is audited as `issuer.keys`, with the ids of its keys. A token counts for 24 hours at
 most.
 
-**Add a cluster** on the Hosts page (or `GET /api/v1/targets/{id}/executor`) renders a Nomad
+**Add a cluster** on **Targets** (or `GET /api/v1/targets/{id}/executor`) renders a Nomad
 executor: a `buckle-executor` job running `ghcr.io/sierrasoftworks/buckle` with a `buckle`
 workload identity and the Task API, the ACL policy attached to the job, the two commands that
 install them (`nomad acl policy apply -job …`, `nomad job run …`), and the `fleet.issuers` entry and
@@ -336,7 +336,7 @@ signs); delete `retired.key` and restart again once a TTL has passed.
 binding rule per purpose; the agent logs in at `/v1/acl/login` with auth method `buckle`. Created
 once with a management token, alongside the `buckle-read`, `buckle-deploy` and `buckle-drain`
 ACL policies the rules bind to. Executors plan and apply with `deploy` (Nomad's job plan needs
-`submit-job`; it has no plan-only capability), run workload actions with `deploy` too (a task
+`submit-job`; it has no plan-only capability), run actions with `deploy` too (a task
 `action` block needs `alloc-exec`, which namespace `write` grants, and `alloc-node-exec` for
 `raw_exec` tasks) and run health checks with `read`. Health reads
 Buckle's index variable, which a namespace `read` policy does not grant, so `buckle-read` adds
@@ -375,10 +375,10 @@ To bind on where a host sits as well, map the claims in (`"ClaimMappings": { "/l
 "zone" }`, a JSON pointer into `labels`; `"ListClaimMappings": { "tags": "tags" }`) and select on
 them: `value.purpose == "deploy" and value.zone == "home"`, `"tag:nomad" in list.tags`.
 
-Nomad serves and writes ACL policies only to management tokens, so a workload that lists a
+Nomad serves and writes ACL policies only to management tokens, so a unit that lists a
 `*.policy.hcl` plans and applies it with a separate `acl` credential, which executors request only
-for those workloads. Bind it to a management token; without the rule, such a workload fails to
-plan at login and every other workload is unaffected:
+for those units. Bind it to a management token; without the rule, such a unit fails to
+plan at login and every other unit is unaffected:
 
 ```sh
 nomad acl binding-rule create -auth-method buckle -bind-type management \
@@ -482,7 +482,7 @@ An executor on a cluster node finds the API server and its CA in the node's kube
 
 ### stacks
 
-Where the state of the fleet's [stacks](../units/terraform.md#unlocking-by-hand) is kept. Without `stacks.state`
+Where the state of the fleet's [`terraform` units](../units/terraform.md#state) is kept. Without `stacks.state`
 the server runs none: a state cannot be made again, so where it goes is never a guess.
 
 | Key | Default | Description |
@@ -492,17 +492,17 @@ the server runs none: a state cannot be made again, so where it goes is never a 
 | `state.access_key_id`, `state.secret_access_key` | **required** for `s3` | A key that may list, read and write the bucket. It never needs to delete. |
 | `state.prefix` | | Goes before every object's name, for a bucket shared with something else. |
 | `state.path_style` | `true` | `false` puts the bucket in the host name instead of the path. |
-| `identity.issuer` | **required** in `identity` | The `iss` of [stacks' tokens](../units/terraform.md#signing-in-to-a-cloud): the public https address that serves what `publish` holds. |
+| `identity.issuer` | **required** in `identity` | The `iss` of [`terraform` units' tokens](../units/terraform.md#signing-in-to-a-cloud): the public https address that serves what `publish` holds. |
 | `identity.publish` | **required** in `identity` | The bucket the public keys go to, with the keys of `state` other than `store`. The access key only needs to write. |
 
 - **The lock is the server's**, not the bucket's, so any S3 service will do. Point only one Buckle
   server at a prefix.
 - **An unreachable bucket loses nothing**: a new state is on the server's disk before the runner
-  is told it is safe, and is uploaded when the bucket answers. The stack stays locked until then.
+  is told it is safe, and is uploaded when the bucket answers. The unit stays locked until then.
 - **States arrive encrypted** with a key only the runners get, so the bucket's owner cannot read
   them.
 
-With `stacks.identity`, the server signs a token for each run of a stack that declares an
+With `stacks.identity`, the server signs a token for each run of a `terraform` unit that declares an
 `identity`, with a key that is not the one of [identity](#identity):
 
 - **Keys**: one RSA key of 4096 bits (RS256, which Azure requires) at
@@ -511,7 +511,7 @@ With `stacks.identity`, the server signs a token for each run of a stack that de
 - **Published, not served**: a cloud reads `.well-known/openid-configuration` and
   `.well-known/jwks.json` under `issuer` over the internet, where the server need not be. It writes
   both to the bucket at start and daily, and logs a warning when `issuer` does not serve them.
-- **Guard the bucket**: whoever can write those two files can sign in as any stack, so keep it
+- **Guard the bucket**: whoever can write those two files can sign in as any of them, so keep it
   apart from buckets that others write to.
 
 ### notifications
@@ -538,8 +538,9 @@ notifications:
 | `webhooks[].timeout` | `10s` | How long one attempt may take. |
 
 **Items.** Registrations waiting, agents offline for 10 minutes, unexpected agent versions,
-failing health checks (informational ones included), held health, failing cluster workloads, the
-live rollout's failed, held or stale-plan hosts, a paused rollout, a schedule whose latest run was
+failing health checks (informational ones included), held health, failing units on clusters, the
+live rollout's failed, held or stale-plan hosts, plans waiting for approval, a paused rollout,
+units that failed to apply and are not in it, clusters no connected agent serves, a schedule whose latest run was
 skipped, a refused identity (for a day, or until a grant), a suspended unit past
 its review date, and a webhook failing for 5 minutes.
 Each has a stable `id` (`host/pi-1/offline`), a `kind`, a `tone` (`danger`, `warn`, `info`), a
@@ -561,7 +562,7 @@ X-Hub-Signature-256: sha256=…
  "item": {"id": "host/pi-1/offline", "kind": "offline", "tone": "warn",
           "subject": {"kind": "host", "id": "pi-1"}, "summary": "agent offline",
           "since": "2026-11-22T09:49:12Z", "opened_at": "2026-11-22T10:00:00Z"},
- "url": "https://buckle.example.ts.net/hosts/pi-1",
+ "url": "https://buckle.example.ts.net/targets/pi-1",
  "server": {"url": "https://buckle.example.ts.net", "version": "2.18.0"}}
 ```
 
@@ -576,7 +577,7 @@ session cookie or behind the same ACLs. Useful endpoints:
 | Route | Purpose |
 |---|---|
 | `GET /api/v1/overview` | What the Overview shows, in one answer: the fleet, the rollout in progress (or the newest) without its diffs, the newest revisions with their rollouts, and what is suspended. Answers `304` to an `If-None-Match` naming its `ETag` while nothing changed. |
-| `GET /api/v1/fleet` | Every host, cluster and stack with its status, health and applied revision. |
+| `GET /api/v1/fleet` | Every host, cluster and `terraform` unit with its status, health and applied revision. |
 | `GET /api/v1/attention` | What needs attention, worst first, as webhooks are told it (see [notifications](#notifications)). |
 | `GET /api/v1/rollouts`, `GET /api/v1/rollouts/{id}` | Rollouts with their phases, hosts and timeline. |
 | `GET /api/v1/rollouts/{id}/runs` | How far each target of a rollout is through its run, retries folded into one. |
@@ -587,13 +588,13 @@ session cookie or behind the same ACLs. Useful endpoints:
 | `GET /api/v1/placements` | Each unit on each target with its state, the most pressing first, 100 at a time (`after` takes an answer's `next`). Narrow with `target`, `unit`, `driver`, `state` and `q`; `sort=unit` lists by name. |
 | `GET /api/v1/plugins` | The connected and known agents: which drivers each offers, what it serves, and the selector that names it. |
 | `GET /api/v1/units` | The same, one row for each unit with its placements counted by state. |
-| `GET /api/v1/changes?since=` | The placements, targets and rollouts that changed since an earlier answer's `next`, and what is gone. `reset` means too much did: load the page again. |
+| `GET /api/v1/changes?since=` | The placements, targets and rollouts that changed since an earlier answer's `next`, what is gone, and how many units and targets are in each state where those moved. `reset` means too much did: load the page again. |
 | `POST /api/v1/repairs` | Starts a [repair](../operations/rollouts.md#repair-what-drifted) of `{"target": …, "units": […]}`; without `units` the whole target, without `target` the fleet (admin, CSRF-protected, audited). |
-| `POST /api/v1/targets/{id}/drift` | Asks a host, a cluster's steward or a stack's runner to check for drift now; a body of `{"workload": …}` checks one placement (admin, CSRF-protected, audited). Needs agents that announce `check_drift`. |
+| `POST /api/v1/targets/{id}/drift` | Asks a host, or whoever serves a cluster or a `terraform` unit, to check for drift now; a body of `{"workload": …}` checks one placement (admin, CSRF-protected, audited). Needs agents that announce `check_drift`. |
 | `POST /api/v1/units/suspend`, `POST /api/v1/units/resume` | Suspends or resumes a unit on hosts or clusters, by `target` or `selector`, with a required `note` ([suspending](../operations/hosts.md#suspending-a-unit); admin, CSRF-protected, audited). Needs agents that announce `unit_pause`. |
 | `GET /api/v1/units/paused` | The suspended units, with their notes and review dates; one target's are `paused_units` of `GET /api/v1/hosts/{id}`. |
-| `GET /api/v1/stacks`, `GET /api/v1/stacks/{name}` | The Terraform [stacks](../units/terraform.md) with their targets; one stack's outputs, what reads them, its resources and the runs that changed its state. |
-| `POST /api/v1/stacks/{name}/unlock` | Takes a stack's lock away from a run that will not give it back ([unlocking](../units/terraform.md#unlocking-by-hand); admin, CSRF-protected, audited). |
+| `GET /api/v1/stacks`, `GET /api/v1/stacks/{name}` | The [`terraform` units](../units/terraform.md) with their targets; one unit's outputs, what reads them, its resources and the runs that changed its state. |
+| `POST /api/v1/stacks/{name}/unlock` | Takes a `terraform` unit's lock away from a run that will not give it back ([unlocking](../units/terraform.md#unlocking-by-hand); admin, CSRF-protected, audited). |
 | `GET /api/v1/catalog` | The task kinds, fact providers and health checks this server knows, with their JSON schemas. |
 | `GET /api/v1/events` | Server-sent events for live updates. |
 | `POST /api/v1/webhooks/source` | Git push notifications. |

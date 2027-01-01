@@ -10,7 +10,7 @@ use crate::attention::OFFLINE_ATTENTION;
 use crate::{
     Connection, HealthSummary, HostRolloutState, HostStatus, HostSummary, ModuleState, PhaseState,
     RolloutHost, RolloutNodeState, RolloutPhase, RolloutState, RolloutSummary, RolloutWaitKind,
-    RunReport, RunState, StackSummary, StepState, TargetKind, UpgradeState,
+    RunReport, RunState, StackRunner, StackSummary, StepState, TargetKind, UpgradeState,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -121,7 +121,8 @@ fn sentence(text: String) -> String {
     }
 }
 
-fn count(n: u32, one: &str, many: &str) -> String {
+/// `1 target`, `3 targets`.
+pub fn count(n: u32, one: &str, many: &str) -> String {
     match n {
         1 => format!("1 {one}"),
         n => format!("{n} {many}"),
@@ -273,7 +274,7 @@ impl Stands for RolloutHost {
                     return say(w.reason.clone());
                 }
                 if self.kind != TargetKind::Host && self.executor.is_none() {
-                    return say(error.unwrap_or_else(|| "No agent can run it yet".into()));
+                    return say(error.unwrap_or_else(|| "No agent serves it yet".into()));
                 }
                 say(match (self.state, self.changes()) {
                     (S::Planned, None) => "Planned".into(),
@@ -507,7 +508,7 @@ impl Stands for HostSummary {
             return Status::new(State::Waiting, why);
         }
         if cluster.is_some_and(|c| c.workloads > 0 && c.executor.is_none()) {
-            return Status::new(State::NeedsYou, "No agent can run its workloads");
+            return Status::new(State::NeedsYou, "No agent serves it");
         }
         if let Some(failing) = failing("Health checks failing") {
             let also = match self.drifted {
@@ -515,6 +516,13 @@ impl Stands for HostSummary {
                 false => "",
             };
             return Status::new(State::Failed, format!("{failing}{also}"));
+        }
+        if !self.failed.is_empty() {
+            let units = match self.failed.as_slice() {
+                few @ ([_] | [_, _]) => names(few),
+                many => format!("{} units", many.len()),
+            };
+            return Status::new(State::Failed, format!("{units} failed to apply"));
         }
         if self.health == HealthSummary::Held {
             return Status::new(State::NeedsYou, "Health held");
@@ -552,6 +560,53 @@ impl Stands for HostSummary {
     }
 }
 
+/// What a unit says whose apply was lost after it had begun.
+pub const CUT_OFF: &str = "Its last apply was cut off: see what it changed, then unlock it";
+
+impl Stands for StackRunner {
+    fn standing_mut(&mut self) -> &mut Status {
+        &mut self.standing
+    }
+
+    fn status(&self) -> Status {
+        let of = |state| {
+            let mut counts = self.counts.iter();
+            counts.find(|c| c.state == state).map_or(0, |c| c.count)
+        };
+        let units: u32 = self.counts.iter().map(|c| c.count).sum();
+        if self.hosts.iter().all(|h| h.problem.is_some()) {
+            return Status::new(
+                State::NeedsYou,
+                match self.hosts.as_slice() {
+                    [] => "No agent may serve it".to_owned(),
+                    [one] => format!("{} {}", one.id, one.problem.as_deref().unwrap_or_default()),
+                    _ => "None of its agents can run its units".to_owned(),
+                },
+            );
+        }
+        let all = count(units, "unit", "units");
+        match () {
+            _ if of(State::Failed) > 0 => Status::new(
+                State::Failed,
+                format!("{} of {all} failed", of(State::Failed)),
+            ),
+            _ if of(State::NeedsYou) > 0 => Status::new(
+                State::NeedsYou,
+                match of(State::NeedsYou) {
+                    1 => "1 unit needs you".to_owned(),
+                    n => format!("{n} units need you"),
+                },
+            ),
+            _ if !self.applying.is_empty() => Status::new(
+                State::Working,
+                format!("Applying {}", self.applying.join(", ")),
+            ),
+            _ if units == 0 => Status::new(State::Ok, "Ready, and has no units"),
+            _ => Status::new(State::Ok, format!("{all} on it")),
+        }
+    }
+}
+
 impl Stands for StackSummary {
     fn standing_mut(&mut self) -> &mut Status {
         &mut self.standing
@@ -559,6 +614,9 @@ impl Stands for StackSummary {
 
     fn status(&self) -> Status {
         use HostRolloutState as S;
+        if self.lock.as_ref().is_some_and(|l| l.unsure) {
+            return Status::new(State::NeedsYou, CUT_OFF);
+        }
         if let Some(lock) = self.lock.as_ref().filter(|l| !l.online && !l.finished) {
             let doing = match lock.operation.as_str() {
                 "import" => "importing its state",
@@ -568,6 +626,9 @@ impl Stands for StackSummary {
                 State::Failed,
                 format!("Locked: {} went offline while {doing}", lock.host),
             );
+        }
+        if let Some(listed) = &self.listed {
+            return listed.clone();
         }
         // A rollout that is done with it, or not at it yet, says no more
         // than what follows.
@@ -581,7 +642,7 @@ impl Stands for StackSummary {
             return entry.standing.clone();
         }
         if let Some(why) = &self.waiting {
-            return Status::new(State::NeedsYou, format!("No runner: {why}"));
+            return Status::new(State::NeedsYou, format!("No agent can run it: {why}"));
         }
         if self.health == HealthSummary::Failing {
             return Status::new(State::Failed, "Health checks failing");
@@ -591,7 +652,11 @@ impl Stands for StackSummary {
         }
         if !self.drift.is_empty() {
             let n = count(self.drift.len() as u32, "resource", "resources");
-            return Status::new(State::NeedsYou, format!("{n} changed outside Buckle"));
+            let n = match self.drift.len() {
+                1 => "1 resource differs".to_owned(),
+                _ => format!("{n} differ"),
+            };
+            return Status::new(State::NeedsYou, format!("{n} from the configuration"));
         }
         if self.state.is_none() && self.applied_revision.is_none() {
             return Status::new(State::Waiting, "Nothing applied yet");
@@ -679,7 +744,7 @@ mod tests {
     )]
     #[case::no_steward(
         json!({"kind": "workload", "workload": "loki"}),
-        State::Waiting, "No agent can run it yet"
+        State::Waiting, "No agent serves it yet"
     )]
     #[case::no_steward_since(
         json!({"kind": "workload", "workload": "loki", "error": "pi-1 went away"}),
@@ -751,6 +816,10 @@ mod tests {
         json!({"health": "failing", "drifted": true}),
         State::Failed, "Health checks failing; differs from the configuration too"
     )]
+    #[case::a_unit_failed_to_apply(
+        json!({"failed": ["host/web"], "drifted": true}),
+        State::Failed, "host/web failed to apply"
+    )]
     #[case::drifted(json!({"drifted": true}), State::NeedsYou, "Differs from the configuration")]
     #[case::new(
         json!({"health": "unknown", "applied_revision": null}),
@@ -768,7 +837,7 @@ mod tests {
     )]
     #[case::no_steward(
         json!({"kind": "cluster", "health": "unknown", "cluster_status": {"workloads": 3}}),
-        State::NeedsYou, "No agent can run its workloads"
+        State::NeedsYou, "No agent serves it"
     )]
     #[case::steward_too_old(
         json!({"kind": "cluster", "cluster_status":
@@ -791,7 +860,7 @@ mod tests {
     #[case::in_sync(json!({}), State::Ok, "In sync")]
     #[case::drifted(
         json!({"drift": [{"module": "dns", "kind": "k", "key": "a", "summary": "s"}]}),
-        State::NeedsYou, "1 resource changed outside Buckle"
+        State::NeedsYou, "1 resource differs from the configuration"
     )]
     #[case::stranded(
         json!({"lock": {"host": "pi-1", "operation": "apply", "since": "2027-01-01T00:00:00Z"}}),

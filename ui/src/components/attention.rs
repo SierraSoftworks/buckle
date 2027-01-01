@@ -36,8 +36,8 @@ pub fn attention_bell() -> Html {
     };
     html! {
         <NotificationPanel title="Needs attention" {label} count={groups.len() as u32} tone={worst.yi()}
-            description={html! { "Unhealthy hosts, checks and workloads, registrations, offline agents, version skew, stale plans, paused rollouts, skipped schedules, drift, locked stacks, refused identities and failing webhooks" }}
-            empty={html! { "Every host and workload is healthy, and every agent registered, connected, current and on a plan its phase approved." }}
+            description={html! { "Failing units and targets, registrations, offline agents, version skew, stale plans, paused rollouts, skipped schedules, drift, Terraform locks, refused identities and failing webhooks" }}
+            empty={html! { "Every unit is as its revision has it, and every agent is registered, connected and current." }}
             attrs={attrs! { "data-testid" => "attention-bell" }}>
             { for groups.into_iter().map(|(subject, items)| {
                 let worst = tone(items[0].tone);
@@ -91,18 +91,18 @@ fn title(s: &AttentionSubject) -> String {
             .unwrap_or_else(|| format!("rollout #{}", s.id)),
         SubjectKind::Schedule => format!("schedule {}", s.id),
         SubjectKind::Webhook => format!("webhook {}", s.id),
-        SubjectKind::Host | SubjectKind::Cluster | SubjectKind::Stack => s.id.clone(),
+        SubjectKind::Stack => format!("terraform/{}", s.id),
+        SubjectKind::Host | SubjectKind::Cluster => s.id.clone(),
     }
 }
 
 fn route(s: &AttentionSubject) -> Option<Route> {
     let id = s.id.clone();
     Some(match s.kind {
-        SubjectKind::Host => Route::Host { id },
-        SubjectKind::Cluster => Route::Cluster { id },
+        SubjectKind::Host | SubjectKind::Cluster => Route::target(&id),
         SubjectKind::Rollout => Route::Rollout { id },
         SubjectKind::Schedule => Route::Schedule { name: id },
-        SubjectKind::Stack => Route::Stack { name: id },
+        SubjectKind::Stack => Route::path(&format!("terraform/{id}")),
         SubjectKind::Webhook => return None,
     })
 }

@@ -122,13 +122,13 @@ pub fn commit_card(props: &CommitCardProps) -> Html {
             { rollout_label(&r.id) }
         </span>
     });
-    let sizes = [
-        c.modules
-            .map(|m| count(m as usize, "host unit", "host units")),
-        c.workloads
-            .filter(|w| *w > 0)
-            .map(|w| count(w as usize, "workload", "workloads")),
-    ];
+    let units = c.modules.map(|m| {
+        count(
+            (m + c.workloads.unwrap_or_default()) as usize,
+            "unit",
+            "units",
+        )
+    });
     let subject = msg.subject.clone();
     // Claude's sessions hang from the first Claude among the authors.
     let everyone = msg.authors(c.author.as_deref());
@@ -185,7 +185,7 @@ pub fn commit_card(props: &CommitCardProps) -> Html {
                 <div class="commit__meta muted">
                     { for authors }
                     if let Some(at) = c.at { <span title={timestamp(at)}>{ relative(at, props.now) }</span> }
-                    { for sizes.into_iter().flatten().map(|s| html! { <span>{ s }</span> }) }
+                    { for units.map(|s| html! { <span>{ s }</span> }) }
                 </div>
                 { body.unwrap_or_default() }
                 { props.children.clone() }

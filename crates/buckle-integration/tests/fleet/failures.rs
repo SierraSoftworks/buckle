@@ -100,7 +100,7 @@ async fn failed_modules_roll_back_locally_the_budget_pauses_and_operator_decisio
             .summary
             .pause_reason
             .as_deref()
-            .is_some_and(|r| r.contains("exceed max_failures 0")),
+            .is_some_and(|r| r.contains("more than its max_failures of 0")),
         "{:?}",
         detail.summary.pause_reason
     );

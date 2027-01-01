@@ -51,8 +51,7 @@ fn rollout_subject(e: &AuditEntry) -> Option<String> {
 fn subject_route(e: &AuditEntry) -> Option<Route> {
     let subject = e.subject.clone()?;
     match e.action.split('.').next()? {
-        "host" | "agent" => Some(Route::Host { id: subject }),
-        "target" => Some(Route::Cluster { id: subject }),
+        "host" | "agent" | "target" => Some(Route::target(&subject)),
         "rollout" | "phase" => Some(Route::rollout(&subject)),
         "revision" => Some(Route::Rollouts),
         _ => None,

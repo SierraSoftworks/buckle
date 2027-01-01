@@ -6,13 +6,14 @@
 
 use buckle_api::{
     ClusterSpec, ClusterStatus, Deploying, HostCheck, HostDetail, HostRolloutState, HostSummary,
-    ModuleState, PausedUnit, RolloutHost, RunProgress, RunReport, Stands, State, StepState,
-    TargetKind,
+    ModuleState, PausedUnit, PlacementState, RolloutHost, RunProgress, RunReport, Stands, State,
+    Status, StepState, TargetKind,
 };
 use chrono::{DateTime, Utc};
 
 use super::format::count;
 use super::run::run_finished;
+use super::units::name_of;
 
 /// How a workload stands, worst first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -152,6 +153,20 @@ fn row_of(
     }
 }
 
+/// The units of a host or a cluster, each with how it reads there.
+pub fn unit_rows(d: &HostDetail, run: Option<&RunReport>) -> Vec<WorkloadRow> {
+    match d.summary.kind {
+        TargetKind::Host => module_rows(d, run),
+        _ => workload_rows(d, run),
+    }
+}
+
+/// How the unit `name` stands on the target of `d`, as the server says it.
+pub fn standing_of(d: &HostDetail, name: &str) -> Option<Status> {
+    let of = |p: &&PlacementState| name_of(&p.unit) == name;
+    d.placements.iter().find(of).map(|p| p.standing.clone())
+}
+
 /// The cluster's workloads, as the revision declares them, each with what
 /// the detail's resources, checks and the run in progress say of it.
 /// Workloads the cluster still runs that the revision no longer selects
@@ -163,6 +178,13 @@ pub fn workload_rows(d: &HostDetail, run: Option<&RunReport>) -> Vec<WorkloadRow
         .iter()
         .map(|w| row_of(d, live, &w.name, &w.description, &w.needs))
         .collect();
+    // With too many to say what each declares, where they are is all there is.
+    if d.partial {
+        let placed = d.placements.iter();
+        return placed
+            .map(|p| row_of(d, live, name_of(&p.unit), "", &[]))
+            .collect();
+    }
     let mut leftover: Vec<&str> = d
         .resources
         .iter()
@@ -189,7 +211,13 @@ pub fn module_rows(d: &HostDetail, run: Option<&RunReport>) -> Vec<WorkloadRow> 
     let applied = d.resources.iter().map(|r| r.module.as_str());
     let checked = d.health_checks.iter().map(|c| c.module.as_str());
     let paused = d.paused_units.iter().map(|p| p.unit.as_str());
-    for name in planned.chain(applied).chain(checked).chain(paused) {
+    let placed = d.placements.iter().map(|p| name_of(&p.unit));
+    for name in planned
+        .chain(applied)
+        .chain(checked)
+        .chain(paused)
+        .chain(placed)
+    {
         if !names.contains(&name) {
             names.push(name);
         }
@@ -203,7 +231,7 @@ pub fn module_rows(d: &HostDetail, run: Option<&RunReport>) -> Vec<WorkloadRow> 
 /// What a cluster row says at a glance: its workload count, then only the
 /// unusual (failing, deploying).
 pub fn tally(status: &ClusterStatus) -> Vec<String> {
-    let mut parts = vec![count(status.workloads as usize, "workload", "workloads")];
+    let mut parts = vec![count(status.workloads as usize, "unit", "units")];
     if !status.failing.is_empty() {
         parts.push(format!("{} failing", status.failing.join(", ")));
     }
@@ -283,7 +311,7 @@ impl Waiting {
     pub fn describe(&self) -> String {
         match self {
             Waiting::Held { reason, .. } => reason.clone(),
-            Waiting::Executor => "No agent can run it yet".into(),
+            Waiting::Executor => "No agent serves it yet".into(),
         }
     }
 
@@ -402,6 +430,8 @@ mod tests {
                 w("paste", &[]),
             ],
             paused_units: vec![],
+            placements: vec![],
+            unit_count: 0,
         }
     }
 
@@ -557,7 +587,7 @@ mod tests {
         );
         assert_eq!(
             tally(&s),
-            vec!["3 workloads", "deploying atuin (server 1/2 healthy)"]
+            vec!["3 units", "deploying atuin (server 1/2 healthy)"]
         );
         deploying(&mut s, &progress(Some(ModuleState::Applied), false, None));
         assert!(s.deploying.is_empty());

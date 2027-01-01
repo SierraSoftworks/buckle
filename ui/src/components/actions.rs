@@ -128,6 +128,9 @@ pub fn audit_link(subject: &str) -> Html {
 pub struct ActionsButtonProps {
     pub actions: Vec<ActionInfo>,
     pub on_run: Callback<ActionInfo>,
+    /// Set where its unit drifted and the row may have it repaired: first.
+    #[prop_or_default]
+    pub on_repair: Option<Callback<()>>,
     /// Set where the row may check its module (a placement) for drift: a
     /// "Check drift" item after its actions.
     #[prop_or_default]
@@ -145,6 +148,11 @@ pub struct ActionsButtonProps {
 #[function_component(ActionsButton)]
 pub fn actions_button(props: &ActionsButtonProps) -> Html {
     let mut items = action_items(&props.actions, &props.on_run, None);
+    if let Some(repair) = &props.on_repair {
+        let item = MenuItem::new("Repair…", repair.reform(|_: MouseEvent| ()));
+        let title = "Plan what puts it back to the revision that it runs";
+        items.insert(0, item.title(title));
+    }
     if let Some(check) = &props.on_check_drift {
         items.push(drift_item(
             check,
@@ -168,8 +176,8 @@ pub fn drift_item(check: &Callback<()>, title: &str) -> MenuItem {
     .title(title.to_owned())
 }
 
-/// What a page's drift checks do: ask each named target (a cluster, for the
-/// named workload's placement) to check for drift now, toast the outcome,
+/// What a page's drift checks do: ask each named target to check for drift
+/// now, in the unit named or in all that it has, toast the outcome,
 /// then `on_asked` (to reload what the check reports).
 #[hook]
 pub fn use_drift_check(on_asked: Callback<()>) -> Callback<(Vec<String>, Option<String>)> {
@@ -189,7 +197,7 @@ pub fn use_drift_check(on_asked: Callback<()>) -> Callback<(Vec<String>, Option<
             }
             toast.ok(match (&workload, asked.as_slice()) {
                 (Some(w), [one]) => format!("Asked {one} to check {w} for drift."),
-                (Some(w), many) => format!("Asked {} clusters to check {w} for drift.", many.len()),
+                (Some(w), many) => format!("Asked {} targets to check {w} for drift.", many.len()),
                 (None, [one]) => format!("Asked {one} to check for drift."),
                 (None, many) => format!("Asked {} targets to check for drift.", many.len()),
             });
@@ -222,8 +230,8 @@ pub struct AnyTargetActions {
     pub dialog: Html,
 }
 
-/// [`use_target_actions`] for a page acting on more than one target (a
-/// workload's placements, each on its cluster).
+/// [`use_target_actions`] for a page acting on more than one target: a
+/// unit's.
 #[hook]
 pub fn use_actions(on_started: Callback<()>) -> AnyTargetActions {
     let toast = use_toast();

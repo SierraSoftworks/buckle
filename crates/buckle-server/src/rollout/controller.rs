@@ -18,7 +18,9 @@ use crate::events::EventBus;
 use crate::secrets::ServerSecrets;
 use crate::source::cache::RevisionCache;
 use crate::store::{ApprovalRecord, NewAudit, Progress, Store, kv::keys};
-use buckle_api::{HostStatus, LiveEvent, PhaseState, RevisionStatus, RolloutState, TargetKind};
+use buckle_api::{
+    HostStatus, LiveEvent, PhaseState, RevisionStatus, RolloutState, TargetKind, count,
+};
 use buckle_core::engine::Revision;
 use buckle_core::model::{ApprovalPolicy, BaselinePolicy, FailurePolicy, SupersedePolicy};
 use buckle_proto::v1::{
@@ -676,7 +678,10 @@ pub async fn spawn(
 
 struct Live {
     record: RolloutRecord,
+    /// Its rows. One never leaves, nor changes what it is of.
     hosts: Vec<RolloutHostRecord>,
+    /// Where each row is, by its target and then its workload.
+    places: HashMap<String, HashMap<String, usize>>,
     approvals: Vec<ApprovalRecord>,
     revision: Arc<Revision>,
     span: Span,
@@ -686,6 +691,9 @@ struct Live {
     dirty_hosts: BTreeSet<usize>,
     /// How the rollout stood when its rows last told their placements.
     told: Option<Stands>,
+    /// It was laid out since the last checkpoint: what an earlier rollout was
+    /// still to bring somewhere is for this one to say.
+    fresh: bool,
 }
 
 /// What a row's own words depend on besides the row
@@ -709,9 +717,16 @@ impl Live {
     /// The row of `host` with `workload` (empty: the host's own, or the
     /// whole cluster's).
     fn find_row(&self, host: &str, workload: &str) -> Option<usize> {
-        self.hosts
-            .iter()
-            .position(|h| h.host == host && h.workload == workload)
+        self.places.get(host)?.get(workload).copied()
+    }
+
+    /// Adds rows after those it has.
+    fn add_rows(&mut self, rows: impl IntoIterator<Item = RolloutHostRecord>) {
+        for row in rows {
+            let of = self.places.entry(row.host.clone()).or_default();
+            of.entry(row.workload.clone()).or_insert(self.hosts.len());
+            self.hosts.push(row);
+        }
     }
 
     /// The row a report from `host` is about: the host's own, or, when the
@@ -760,7 +775,7 @@ impl Live {
                 hi
             }
             None => {
-                self.hosts.push(row);
+                self.add_rows([row]);
                 self.hosts.len() - 1
             }
         };
@@ -1523,9 +1538,10 @@ impl Controller {
                 &record.revision,
                 record.runtime.traceparent.as_deref(),
             );
-            live.push(Live {
+            let mut loaded = Live {
                 record,
-                hosts,
+                hosts: Vec::new(),
+                places: HashMap::new(),
                 approvals,
                 revision,
                 span,
@@ -1534,7 +1550,10 @@ impl Controller {
                 dirty: false,
                 dirty_hosts,
                 told: None,
-            });
+                fresh: false,
+            };
+            loaded.add_rows(hosts);
+            live.push(loaded);
         }
         if !unloadable.is_empty() {
             let stable = stable.clone();
@@ -3859,6 +3878,7 @@ impl Controller {
         self.live.push(Live {
             record,
             hosts: Vec::new(),
+            places: HashMap::new(),
             approvals: Vec::new(),
             revision,
             span,
@@ -3867,6 +3887,7 @@ impl Controller {
             dirty: true,
             dirty_hosts: BTreeSet::new(),
             told: None,
+            fresh: false,
         });
         self.live.len() - 1
     }
@@ -4415,8 +4436,8 @@ impl Controller {
                     "rollout.retry",
                     ri,
                     format!(
-                        "{actor} retried {} failed host(s): {}. {note}",
-                        names.len(),
+                        "{actor} retried {}: {}. {note}",
+                        count(names.len() as u32, "failed target", "failed targets"),
                         names.join(", ")
                     ),
                     serde_json::json!({"hosts": names, "note": note}),
@@ -4764,11 +4785,19 @@ impl Controller {
             ),
             (None, Some(p)) => (
                 "rollout.phase.expedite",
-                format!("{p}: {} host(s): {}", skipped.len(), skipped.join(", ")),
+                format!(
+                    "{p}: {}: {}",
+                    count(skipped.len() as u32, "target", "targets"),
+                    skipped.join(", ")
+                ),
             ),
             (None, None) => (
                 "rollout.expedite",
-                format!("{} host(s): {}", skipped.len(), skipped.join(", ")),
+                format!(
+                    "{}: {}",
+                    count(skipped.len() as u32, "target", "targets"),
+                    skipped.join(", ")
+                ),
             ),
         };
         let kept_note = if kept.is_empty() {
@@ -5246,7 +5275,7 @@ impl Controller {
                         }
                         Some(pi) => rows.push(placement_row(
                             &id,
-                            &host.id,
+                            (&host.id, self.cluster_driver(&host.id)),
                             &p,
                             pi,
                             &phases[pi].name,
@@ -5278,7 +5307,7 @@ impl Controller {
                 if !self.repairs(&given, &revision, scope, (host, facts), None) {
                     continue;
                 }
-                units = (!scope.units.is_empty()).then(|| scope.units.clone());
+                units = self.repaired_units(scope, &host.id);
             } else if kind == TargetKind::Host && only.is_none() {
                 let (work, unchanged) = self.host_work(&given, &revision, host, facts, &going);
                 if let Some(pi) = phase {
@@ -5308,6 +5337,8 @@ impl Controller {
                         revision: target_revision,
                         phase_index: Some(pi),
                         kind,
+                        driver: (kind == TargetKind::Workload)
+                            .then(|| self.cluster_driver(&host.id)),
                         units,
                         ..Default::default()
                     },
@@ -5329,10 +5360,11 @@ impl Controller {
             row.runtime.repair = repair.is_some();
         }
         let live = &mut self.live[ri];
-        live.hosts.extend(rows);
+        live.add_rows(rows);
         live.record.runtime.untargeted = untargeted;
         live.dirty = true;
         live.dirty_hosts = (0..live.hosts.len()).collect();
+        live.fresh = only.is_none() && repair.is_none();
         let n = live.hosts.len();
         let count = format!("{n} targets frozen into {} phases", phases.len());
         let cycles = self.compute_stages(ri, None, &hosts);
@@ -6071,14 +6103,15 @@ impl Controller {
     /// Acts on a standing failure-budget breach per `on_failure`.
     fn on_breach(&mut self, ri: usize, p: usize, failures: u32, latest: Option<(String, String)>) {
         let phase = &self.live[ri].record.runtime.phases[p];
+        let failures = count(failures, "failed target", "failed targets");
         let reason = match &latest {
             Some((host, why)) => format!(
-                "phase '{}': {failures} failed host(s) exceed max_failures {} (latest: {host}: {why})",
+                "phase '{}' has {failures}, more than its max_failures of {} (latest: {host}: {why})",
                 phase.name,
                 view::parallel_str(phase.max_failures)
             ),
             None => format!(
-                "phase '{}': {failures} failed host(s) exceed max_failures {}",
+                "phase '{}' has {failures}, more than its max_failures of {}",
                 phase.name,
                 view::parallel_str(phase.max_failures)
             ),
@@ -8526,7 +8559,15 @@ impl Controller {
             {
                 continue;
             }
-            let row = placement_row(&id, &record.id, &p, si, STRAGGLERS, &rev, now);
+            let row = placement_row(
+                &id,
+                (&record.id, self.cluster_driver(&record.id)),
+                &p,
+                si,
+                STRAGGLERS,
+                &rev,
+                now,
+            );
             self.add_straggler_row(ri, row);
         }
     }
@@ -9401,7 +9442,7 @@ impl Controller {
                     if let Some(pi) = p.phase.filter(|&pi| pi >= from) {
                         rows.push(placement_row(
                             &id,
-                            &host.id,
+                            (&host.id, self.cluster_driver(&host.id)),
                             &p,
                             pi,
                             &phases[pi].name,
@@ -9563,6 +9604,7 @@ impl Controller {
             .filter_map(|c| self.executors.get(c).map(|e| (c.clone(), e.clone())))
             .collect();
         let applied = self.applied.changes();
+        let fresh = self.live.iter().any(|l| l.fresh);
         let words = self.words(&applied);
         let stewards: Vec<(String, Option<String>)> = self
             .stewards_dirty
@@ -9611,6 +9653,9 @@ impl Controller {
                     for (cluster, executor) in &executors {
                         db.kv()
                             .set(&format!("{}{cluster}", keys::EXECUTOR_PREFIX), executor)?;
+                    }
+                    if fresh {
+                        db.placements().drop_unapplied()?;
                     }
                     for ((target, unit), record) in &applied {
                         match record {
@@ -9684,6 +9729,7 @@ impl Controller {
                         l.dirty = false;
                         l.dirty_hosts.clear();
                         l.told = Some(l.stands());
+                        l.fresh = false;
                     }
                     for r in &rollouts {
                         if let Some(l) = self.live.iter().find(|l| l.record.id == r.id) {
@@ -9983,7 +10029,7 @@ impl Controller {
 /// to `revision`.
 fn placement_row(
     rollout: &str,
-    cluster: &str,
+    (cluster, driver): (&str, buckle_core::model::Driver),
     p: &Placement,
     pi: usize,
     phase: &str,
@@ -10007,6 +10053,7 @@ fn placement_row(
             revision: revision.to_owned(),
             phase_index: Some(pi),
             kind: TargetKind::Workload,
+            driver: Some(driver),
             removal: p.removal,
             after: p.after.clone(),
             ..Default::default()

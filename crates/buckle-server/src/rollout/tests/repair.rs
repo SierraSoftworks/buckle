@@ -53,6 +53,11 @@ fn rows_with_units(rows: &[RolloutHostRecord]) -> Vec<(String, Option<Vec<String
     scope(Some(CLUSTER), &[]),
     &[("home-nomad/app", None), ("home-nomad/postgres", None)]
 )]
+#[case::a_unit_on_every_target(scope(None, &["host/web"]), &[("n1", Some("web")), ("pi-1", Some("web"))])]
+#[case::units_of_two_drivers(
+    scope(None, &["host/web", "nomad/app"]),
+    &[("home-nomad/app", None), ("n1", Some("web")), ("pi-1", Some("web"))]
+)]
 #[case::everything(
     scope(None, &[]),
     &[("home-nomad/app", None), ("home-nomad/postgres", None), ("n1", None), ("pi-1", None)]
@@ -90,7 +95,8 @@ async fn a_repair_plans_what_it_was_asked_for(
 #[case::no_such_target(scope(Some("pi-9"), &[]), "pi-9")]
 #[case::no_such_unit(scope(Some("pi-1"), &["dns"]), "dns")]
 #[case::a_unit_of_another_driver(scope(Some("pi-1"), &["nomad/web"]), "nomad/web")]
-#[case::units_of_no_target(scope(None, &["web"]), "which target")]
+#[case::a_name_without_a_target(scope(None, &["web"]), "path")]
+#[case::a_path_nobody_has(scope(None, &["host/dns"]), "host/dns")]
 #[case::an_offline_host(scope(Some("n1"), &["web"]), "offline")]
 #[tokio::test(start_paused = true)]
 async fn a_repair_that_could_do_nothing_is_refused(#[case] scope: RepairScope, #[case] why: &str) {

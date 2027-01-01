@@ -128,6 +128,13 @@
   -webkit-line-clamp: 8;
 }
 
+// A tab of a list narrowed by state.
+.tab-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
 .pill .state-icon {
   --state-size: 11px;
 

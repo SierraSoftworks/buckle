@@ -133,6 +133,9 @@ pub struct HostSummary {
     /// For a host: the required checks that fail, as `module/check`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<String>,
+    /// The units whose last apply here failed, by path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
     pub status: HostStatus,
     /// How it stands, in one state and a sentence ([`crate::Status`]).
     #[serde(default)]
@@ -250,6 +253,13 @@ pub struct HostDetail {
     /// The modules (a cluster's: workloads) suspended on this target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paused_units: Vec<PausedUnit>,
+    /// How each of its units stands here, the most pressing first.
+    #[serde(default)]
+    pub placements: Vec<crate::PlacementState>,
+    /// How many units it has: more than `placements` where they are too many
+    /// to list here (`GET /units?target=` has them all).
+    #[serde(default)]
+    pub unit_count: u32,
 }
 
 /// An action an operator can run on a target

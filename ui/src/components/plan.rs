@@ -270,8 +270,7 @@ pub fn module_head_of(
     html! { <>
         <h4 class="plan-module__name mono">{ module.to_string() }</h4>
         if let Some(clusters) = clusters {
-            <Badge tone={Tone::Info} testid="workload-badge"
-                title={format!("a workload, applied to {}", clusters.join(", "))}>{ "workload" }</Badge>
+            <span class="muted">{ format!("on {}", clusters.join(", ")) }</span>
         }
         if deferred { <Badge title={DEFERRED_BADGE}>{ "deferred" }</Badge> }
         if !needs.is_empty() { <span class="muted">{ format!("needs: {}", needs.join(", ")) }</span> }

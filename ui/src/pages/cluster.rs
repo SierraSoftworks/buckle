@@ -1,32 +1,29 @@
-//! A cluster's page: what the host page is for a host, with workloads in
-//! place of modules. Its summary (scheduler, API, nodes, its steward: the
-//! agent holding its lease, and whether it reaches the cluster); notes and
-//! labels beside the agents able to hold the lease, where it can be moved;
-//! one Workloads card (how each reads, what the latest run did to it, a
-//! link into the cluster's own UI per job, and opened: its checks, that
-//! run's steps and its resources); recent runs; and its audit trail.
-//! Allocation-level detail stays in the cluster's UI.
+//! A cluster's page: what the host page is for a host. Its details (the API,
+//! its machines, the agent that serves it, and whether that reaches it);
+//! notes and labels beside the agents that could serve it, where that can be
+//! moved; its units (how each stands, what the latest run did to it, a link
+//! into the cluster's own UI per job); and recent runs. What the cluster does
+//! with each job stays in its own UI.
 
 use std::collections::BTreeMap;
 
 use crate::components::ui::{Badge, StatusLine};
-use buckle_api::{Connection, HostStatus, HostSummary};
+use buckle_api::{ClusterStatus, Connection, HostDetail, HostStatus, HostSummary, Machine};
 use yew::prelude::*;
 use yew_router::prelude::*;
 
-use super::clusters::steward_cell;
 use super::host::{LabelsEditor, NotesEditor, runs};
-use super::modules_card::ModulesPanel;
+use super::units_card::UnitsPanel;
 use crate::api;
 use crate::app::{Route, use_auth};
 use crate::components::{
-    Button, Confirm, DriftPanel, ErrorState, Kind, Loading, PageHead, Panel, Refresh, RouteLink,
-    SplitButton, icons, target_items, use_drift_check, use_revision_actions, use_target_actions,
-    use_toast, use_unit_changes, use_unit_pause,
+    Button, Confirm, DriftPanel, HostLink, Kind, PageHead, Panel, Refresh, RouteLink, SplitButton,
+    icons, target_items, use_drift_check, use_revision_actions, use_target_actions, use_toast,
+    use_unit_pause,
 };
-use crate::hooks::{use_fetch, use_live_value, use_now};
+use crate::hooks::{Fetch, use_fetch, use_live_value, use_now};
 use crate::logic::controls::{TargetAction, TargetStanding, head_actions};
-use crate::logic::format::{commit, count, relative, relative_opt, timestamp};
+use crate::logic::format::{commit, relative, relative_opt, timestamp};
 use crate::logic::live::{apply_fleet, apply_host_detail};
 use crate::logic::run::newest_run;
 use crate::store::use_live;
@@ -34,6 +31,7 @@ use crate::store::use_live;
 #[derive(Properties, PartialEq)]
 pub struct Props {
     pub id: String,
+    pub detail: Fetch<HostDetail>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -41,7 +39,7 @@ enum Ask {
     Pause,
     Resume,
     Remove,
-    MoveSteward,
+    ServeFrom,
 }
 
 #[function_component(ClusterPage)]
@@ -50,8 +48,7 @@ pub fn cluster_page(props: &Props) -> Html {
     let auth = use_auth();
     let toast = use_toast();
     let navigator = use_navigator();
-    let detail = use_fetch(props.id.clone(), |id| async move { api::host(&id).await });
-    use_unit_changes(&detail);
+    let detail = props.detail.clone();
     let live = use_live_value(&detail, apply_host_detail);
     let fleet = use_fetch((), |_| api::fleet());
     let fleet = use_live_value(&fleet, apply_fleet);
@@ -63,8 +60,8 @@ pub fn cluster_page(props: &Props) -> Html {
     let busy = use_state(|| false);
     let error = use_state(|| None::<String>);
     let picked = use_state_eq(|| None::<String>);
-    // The host "Move stewardship…" moves the lease to.
-    let steward_to = use_state_eq(|| None::<String>);
+    // The agent that "Serve from another agent…" picks.
+    let serve_from = use_state_eq(|| None::<String>);
     {
         let picked = picked.clone();
         use_effect_with(props.id.clone(), move |_| {
@@ -101,21 +98,9 @@ pub fn cluster_page(props: &Props) -> Html {
     });
 
     let Some(d) = live else {
-        return html! {
-            <div class="page">
-                <PageHead title={props.id.clone()} />
-                { match &detail.error {
-                    Some(e) => html! { <ErrorState error={e.clone()} retry={detail.reload.clone()} /> },
-                    None => html! { <Loading label="Loading the cluster…" /> },
-                } }
-            </div>
-        };
+        return html! {};
     };
     let c = &d.summary;
-    // A host has a page of its own.
-    if c.kind != buckle_api::TargetKind::Cluster {
-        return html! { <Redirect<Route> to={Route::Host { id: c.id.clone() }} /> };
-    }
     let admin = auth.is_admin();
     let info = c.cluster.clone();
     let declared = info.as_ref().is_some_and(|i| i.declared);
@@ -131,8 +116,7 @@ pub fn cluster_page(props: &Props) -> Html {
         .and_then(|e| by_id.get(e))
         .is_some_and(|h| h.connection == Connection::Online);
     let can_act = admin && c.status == HostStatus::Active && steward_online;
-    // Where the lease may move: a connected agent able to hold it, other
-    // than the steward.
+    // What else could serve it: a connected agent that its selector matches.
     let candidates: Vec<String> = d
         .executors
         .iter()
@@ -145,7 +129,7 @@ pub fn cluster_page(props: &Props) -> Html {
         .cloned()
         .collect();
     let on_action = can_act.then(|| target_actions.on_action.clone());
-    // A placement's drift check, on its row, while the steward is online.
+    // A unit's drift check, on its row, while the cluster can be read.
     let on_check_drift = (admin && steward_online && c.applied_revision.is_some()).then(|| {
         let (check, id) = (check_drift.clone(), c.id.clone());
         Callback::from(move |w: String| check.emit((vec![id.clone()], Some(w))))
@@ -168,7 +152,7 @@ pub fn cluster_page(props: &Props) -> Html {
             c.id.clone(),
         );
         let navigator = navigator.clone();
-        let to = (*steward_to)
+        let to = (*serve_from)
             .clone()
             .or_else(|| candidates.first().cloned());
         Callback::from(move |note: String| {
@@ -195,9 +179,9 @@ pub fn cluster_page(props: &Props) -> Html {
                     Ask::Remove => api::remove_target(&id)
                         .await
                         .map(|_| format!("{id} removed.")),
-                    Ask::MoveSteward => api::move_steward(&id, &to, note)
+                    Ask::ServeFrom => api::move_steward(&id, &to, note)
                         .await
-                        .map(|_| format!("{to} now holds {id}'s lease.")),
+                        .map(|_| format!("{to} serves {id} now.")),
                 };
                 busy.set(false);
                 match result {
@@ -206,7 +190,7 @@ pub fn cluster_page(props: &Props) -> Html {
                         ask.set(None);
                         if what == Ask::Remove {
                             if let Some(n) = navigator {
-                                n.push(&Route::Clusters);
+                                n.push(&Route::Targets);
                             }
                         } else {
                             reload.emit(());
@@ -220,7 +204,7 @@ pub fn cluster_page(props: &Props) -> Html {
 
     let actions = html! { <>
         <Refresh loading={detail.loading} reload={detail.reload.clone()} />
-        // The cluster's own actions; each workload's are on its row.
+        // The cluster's own actions; each unit's are on its row.
         if admin {
             <SplitButton items={{
                 // A declared cluster follows the repository: it goes when
@@ -251,7 +235,7 @@ pub fn cluster_page(props: &Props) -> Html {
                     // Clusters have no registration or agent of their own.
                     TargetAction::ApproveRegistration | TargetAction::UpgradeAgent => Callback::noop(),
                 })
-            }} menu_label="More cluster actions" testid="cluster-actions" />
+            }} menu_label="More actions" testid="cluster-actions" />
         } else {
             { crate::components::actions::audit_link(&c.id) }
         }
@@ -262,39 +246,35 @@ pub fn cluster_page(props: &Props) -> Html {
         .unwrap_or("cluster");
     let subtitle = html! {
         <div class="rollout-meta">
-            <Badge title={if declared { "declared in buckle.yaml" } else { "Not in buckle.yaml: it was taken out of it, or created through the API. Remove it once nothing uses it." }}>{ format!("{kind} cluster") }</Badge>
             <StatusLine of={c.standing.clone()} />
-            <span class="muted">
-                { match &status.steward {
-                    Some(e) => html! { <>{ "steward " }<span class="mono">{ e.clone() }</span></> },
-                    None => html! { "no steward yet" },
-                } }
-                { format!(" · health read {}", relative_opt(c.health_at, now)) }
-            </span>
+            <span class="muted">{ format!("{kind} target · health read {}", relative_opt(c.health_at, now)) }</span>
+            if !declared {
+                <Badge title="Not in buckle.yaml: it was taken out of it, or created through the API. Remove it once nothing uses it.">{ "not declared" }</Badge>
+            }
         </div>
     };
 
     let dialog = ask.as_ref().map(|a| {
         let (title, body, danger, typed): (String, Html, bool, Option<AttrValue>) = match a {
             Ask::Pause => (format!("Pause {}", c.id), html! {
-                <p>{ "A paused cluster stays listed but rollouts leave it out until it is resumed. Its workloads keep running." }</p>
+                <p>{ "A paused cluster stays listed but rollouts leave it out until it is resumed. Its units keep running." }</p>
             }, false, None),
             Ask::Resume => (format!("Resume {}", c.id), html! {
                 <p>{ "The cluster rejoins rollouts." }</p>
             }, false, None),
             Ask::Remove => (format!("Remove {}", c.id), html! { <>
-                <p>{ "Removes the cluster and everything recorded about it: its state, changes, plans, runs and health. This cannot be undone. Nothing in the cluster changes, and its workloads keep running." }</p>
+                <p>{ "Removes the cluster and everything recorded about it: its state, changes, plans, runs and health. This cannot be undone. Nothing in the cluster changes, and its units keep running." }</p>
             </> }, true, Some(AttrValue::from(c.id.clone()))),
-            Ask::MoveSteward => {
-                let chosen = (*steward_to).clone().or_else(|| candidates.first().cloned()).unwrap_or_default();
+            Ask::ServeFrom => {
+                let chosen = (*serve_from).clone().or_else(|| candidates.first().cloned()).unwrap_or_default();
                 let onchange = {
-                    let steward_to = steward_to.clone();
-                    Callback::from(move |value: String| steward_to.set(Some(value)))
+                    let serve_from = serve_from.clone();
+                    Callback::from(move |value: String| serve_from.set(Some(value)))
                 };
-                ("Move stewardship".to_owned(), html! { <>
-                    <p>{ format!("The agent holding {}'s lease watches it and runs its workloads and actions. Moving it lets the current steward finish what it is applying first.", c.id) }</p>
-                    <yewi::Field label="Move the lease to">
-                        <yewi::NativeSelect on_change={onchange} value={chosen.clone()} attrs={yewi::attrs! { "data-testid" => "steward-to" }}
+                ("Serve from another agent".to_owned(), html! { <>
+                    <p>{ format!("One agent serves {} at a time: it watches it and applies its units. The one that does now finishes what it is applying first.", c.id) }</p>
+                    <yewi::Field label="Serve it from">
+                        <yewi::NativeSelect on_change={onchange} value={chosen.clone()} attrs={yewi::attrs! { "data-testid" => "serve-from" }}
                             options={candidates.iter().map(|h| (AttrValue::from(h.clone()), AttrValue::from(h.clone()))).collect::<std::rc::Rc<[_]>>()} />
                     </yewi::Field>
                 </> }, false, None)
@@ -323,28 +303,20 @@ pub fn cluster_page(props: &Props) -> Html {
             "API",
             match spec.as_ref().and_then(|s| s.api.clone()) {
                 Some(api) => html! { <span class="mono">{ api }</span> },
-                None => html! { <span class="muted">{ "the executor's local default" }</span> },
+                None => html! { <span class="muted">{ "the agent's local default" }</span> },
             },
         ),
         (
-            "Hosts",
-            match spec.as_ref().and_then(|s| s.nodes.clone()) {
-                Some(n) => html! { <code class="mono small">{ n }</code> },
-                None => match spec.as_ref().and_then(|s| s.cluster.clone()) {
-                    Some(parent) => {
-                        html! { <>{ "part of " }<RouteLink to={Route::Cluster { id: parent.clone() }} classes="mono">{ parent }</RouteLink></> }
-                    }
-                    None if !status.machines.is_empty() => {
-                        html! { <span>{ count(status.machines.len(), "machine", "machines") }{ ", as the cluster lists them" }</span> }
-                    }
-                    None => html! { <span class="muted">{ "none selected" }</span> },
-                },
-            },
+            "Machines",
+            machines(
+                &status.machines,
+                spec.as_ref().and_then(|s| s.cluster.as_deref()),
+            ),
         ),
         (
-            "Steward",
-            html! { <span data-testid="cluster-steward">
-                { steward_cell(&status, &by_id, now) }
+            "Served by",
+            html! { <span data-testid="served-by">
+                { serving_cell(&status, &by_id, now) }
                 { match (status.steward.is_some(), status.reachable) {
                     (true, Some(true)) => html! {
                         <span class="cell-sub muted" title={status.watched_at.map(timestamp)}>
@@ -378,9 +350,9 @@ pub fn cluster_page(props: &Props) -> Html {
             html! { <>{ for c.groups.iter().map(|g| html! { <Badge>{ g.clone() }</Badge> }) }</> },
         ),
         (
-            "Workloads",
+            "Units",
             html! { <>
-                { format!("{} managed", status.workloads) }
+                { status.workloads }
                 if let Some(ui) = spec.as_ref().and_then(|s| s.ui_base().map(str::to_owned)) {
                     { " · " }
                     <a href={ui} target="_blank" rel="noopener noreferrer">{ format!("open {kind}") }{ icons::external() }</a>
@@ -398,31 +370,31 @@ pub fn cluster_page(props: &Props) -> Html {
     ]);
 
     let executors = html! {
-        <div class="cluster-executors" data-testid="cluster-executors">
-            <h3 class="subhead">{ "Can run its operations" }</h3>
+        <div class="serving" data-testid="serving">
+            <h3 class="subhead">{ "Agents that can serve it" }</h3>
             if d.executors.is_empty() {
                 <p class="muted small">{ match spec.as_ref().and_then(|s| s.executors.clone()) {
-                    Some(sel) => html! { <>{ "No active agent matches " }<code class="mono">{ sel }</code>{ ": nothing can apply its workloads or run its actions." }</> },
-                    None => html! { "It declares no served_by selector: nothing can apply its workloads or run its actions." },
+                    Some(sel) => html! { <>{ "No active agent matches " }<code class="mono">{ sel }</code>{ ": its units wait, and its actions cannot run." }</> },
+                    None => html! { "Its served_by selects none: its units wait, and its actions cannot run." },
                 } }</p>
             } else {
-                <p class="muted small">{ "The agents its served_by selector matches. One holds its lease at a time: it watches the cluster and runs its workloads and actions." }</p>
-                <ul class="cluster-executors__list">
+                <p class="muted small">{ "Those that its served_by selects. One does at a time: it watches the cluster and applies its units." }</p>
+                <ul class="serving__list">
                     { for d.executors.iter().map(|e| {
                         let host = by_id.get(e.as_str()).copied();
                         let online = host.is_some_and(|h| h.connection == Connection::Online);
                         let current = status.steward.as_deref() == Some(e.as_str());
                         html! {
                             <li data-host={e.clone()} data-online={online.to_string()}>
-                                <crate::components::HostLink id={e.clone()} host={host.cloned()} {now} classes={classes!("mono")} />
-                                if current { <Badge>{ "steward" }</Badge> }
+                                <HostLink id={e.clone()} host={host.cloned()} {now} classes={classes!("mono")} />
+                                if current { <Badge>{ "serves it now" }</Badge> }
                                 if !online { <span class="muted small">{ "offline" }</span> }
                             </li>
                         }
                     }) }
                 </ul>
                 if admin && !candidates.is_empty() {
-                    <Button small=true kind={Kind::Subtle} onclick={open(Ask::MoveSteward)}>{ "Move stewardship…" }</Button>
+                    <Button small=true kind={Kind::Subtle} onclick={open(Ask::ServeFrom)}>{ "Serve from another agent…" }</Button>
                 }
             }
         </div>
@@ -433,7 +405,7 @@ pub fn cluster_page(props: &Props) -> Html {
             picked.set((Some(&run) != newest.as_ref()).then_some(run));
             if let Some(el) = crate::util::window()
                 .document()
-                .and_then(|d| d.get_element_by_id("workloads"))
+                .and_then(|d| d.get_element_by_id("units"))
             {
                 el.scroll_into_view();
             }
@@ -442,10 +414,10 @@ pub fn cluster_page(props: &Props) -> Html {
     let shown = (*picked).clone().or(newest.clone());
 
     html! {
-        <div class="page page--wide" data-testid="cluster-page">
+        <div class="page page--wide" data-testid="cluster-target">
             <PageHead title={c.id.clone()} {subtitle} {actions} />
             <div class="grid grid--host">
-                <Panel title="Summary" class="panel--sections">
+                <Panel title="Details" class="panel--sections">
                     { summary }
                     <NotesEditor id={c.id.clone()} notes={c.notes.clone()} admin={admin} on_saved={detail.reload.clone()} embedded=true />
                 </Panel>
@@ -457,10 +429,11 @@ pub fn cluster_page(props: &Props) -> Html {
                     subtitle="What differs from the revision applied here" />
             }
             if d.partial {
-                <p class="muted" data-testid="partial">{ "This cluster has too many workloads to show what each one manages here. Open one under Workloads for that." }</p>
+                <p class="muted" data-testid="partial">{ "This cluster has too many units to show what each one manages here. Open one for that." }</p>
             }
-            <ModulesPanel detail={d.clone()} cluster=true on_action={on_action.clone()} on_check_drift={on_check_drift.clone()} newest={newest.clone()} picked={(*picked).clone()}
+            <UnitsPanel detail={d.clone()} on_action={on_action.clone()} on_check_drift={on_check_drift.clone()} newest={newest.clone()} picked={(*picked).clone()}
                 on_pause={admin.then(|| unit_pause.on_ask.clone())} reachable={can_act}
+                on_repair={admin.then(|| repairs.open.clone())}
                 on_pick={{ let picked = picked.clone(); Callback::from(move |run| picked.set(run)) }} />
             <Panel title="Recent runs">{ runs(&d, now, shown, &show_run) }</Panel>
             { dialog.unwrap_or_default() }
@@ -469,4 +442,62 @@ pub fn cluster_page(props: &Props) -> Html {
             { repairs.dialog(&[]) }
         </div>
     }
+}
+
+/// The machines that the cluster lists, each a link where Buckle has an agent
+/// on it; without any, the cluster that this is a part of.
+fn machines(machines: &[Machine], parent: Option<&str>) -> Html {
+    if let Some(parent) = parent {
+        return html! { <>{ "those of " }<RouteLink to={Route::target(parent)} classes="mono">{ parent.to_owned() }</RouteLink></> };
+    }
+    if machines.is_empty() {
+        return html! { <span class="muted">{ "not read yet" }</span> };
+    }
+    let known = machines.iter().filter(|m| m.host.is_some()).count();
+    html! { <>
+        <span class="chips" data-testid="machines">{ for machines.iter().map(|m| {
+            let note = match (m.available, m.unclear.as_slice()) {
+                (false, _) => " (takes no work)".to_owned(),
+                (true, []) => String::new(),
+                (true, may) => format!(" (may be {})", may.join(" or ")),
+            };
+            html! {
+                <span data-machine={m.name.clone()} class={classes!((!m.available).then_some("text-warn"))}>
+                    { match &m.host {
+                        Some(host) => html! { <RouteLink to={Route::target(host)} classes="mono">{ m.name.clone() }</RouteLink> },
+                        None => html! { <span class="mono">{ m.name.clone() }</span> },
+                    } }
+                    { note }
+                </span>
+            }
+        }) }</span>
+        if known < machines.len() {
+            <span class="cell-sub">{ format!("{known} of {} have an agent of their own", machines.len()) }</span>
+        }
+    </> }
+}
+
+/// The agent that serves a cluster, with its card, and whether it gets
+/// through to it.
+fn serving_cell(
+    status: &ClusterStatus,
+    hosts: &BTreeMap<&str, &HostSummary>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Html {
+    let Some(agent) = status.steward.as_deref() else {
+        return match &status.outdated_agent {
+            Some(old) => {
+                html! { <span class="text-warn">{ format!("none: {old} is too old for this server") }</span> }
+            }
+            None => {
+                html! { <span class="muted" title="No connected agent that its served_by selects.">{ "no agent yet" }</span> }
+            }
+        };
+    };
+    html! { <>
+        <HostLink id={agent.to_owned()} host={hosts.get(agent).map(|h| (*h).clone())} {now} classes={classes!("mono")} />
+        if status.reachable == Some(false) {
+            <span class="cell-sub text-warn" title={status.reachable_error.clone()}>{ "cannot reach the cluster" }</span>
+        }
+    </> }
 }

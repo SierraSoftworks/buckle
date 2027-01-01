@@ -2,7 +2,7 @@
 //! workload on one cluster, `host` naming the cluster). Rows are keyed,
 //! named and judged unchanged here so every view agrees.
 
-use buckle_api::{HostRolloutState, PlanGroup, RolloutHost, TargetKind};
+use buckle_api::{Connection, HostRolloutState, HostSummary, PlanGroup, RolloutHost, TargetKind};
 
 /// What identifies a unit within a rollout: the host, or `cluster/workload`.
 pub fn key(h: &RolloutHost) -> String {
@@ -29,14 +29,41 @@ pub fn stack_target(name: &str) -> String {
     format!("{STACK_PREFIX}{name}")
 }
 
-/// The driver and id of the unit a `needs` entry names (`nomad/grey@home`);
-/// `None` for a group.
-pub fn need_unit(entry: &str) -> Option<(&str, &str)> {
-    let unit = entry.split_once('@').map_or(entry, |(unit, _)| unit);
-    unit.split_once('/')
+/// The path of the unit `name` of a host or a cluster (`nomad/web`).
+pub fn path_on(target: &HostSummary, name: &str) -> String {
+    let driver = target.cluster.as_ref().map(|c| c.spec.kind.as_str());
+    format!("{}/{name}", driver.unwrap_or("host"))
 }
 
-const STACK_PREFIX: &str = "stack:";
+/// The path of the unit `name` of a rollout's row: the row's own, or one of
+/// the host that it is for.
+pub fn path_in(row: &RolloutHost, name: &str) -> String {
+    match &row.unit {
+        Some(path) => path.clone(),
+        None => format!("host/{name}"),
+    }
+}
+
+/// A unit's name, of its path.
+pub fn name_of(path: &str) -> &str {
+    path.split_once('/').map_or(path, |(_, name)| name)
+}
+
+/// Whether the agent that works on a target is connected: a host's own, or
+/// the one that serves a cluster.
+pub fn reachable(target: &HostSummary, hosts: &[HostSummary]) -> bool {
+    let agent = match target.kind {
+        TargetKind::Host => Some(target),
+        _ => target
+            .cluster_status
+            .as_ref()
+            .and_then(|s| s.steward.as_deref())
+            .and_then(|id| hosts.iter().find(|h| h.id == id)),
+    };
+    agent.is_some_and(|h| h.connection == Connection::Online)
+}
+
+pub const STACK_PREFIX: &str = "stack:";
 
 /// The cluster a placement runs on, `None` for a host or cluster row.
 pub fn cluster(h: &RolloutHost) -> Option<&str> {
@@ -73,21 +100,20 @@ pub fn settled(h: &RolloutHost) -> bool {
 }
 
 /// Units counted by kind, hosts first: `2 failed hosts (pi-1, pi-2) and
-/// 1 failed workload (grafana on nomad)`. `adjective` qualifies each noun
+/// 1 failed unit (grafana on nomad)`. `adjective` qualifies each noun
 /// ("failed"); `names` lists who is counted.
 pub fn tally(units: &[&RolloutHost], adjective: &str, names: bool) -> String {
-    let mut kinds: [(&str, &str, Vec<String>); 4] = [
+    let mut kinds: [(&str, &str, Vec<String>); 3] = [
         ("host", "hosts", vec![]),
         ("cluster", "clusters", vec![]),
-        ("workload", "workloads", vec![]),
-        ("stack", "stacks", vec![]),
+        ("unit", "units", vec![]),
     ];
     for h in units {
         let (slot, label) = match cluster(h) {
             Some(c) => (2, format!("{} on {c}", name(h))),
             None if is_placement(h) => (2, h.host.clone()),
             None if h.kind == TargetKind::Cluster => (1, h.host.clone()),
-            None if h.kind == TargetKind::Stack => (3, name(h).to_owned()),
+            None if h.kind == TargetKind::Stack => (2, format!("terraform/{}", name(h))),
             None => (0, h.host.clone()),
         };
         kinds[slot].2.push(label);
@@ -118,13 +144,6 @@ pub fn tally(units: &[&RolloutHost], adjective: &str, names: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_need_names_a_unit_or_a_group() {
-        assert_eq!(need_unit("host/docker"), Some(("host", "docker")));
-        assert_eq!(need_unit("nomad/grey@home"), Some(("nomad", "grey")));
-        assert_eq!(need_unit("group:core"), None);
-    }
 
     fn unit(host: &str, workload: Option<&str>, changes: Option<u32>) -> RolloutHost {
         let mut h: RolloutHost = serde_json::from_value(serde_json::json!({
@@ -160,16 +179,16 @@ mod tests {
         let cases: [(&[&RolloutHost], &str); 4] = [
             (
                 &[&a, &g, &b],
-                "2 failed hosts (pi-1, pi-2) and 1 failed workload (grafana on nomad)",
+                "2 failed hosts (pi-1, pi-2) and 1 failed unit (grafana on nomad)",
             ),
-            (&[&g], "1 failed workload (grafana on nomad)"),
+            (&[&g], "1 failed unit (grafana on nomad)"),
             (&[&a], "1 failed host (pi-1)"),
             (&[], "no failed hosts"),
         ];
         for (units, want) in cases {
             assert_eq!(tally(units, "failed", true), want);
         }
-        assert_eq!(tally(&[&a, &g], "", false), "1 host and 1 workload");
+        assert_eq!(tally(&[&a, &g], "", false), "1 host and 1 unit");
     }
 
     #[test]

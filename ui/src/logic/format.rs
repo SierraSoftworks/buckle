@@ -77,12 +77,6 @@ pub fn relative_opt(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
     at.map(|at| relative(at, now)).unwrap_or_else(|| "—".into())
 }
 
-/// How old a reading is, as a bare magnitude (`3m`), or an em dash.
-pub fn age(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
-    at.map(|at| short_duration(now.signed_duration_since(at).num_seconds().max(0)))
-        .unwrap_or_else(|| "—".into())
-}
-
 /// A moment on a timeline, from the timeline's start `t0`: `T+0s`, `T+45s`,
 /// `T+2m`, `T+2m 05s`, `T+1h 02m`, and `T-30s` for one before it.
 pub fn since(at: DateTime<Utc>, t0: DateTime<Utc>) -> String {
@@ -211,9 +205,6 @@ mod tests {
         assert_eq!(relative(now - Duration::minutes(15), now), "15m ago");
         assert_eq!(relative(now + Duration::minutes(5), now), "in 5m");
         assert_eq!(relative_opt(None, now), "—");
-        assert_eq!(age(Some(now - Duration::seconds(200)), now), "3m");
-        // A reading stamped a moment in the future (clock skew) is not negative.
-        assert_eq!(age(Some(now + Duration::seconds(3)), now), "0s");
     }
 
     #[test]

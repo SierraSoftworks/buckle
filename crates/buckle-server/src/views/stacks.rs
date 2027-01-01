@@ -8,11 +8,10 @@ use crate::targets::{runner_hosts, runner_lacks, stack_name, without_runner};
 use buckle_api::Stands as _;
 use buckle_api::{
     Connection, HostRolloutState, RunnerHost, StackDetail, StackList, StackLock, StackOutputView,
-    StackReader, StackReaderKind, StackRollout, StackRunner, StackState, StackStateRef,
-    StackSummary,
+    StackRollout, StackRunner, StackState, StackStateRef, StackSummary, State, StateCount,
 };
 use buckle_core::engine::Revision;
-use buckle_core::model::{Driver, Need};
+use buckle_core::model::{Driver, Need, UnitId};
 use buckle_core::stacks::{OutputRef, StackOutput};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -61,33 +60,41 @@ pub fn list(db: &Db<'_>, revision: Option<&Revision>) -> buckle_core::Result<Sta
     let runners = revision
         .into_iter()
         .flat_map(|r| r.fleet.fleet.runners.iter().map(move |(n, d)| (r, n, d)))
-        .map(|(revision, name, declared)| StackRunner {
-            name: name.clone(),
-            description: declared.description.clone(),
-            selector: declared
-                .served_by
-                .as_ref()
-                .map_or_else(String::new, |f| f.raw().to_owned()),
-            parallel: declared.parallel,
-            applying: stacks
-                .iter()
-                .filter(|s| s.info.runner == *name)
-                .filter(|s| {
-                    let entry = s.rollout.as_ref().map(|r| r.entry.state);
-                    entry == Some(HostRolloutState::Applying)
-                })
-                .map(|s| s.name.clone())
-                .collect(),
-            hosts: runner_hosts(declared.served_by.as_ref(), &revision.fleet, &hosts)
-                .map(|(host, facts)| RunnerHost {
-                    id: host.id.clone(),
-                    opentofu: facts
-                        .pointer("/opentofu/version")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned),
-                    problem: lacks(host, facts),
-                })
-                .collect(),
+        .map(|(revision, name, declared)| {
+            let on_it = || stacks.iter().filter(|s| s.info.runner == *name);
+            let counts = State::ALL.into_iter().map(|state| StateCount {
+                state,
+                count: on_it().filter(|s| s.standing.state == state).count() as u32,
+            });
+            StackRunner {
+                standing: Default::default(),
+                counts: counts.filter(|c| c.count > 0).collect(),
+                name: name.clone(),
+                description: declared.description.clone(),
+                selector: declared
+                    .served_by
+                    .as_ref()
+                    .map_or_else(String::new, |f| f.raw().to_owned()),
+                parallel: declared.parallel,
+                applying: on_it()
+                    .filter(|s| {
+                        let entry = s.rollout.as_ref().map(|r| r.entry.state);
+                        entry == Some(HostRolloutState::Applying)
+                    })
+                    .map(|s| s.name.clone())
+                    .collect(),
+                hosts: runner_hosts(declared.served_by.as_ref(), &revision.fleet, &hosts)
+                    .map(|(host, facts)| RunnerHost {
+                        id: host.id.clone(),
+                        opentofu: facts
+                            .pointer("/opentofu/version")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                        problem: lacks(host, facts),
+                    })
+                    .collect(),
+            }
+            .stand()
         })
         .collect();
     Ok(StackList { stacks, runners })
@@ -155,8 +162,11 @@ fn summary(
             .iter()
             .any(|(h, _)| h.id == id && h.connection == Connection::Online)
     };
+    let path = UnitId::new(Driver::Terraform, &name).to_string();
+    let listed = db.placements().state(&row.id, &path)?;
     let summary = StackSummary {
         standing: Default::default(),
+        listed: listed.map(|p| p.standing),
         declared: revision.is_some_and(|r| r.stack(&name).is_some()),
         health: row.health,
         health_at: row.health_at,
@@ -178,6 +188,7 @@ fn summary(
             operation: l.operation,
             since: l.since,
             finished: l.finished,
+            unsure: l.unsure,
         }),
         host: row.steward,
         waiting,
@@ -268,32 +279,29 @@ pub fn detail(
     }))
 }
 
-/// What of `revision` reads each output of stack `name`, and what needs the
-/// stack at all.
-fn readers(
-    revision: &Revision,
-    name: &str,
-) -> (BTreeMap<String, Vec<StackReader>>, Vec<StackReader>) {
-    use StackReaderKind as K;
-    let stacks = revision
-        .stacks
-        .iter()
-        .map(|s| (K::Stack, &s.config.name, s.reads(), s.needs(revision)));
+/// The paths of what in `revision` reads each output of stack `name`, and of
+/// what needs the stack at all.
+fn readers(revision: &Revision, name: &str) -> (BTreeMap<String, Vec<String>>, Vec<String>) {
+    let stacks = revision.stacks.iter().map(|s| {
+        (
+            Driver::Terraform,
+            &s.config.name,
+            s.reads(),
+            s.needs(revision),
+        )
+    });
     let modules = revision
         .modules
         .iter()
-        .map(|m| (K::Module, &m.config.name, m.reads(), m.needs()));
+        .map(|m| (Driver::Host, &m.config.name, m.reads(), m.needs()));
     let workloads = revision
         .workloads
         .iter()
-        .map(|w| (K::Workload, &w.config.name, w.reads(), w.needs()));
-    let mut outputs: BTreeMap<String, Vec<StackReader>> = BTreeMap::new();
+        .map(|w| (w.config.kind.into(), &w.config.name, w.reads(), w.needs()));
+    let mut outputs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut needed_by = BTreeSet::new();
-    for (kind, reader, reads, needs) in stacks.chain(modules).chain(workloads) {
-        let reader = StackReader {
-            kind,
-            name: reader.clone(),
-        };
+    for (driver, reader, reads, needs) in stacks.chain(modules).chain(workloads) {
+        let reader = format!("{driver}/{reader}");
         for output in reads.into_iter().filter(|r| r.stack == name) {
             outputs
                 .entry(output.output)

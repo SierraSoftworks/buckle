@@ -40,7 +40,7 @@ impl Offer {
                 "Leave this unit alone on this host: rollouts, drift correction and actions pass it by"
             }
             (Offer::Suspend, true) => {
-                "Stop this workload on this cluster and leave it alone: rollouts, drift correction and actions pass it by"
+                "Stop this unit on this cluster and leave it alone: rollouts, repairs and actions pass it by"
             }
             (Offer::Resume, _) => "Lift the pause and bring it to the applied revision",
         }

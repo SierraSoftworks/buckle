@@ -3,7 +3,7 @@
 use super::auth::{self, Administrative, Authenticated};
 use super::{ApiError, AppState};
 use crate::rollout::Command;
-use crate::store::{AuditFilter, NewAudit, PlacementRecord, kv::keys};
+use crate::store::{AuditFilter, NewAudit, PlacementQuery, PlacementRecord, kv::keys};
 use actix_web::http::StatusCode;
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, web};
 use buckle_api::Stands as _;
@@ -84,6 +84,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/changes", web::get().to(changes))
             .route("/units", web::get().to(units))
             .route("/units/paused", web::get().to(paused_units))
+            .route("/units/{driver}/{name}", web::get().to(unit))
             .route("/units/{verb}", web::post().to(units_action))
             .route("/actions/runs", web::get().to(action_runs))
             .route("/stacks", web::get().to(stacks))
@@ -566,6 +567,38 @@ async fn units(
     super::placements::units(&state, q.into_inner()).await
 }
 
+/// `GET /units/{driver}/{name}`: one unit, by what the repository says of it.
+async fn unit(state: Data, _: Authenticated, path: web::Path<(String, String)>) -> ApiResult {
+    let (driver, name) = path.into_inner();
+    let missing = || ApiError::not_found(format!("No unit '{driver}/{name}'."));
+    let id = buckle_core::model::UnitId {
+        driver: driver.parse().map_err(|_| missing())?,
+        id: name.clone(),
+    };
+    let revision = crate::views::reference_revision_synced(&state.store, &state.revisions).await;
+    // One that no rollout has brought yet is in the revision of the one under
+    // way, or else in the newest.
+    let revision = match revision.filter(|revision| revision.has(&id)) {
+        Some(revision) => Some(revision),
+        None => {
+            let active = state.store.read(|db| db.rollouts().active()).await?;
+            let bringing = match active {
+                Some(rollout) => state.revisions.load(&rollout.revision).await.ok(),
+                None => None,
+            };
+            match bringing.filter(|revision| revision.has(&id)) {
+                Some(revision) => Some(revision),
+                None => crate::views::newest_revision(&state.store, &state.revisions).await,
+            }
+        }
+    };
+    let found = state
+        .store
+        .read(move |db| crate::views::units::detail(db, revision.as_deref(), &id))
+        .await?;
+    Ok(HttpResponse::Ok().json(found.ok_or_else(missing)?))
+}
+
 /// `GET /changes?since=`: what changed since an open page last asked.
 async fn changes(
     state: Data,
@@ -676,7 +709,7 @@ async fn stack_detail(state: &AppState, name: &str) -> Result<buckle_api::StackD
             crate::views::stacks::detail(db, &n, revision.as_deref(), outputs.as_ref(), kept_in)
         })
         .await?
-        .ok_or_else(|| ApiError::not_found(format!("No stack '{name}'.")))
+        .ok_or_else(|| ApiError::not_found(format!("No unit 'terraform/{name}'.")))
 }
 
 /// `POST /stacks/{name}/unlock`: takes a stack's lock away from a run that
@@ -1051,7 +1084,7 @@ async fn host_detail(
     let only = unit.clone();
     let summary = summary_or_404(&state, &id).await?;
     let lookup = id.clone();
-    let (paused_units, facts, units, runs, health, mut drift, latest, record) = state
+    let (paused_units, facts, units, runs, health, mut drift, latest, record, placements) = state
         .store
         .read(move |db| {
             let only = only.as_deref();
@@ -1080,10 +1113,26 @@ async fn host_detail(
                 db.drift().for_host(&lookup)?,
                 db.runs().latest_for_host(&lookup)?,
                 db.hosts().target(&lookup)?,
+                match only {
+                    Some(unit) => {
+                        let found = db.placements().states_named(&lookup, unit)?;
+                        (found.len() as u32, found)
+                    }
+                    None => {
+                        let all = PlacementQuery {
+                            target: Some(lookup.clone()),
+                            limit: WHOLE_DETAIL,
+                            ..Default::default()
+                        };
+                        let page = db.placements().list(&all)?;
+                        (page.counts.iter().map(|c| c.count).sum(), page.items)
+                    }
+                },
             ))
         })
         .await?;
     let (partial, resources, health_checks) = units;
+    let (unit_count, placements) = placements;
     let (facts, facts_at) = facts.unzip();
     let facts = facts.unwrap_or_default();
     let mut actions = match record.as_ref().map(|r| (r, r.applied_revision.as_deref())) {
@@ -1122,6 +1171,8 @@ async fn host_detail(
         executors,
         actions,
         paused_units,
+        placements,
+        unit_count,
     }))
 }
 

@@ -69,6 +69,11 @@ struct Cursor;
 
 impl Cursor {
     fn write(state: State, unit: &str, target: &str) -> String {
+        // The list goes by the row that a Terraform unit has of its own.
+        let own = unit
+            .strip_prefix("terraform/")
+            .map(buckle_core::stacks::target);
+        let target = own.as_deref().unwrap_or(target);
         format!("{}~{unit}~{target}", state as u8)
     }
 
@@ -100,13 +105,14 @@ pub async fn placements(state: &AppState, query: ListQuery) -> Result<HttpRespon
 pub async fn units(state: &AppState, query: ListQuery) -> Result<HttpResponse, ApiError> {
     let query = query.read()?;
     let limit = query.limit as usize;
-    let page = state
+    let (page, drivers) = state
         .store
-        .read(move |db| db.placements().units(&query))
+        .read(move |db| Ok((db.placements().units(&query)?, db.placements().drivers()?)))
         .await?;
     let last = page.items.last().filter(|_| page.items.len() == limit);
     Ok(HttpResponse::Ok().json(UnitList {
         next: last.map(|u| Cursor::write(u.standing.state, &u.unit, "")),
+        drivers,
         items: page.items,
         counts: page.counts,
     }))
@@ -191,6 +197,13 @@ pub async fn changes(
         let known: BTreeSet<&str> = answer.targets.iter().map(|t| t.id.as_str()).collect();
         let missing = targets.iter().filter(|id| !known.contains(id.as_str()));
         gone.extend(missing.map(|id| Gone::Target { id: id.clone() }));
+    }
+    if !answer.targets.is_empty() || gone.iter().any(|g| matches!(g, Gone::Target { .. })) {
+        let fleet = super::routes::fleet_of(state).await?;
+        answer.target_counts = Some(super::overview::target_counts(state, &fleet).await?);
+    }
+    if !answer.placements.is_empty() || gone.iter().any(|g| matches!(g, Gone::Placement { .. })) {
+        answer.unit_counts = Some(state.store.read(super::overview::unit_counts).await?);
     }
     answer.rollouts = super::rollouts::summaries(state, rollouts).await?;
     answer.gone = gone;

@@ -1,7 +1,10 @@
 # Managing hosts
 
-**Hosts** lists the fleet with each host's state, filterable by state and searchable by name,
-label or group. Hover a host's name for a summary; click its row to open it.
+**Targets** lists everything Buckle acts on, with its state: pick **Host** among the drivers for the
+hosts alone, filter by state, or search by name, label or group. **Plugins**, beside it, lists the
+agents with the drivers each offers and what it serves. Click a row to open it.
+
+<Screenshot name="targets-list" alt="The Targets page: hosts, clusters and Terraform targets in one table, each with its state" />
 
 ## The host page
 
@@ -16,14 +19,14 @@ operator notes, labels, health checks, drift and its latest run. Its actions are
 | **Approve registration…** | Admits a pending host ([Bootstrapping](./bootstrapping.md#_2-approve-the-registration)). |
 | **Pause…** / **Resume** | A paused host stays in the fleet but is excluded from rollouts and drift correction until resumed. |
 | **Upgrade agent…** | Installs another agent release ([Upgrading](./upgrading.md#agents)). |
-| **Actions** | Runs one of the [actions](../units/host.md#actions) its units declare (a cluster's: its [workloads'](../units/clusters.md#actions)); each unit's head in Health and Blueprint offers its own. |
+| **Actions** | Runs one of the [actions](../units/host.md#actions) its units declare (a cluster's [too](../units/clusters.md#actions)); each unit's head in Health and Blueprint offers its own. |
 | **Remove…** | Removes the host and its history from the server. |
 
 An action runs at once, or asks for a reason first when it is declared with `confirm: true`. It
 is refused while the host applies in a rollout, while it is paused or offline, and while another
 action runs there. Its run appears under **Recent runs**, marked as an action, and the audit log
 records who ran it and why. To run an action on many hosts at once, through the rollout phases, use
-[Run action…](rollouts.md#action-rollouts) on the Hosts page.
+[Run action…](rollouts.md#action-rollouts) on **Targets**.
 
 Pause a host before maintenance that Buckle would otherwise undo, such as a manual hotfix you are
 testing, and resume it afterwards.
@@ -33,8 +36,7 @@ testing, and resume it afterwards.
 Suspend is Pause with a narrower scope: one unit on one host or cluster, while the rest of the target carries on. It always asks for a note, shown with the suspended
 unit and kept in the audit log.
 
-Each unit's row on the host page offers **Suspend…**, as does each workload's row on a cluster's
-page and each placement's on the workload's. It asks for the reason and, if you like, a day to
+Each unit's row on a target's page offers **Suspend…**, as does each target's row on the unit's. It asks for the reason and, if you like, a day to
 look at it again. The row then reads **suspended** with the reason, who suspended it and when,
 and offers only **Resume…**.
 
@@ -60,15 +62,15 @@ curl -b "$jar" -H "x-csrf-token: $token" "$BUCKLE/api/v1/units/resume" --json '{
 
 * **Scope.** `target` names one host or cluster, or `selector` picks them (on a cluster each unit is read by
   itself, so `unit.*` works). `unit` names the unit by its path;
-  without it, `"workload": true` takes every workload of the clusters matched. The response
+  without it, `"workload": true` takes every unit of the clusters matched. The response
   lists each unit with the run of its hook, or why it was left as it was.
 * **While suspended.** Rollouts, repairs, local rollback and every action leave the
   unit alone, and a scheduled action waits for it or skips the run saying so. Its checks read
   `paused` and fail nothing. A unit's [`@suspend`](../units/host.md#suspend-and-resume-hooks)
-  runs once the pause is in place; a workload's jobs are stopped.
+  runs once the pause is in place; on a cluster the unit's jobs are stopped.
 * **Resuming.** A unit's `@resume` runs first, and the pause lifts when it succeeded. The
-  host's next drift pass then brings the unit to the applied revision; a workload's placement rejoins the stable revision's stragglers
-  stage, under that stage's approval policy.
+  host's next drift pass then brings the unit to the applied revision; on a cluster it rejoins the stable
+  revision's stragglers stage, under that stage's approval policy.
 * **Limits.** The agent (a cluster's steward) keeps the pause, so it has to be connected and
   announce `unit_pause`, and the unit must not be changing in a rollout. `review_at` only puts
   the unit on the attention list once it has passed. `GET /api/v1/units/paused` lists what is
@@ -107,7 +109,7 @@ the host's latest apply in the Units card.
 
 **Check drift** (host and cluster page heads) runs that pass now instead of waiting for the timer;
 **Drift checked** in the summary moves when its report arrives. A cluster is checked by its steward;
-a workload's head checks every placement and each placement row checks its own.
+a unit's page checks every target it is on, and each row there its own.
 
 ## Health
 

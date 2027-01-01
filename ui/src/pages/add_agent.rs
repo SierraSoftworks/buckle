@@ -155,7 +155,7 @@ pub fn add_agent(props: &AddAgentProps) -> Html {
             step.set(Step::Details);
             // Drop `?join=` so a reload does not reopen the old ticket.
             if let Some(n) = &navigator {
-                n.replace(&Route::Hosts);
+                n.replace(&Route::Targets);
             }
         })
     };
@@ -191,8 +191,10 @@ pub fn add_agent(props: &AddAgentProps) -> Html {
                                 if let (Some(n), Some(id)) =
                                     (&navigator, authorize_url.split("join=").nth(1))
                                 {
-                                    let _ = n
-                                        .push_with_query(&Route::Hosts, &[("join", id.to_owned())]);
+                                    let _ = n.push_with_query(
+                                        &Route::Targets,
+                                        &[("join", id.to_owned())],
+                                    );
                                 }
                             } else if let Some(w) = web_sys::window() {
                                 let _ = w.location().set_href(authorize_url);
@@ -484,7 +486,7 @@ fn command_view(t: &JoinTicket, options: Option<&JoinOptions>, hosts: &[HostSumm
                     { match arrived {
                         Some(h) => html! { <>
                             <span class="text-ok">{ icons::check() }</span>{ " " }
-                            <RouteLink to={Route::Host { id: h.id.clone() }} classes="mono">{ h.id.clone() }</RouteLink>
+                            <RouteLink to={Route::target(&h.id)} classes="mono">{ h.id.clone() }</RouteLink>
                             { " enrolled." }
                         </> },
                         None => html! { <span class="muted">{ format!("Waiting for {who} to connect…") }</span> },

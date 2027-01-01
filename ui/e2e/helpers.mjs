@@ -24,7 +24,7 @@ after(async () => {
   await browser?.close();
 });
 
-/** `/hosts` + `role=viewer` → `/hosts?demo&role=viewer`. */
+/** `/targets` + `role=viewer` → `/targets?demo&role=viewer`. */
 export function url(path, flags = "") {
   const sep = path.includes("?") ? "&" : "?";
   return `${BASE}${path}${sep}demo${flags ? `&${flags}` : ""}`;
@@ -84,7 +84,7 @@ export const card = (page, name) => page.getByTestId("unit-card").and(page.getBy
 
 /** Opens host `name` below the pipeline from its block, with the pointer moved off it. */
 export async function openTarget(page, name) {
-  await page.locator(`.block[data-host="${name}"]:not([data-workload])`).click();
+  await page.locator(`.block[data-host="${name}"]:not([data-unit])`).click();
   const target = page.locator(`[data-testid="rollout-target"][data-target="${name}"]`);
   await target.waitFor();
   await page.mouse.move(0, 0);

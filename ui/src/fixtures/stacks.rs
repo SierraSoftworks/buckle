@@ -6,20 +6,20 @@
 use buckle_api::{
     ClusterInfo, DiffKind, DriftItem, HealthResultDto, HealthSummary, HostDetail,
     HostRolloutState as S, HostSummary, ModuleView, PlanView, RolloutDetail, RolloutHost,
-    RunnerHost, StackDetail, StackInfo, StackList, StackLock, StackOutputView, StackReader,
-    StackReaderKind, StackRemoval, StackRollout, StackRunner, StackState, StackStateRef,
-    StackSummary, StepView, TargetKind,
+    RunnerHost, StackDetail, StackInfo, StackList, StackLock, StackOutputView, StackRemoval,
+    StackRollout, StackRunner, StackState, StackStateRef, StackSummary, State, Status, StepView,
+    TargetKind,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 
 use super::data::{self, NEW_REV, OLD_REV, STABLE_REV};
-use crate::logic::units::stack_target;
+use crate::logic::units::{self, stack_target};
 
 pub const PLAN_DNS: &str = "9d41b7e2c5f8a0b3d6e9f1c4a7b0d3e6f9a2c5b8d1e4f7a0b3c6d9e2f5a8b1c4";
 
 /// The host that runs them all.
-const RUNNER: &str = "pi-1";
+pub const RUNNER: &str = "pi-1";
 const SELECTOR: &str = "plugin.host in [\"pi-1\", \"nas-1\"]";
 
 /// A resource's type and address, what happens to it, and its diff (or for
@@ -104,6 +104,7 @@ pub fn dns_plan() -> PlanView {
 
 /// `dns` in a phase of the rollout in progress.
 pub fn dns_row(mut entry: RolloutHost) -> RolloutHost {
+    entry.unit = Some(path_of(&entry.host));
     entry.kind = TargetKind::Stack;
     entry.state = S::Planned;
     entry.plan_digest = Some(PLAN_DNS.into());
@@ -111,6 +112,11 @@ pub fn dns_row(mut entry: RolloutHost) -> RolloutHost {
     entry.plan_removals = Some(0);
     entry.executor = Some(RUNNER.into());
     entry
+}
+
+/// The path of the unit that a target id of the form `stack:NAME` is for.
+fn path_of(target: &str) -> String {
+    format!("terraform/{}", units::stack_name(target))
 }
 
 fn addresses(of: &[(&str, &[&str])]) -> Vec<String> {
@@ -226,6 +232,7 @@ fn info(description: &str) -> StackInfo {
 
 fn summary(name: &str, description: &str, serial: u64, applied: DateTime<Utc>) -> StackSummary {
     StackSummary {
+        listed: None,
         standing: Default::default(),
         name: name.into(),
         info: info(description),
@@ -264,13 +271,6 @@ fn detail(summary: StackSummary, addresses: Vec<String>, states: Vec<StackState>
     }
 }
 
-fn reader(kind: StackReaderKind, name: &str) -> StackReader {
-    StackReader {
-        kind,
-        name: name.into(),
-    }
-}
-
 fn dns(now: DateTime<Utc>) -> StackDetail {
     let state =
         |serial: u64, days: i64, operation: &str, revision: &str, resources: u32| StackState {
@@ -292,7 +292,7 @@ fn dns(now: DateTime<Utc>) -> StackDetail {
             readers,
         };
     let sites = ["git-tool-site", "grey-site", "roadmap-site", "schemas-site"]
-        .map(|s| reader(StackReaderKind::Stack, s));
+        .map(|s| format!("terraform/{s}"));
     let mut s = summary(
         "dns",
         "Zones, mail and the CDN.",
@@ -301,7 +301,7 @@ fn dns(now: DateTime<Utc>) -> StackDetail {
     );
     s.health = HealthSummary::Healthy;
     s.health_at = Some(now - Duration::hours(6));
-    let atuin = reader(StackReaderKind::Workload, "atuin");
+    let atuin = "nomad/atuin".to_owned();
     let mut d = detail(
         s,
         dns_addresses(),
@@ -329,6 +329,7 @@ fn dns(now: DateTime<Utc>) -> StackDetail {
             since: now - Duration::hours(2),
             finished: false,
             online: false,
+            unsure: false,
         });
         d.summary.host = None;
         d.summary.waiting = Some(format!("{RUNNER} holds its lock and is offline"));
@@ -353,6 +354,7 @@ fn backups(now: DateTime<Utc>) -> StackDetail {
 
 /// A stack in a phase of the rollout in progress that has nothing to plan.
 pub fn settled_row(mut entry: RolloutHost) -> RolloutHost {
+    entry.unit = Some(path_of(&entry.host));
     entry.kind = TargetKind::Stack;
     entry.plan_digest = None;
     entry.plan_changes = Some(0);
@@ -402,17 +404,23 @@ pub fn list(stacks: &[StackDetail]) -> StackList {
     };
     StackList {
         stacks: stacks.iter().map(|d| d.summary.clone()).collect(),
-        runners: vec![StackRunner {
-            name: "home".into(),
-            description: String::new(),
-            selector: SELECTOR.into(),
-            parallel: 2,
-            applying: vec![],
-            hosts: vec![
-                host("nas-1", None, Some("has no OpenTofu")),
-                host(RUNNER, Some("1.13.2"), None),
-            ],
-        }],
+        // An empty demo declares no target either.
+        runners: (!stacks.is_empty())
+            .then(|| StackRunner {
+                standing: Status::new(State::Ok, format!("Served by {RUNNER}")),
+                counts: super::store::counts(stacks.iter().map(|d| &d.summary.standing)),
+                name: "home".into(),
+                description: String::new(),
+                selector: SELECTOR.into(),
+                parallel: 2,
+                applying: vec![],
+                hosts: vec![
+                    host("nas-1", None, Some("has no OpenTofu")),
+                    host(RUNNER, Some("1.13.2"), None),
+                ],
+            })
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -451,6 +459,7 @@ pub fn record(stack: &StackDetail, like: &HostSummary, now: DateTime<Utc>) -> Ho
         notes: s.notes.clone(),
         cluster_status: None,
         failing: Vec::new(),
+        failed: Vec::new(),
         ..like.clone()
     };
     let checks: Vec<HealthResultDto> = (s.health != HealthSummary::Unknown)
