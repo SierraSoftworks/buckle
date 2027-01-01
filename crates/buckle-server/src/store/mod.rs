@@ -620,6 +620,9 @@ DROP TABLE revision_blobs;
 -- A rollout's rows find their runs by their plans.
 DROP INDEX runs_rollout;
 CREATE INDEX runs_rollout ON runs(rollout, host, plan_digest);
+-- Runs are kept for as long as their target, and asked for newest first.
+CREATE INDEX runs_newest ON runs(host);
+CREATE INDEX runs_open ON runs(host, outcome);
 
 -- The targets someone removed, until all that was recorded about them before
 -- then is gone: a rollout still under way keeps its row until it has ended.
