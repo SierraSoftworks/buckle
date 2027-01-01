@@ -568,3 +568,45 @@ async fn a_new_lease_says_when_drift_is_next_due() {
     let due = lease.drift_in.as_ref().expect("it applied").seconds;
     assert!((22 * 3600..=23 * 3600).contains(&due), "{due}");
 }
+
+/// A repair of a stack plans that stack, and not what reads its outputs. It
+/// starts unasked where the stack says so.
+#[rstest]
+#[case::asked("", false)]
+#[case::unasked("drift: { approval: auto }\n", true)]
+#[tokio::test(start_paused = true)]
+async fn a_drifted_stack_is_repaired_by_itself(#[case] dns: &str, #[case] unasked: bool) {
+    let h = fleet(Some("1.10.0")).await;
+    let cdn = [
+        (
+            "terraform/cdn/unit.yaml",
+            "vars: { zone: \"{{ units['terraform/dns'].outputs.zone }}\" }\n",
+        ),
+        ("terraform/cdn/main.tf", "variable \"zone\" {}\n"),
+    ];
+    let files = [("terraform/dns/unit.yaml", dns), TF, cdn[0], cdn[1]];
+    h.revision_with("r1", ONE_PHASE, RUNNERS, &files).await;
+    let id = h.start("r1").await;
+    planned_and_approved(&h, &id, "stack:dns").await;
+    planned_and_approved(&h, &id, "stack:cdn").await;
+    h.wait_state(&id, RolloutState::Completed).await;
+    h.log.lock().unwrap().clear();
+    h.script("pi-1", |s| s.target_changes = Some(vec!["dns".into()]));
+
+    let found = [("dns".to_owned(), false)].into();
+    h.handle.drifted("stack:dns", None, found);
+    h.idle(600).await;
+    if !unasked {
+        assert!(applies_to(&h, "stack:dns").is_empty());
+        let scope = buckle_api::RepairScope {
+            target: Some("stack:dns".into()),
+            units: Vec::new(),
+        };
+        let note = String::new();
+        let id = h.command(Command::Repair { scope, note }).await.unwrap();
+        planned_and_approved(&h, &id, "stack:dns").await;
+        h.wait_state(&id, RolloutState::Completed).await;
+    }
+    let applied: Vec<String> = h.applies().into_iter().map(|(.., a)| a.target).collect();
+    assert_eq!(applied, ["stack:dns"]);
+}

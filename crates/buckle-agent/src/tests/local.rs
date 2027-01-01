@@ -26,18 +26,17 @@ fn local() -> Setup {
 }
 
 /// A host whose agent has `rev1` applied and `rev2` assigned by a rollout.
+/// Its units leave drift for someone to approve.
 fn in_a_rollout(runner: Arc<FakeHost>) -> Setup {
+    let files = bundle_files(&[("buckle.yaml", FLEET_YAML)]);
     Setup {
         runner,
-        prepare: Some(Box::new(|state_dir: &Path| {
+        prepare: Some(Box::new(move |state_dir: &Path| {
             let store = Store::new(state_dir);
             store.ensure().expect("ensure");
             for id in ["rev1", "rev2"] {
-                crate::bundle::extract_atomic(
-                    &bundle(FLEET_YAML),
-                    &store.revision_dir(&rev(id)).expect("dir"),
-                )
-                .expect("extract");
+                crate::bundle::extract_atomic(&files, &store.revision_dir(&rev(id)).expect("dir"))
+                    .expect("extract");
             }
             store
                 .save_agent_state(&crate::store::AgentState {
@@ -427,10 +426,10 @@ fn drift_report(msg: &pb::agent_message::Msg) -> Option<pb::Drift> {
 }
 
 /// A host on `rev1` (with `rev2` assigned) whose drift pass reports and
-/// corrects nothing on its own.
+/// repairs nothing on its own.
 fn reporting_only(runner: Arc<FakeHost>) -> Setup {
     Setup {
-        yaml: "drift: { interval: 1h, correct: false }\n".into(),
+        yaml: "drift: { interval: 1h }\n".into(),
         ..in_a_rollout(runner)
     }
 }
@@ -449,7 +448,10 @@ async fn a_local_apply_puts_drift_right_and_the_server_hears_who_ran_it(#[case] 
     session.send(welcome(None, None)).await;
     // The agent's own pass at start-up reports the drift and leaves it.
     let found = session.expect(drift_report).await;
-    assert_eq!((found.changes as usize, found.corrected), (changes, false));
+    assert_eq!(
+        (found.changes as usize, !found.repaired_units.is_empty()),
+        (changes, false)
+    );
     let mut client = connect(&h).await;
     status_when(&mut client, |s| idle(s) && s.connected).await;
 
@@ -476,7 +478,10 @@ async fn a_local_apply_puts_drift_right_and_the_server_hears_who_ran_it(#[case] 
     if changes == 0 {
         assert_eq!(outcome, None, "nothing to apply: {events:?}");
         let checked = session.expect(drift_report).await;
-        assert_eq!((checked.changes, checked.corrected), (0, false));
+        assert_eq!(
+            (checked.changes, !checked.repaired_units.is_empty()),
+            (0, false)
+        );
         assert!(fake.applies().is_empty(), "{:?}", fake.calls());
     } else {
         assert_eq!(outcome, Some((true, false)));
@@ -506,8 +511,11 @@ async fn a_local_apply_puts_drift_right_and_the_server_hears_who_ran_it(#[case] 
         let result = result.expect("the result is reported");
         assert!(result.succeeded && result.report_id != 0, "{result:?}");
         assert_eq!(result.revision, "rev1");
-        let corrected = received.iter().find_map(|(_, m)| drift_report(m));
-        assert!(corrected.is_some_and(|d| d.corrected), "{received:?}");
+        let repaired = received.iter().find_map(|(_, m)| drift_report(m));
+        assert!(
+            repaired.is_some_and(|d| !d.repaired_units.is_empty()),
+            "{received:?}"
+        );
         assert_eq!(
             fake.drift_flags().last(),
             Some(&("apply", rev("rev1"), true)),
@@ -542,7 +550,7 @@ async fn a_local_apply_is_refused_where_the_host_may_not_change(
         let store = Store::new(state_dir);
         store.ensure().expect("ensure");
         crate::bundle::extract_atomic(
-            &bundle(FLEET_YAML),
+            &bundle_files(&[("buckle.yaml", FLEET_YAML)]),
             &store.revision_dir(&rev("rev1")).expect("dir"),
         )
         .expect("extract");

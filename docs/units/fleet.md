@@ -277,7 +277,7 @@ The steward watches the cluster from one lane per lease, beside its own host's w
   re-issued); each change re-reads the applied units' health once it settles, and the
   `watch.health` timer covers a dropped poll;
 - **drift** every `watch.drift`: the applied revision is planned again and a non-empty plan is
-  reported (never corrected);
+  reported, and [repaired](./README.md#drift) where the unit allows it;
 - **reachability**: whether the cluster's API answers, shown on its page and reported as it
   changes.
 

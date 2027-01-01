@@ -68,8 +68,7 @@ pub enum StackAction {
     Approve,
     Unlock,
     CheckDrift,
-    /// The whole fleet's, since a stack has none of its own.
-    Reapply,
+    Repair,
     PushState,
 }
 
@@ -79,7 +78,7 @@ impl StackAction {
             StackAction::Approve => "Approve…",
             StackAction::Unlock => "Unlock…",
             StackAction::CheckDrift => "Check drift",
-            StackAction::Reapply => "Re-apply…",
+            StackAction::Repair => "Repair…",
             StackAction::PushState => "Give it a state…",
         }
     }
@@ -93,7 +92,7 @@ pub fn actions(s: &StackSummary) -> Vec<StackAction> {
     match what(s) {
         What::NeedsApproval => out.push(A::Approve),
         What::Stranded => out.push(A::Unlock),
-        What::Drifted => out.push(A::Reapply),
+        What::Drifted => out.push(A::Repair),
         _ => {}
     }
     if s.state.is_none() && s.declared {
@@ -102,8 +101,8 @@ pub fn actions(s: &StackSummary) -> Vec<StackAction> {
     if checkable {
         out.push(A::CheckDrift);
     }
-    if s.applied_revision.is_some() && s.rollout.is_none() && !out.contains(&A::Reapply) {
-        out.push(A::Reapply);
+    if s.applied_revision.is_some() && s.rollout.is_none() && !out.contains(&A::Repair) {
+        out.push(A::Repair);
     }
     // A lock is taken away only where nothing says its run is going on.
     if s.lock.as_ref().is_some_and(|l| l.finished) {
@@ -388,7 +387,7 @@ mod tests {
                 What::Stranded,
                 StackAction::Unlock,
             ),
-            (drifted, |_| {}, What::Drifted, StackAction::Reapply),
+            (drifted, |_| {}, What::Drifted, StackAction::Repair),
             (
                 stack(),
                 |s| {
@@ -402,7 +401,7 @@ mod tests {
                 stack(),
                 |s| s.waiting = Some("pi-1 is offline".into()),
                 What::Settled,
-                StackAction::Reapply,
+                StackAction::Repair,
             ),
         ];
         for (mut s, change, what, first) in cases {

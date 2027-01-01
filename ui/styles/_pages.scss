@@ -817,6 +817,13 @@
     gap: 0.4rem 0.8rem;
     align-items: baseline;
   }
+
+  &__unit {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    text-transform: none;
+  }
 }
 
 // Facts tree

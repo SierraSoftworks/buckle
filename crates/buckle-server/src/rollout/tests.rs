@@ -23,7 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+mod repair;
 mod stacks;
+mod unchanged;
 
 #[derive(Debug, Clone, Default)]
 struct Script {
@@ -104,6 +106,9 @@ struct Script {
     target_changes: Option<Vec<String>>,
     /// Every health report for a cluster target has this workload failing.
     failing_workload: Option<String>,
+    /// The units the host has: its plans are real plans changing those asked
+    /// for, as are those of its cluster's workloads.
+    units: Vec<String>,
     /// The agent's own plans are real plans changing these modules.
     host_changes: Option<Vec<String>>,
     /// Never answer an Apply of this workload (a deployment still followed).
@@ -467,6 +472,21 @@ impl Harness {
                             ..Default::default()
                         }))
                     }
+                    SMsg::Plan(p) if !s.units.is_empty() => {
+                        let units = match p.workload.is_empty() {
+                            true => asked_for(&s.units, &p.select),
+                            false => vec![p.workload.clone()],
+                        };
+                        reply(AMsg::Plan(PlanResult {
+                            digest: format!("{}:{}", p.revision, units.join(",")),
+                            changes: units.len() as u32,
+                            plan_json: plan_json_changing(&units),
+                            target: p.target,
+                            workload: p.workload,
+                            revision: p.revision,
+                            ..Default::default()
+                        }))
+                    }
                     SMsg::Plan(p) => reply(AMsg::Plan(PlanResult {
                         digest: match &s.target_digest {
                             // A plan of a stack names it.
@@ -659,6 +679,8 @@ impl Harness {
                         }
                         let changed = if s.unchanged && a.target.is_empty() {
                             vec![]
+                        } else if !s.units.is_empty() && a.target.is_empty() {
+                            asked_for(&s.units, &a.select)
                         } else {
                             // A placement's run changes its workload.
                             s.changed.clone().unwrap_or_else(|| {
@@ -814,6 +836,7 @@ impl Harness {
         self.handle.connected(Connected {
             host: host.to_owned(),
             applied_revision: applied.map(str::to_owned),
+            known_revision: applied.map(str::to_owned),
             last_plan_digest: None,
             unreported_apply_revisions: unreported,
             new_session: true,
@@ -1002,6 +1025,12 @@ impl Harness {
         })
         .await
     }
+}
+
+/// Those of `units` that `select`, a step's, asks for.
+fn asked_for(units: &[String], select: &str) -> Vec<String> {
+    let asked = |unit: &&String| select.is_empty() || select.contains(&format!("\"{unit}\""));
+    units.iter().filter(asked).cloned().collect()
 }
 
 /// A plan's JSON changing one resource of each of `modules`.
@@ -1688,27 +1717,21 @@ async fn continue_waives_the_failed_checks_and_finishes() {
     assert_eq!(host(&hosts, "a").runtime.waived_checks, vec!["web/http"]);
 }
 
+/// Starting the stable revision again brings there what is not on it, and
+/// leaves the rest as it is, drift too.
 #[tokio::test(start_paused = true)]
-async fn a_reapply_of_the_stable_revision_has_nothing_to_roll_back_to() {
+async fn a_rollout_of_the_stable_revision_plans_what_is_not_on_it() {
     let mut h = Harness::new().await;
     h.revision("r1", "  health: { bake: 30s }\n").await;
     h.enrol("a", "web").await;
     h.connect("a", None);
+    h.script("a", |s| s.units = vec!["web".into()]);
     let first = h.start("r1").await;
-    let (r, _) = h.wait_state(&first, RolloutState::Completed).await;
-    assert!(!r.runtime.reapply);
-    h.script("a", |s| s.apply_fail = Some(vec![]));
+    h.wait_state(&first, RolloutState::Completed).await;
     let id = h.start("r1").await;
-    let (r, _) = h.wait_state(&id, RolloutState::Paused).await;
-    assert!(r.runtime.reapply);
+    let (r, rows) = h.wait_state(&id, RolloutState::Completed).await;
     assert_eq!(r.runtime.previous_stable, None);
-    let refused = h
-        .command(Command::Rollback {
-            rollout: id.clone(),
-            note: String::new(),
-        })
-        .await;
-    assert!(refused.is_err(), "a re-apply cannot be rolled back");
+    assert!(rows.is_empty(), "{rows:#?}");
 }
 
 #[tokio::test(start_paused = true)]

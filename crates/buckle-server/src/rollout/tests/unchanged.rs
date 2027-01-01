@@ -1,0 +1,366 @@
+//! Rollouts leave alone what their commit did not change.
+
+use super::*;
+use rstest::rstest;
+
+pub(super) const PHASES: &str = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.labels.tier == \"canary\"', approval: required }\n    - { name: all, select: 'true', parallel: 4 }\n";
+pub(super) const UNITS: &[&str] = &["web", "app", "logs"];
+
+/// A revision of [`UNITS`] on every host, `changed` being what differs from
+/// the last one, and of `app` (needs `postgres`) and `postgres` on the
+/// cluster.
+pub(super) async fn revision(h: &Harness, id: &str, changed: &[(&str, &str)]) {
+    let mut files: BTreeMap<String, String> = UNITS
+        .iter()
+        .map(|unit| {
+            let task = format!(
+                "spec:\n  tasks:\n    - file.copy: {{ dest: /etc/{unit}, content: \"{unit}\" }}\n"
+            );
+            (format!("host/{unit}/unit.yaml"), task)
+        })
+        .chain(
+            TWO_WORKLOADS
+                .iter()
+                .map(|(path, content)| ((*path).to_owned(), (*content).to_owned())),
+        )
+        .collect();
+    for (path, content) in changed {
+        files.insert((*path).to_owned(), (*content).to_owned());
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .filter(|(_, content)| !content.is_empty())
+        .map(|(path, content)| (path.as_str(), content.as_str()))
+        .collect();
+    h.revision_with(id, PHASES, NOMAD_CLUSTER, &files).await;
+}
+
+pub(super) async fn host_with_units(h: &mut Harness, name: &str, tier: &str) {
+    h.enrol(name, tier).await;
+    h.script(name, |s| {
+        s.units = UNITS.iter().map(|u| (*u).to_owned()).collect();
+    });
+    h.connect(name, None);
+}
+
+/// `pi-1` in the canary phase, `n1` (which serves the cluster) and the
+/// cluster in the other, all on `r1`.
+pub(super) async fn on_r1() -> Harness {
+    let mut h = Harness::new().await;
+    revision(&h, "r1", &[]).await;
+    host_with_units(&mut h, "pi-1", "canary").await;
+    host_with_units(&mut h, "n1", "nomad").await;
+    let id = h.start("r1").await;
+    complete(&h, &id).await;
+    h.log.lock().unwrap().clear();
+    h
+}
+
+/// Approves what asks, until the rollout has completed.
+pub(super) async fn complete(h: &Harness, id: &str) -> (RolloutRecord, Vec<RolloutHostRecord>) {
+    for _ in 0..1000 {
+        let (r, rows) = h.snapshot(id).await;
+        if r.state == RolloutState::Completed {
+            return (r, rows);
+        }
+        if r.runtime
+            .phases
+            .iter()
+            .any(|p| p.state == buckle_api::PhaseState::AwaitingApproval)
+        {
+            let phase = &r.runtime.phases[r.runtime.current_phase];
+            let digests = rows
+                .iter()
+                .filter(|row| row.phase == phase.name)
+                .filter_map(|row| row.plan_digest.clone())
+                .collect();
+            let _ = h
+                .command(Command::Approve {
+                    target: None,
+                    rollout: id.into(),
+                    phase: phase.name.clone(),
+                    digests,
+                    note: String::new(),
+                })
+                .await;
+        }
+        h.idle(5).await;
+    }
+    let (r, rows) = h.snapshot(id).await;
+    panic!("{id} did not complete: {:?} {rows:#?}", r.state);
+}
+
+/// The rows of a rollout, as `target` or `target/workload`.
+pub(super) fn rows_of(rows: &[RolloutHostRecord]) -> Vec<String> {
+    let mut out: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            buckle_api::placement_key(&r.host, Some(r.workload.as_str()).filter(|w| !w.is_empty()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+pub(super) async fn placements(h: &Harness, target: &str) -> Vec<(String, String)> {
+    let target = target.to_owned();
+    h.store
+        .call(move |db| db.placements().of(&target))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.unit, p.revision))
+        .collect()
+}
+
+pub(super) const CHANGED: &str =
+    "spec:\n  tasks:\n    - file.copy: { dest: /etc/web, content: changed }\n";
+pub(super) const ON_CANARY: &str = "when: 'target.labels.tier == \"canary\"'\nspec:\n  tasks:\n    - file.copy: { dest: /etc/web, content: web }\n";
+
+/// Only what a commit gives something new is planned, applied and waited
+/// for: the rest has no row and is counted.
+#[rstest]
+#[case::nothing(&[], &[], &[])]
+#[case::a_host_unit(&[("host/web/unit.yaml", CHANGED)], &["n1", "pi-1"], &["web"])]
+#[case::a_workload(
+    &[("nomad/app/app.nomad.hcl", "job \"app\" { priority = 60 }\n")],
+    &["home-nomad/app"],
+    &[]
+)]
+#[case::a_unit_leaves_one_host(&[("host/web/unit.yaml", ON_CANARY)], &["n1", "pi-1"], &["web"])]
+#[case::a_unit_is_removed(&[("host/logs/unit.yaml", "")], &["n1", "pi-1"], &["logs"])]
+#[case::a_workload_is_removed(
+    &[("nomad/app/unit.yaml", ""), ("nomad/app/app.nomad.hcl", "")],
+    &["home-nomad/app"],
+    &[]
+)]
+#[tokio::test(start_paused = true)]
+async fn a_rollout_plans_what_its_commit_changed(
+    #[case] changed: &[(&str, &str)],
+    #[case] rows: &[&str],
+    #[case] units: &[&str],
+) {
+    let h = on_r1().await;
+    revision(&h, "r2", changed).await;
+    if changed.iter().any(|(_, content)| *content == ON_CANARY) {
+        h.script("n1", |s| s.units.retain(|unit| unit != "web"));
+    }
+    let id = h.start("r2").await;
+    let (record, found) = complete(&h, &id).await;
+    assert_eq!(rows_of(&found), rows);
+    for row in found.iter().filter(|r| r.runtime.kind == TargetKind::Host) {
+        let asked = row.runtime.units.clone().unwrap();
+        assert_eq!(asked, units, "{}", row.host);
+    }
+    let total = 2 * UNITS.len() + 2;
+    let counted: u32 = record.runtime.phases.iter().map(|p| p.unchanged).sum();
+    assert!(counted as usize >= total - units.len() * 2 - 1, "{counted}");
+    for (_, to, apply) in h.applies().iter().filter(|(.., a)| a.target.is_empty()) {
+        for unit in UNITS {
+            let asked = apply.select.contains(&format!("\"{unit}\""));
+            assert_eq!(asked, units.contains(unit), "{to}: {}", apply.select);
+            let carried = apply.carried_units.iter().any(|u| u == unit);
+            assert_eq!(carried, !units.contains(unit), "{to}: {unit}");
+        }
+    }
+    // The next one has nothing to do.
+    revision(&h, "r3", changed).await;
+    let id = h.start("r3").await;
+    let (_, found) = complete(&h, &id).await;
+    assert_eq!(rows_of(&found), Vec::<String>::new());
+    let stable = h.store.call(|db| db.kv().get("stable_revision")).await;
+    assert_eq!(stable.unwrap().as_deref(), Some("r3"));
+    for target in ["pi-1", "n1"] {
+        let record = target_record(&h, target).await;
+        assert_eq!(record.revision(), Some("r3"), "{target}");
+    }
+    assert_eq!(applied_revision(&h, CLUSTER).await.as_deref(), Some("r3"));
+}
+
+pub(super) async fn target_record(h: &Harness, id: &str) -> crate::store::HostRecord {
+    let id = id.to_owned();
+    let found = h.store.call(move |db| db.hosts().target(&id)).await;
+    found.unwrap().unwrap()
+}
+
+/// What a removed unit or workload last applied goes with it.
+#[tokio::test(start_paused = true)]
+async fn what_was_removed_is_forgotten() {
+    let h = on_r1().await;
+    let gone = [
+        ("host/logs/unit.yaml", ""),
+        ("nomad/app/unit.yaml", ""),
+        ("nomad/app/app.nomad.hcl", ""),
+    ];
+    revision(&h, "r2", &gone).await;
+    let id = h.start("r2").await;
+    complete(&h, &id).await;
+    let at = |unit: &str, revision: &str| (unit.to_owned(), revision.to_owned());
+    assert_eq!(
+        placements(&h, "pi-1").await,
+        [at("host/app", "r1"), at("host/web", "r1")]
+    );
+    assert_eq!(placements(&h, CLUSTER).await, [at("nomad/postgres", "r1")]);
+}
+
+/// A unit whose apply failed is planned again by the next rollout although
+/// that changes nothing of it; the rest stays alone.
+#[tokio::test(start_paused = true)]
+async fn what_failed_to_apply_is_planned_again() {
+    let h = on_r1().await;
+    revision(&h, "r2", &[("host/web/unit.yaml", CHANGED)]).await;
+    h.script("pi-1", |s| s.apply_fail = Some(vec!["web/http".into()]));
+    let id = h.start("r2").await;
+    h.wait(&id, "a plan to approve", |_, rows| {
+        host(rows, "pi-1").state == HostPhase::Planned
+    })
+    .await;
+    h.command(Command::Approve {
+        target: None,
+        rollout: id.clone(),
+        phase: "canary".into(),
+        digests: vec!["r2:web".into()],
+        note: String::new(),
+    })
+    .await
+    .unwrap();
+    h.wait(&id, "the failure", |_, rows| {
+        host(rows, "pi-1").state == HostPhase::Failed
+    })
+    .await;
+    h.command(Command::Abort {
+        rollout: id.clone(),
+        note: String::new(),
+    })
+    .await
+    .unwrap();
+    h.script("pi-1", |s| s.apply_fail = None);
+
+    // Back to what ran before.
+    revision(&h, "r3", &[]).await;
+    let id = h.start("r3").await;
+    let (_, rows) = complete(&h, &id).await;
+    assert_eq!(rows_of(&rows), ["pi-1"], "n1 never left r1");
+    assert_eq!(
+        rows[0].runtime.units.as_deref(),
+        Some(&["web".to_owned()][..])
+    );
+}
+
+/// A host whose agent does not know of what it applied is planned whole.
+#[rstest]
+#[case::reinstalled(None, &["pi-1"])]
+#[case::restored(Some("r0"), &["pi-1"])]
+#[case::as_it_was(Some("r1"), &[])]
+#[tokio::test(start_paused = true)]
+async fn a_host_that_lost_its_state_is_planned_whole(
+    #[case] applied: Option<&str>,
+    #[case] rows: &[&str],
+) {
+    let mut h = on_r1().await;
+    h.disconnect("pi-1");
+    h.attach("pi-1");
+    h.handle.connected(Connected {
+        host: "pi-1".into(),
+        applied_revision: applied.map(str::to_owned),
+        known_revision: Some("r1".into()),
+        new_session: true,
+        ..Default::default()
+    });
+    h.idle(5).await;
+    revision(&h, "r2", &[]).await;
+    let id = h.start("r2").await;
+    let (_, found) = complete(&h, &id).await;
+    assert_eq!(rows_of(&found), rows);
+    assert!(found.iter().all(|r| r.runtime.units.is_none()));
+}
+
+/// Rolling back puts back what the rollout changed, no more.
+#[tokio::test(start_paused = true)]
+async fn a_rollback_covers_what_the_rollout_changed() {
+    let h = on_r1().await;
+    revision(&h, "r2", &[("host/web/unit.yaml", CHANGED)]).await;
+    h.script("n1", |s| s.bake_fail = true);
+    let id = h.start("r2").await;
+    for _ in 0..200 {
+        let (r, rows) = h.snapshot(&id).await;
+        if host(&rows, "n1").state == HostPhase::Failed || r.state == RolloutState::Paused {
+            break;
+        }
+        if host(&rows, "pi-1").state == HostPhase::Planned {
+            let _ = h
+                .command(Command::Approve {
+                    target: None,
+                    rollout: id.clone(),
+                    phase: "canary".into(),
+                    digests: vec!["r2:web".into()],
+                    note: String::new(),
+                })
+                .await;
+        }
+        h.idle(5).await;
+    }
+    h.command(Command::Rollback {
+        rollout: id.clone(),
+        note: String::new(),
+    })
+    .await
+    .unwrap();
+    h.wait_state(&id, RolloutState::RolledBack).await;
+    let sent = h.sent(|_, m| matches!(m, SMsg::Rollback(_)));
+    assert!(!sent.is_empty());
+    for (_, to, m) in sent {
+        let SMsg::Rollback(r) = m else { unreachable!() };
+        assert_eq!(r.select, "unit.id == \"web\"", "{to}");
+        assert_eq!(r.carried_units, ["app", "logs"], "{to}");
+    }
+}
+
+/// Suspending a workload stops its jobs, so resuming it applies it although
+/// no commit changed it.
+#[tokio::test(start_paused = true)]
+async fn a_resumed_workload_is_applied_again() {
+    let h = on_r1().await;
+    h.applied(CLUSTER, "r1").await;
+    h.suspend(CLUSTER, "app").await.unwrap();
+    h.idle(5).await;
+    h.close_runs(CLUSTER).await;
+    h.idle(5).await;
+    h.resume_unit(CLUSTER, "app").await.unwrap();
+    h.idle(600).await;
+    let applied: Vec<String> = h.applies().into_iter().map(|(.., a)| a.workload).collect();
+    assert_eq!(applied, ["app"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_changed_units_plan_marks_the_drift_it_puts_back() {
+    let h = on_r1().await;
+    let units = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).into()).collect() };
+    let drift = plan_json_changing(&units(&["web", "logs"]));
+    h.store
+        .call(move |db| db.drift().record("pi-1", true, &drift, Utc::now()))
+        .await
+        .unwrap();
+    h.script("pi-1", |s| s.host_changes = Some(units(&["web", "app"])));
+    let changed = [
+        ("host/web/unit.yaml", CHANGED),
+        ("host/app/unit.yaml", CHANGED),
+    ];
+    revision(&h, "r2", &changed).await;
+    let id = h.start("r2").await;
+    let (_, rows) = complete(&h, &id).await;
+    let row = rows.into_iter().find(|r| r.host == "pi-1").unwrap();
+    let marked: Vec<(String, bool)> = h
+        .store
+        .call(move |db| {
+            let plans = crate::rollout::view::PlanViews::of(db, std::slice::from_ref(&row))?;
+            let plan = crate::rollout::view::rollout_plan(&row, &plans).expect("a plan");
+            let steps = plan.modules.iter();
+            Ok(steps
+                .flat_map(|m| m.steps.iter().map(|s| (m.module.clone(), s.drifted)))
+                .collect())
+        })
+        .await
+        .unwrap();
+    assert_eq!(marked, [("web".into(), true), ("app".into(), false)]);
+}

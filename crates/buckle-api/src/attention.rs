@@ -738,7 +738,7 @@ mod tests {
                 trace_url: None,
                 action: None,
                 changes: None,
-                reapply: false,
+                repair: None,
             },
             phases: vec![RolloutPhase {
                 name: "home".into(),

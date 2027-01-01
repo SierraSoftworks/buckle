@@ -9,6 +9,7 @@ use crate::Digest;
 use crate::model::RemovalPolicy;
 use crate::secrets::Redacted;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Identifies a revision of the configuration (a Git commit, or a synthetic id
 /// for a local directory).
@@ -675,6 +676,25 @@ impl Plan {
                 .chain(previews)
                 .flat_map(|m| &m.steps)
                 .any(|s| matches!(&s.planned, Planned::Change { diff } if diff.is_destructive()))
+    }
+
+    /// The units it changes, and of each whether that deletes something. What
+    /// a deferred module will do is not known yet, so it may.
+    pub fn changed_units(&self) -> BTreeMap<&str, bool> {
+        let steps = self.steps().filter_map(|s| match &s.planned {
+            Planned::Change { diff } => Some((s.resource.module.as_str(), diff.is_destructive())),
+            _ => None,
+        });
+        let removals = self.removals.iter().map(|r| {
+            let cleanup = r.policy == RemovalPolicy::Cleanup;
+            (r.resource.module.as_str(), cleanup)
+        });
+        let deferred = self.deferred.iter().map(|d| (d.module.as_str(), true));
+        let mut units = BTreeMap::new();
+        for (unit, destructive) in steps.chain(removals).chain(deferred) {
+            *units.entry(unit).or_default() |= destructive;
+        }
+        units
     }
 
     pub fn steps(&self) -> impl Iterator<Item = &Step> {

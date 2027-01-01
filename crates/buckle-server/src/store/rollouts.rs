@@ -382,7 +382,7 @@ impl<'c> Rollouts<'c> {
     pub fn latest_for_revision(&self, revision: &str) -> Result<Option<RolloutRecord>> {
         self.conn
             .query_row(
-                &format!("SELECT {R_COLUMNS} FROM rollouts WHERE revision = ?1 AND json_extract(detail, '$.action') IS NULL ORDER BY started_at DESC, rowid DESC LIMIT 1"),
+                &format!("SELECT {R_COLUMNS} FROM rollouts WHERE revision = ?1 AND json_extract(detail, '$.action') IS NULL AND json_extract(detail, '$.repair') IS NULL ORDER BY started_at DESC, rowid DESC LIMIT 1"),
                 params![revision],
                 r_row,
             )

@@ -772,6 +772,7 @@ fn module_with_files(id: &str, yaml: &str, files: &[(&str, &str)]) -> LoadedModu
         config,
         source: Arc::new(source),
         templates,
+        digest: crate::Digest::of(b""),
     }
 }
 
@@ -3742,6 +3743,45 @@ async fn drift_corrects_modules_applied_at_its_revision() {
     let (outcome, _) = apply_plan(&inputs, &plan).await;
     assert!(outcome.succeeded);
     assert_eq!(sys.file_string("/dr/a").as_deref(), Some("one"));
+}
+
+/// A run of the units a revision changed moves the others to it as they are:
+/// what drifted there stays, and is found by the next drift check.
+#[tokio::test]
+async fn units_left_alone_move_to_the_revision_with_their_drift() {
+    let sys = FakeSystem::new();
+    let store = Arc::new(MemoryStateStore::default());
+    let r1 = revision("r1", FLEET, drift_modules("r1", "dr-carried"));
+    let (outcome, _) = apply(&inputs_with_store(r1, &sys, store.clone())).await;
+    assert!(outcome.succeeded);
+    sys.write_atomic(Path::new("/dr/b"), b"hand edit", &FilePerms::mode(0o644))
+        .await
+        .unwrap();
+
+    let mut modules = drift_modules("r1", "dr-carried");
+    modules[0] = drift_modules("r2", "dr-carried").remove(0);
+    modules.pop();
+    let r2 = revision("r2", FLEET, modules);
+    let select = Filter::new("unit.id == \"a\"").unwrap();
+    let inputs = inputs_with_store(r2.clone(), &sys, store.clone())
+        .with_select(Some(select))
+        .with_carried(vec!["b".into()]);
+    let (outcome, _) = apply(&inputs).await;
+    assert!(outcome.succeeded, "{outcome:#?}");
+    assert_eq!(sys.file_string("/dr/a").as_deref(), Some("two"));
+    assert_eq!(sys.file_string("/dr/b").as_deref(), Some("hand edit"));
+    assert!(!sys.exists("/dr/c"), "the removed unit's resources go");
+    let revisions = store.load().unwrap().module_revisions;
+    let r2_id = RevisionId::new("r2");
+    assert_eq!(
+        revisions,
+        [("a".into(), r2_id.clone()), ("b".into(), r2_id)].into()
+    );
+
+    let inputs = inputs_with_store(r2, &sys, store).with_drift(true);
+    let (plan, _) = Engine::drift(&inputs).await.unwrap();
+    assert!(plan.held.is_empty(), "{:#?}", plan.held);
+    assert_eq!(plan.changes(), 1);
 }
 
 // ---------------------------------------------------------------------------

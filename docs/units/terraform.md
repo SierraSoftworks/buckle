@@ -45,7 +45,7 @@ The [shared keys](./README.md#unit-yaml) work as for any unit, with these differ
 | `vars` | The root module's input variables, which may be [templates](./expressions.md#templates) over `units`, `secrets`, the fleet's `vars` and `unit`, but not one another. A list or a mapping needs a `type` in the `.tf` files, and one set to `~` keeps its default. Each must be declared by a `variable` block, and each variable without a default must be set here or in a `.tfvars` file. |
 | `approval` | `if_destructive` (the default) asks when the plan deletes or replaces something, `required` whenever it changes anything. `auto` is refused, since Terraform cannot undo a delete. |
 | `health`, `bake` | [Checks](./health.md) that the host makes once the unit has applied, and how long a rollout watches them after a change. |
-| `drift.every` | How often the unit is compared with what exists (default `24h`). Drift is reported, never corrected. |
+| `drift.every` | How often the unit is compared with what exists (default `24h`). |
 | `removal` | `keep` (the default) leaves the resources alone and archives the state, `purge` destroys them once an operator approves. |
 
 ## spec
@@ -114,7 +114,7 @@ once what it needs has applied. Three things set it apart from a host.
 Only when something it is given has changed since it last applied: its files, the shared
 ones it uses, its target's `env`, the fleet's `vars`, or an output it reads. A new value of a declared secret does not
 count. A stack that is not planned shows as done in its phase. A
-[re-apply](../operations/rollouts.md#re-apply-the-stable-revision) plans every stack.
+[repair](../operations/rollouts.md#repair-what-drifted) plans the stacks it names.
 
 A host that the target's `served_by` selects does the work, its *runner*: one that is connected and
 has OpenTofu. Until there is
@@ -154,7 +154,8 @@ comes back starts with no state.
 ### Drift
 
 Every `drift.every` the runner plans the stack as it was last applied. A difference is shown on the
-stack and nothing is corrected; a re-apply does that, once its plan is approved.
+stack and stays until someone [repairs](../operations/rollouts.md#repair-what-drifted) it, once its
+plan is approved.
 
 ## In the UI
 

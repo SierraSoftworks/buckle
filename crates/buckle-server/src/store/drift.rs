@@ -58,7 +58,7 @@ impl<'c> Drift<'c> {
 
     /// Records a drift report: whether the host has drifted and, when it
     /// has, what the report's plan (`buckle_core::plan::Plan` as JSON) says
-    /// differs. A report that found nothing, or corrected what it found,
+    /// differs. A report that found nothing, or repaired what it found,
     /// clears the items. A plan that cannot be read leaves the flag set
     /// with no items rather than failing the report.
     pub fn record(
@@ -68,26 +68,30 @@ impl<'c> Drift<'c> {
         plan_json: &[u8],
         at: DateTime<Utc>,
     ) -> Result<()> {
-        self.record_for(host, None, drifted, plan_json, at)
+        self.record_for(host, None, drifted, plan_json, &[], at)
     }
 
     /// [`Drift::record`] for a report scoped to one `workload` of a
     /// cluster (a placement's drift check): only that workload's items are
     /// replaced, and the cluster stays drifted while any other's remain.
-    /// Without a workload the report covers the whole target.
+    /// Without a workload the report covers the whole target. The units in
+    /// `repaired` were put back since, and are drifted no more.
     pub fn record_for(
         &self,
         host: &str,
         workload: Option<&str>,
         drifted: bool,
         plan_json: &[u8],
+        repaired: &[String],
         at: DateTime<Utc>,
     ) -> Result<()> {
+        let mut unreadable = false;
         let items = if drifted {
             match serde_json::from_slice::<Plan>(plan_json) {
                 Ok(plan) => items_of(&plan),
                 Err(e) => {
                     tracing::warn!(buckle.host = %host, error = %e, "a drift report's plan could not be read");
+                    unreadable = true;
                     Vec::new()
                 }
             }
@@ -96,11 +100,11 @@ impl<'c> Drift<'c> {
         };
         let items: Vec<DriftItem> = items
             .into_iter()
-            .filter(|i| workload.is_none_or(|w| i.module == w))
+            .filter(|i| workload.is_none_or(|w| i.module == w) && !repaired.contains(&i.module))
             .collect();
         self.replace(host, workload, &items, at)?;
         let flagged = match workload {
-            None => drifted,
+            None => unreadable || !items.is_empty(),
             Some(_) => {
                 let others: i64 = self
                     .conn
@@ -110,7 +114,7 @@ impl<'c> Drift<'c> {
                         |r| r.get(0),
                     )
                     .map_err(db_error)?;
-                others > 0 || (drifted && items.is_empty())
+                others > 0 || unreadable
             }
         };
         self.conn
@@ -122,17 +126,20 @@ impl<'c> Drift<'c> {
         Ok(())
     }
 
-    /// Forgets the host's drift: an apply succeeded, so what it applied is
-    /// what the host now has.
-    pub fn clear(&self, host: &str) -> Result<()> {
+    /// Forgets the drift of `units` on the host: an apply of them succeeded,
+    /// so what it applied is what the host now has of them.
+    pub fn clear<'a>(&self, host: &str, units: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        for unit in units {
+            self.conn
+                .prepare_cached("DELETE FROM host_drift WHERE host_id = ?1 AND module = ?2")
+                .and_then(|mut q| q.execute([host, unit]))
+                .map_err(db_error)?;
+        }
         self.conn
             .execute(
-                "UPDATE hosts SET drifted = 0 WHERE host_id = ?1",
+                "UPDATE hosts SET drifted = EXISTS (SELECT 1 FROM host_drift WHERE host_id = ?1) WHERE host_id = ?1",
                 params![host],
             )
-            .map_err(db_error)?;
-        self.conn
-            .execute("DELETE FROM host_drift WHERE host_id = ?1", params![host])
             .map_err(db_error)?;
         Ok(())
     }
@@ -377,7 +384,7 @@ pub(crate) mod tests {
             "a resource still drifted keeps when it was first seen"
         );
 
-        // A pass that finds nothing (or corrected it) clears everything.
+        // A pass that finds nothing (or repaired it) clears everything.
         store
             .call(move |db| db.drift().record("pi-1", false, &[], later))
             .await
@@ -389,7 +396,7 @@ pub(crate) mod tests {
         store
             .call(move |db| {
                 db.drift().record("pi-1", true, &plan, later)?;
-                db.drift().clear("pi-1")
+                db.drift().clear("pi-1", ["app", "common", "grey"])
             })
             .await
             .unwrap();
@@ -409,7 +416,7 @@ pub(crate) mod tests {
         store
             .call(|db| {
                 db.drift()
-                    .record_for("pi-1", Some("app"), false, &[], Utc::now())
+                    .record_for("pi-1", Some("app"), false, &[], &[], Utc::now())
             })
             .await
             .unwrap();
@@ -423,7 +430,7 @@ pub(crate) mod tests {
         store
             .call(move |db| {
                 db.drift()
-                    .record_for("pi-1", Some("app"), true, &plan, Utc::now())
+                    .record_for("pi-1", Some("app"), true, &plan, &[], Utc::now())
             })
             .await
             .unwrap();
@@ -434,7 +441,7 @@ pub(crate) mod tests {
             store
                 .call(move |db| {
                     db.drift()
-                        .record_for("pi-1", Some(w), false, &[], Utc::now())
+                        .record_for("pi-1", Some(w), false, &[], &[], Utc::now())
                 })
                 .await
                 .unwrap();
@@ -445,6 +452,30 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(at.is_some(), "the report's time is kept");
+    }
+
+    #[rstest::rstest]
+    #[case::some(&["common"], &["app", "grey"])]
+    #[case::all(&["app", "common", "grey"], &[])]
+    #[tokio::test]
+    async fn what_was_repaired_is_drifted_no_more(
+        #[case] repaired: &[&str],
+        #[case] left: &[&str],
+    ) {
+        let store = store_with_host().await;
+        let plan = serde_json::to_vec(&drift_plan(true)).unwrap();
+        let repaired: Vec<String> = repaired.iter().map(|u| (*u).to_owned()).collect();
+        store
+            .call(move |db| {
+                db.drift()
+                    .record_for("pi-1", None, true, &plan, &repaired, Utc::now())
+            })
+            .await
+            .unwrap();
+        let (drifted, items) = state(&store).await;
+        assert_eq!(drifted, !left.is_empty());
+        let units: Vec<&str> = items.iter().map(|i| i.module.as_str()).collect();
+        assert_eq!(units, left);
     }
 
     #[tokio::test]

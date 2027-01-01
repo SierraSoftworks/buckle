@@ -31,9 +31,10 @@ use crate::watchdog::{Verdict, Watchdog};
 use buckle_core::engine::{ApplyOutcome, Revision};
 use buckle_core::facts::Facts;
 use buckle_core::health::{HealthReport, HealthResult, HealthScope, HealthStatus};
+use buckle_core::model::DriftPolicy;
 use buckle_core::plan::{Plan, RevisionId};
 use buckle_core::secrets::{Fingerprint, InstallKey, Secret, SecretStore};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -133,12 +134,15 @@ enum Op {
         force: bool,
         traceparent: Option<String>,
         select: Option<String>,
+        carried: Vec<String>,
         rollout_id: Option<String>,
         phase: Option<String>,
     },
     Rollback {
         revision: RevisionId,
         reason: String,
+        select: Option<String>,
+        carried: Vec<String>,
         rollout_id: Option<String>,
         traceparent: Option<String>,
     },
@@ -559,7 +563,7 @@ impl CheckSchedule {
 }
 
 /// A filt-rs task selector matching every task of `modules`.
-fn module_selector(modules: &[String]) -> String {
+fn unit_selector(modules: &[String]) -> String {
     modules
         .iter()
         .map(|m| format!("unit.id == {}", serde_json::Value::String(m.clone())))
@@ -1534,6 +1538,7 @@ impl Shared {
                 force,
                 traceparent,
                 select,
+                carried,
                 rollout_id,
                 phase,
             } => {
@@ -1553,6 +1558,7 @@ impl Shared {
                     plan_digest,
                     approval_digest,
                     select,
+                    carried,
                     waived_checks,
                     force,
                 )
@@ -1564,6 +1570,8 @@ impl Shared {
             Op::Rollback {
                 revision,
                 reason,
+                select,
+                carried,
                 rollout_id,
                 traceparent,
             } => {
@@ -1575,7 +1583,9 @@ impl Shared {
                     rollback = true
                 );
                 set_parent_from_traceparent(&span, traceparent.as_deref());
-                self.rollback(revision, reason).instrument(span).await;
+                self.rollback(revision, reason, select, carried)
+                    .instrument(span)
+                    .await;
                 self.reboot_if_pending().await;
             }
             Op::Health {
@@ -1772,6 +1782,7 @@ impl Shared {
             secrets,
             facts: data.agent.facts.clone(),
             select,
+            carried: Vec::new(),
             waived_checks,
             force,
             stable_revision,
@@ -2204,12 +2215,14 @@ impl Shared {
         .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn apply(
         &self,
         revision: RevisionId,
         plan_digest: Option<String>,
         approval_digest: Option<String>,
         select: Option<String>,
+        carried: Vec<String>,
         waived_checks: Vec<String>,
         force: bool,
     ) {
@@ -2227,9 +2240,12 @@ impl Shared {
         let prepared = async {
             let rev = self.ensure_revision(&revision, None).await?;
             self.ensure_secrets(&revision, &rev).await;
-            let ctx = self
-                .context(&revision, select.clone(), waived_checks.clone(), force)
-                .await;
+            let ctx = RunContext {
+                carried,
+                ..self
+                    .context(&revision, select.clone(), waived_checks.clone(), force)
+                    .await
+            };
             let job = Job { revision: rev, ctx };
             let planned = self.host.plan(&job, &Cx::default()).await?;
             Ok::<_, buckle_core::Error>((job, planned))
@@ -2372,11 +2388,20 @@ impl Shared {
         self.watchdog_wake.notify_one();
     }
 
-    async fn rollback(&self, revision: RevisionId, reason: String) {
+    async fn rollback(
+        &self,
+        revision: RevisionId,
+        reason: String,
+        select: Option<String>,
+        carried: Vec<String>,
+    ) {
         tracing::warn!(revision = %revision.short(), %reason, "rolling back on the server's instruction");
         let prepared = async {
             let rev = self.ensure_revision(&revision, None).await?;
-            let ctx = self.context(&revision, None, Vec::new(), true).await;
+            let ctx = RunContext {
+                carried,
+                ..self.context(&revision, select, Vec::new(), true).await
+            };
             let job = Job { revision: rev, ctx };
             let planned = self.host.plan(&job, &Cx::default()).await?;
             Ok::<_, buckle_core::Error>((job, planned))
@@ -2574,7 +2599,7 @@ impl Shared {
             return;
         };
         tracing::warn!(modules = ?modules, stable = %stable.short(), %reason, "rolling failed units back to the stable revision");
-        let selector = module_selector(&modules);
+        let selector = unit_selector(&modules);
         let result = async {
             let rev = self.ensure_revision(&stable, None).await?;
             let mut ctx = self
@@ -2696,56 +2721,69 @@ impl Shared {
         // selections are held (plan.held), and removals never run.
         let mut ctx = self.context(&revision, None, Vec::new(), false).await;
         ctx.drift = true;
-        // A resumed module sat out the rollouts that ran while it was
-        // suspended: this pass brings it to the applied revision.
-        let catching_up = !resumed.is_empty();
-        ctx.catch_up = resumed;
-        let job = Job { revision: rev, ctx };
+        ctx.catch_up = resumed.clone();
+        let mut job = Job { revision: rev, ctx };
         match self.host.plan(&job, &Cx::default()).await {
             Ok(planned) => {
-                let (plan, ctx) = (&planned.plan, &job.ctx);
                 self.remember_facts(planned.facts.clone()).await;
+                let plan = &planned.plan;
                 // A suspended module is held on purpose.
                 let uncertain: Vec<&str> = plan
                     .held
                     .iter()
                     .map(|h| h.module.as_str())
-                    .filter(|m| !ctx.paused.iter().any(|p| p == m))
+                    .filter(|m| !job.ctx.paused.iter().any(|p| p == m))
                     .collect();
                 if !uncertain.is_empty() {
                     tracing::warn!(held = ?uncertain, "drift held units whose selection is uncertain");
                 }
-                let drifted = !plan.is_empty();
-                let mut corrected = false;
-                if drifted {
+                let drifted = plan.changed_units();
+                if !plan.is_empty() {
                     tracing::warn!(
                         changes = plan.changes(),
                         removals = plan.removals.len(),
+                        units = ?drifted.keys().collect::<Vec<_>>(),
                         "drift detected"
                     );
-                    if self.config.drift.correct && !rolled_back.is_empty() {
-                        tracing::warn!(modules = ?rolled_back, "not correcting drift: units were rolled back after a failure; waiting for the server");
-                    }
                 }
-                // With nothing to change, a resumed module is still applied:
-                // that records it at this revision.
-                if (drifted || catching_up)
-                    && self.config.drift.correct
-                    && !paused
-                    && rolled_back.is_empty()
-                {
-                    let outcome = self.run_apply(&job, &planned, false, true).await;
-                    if let Some(reboot) = &outcome.reboot {
-                        // An unattended pass never reboots the host.
-                        tracing::warn!(by = ?reboot.requested_by, "the drift correction asked for a reboot; not rebooting on its own: reboot the host or apply from the server");
-                    }
-                    corrected = drifted && outcome.succeeded;
+                // What may be put back unasked: the units whose own policy
+                // approves it, whether or not the server can be reached. And
+                // a resumed unit: it sat out the rollouts that ran while it
+                // was suspended, which were approved. With nothing to change
+                // it is applied too, which records it at this revision.
+                let approved = drifted.iter().filter(|(unit, destructive)| {
+                    let module = job.revision.module(unit);
+                    let policy = module.and_then(|m| m.config.drift.as_ref());
+                    DriftPolicy::approval_of(policy).approves(**destructive)
+                });
+                let mut repairs: BTreeSet<String> =
+                    approved.map(|(unit, _)| (*unit).to_owned()).collect();
+                repairs.extend(resumed);
+                let waiting: Vec<&String> = rolled_back
+                    .iter()
+                    .filter(|unit| repairs.remove(*unit))
+                    .collect();
+                if !waiting.is_empty() {
+                    tracing::warn!(units = ?waiting, "not repaired: they were rolled back after a failure and wait for the server");
                 }
+                let mut repaired = Vec::new();
+                if !paused && !repairs.is_empty() {
+                    let units: Vec<String> = repairs.into_iter().collect();
+                    match self.repair(&mut job, &planned, &units).await {
+                        Ok(true) => repaired = units,
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::warn!(error = %err.description(), "the repair could not be planned");
+                        }
+                    }
+                    repaired.retain(|unit| drifted.contains_key(unit.as_str()));
+                }
+                let plan = (!plan.is_empty()).then(|| plan.clone());
                 self.sink
                     .send(Report::Drift {
                         revision: revision.clone(),
-                        plan: drifted.then_some(planned.plan),
-                        corrected,
+                        plan,
+                        repaired,
                     })
                     .await;
             }
@@ -2766,6 +2804,34 @@ impl Shared {
                 report,
             })
             .await;
+    }
+
+    /// Puts `units` back, as `found` (the drift pass's plan) shows. Returns
+    /// whether that succeeded.
+    async fn repair(
+        &self,
+        job: &mut Job,
+        found: &HostPlan,
+        units: &[String],
+    ) -> buckle_core::Result<bool> {
+        let mut drifted = found.plan.changed_units().into_keys();
+        // Kept alive for as long as it is applied.
+        let narrowed;
+        let planned = match drifted.all(|unit| units.iter().any(|u| *u == unit)) {
+            true => found,
+            false => {
+                job.ctx.select = Some(unit_selector(units));
+                narrowed = self.host.plan(job, &Cx::default()).await?;
+                &narrowed
+            }
+        };
+        let outcome = self.run_apply(job, planned, false, true).await;
+        job.ctx.select = None;
+        if let Some(reboot) = &outcome.reboot {
+            // An unattended pass never reboots the host.
+            tracing::warn!(by = ?reboot.requested_by, "the repair asked for a reboot; not rebooting on its own: reboot the host or apply from the server");
+        }
+        Ok(outcome.succeeded)
     }
 
     async fn facts(&self, force_report: bool) {
@@ -3210,6 +3276,7 @@ fn op_for(instruction: Instruction) -> Option<Op> {
             force,
             traceparent,
             select,
+            carried,
             rollout_id,
             phase,
             target: _,
@@ -3222,12 +3289,15 @@ fn op_for(instruction: Instruction) -> Option<Op> {
             force,
             traceparent,
             select,
+            carried,
             rollout_id,
             phase,
         },
         Instruction::Rollback {
             revision,
             reason,
+            select,
+            carried,
             rollout_id,
             traceparent,
             target: _,
@@ -3235,6 +3305,8 @@ fn op_for(instruction: Instruction) -> Option<Op> {
         } => Op::Rollback {
             revision,
             reason,
+            select,
+            carried,
             rollout_id,
             traceparent,
         },

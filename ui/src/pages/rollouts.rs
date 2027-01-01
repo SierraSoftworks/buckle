@@ -133,7 +133,7 @@ pub fn rollouts() -> Html {
             rolls
                 .as_ref()
                 .zip(acts.as_ref())
-                .map(|(r, a)| r.iter().any(|x| x.action.is_some()) || !a.is_empty()),
+                .map(|(r, a)| r.iter().any(|x| !x.of_commit()) || !a.is_empty()),
             rollouts.error.clone().or(runs.error.clone()),
             {
                 let (a, b) = (rollouts.reload.clone(), runs.reload.clone());

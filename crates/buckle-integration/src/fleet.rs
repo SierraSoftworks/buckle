@@ -69,6 +69,14 @@ impl Fleet {
         self
     }
 
+    /// Lets drift in the host unit `name` be put back unasked.
+    pub fn repaired_unasked(mut self, name: &str) -> Self {
+        let path = Path::new("host").join(name).join("unit.yaml");
+        let yaml = self.files.get_mut(&path).expect("a unit of the fleet");
+        yaml.insert_str(0, "drift: { approval: auto }\n");
+        self
+    }
+
     /// Sets `host/<module>/<path>`.
     pub fn file(mut self, module: &str, path: &str, content: impl Into<String>) -> Self {
         self.files

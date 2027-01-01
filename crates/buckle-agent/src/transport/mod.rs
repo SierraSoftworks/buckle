@@ -311,6 +311,9 @@ pub enum Instruction {
         traceparent: Option<String>,
         /// The selector the approved plan was made with.
         select: Option<String>,
+        /// Units left out because nothing they are given changed: a success
+        /// counts them as on `revision` too.
+        carried: Vec<String>,
         /// The rollout driving the apply, for tracing.
         rollout_id: Option<String>,
         /// The rollout phase, for tracing.
@@ -327,6 +330,10 @@ pub enum Instruction {
         revision: RevisionId,
         /// Why, for logs and the run record.
         reason: String,
+        /// The units to roll back; `None` for all of them.
+        select: Option<String>,
+        /// As in [`Instruction::Apply`].
+        carried: Vec<String>,
         /// The rollout being rolled back, for tracing.
         rollout_id: Option<String>,
         /// W3C trace context of the span driving the rollback.
@@ -703,8 +710,8 @@ pub enum Report {
         revision: RevisionId,
         /// The drift plan, when something changed under us.
         plan: Option<buckle_core::plan::Plan>,
-        /// Whether the drift was corrected.
-        corrected: bool,
+        /// The units of it that were put back.
+        repaired: Vec<String>,
     },
     /// The agent rolled itself (or a module) back on its own (durable).
     LocalRollback(LocalRollbackRecord),

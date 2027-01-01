@@ -6,6 +6,7 @@ use buckle_agent::local::client::Client;
 use buckle_agent::local::{Event, PlainState, Request};
 use buckle_api::{HostRolloutState, RolloutState};
 use buckle_integration::{AgentView, Fleet, World, eventually, rollout_host};
+use rstest::rstest;
 
 /// Whether there is an OpenTofu for the agents to find.
 fn opentofu() -> bool {
@@ -166,12 +167,19 @@ fn anywhere(dir: &std::path::Path, text: &str) -> bool {
         })
 }
 
+/// Its rollout has something for the hosts too, or for the stack alone.
+#[rstest]
+#[case::hosts_change(0, "does not let this host")]
+#[case::hosts_are_left_alone(1, "has no stack dns")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stacks_state_moves_in_and_out_through_its_runner_and_is_kept_encrypted() {
+async fn a_stacks_state_moves_in_and_out_through_its_runner_and_is_kept_encrypted(
+    #[case] before: u32,
+    #[case] refusal: &str,
+) {
     if !opentofu() {
         return;
     }
-    let mut world = World::start(common::app(ONE_PHASE, 1)).await;
+    let mut world = World::start(common::app(ONE_PHASE, before)).await;
     world.write_secret("state_key", "a passphrase that is long enough");
     for id in ["pi-1", "pi-2"] {
         world.spawn(common::host(id).local_socket());
@@ -181,14 +189,19 @@ async fn a_stacks_state_moves_in_and_out_through_its_runner_and_is_kept_encrypte
     let (runner, other) = (world.agent("pi-1"), world.agent("pi-2"));
     let root = open_up(&runner);
     let revision = world.publish(&fleet()).await.id;
-    world.converge(&revision, &["pi-1", "pi-2"]).await;
+    let rollout = world.rollout_for(&revision).await.summary.id;
+    world
+        .wait_rollout(&rollout, "the stack's plan", |d| {
+            rollout_host(d, "stack:dns").is_some_and(|h| h.state == HostRolloutState::Planned)
+        })
+        .await;
 
     let none = move_state(&runner, None, false).await.unwrap_err();
     assert!(none.contains("no state yet"), "{none}");
     let refused = move_state(&other, Some(state("t")), false)
         .await
         .unwrap_err();
-    assert!(refused.contains("does not let this host"), "{refused}");
+    assert!(refused.contains(refusal), "{refused}");
 
     move_state(&runner, Some(state("first-value")), false)
         .await

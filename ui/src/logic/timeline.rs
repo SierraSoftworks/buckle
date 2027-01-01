@@ -89,7 +89,7 @@ pub fn entries<'a>(
         out.extend(
             rollouts
                 .iter()
-                .filter(|x| x.action.is_some())
+                .filter(|x| !x.of_commit())
                 .map(Entry::Rollout),
         );
         out.extend(runs.iter().map(Entry::Run));
@@ -201,7 +201,7 @@ mod tests {
                 schedule: None,
             }),
             changes: None,
-            reapply: false,
+            repair: None,
         }
     }
 

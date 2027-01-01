@@ -2277,7 +2277,10 @@ async fn a_host_serves_the_drift_its_last_report_found() {
             .is_some_and(|u| u.contains("+managed"))
     );
 
-    e.store.call(|db| db.drift().clear("pi-1")).await.unwrap();
+    e.store
+        .call(|db| db.drift().clear("pi-1", ["app", "common", "grey"]))
+        .await
+        .unwrap();
     let host: buckle_api::HostDetail =
         test::read_body_json(test::call_service(&app, get()).await).await;
     assert!(!host.summary.drifted);
@@ -2744,6 +2747,7 @@ async fn each_phase_names_the_required_checks_of_the_modules_its_hosts_apply() {
         open_stage: 0,
         target_bake_seconds: None,
         window_ended: false,
+        unchanged: 0,
     };
     let mut rollout = finished_rollout("7", None);
     rollout.runtime.phases = vec![phase("canary"), phase("rest")];
@@ -2987,6 +2991,7 @@ async fn run_reports_are_served_per_host_and_per_rollout_host() {
                 open_stage: 0,
                 target_bake_seconds: None,
                 window_ended: false,
+                unchanged: 0,
             }];
             db.rollouts().save(&rollout)?;
             db.rollouts().save_host(&planned)?;
@@ -3814,6 +3819,7 @@ async fn admins_suspend_and_resume_units_by_target_or_selector() {
         e.state.controller.connected(crate::rollout::Connected {
             host: host.to_owned(),
             applied_revision: Some("r1".into()),
+            known_revision: None,
             last_plan_digest: None,
             unreported_apply_revisions: Vec::new(),
             new_session: true,

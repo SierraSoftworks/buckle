@@ -366,7 +366,13 @@ impl Shared {
 
     /// Carries out the run; the exit code its command ends with.
     async fn local_run(&self, run: &LocalRun) -> buckle_core::Result<i32> {
-        let (revision, applied, assigned) = self.local_revision(run.request.revision()).await?;
+        let (mut revision, applied, assigned) = self.local_revision(run.request.revision()).await?;
+        // A rollout may have something for the stack and nothing for its host.
+        if let Request::StackState { stack, .. } = &run.request
+            && let Some(given) = self.lanes.revision(&buckle_core::stacks::target(stack))
+        {
+            revision = given;
+        }
         tracing::Span::current().record("buckle.revision", revision.0.as_str());
         run.tell(Event::Started {
             run_id: run.id.clone(),
@@ -469,7 +475,7 @@ impl Shared {
             return Err(buckle_core::error::user(
                 format!("Revision {} has no stack {stack}.", rev.id.short()),
                 &[
-                    "Check the name. A stack that is new has to be on the branch the server watches, and its rollout to have begun.",
+                    "Check the name, and that this is the host the stack runs on. A stack that is new has to be on the branch the server watches, and its rollout to have begun.",
                 ],
             ));
         }
@@ -625,7 +631,7 @@ impl Shared {
                     .send(Report::Drift {
                         revision: revision.clone(),
                         plan: None,
-                        corrected: false,
+                        repaired: Vec::new(),
                     })
                     .await;
             }
@@ -640,7 +646,14 @@ impl Shared {
             self.sink
                 .send(Report::Drift {
                     revision: revision.clone(),
-                    corrected: !plan.is_empty() && outcome.succeeded,
+                    repaired: match outcome.succeeded {
+                        true => plan
+                            .changed_units()
+                            .into_keys()
+                            .map(str::to_owned)
+                            .collect(),
+                        false => Vec::new(),
+                    },
                     plan: (!plan.is_empty()).then(|| plan.clone()),
                 })
                 .await;

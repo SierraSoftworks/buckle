@@ -112,7 +112,8 @@ state_dir: /var/lib/buckle
 The agent then:
 
 - applies the directory once a change has settled for two seconds;
-- re-plans every 15 minutes, and corrects anything that drifted (`drift.correct`);
+- re-plans every 15 minutes, and puts back what drifted in the units whose
+  [`drift.approval`](../units/README.md#drift) allows it (for the rest, run `sudo buckle apply`);
 - runs the health checks of the units it applied alongside each drift pass.
 
 Keeping the directory current is up to you: a `git pull` from cron, a synced folder, or a deploy

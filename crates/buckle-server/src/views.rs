@@ -116,7 +116,7 @@ pub fn host_summary(
         platform: host.platform.clone(),
         arch: host.arch.clone(),
         agent_version: host.agent_version.clone(),
-        applied_revision: host.applied_revision.clone(),
+        applied_revision: host.revision().map(str::to_owned),
         health: host.health,
         health_at: host.health_at,
         drifted: host.drifted,

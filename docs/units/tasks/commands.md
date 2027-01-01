@@ -126,7 +126,7 @@ the host.
 
 ```yaml
 # Hand the node back after a reboot. Its state is read on every plan, so a drift pass
-# corrects a node it finds out of scheduling; `retry` waits for a client that is still starting.
+# finds a node that is out of scheduling; `retry` waits for a client that is still starting.
 - cluster.node: { cluster: home-nomad, op: undrain }
   when: '!(target.labels.maintenance == true)'
   retry: { limit: 6, delay: 10s }

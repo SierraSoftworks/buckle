@@ -62,13 +62,12 @@ curl -b "$jar" -H "x-csrf-token: $token" "$BUCKLE/api/v1/units/resume" --json '{
   itself, so `unit.*` works). `unit` names the unit by its path;
   without it, `"workload": true` takes every workload of the clusters matched. The response
   lists each unit with the run of its hook, or why it was left as it was.
-* **While suspended.** Rollouts, drift correction, local rollback and every action leave the
+* **While suspended.** Rollouts, repairs, local rollback and every action leave the
   unit alone, and a scheduled action waits for it or skips the run saying so. Its checks read
   `paused` and fail nothing. A unit's [`@suspend`](../units/host.md#suspend-and-resume-hooks)
   runs once the pause is in place; a workload's jobs are stopped.
 * **Resuming.** A unit's `@resume` runs first, and the pause lifts when it succeeded. The
-  host's next drift pass then brings the unit to the applied revision (with `drift.correct`
-  off, the next rollout does); a workload's placement rejoins the stable revision's stragglers
+  host's next drift pass then brings the unit to the applied revision; a workload's placement rejoins the stable revision's stragglers
   stage, under that stage's approval policy.
 * **Limits.** The agent (a cluster's steward) keeps the pause, so it has to be connected and
   announce `unit_pause`, and the unit must not be changing in a rollout. `review_at` only puts
@@ -89,21 +88,26 @@ Labels are the place for placement (`canary=true`, `site=cloud`); host-specific 
 
 ## Drift
 
-Every `drift.interval` the agent re-plans the revision it applied. Anything that changed under
+Every `drift.interval` the agent re-plans the revision it applied. Anything that changed outside
 Buckle (a hand-edited file, a stopped service) is drift, listed on the host page with its diff.
 
 <Screenshot name="host-drift" alt="The drift panel listing what differs from the applied revision, with diffs" />
 
-With `drift.correct: true` (the default) the agent puts it back and the drift is recorded; with
-`false` it is only reported. Unattended correction never removes anything. To keep a manual change,
-put it in the configuration, or pause the host while you work. On the host itself,
-[`sudo buckle apply`](../agent/local.md#on-a-host-with-an-agent) runs the same correction by hand;
-its run appears under **Recent runs** marked `local` with the user who ran it, and never replaces
+It stays as it is until someone acts on it:
+
+* **Put it back** with **Repair…**, for one unit or the whole target. It starts a
+  [repair](./rollouts.md#repair-what-drifted), which shows its plan and waits for approval. A unit
+  with [`drift.approval: auto`](../units/README.md#drift) is put back without asking.
+* **Keep it** by putting the change in the configuration. Until then, the next commit that changes
+  the unit puts the old value back, as its plan shows.
+
+On the host itself, [`sudo buckle apply`](../agent/local.md#on-a-host-with-an-agent) repairs it by
+hand; its run appears under **Recent runs** marked `local` with the user who ran it, and never replaces
 the host's latest apply in the Units card.
 
 **Check drift** (host and cluster page heads) runs that pass now instead of waiting for the timer;
-**Drift checked** in the summary moves when its report arrives. A cluster is checked by its steward,
-report-only; a workload's head checks every placement and each placement row checks its own.
+**Drift checked** in the summary moves when its report arrives. A cluster is checked by its steward;
+a workload's head checks every placement and each placement row checks its own.
 
 ## Health
 

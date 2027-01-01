@@ -71,6 +71,8 @@ pub(super) struct LaneHandle {
     pub busy: Arc<AtomicUsize>,
     pub queued: Arc<AtomicUsize>,
     pub task: tokio::task::JoinHandle<()>,
+    /// The revision the target was last given, or else is on.
+    pub revision: Option<RevisionId>,
 }
 
 /// The lanes of the targets this agent speaks for, by target: clusters, and
@@ -114,13 +116,32 @@ impl Lanes {
             };
             lanes.insert(target.to_owned(), lane);
         }
-        let lane = &lanes[target];
-        if matches!(op, LaneOp::Instruction { .. }) {
-            lane.queued.fetch_add(1, Ordering::SeqCst);
+        let Some(lane) = lanes.get_mut(target) else {
+            return;
+        };
+        match &op {
+            LaneOp::Instruction { instruction, .. } => {
+                if let Instruction::Assign { revision, .. }
+                | Instruction::RequestPlan { revision, .. }
+                | Instruction::Apply { revision, .. } = instruction
+                {
+                    lane.revision = Some(revision.clone());
+                }
+                lane.queued.fetch_add(1, Ordering::SeqCst);
+            }
+            LaneOp::Lease(terms) if lane.revision.is_none() => {
+                lane.revision = terms.applied.clone();
+            }
+            _ => {}
         }
         if lane.tx.send(op).is_err() {
             lane.queued.store(0, Ordering::SeqCst);
         }
+    }
+
+    /// The revision `target` was last given, where this agent speaks for it.
+    pub(super) fn revision(&self, target: &str) -> Option<RevisionId> {
+        self.lanes.lock().ok()?.get(target)?.revision.clone()
     }
 
     /// Whether any lane is running or holds an instruction.
@@ -286,6 +307,7 @@ impl Lane {
             busy,
             queued,
             task,
+            revision: None,
         }
     }
 

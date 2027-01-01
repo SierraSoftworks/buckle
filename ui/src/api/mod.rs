@@ -566,6 +566,16 @@ pub async fn start_rollout(revision: &str, note: &str) -> Result<RolloutSummary,
     .await
 }
 
+/// Starts a repair: a rollout that puts `scope` back to the stable revision.
+pub async fn repair(
+    scope: buckle_api::RepairScope,
+    note: String,
+) -> Result<RolloutSummary, ApiError> {
+    demo!(demo_store::repair(scope, &note));
+    let body = buckle_api::RepairRequest { scope, note };
+    write(Method::Post, "/repairs", Some(&body)).await
+}
+
 /// Validates a rejected revision again with the server's current rules.
 pub async fn revalidate(revision: &str) -> Result<RevisionSummary, ApiError> {
     demo!(demo_store::revalidate(revision));

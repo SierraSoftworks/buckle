@@ -348,7 +348,7 @@ message Drift {
   string plan_digest = 2;
   uint32 changes = 3;
   uint32 removals = 4;
-  bool corrected = 5;
+  reserved 5;
   bytes plan_json = 6;
   // The target this concerns: a cluster target's name, or empty for the
   // host itself.
@@ -356,6 +356,8 @@ message Drift {
   // With `target`: the one workload placement this concerns. Empty: the
   // whole cluster.
   string workload = 8;
+  // The units of the plan that were put back already.
+  repeated string repaired_units = 9;
 }
 
 message LocalRollback {
@@ -690,6 +692,10 @@ message Apply {
   // With `target`: the one workload placement this concerns. Empty: the
   // whole cluster.
   string workload = 13;
+  // With `select`: units of the host that the rollout left out because
+  // nothing it gives them changed. Once the run succeeds they count as on
+  // `revision`, as they are.
+  repeated string carried_units = 14;
 }
 
 message Rollback {
@@ -704,6 +710,11 @@ message Rollback {
   // With `target`: the one workload placement this concerns. Empty: the
   // whole cluster.
   string workload = 6;
+  // The units the rollout had something for (a task selector, as in
+  // RequestPlan): the others are left alone. Empty: the whole revision.
+  string select = 7;
+  // As in Apply.
+  repeated string carried_units = 8;
 }
 
 message RunHealth {

@@ -18,6 +18,7 @@ mod hosts;
 pub mod kv;
 pub mod notifications;
 mod paused;
+mod placements;
 mod plans;
 mod reports;
 pub mod retention;
@@ -35,6 +36,7 @@ pub use hosts::{HostRecord, Hosts, NewCluster, NewHost, WORKLOAD_AUTH_PREFIX};
 pub use kv::Kv;
 pub use notifications::Notifications;
 pub use paused::PausedUnits;
+pub use placements::{PlacementRecord, Placements};
 pub use plans::{PlanDoc, Plans};
 pub use reports::AgentReports;
 pub use revisions::{RevisionRecord, Revisions};
@@ -503,6 +505,36 @@ CREATE INDEX rollouts_revision ON rollouts(revision, started_at);
 CREATE INDEX audit_log_subject ON audit_log(subject);
 CREATE INDEX audit_log_denied ON audit_log(at) WHERE action = 'identity.denied';
 "#,
+    // 24 (3.0): what each unit last applied on each target. Stacks bring
+    // what `stack.applied/` held; a workload that runs on a cluster brings
+    // its name alone, so that one the move to units drops is still removed.
+    // A host's agent knows what it has applied itself, which may be older
+    // than the revision a rollout found it to be on (`settled_revision`).
+    // A re-apply is a repair of everything.
+    r#"
+CREATE TABLE placements (
+    target TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    inputs TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    rollout TEXT,
+    applied_at TEXT NOT NULL,
+    PRIMARY KEY (target, unit)
+) WITHOUT ROWID;
+ALTER TABLE hosts ADD COLUMN settled_revision TEXT;
+INSERT INTO placements (target, unit, inputs, revision, applied_at)
+SELECT 'stack:' || k.name, 'terraform/' || k.name, json_extract(k.value, '$.inputs'), COALESCE(h.applied_revision, ''), json_extract(k.value, '$.at')
+FROM (SELECT substr(key, length('stack.applied/') + 1) AS name, value FROM kv WHERE key LIKE 'stack.applied/%' AND json_valid(value)) k
+LEFT JOIN hosts h ON h.host_id = 'stack:' || k.name;
+DELETE FROM kv WHERE key LIKE 'stack.applied/%';
+INSERT INTO placements (target, unit, inputs, revision, rollout, applied_at)
+SELECT r.host, json_extract(h.cluster, '$.kind') || '/' || r.workload, '', COALESCE(h.applied_revision, ''), r.rollout, r.updated_at
+FROM rollout_hosts r JOIN hosts h ON h.host_id = r.host AND h.kind = 'cluster'
+WHERE r.workload != '' AND json_valid(r.detail) AND NOT COALESCE(json_extract(r.detail, '$.removal'), 0)
+AND r.rowid = (SELECT n.rowid FROM rollout_hosts n WHERE n.host = r.host AND n.workload = r.workload AND n.state IN ('baking', 'healthy') ORDER BY n.created_at DESC, n.rowid DESC LIMIT 1);
+UPDATE rollouts SET detail = json_remove(json_set(detail, '$.repair', json('{}')), '$.reapply')
+WHERE json_valid(detail) AND json_extract(detail, '$.reapply');
+"#,
 ];
 
 /// A handle to the database. Cheap to clone.
@@ -620,6 +652,11 @@ impl<'c> Db<'c> {
     /// Small key/value state.
     pub fn kv(&self) -> Kv<'c> {
         Kv::new(self.conn)
+    }
+
+    /// What each unit last applied on each target.
+    pub fn placements(&self) -> Placements<'c> {
+        Placements::new(self.conn)
     }
 
     /// The suspended units.

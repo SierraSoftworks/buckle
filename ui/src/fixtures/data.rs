@@ -794,7 +794,7 @@ pub fn active_rollout(now: DateTime<Utc>) -> RolloutDetail {
             trace_url: Some(trace_url(TRACE)),
             action: None,
             changes: None,
-            reapply: false,
+            repair: None,
         },
         phases,
         plans: plans(),
@@ -1142,6 +1142,7 @@ pub(super) fn step(
         unified: None,
         preview: None,
         destructive: matches!(diff, Some((DiffKind::Delete, _))),
+        drifted: false,
         locks: if kind.starts_with("apt.") {
             vec!["apt".into()]
         } else {
@@ -1177,15 +1178,18 @@ fn common_module() -> ModuleView {
                 "/etc/ssh/sshd_config:PasswordAuthentication",
                 Some((DiffKind::Update, "append line PasswordAuthentication no")),
             ),
-            with_diff(
-                step(
-                    "common",
-                    "sysctl.param",
-                    "vm.swappiness",
-                    Some((DiffKind::Update, "1 → 1 (drift: current 60)")),
-                ),
-                "--- current\n+++ planned\n@@ -1 +1 @@\n-vm.swappiness = 60\n+vm.swappiness = 1\n",
-            ),
+            StepView {
+                drifted: true,
+                ..with_diff(
+                    step(
+                        "common",
+                        "sysctl.param",
+                        "vm.swappiness",
+                        Some((DiffKind::Update, "60 → 1")),
+                    ),
+                    "--- current\n+++ planned\n@@ -1 +1 @@\n-vm.swappiness = 60\n+vm.swappiness = 1\n",
+                )
+            },
         ],
         handlers: vec![],
         deferred: false,
@@ -1718,7 +1722,7 @@ fn finished(
             trace_url: Some(trace_url(&fake_trace(id.parse().unwrap_or(0)))),
             action: None,
             changes: None,
-            reapply: false,
+            repair: None,
         },
         phases,
         fleet: None,
@@ -1760,7 +1764,7 @@ fn skipped(id: &str, rev: &str, message: &str, by: &str, at: DateTime<Utc>) -> R
             trace_url: None,
             action: None,
             changes: None,
-            reapply: false,
+            repair: None,
         },
         phases: vec![],
         fleet: None,

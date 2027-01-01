@@ -93,6 +93,6 @@ spec:
 - **In a rollout.** The host shows as **rebooting**; it bakes once its agent reconnects from a new
   boot (at least 60s, with a fresh report), and fails under the phase's `max_failures` if it is
   not back within `timeout`.
-- **Never unattended.** A drift correction does not reboot, and `buckle apply` takes
+- **Never unattended.** A repair the agent makes on its own does not reboot, and `buckle apply` takes
   `--no-reboot` to only print the reboot. Without `only_if`, a task (not a handler) reboots on
   every apply.

@@ -13,7 +13,7 @@ use super::tone::{rollout_active, rollout_finished};
 pub enum Stance {
     /// Rejected by validation: it cannot be deployed.
     Corrupt,
-    /// The release the fleet is on: it can be re-applied.
+    /// The release the fleet is on: it can be repaired.
     Stable,
     /// Older than the stable release: roll the fleet back to it.
     Rollback,
@@ -25,12 +25,12 @@ pub enum Stance {
     Start,
 }
 
-/// Whether the finished `rollout` can be re-applied from its page: it is
+/// Whether the fleet can be repaired from the finished `rollout`'s page: it is
 /// the latest rollout of `rev`, the stable revision. A queued rollout of it
 /// (or a newer one) waits its turn, so it is not offered then.
-pub fn reapplicable(rollout: &RolloutSummary, rev: Option<&RevisionSummary>) -> bool {
+pub fn repairable(rollout: &RolloutSummary, rev: Option<&RevisionSummary>) -> bool {
     rollout_finished(rollout.state)
-        && rollout.action.is_none()
+        && rollout.of_commit()
         && rev.is_some_and(|r| r.is_stable && r.rollout_id.as_deref() == Some(rollout.id.as_str()))
 }
 
@@ -44,7 +44,7 @@ pub fn stance(
     if rev.status == RevisionStatus::Rejected {
         return Some(Stance::Corrupt);
     }
-    // A re-apply of the stable revision is a rollout in progress too.
+    // The stable revision can be rolled out again.
     if let Some(r) = rollout.filter(|r| rollout_active(r.state)) {
         return Some(if r.state == RolloutState::AwaitingApproval {
             Stance::Review
@@ -118,8 +118,8 @@ pub struct Decisions {
 pub struct Standing {
     pub failed: usize,
     pub baking: usize,
-    /// There is nothing to roll back to: an action rollout, or a re-apply
-    /// of the revision the fleet was already on.
+    /// There is nothing to roll back to: an action, a repair, or a
+    /// rollout of the revision the fleet was already on.
     pub no_rollback: bool,
 }
 
@@ -295,7 +295,7 @@ mod tests {
                 Some(Completed),
                 Some(Stance::Stable),
             ),
-            // Re-applying the stable revision.
+            // Rolling out the stable revision again.
             (
                 revision(true, 2, Valid),
                 Some(Rolling),
@@ -350,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_latest_finished_rollout_of_the_stable_revision_is_reapplicable() {
+    fn only_the_latest_finished_rollout_of_the_stable_revision_offers_a_repair() {
         let latest = |stable| RevisionSummary {
             rollout_id: Some("1".into()),
             ..revision(stable, 1, RevisionStatus::Valid)
@@ -368,9 +368,9 @@ mod tests {
             ),
         ];
         for (state, rev, want) in cases {
-            assert_eq!(reapplicable(&rollout(state), Some(&rev)), want, "{state:?}");
+            assert_eq!(repairable(&rollout(state), Some(&rev)), want, "{state:?}");
         }
-        assert!(!reapplicable(&rollout(RolloutState::Completed), None));
+        assert!(!repairable(&rollout(RolloutState::Completed), None));
     }
 
     #[test]
@@ -414,7 +414,7 @@ mod tests {
         let paused = decisions(RolloutState::Paused, None, action).unwrap().menu;
         assert!(
             !paused.contains(&Rollback),
-            "an action rollout or a re-apply has nothing to roll back to"
+            "an action or a repair has nothing to roll back to"
         );
         assert!(paused.contains(&Abort));
         assert!(menu(RolloutState::AwaitingApproval, Some("canary")).contains(&Reject));

@@ -41,6 +41,10 @@ pub fn needs_approval(
     }
     let Some(phase) = phase else { return false };
     let policy = match &host.runtime.stack {
+        _ if host.runtime.repair => match super::limits::unchanged(host) {
+            true => ApprovalPolicy::Auto,
+            false => host.runtime.unit_approval,
+        },
         // A plan that changes nothing asks only where the phase always does.
         Some(_) if super::limits::unchanged(host) => match phase.approval {
             ApprovalPolicy::Required => ApprovalPolicy::Required,
@@ -281,6 +285,20 @@ pub fn rollout_plan<'a>(
             None => out = Some(Cow::Borrowed(earlier)),
         }
     }
+    // A repair is all drift: marking each of its steps would say nothing.
+    if let Some(plan) = &mut out
+        && !h.runtime.drifted.is_empty()
+        && !h.runtime.repair
+    {
+        for module in &mut plan.to_mut().modules {
+            for step in module.steps.iter_mut().filter(|s| s.is_change()) {
+                step.drifted =
+                    h.runtime.drifted.iter().any(|d| {
+                        d.module == module.module && d.kind == step.kind && d.key == step.key
+                    });
+            }
+        }
+    }
     out
 }
 
@@ -376,7 +394,7 @@ pub fn summary(record: &RolloutRecord, progress: Progress) -> RolloutSummary {
                 schedule: a.schedule.clone(),
             }),
         changes: None,
-        reapply: record.runtime.reapply,
+        repair: record.runtime.repair.clone(),
     }
     .stand();
     if record.state == buckle_api::RolloutState::Aborted && record.runtime.refused {

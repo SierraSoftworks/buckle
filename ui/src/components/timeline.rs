@@ -117,15 +117,13 @@ fn when(at: DateTime<Utc>, now: DateTime<Utc>) -> Html {
     html! { <span title={timestamp(at)}>{ relative(at, now) }</span> }
 }
 
-/// An action rolled out across the fleet, as a commit's rollout is drawn:
-/// its rollout's name (in the action colour) and the action; who ran it,
-/// when and on which targets; then the rollout's progress.
+/// An action or a repair rolled out across the fleet, as a commit's rollout
+/// is drawn: its rollout's name (in the action colour) and what it does; who
+/// asked for it, when and on which targets; then the rollout's progress.
 fn action_rollout(x: &RolloutSummary, now: DateTime<Utc>) -> Html {
-    let Some(a) = &x.action else {
-        return html! {};
-    };
+    let action = x.action.as_ref();
     let targets = count(x.hosts_total as usize, "target", "targets");
-    let scope = match &a.selector {
+    let scope = match action.and_then(|a| a.selector.as_ref()) {
         Some(s) => {
             html! { <span>{ format!("{targets} matching ") }<span class="mono">{ s.clone() }</span></span> }
         }
@@ -141,18 +139,23 @@ fn action_rollout(x: &RolloutSummary, now: DateTime<Utc>) -> Html {
         <RouteLink to={Route::rollout(&x.id)} classes="commit__subject" title={format!("Open rollout {}", rollout_label(&x.id))}>
             <span class="commit__rollout action-entry__rollout"
                 title={format!("Rollout {} {}", rollout_label(&x.id), rollout_state_label(x.state))}>{ rollout_label(&x.id) }</span>
-            { a.label.clone() }
+            { match (action, &x.repair) {
+                (Some(a), _) => a.label.clone(),
+                (None, Some(scope)) => format!("Repair {scope}"),
+                (None, None) => x.revision_message.clone(),
+            } }
         </RouteLink>
     };
-    let by = match &a.schedule {
+    let schedule = action.and_then(|a| a.schedule.as_ref());
+    let by = match schedule {
         Some(name) => schedule_name(name, None),
         None => operator(Some(&x.triggered_by)),
     };
     let meta = html! { <>{ by }{ when(x.started_at, now) }{ scope }</> };
-    let aside = html! { <>{ action_key(&a.module, &a.action) }{ review.unwrap_or_default() }</> };
+    let aside = html! { <>{ action.map(|a| action_key(&a.module, &a.action)).unwrap_or_default() }{ review.unwrap_or_default() }</> };
     entry(
         format!("rollout-{}", x.id),
-        if a.schedule.is_some() {
+        if schedule.is_some() {
             "scheduled"
         } else {
             "rollout"

@@ -20,9 +20,9 @@ use super::modules_card::ModulesPanel;
 use crate::api;
 use crate::app::{Route, use_auth};
 use crate::components::{
-    Button, Confirm, ErrorState, Kind, Loading, PageHead, Panel, Refresh, RouteLink, SplitButton,
-    icons, target_items, use_drift_check, use_target_actions, use_toast, use_unit_changes,
-    use_unit_pause,
+    Button, Confirm, DriftPanel, ErrorState, Kind, Loading, PageHead, Panel, Refresh, RouteLink,
+    SplitButton, icons, target_items, use_drift_check, use_revision_actions, use_target_actions,
+    use_toast, use_unit_changes, use_unit_pause,
 };
 use crate::hooks::{use_fetch, use_live_value, use_now};
 use crate::logic::controls::{TargetAction, TargetStanding, head_actions};
@@ -85,6 +85,7 @@ pub fn cluster_page(props: &Props) -> Html {
     };
     let check_drift = use_drift_check(detail.reload.clone());
     let unit_pause = use_unit_pause(detail.reload.clone());
+    let repairs = use_revision_actions();
     let store = use_live();
     let newest = live.as_ref().and_then(|d| {
         let events = detail
@@ -448,6 +449,10 @@ pub fn cluster_page(props: &Props) -> Html {
                 <LabelsEditor detail={d.clone()} admin={admin} rollout_active={active.is_some()} on_saved={detail.reload.clone()}
                     aside={executors} />
             </div>
+            if !d.drift.is_empty() {
+                <DriftPanel target={c.id.clone()} drift={d.drift.clone()} {now} on_repair={admin.then(|| repairs.open.clone())}
+                    subtitle="Changed outside Buckle since the revision was applied" />
+            }
             <ModulesPanel detail={d.clone()} cluster=true on_action={on_action.clone()} on_check_drift={on_check_drift.clone()} newest={newest.clone()} picked={(*picked).clone()}
                 on_pause={admin.then(|| unit_pause.on_ask.clone())} reachable={can_act}
                 on_pick={{ let picked = picked.clone(); Callback::from(move |run| picked.set(run)) }} />
@@ -455,6 +460,7 @@ pub fn cluster_page(props: &Props) -> Html {
             { dialog.unwrap_or_default() }
             { target_actions.dialog }
             { unit_pause.dialog }
+            { repairs.dialog(&[]) }
         </div>
     }
 }

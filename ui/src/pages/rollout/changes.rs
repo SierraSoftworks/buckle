@@ -518,6 +518,9 @@ fn change_row(props: &ChangeRowProps) -> Html {
                 if chosen.destructive && !matches!(chosen.diff, Some(DiffKind::Delete | DiffKind::Replace)) {
                     <Badge tone={Tone::Danger}>{ icons::alert() }{ "destructive" }</Badge>
                 }
+                if chosen.drifted {
+                    <Badge title="This was changed outside Buckle since it was last applied. Applying puts it back.">{ "drifted" }</Badge>
+                }
                 if chosen.always_runs { <Badge tone={Tone::Warn}>{ "always runs" }</Badge> }
                 if s.variants.len() > 1 { <span class="change__scope">{ format!("{} versions", s.variants.len()) }</span> }
                 { scope(&props.targets, &changed, &phases) }

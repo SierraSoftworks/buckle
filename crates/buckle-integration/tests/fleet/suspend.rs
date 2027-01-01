@@ -25,7 +25,7 @@ fn hooked(n: u32) -> Fleet {
 async fn a_suspended_module_sits_out_a_rollout_and_catches_up_when_resumed() {
     let mut world = World::start(hooked(1)).await;
     let v1 = world.source_revision();
-    let host = world.spawn(common::host("sus-1").drift(Duration::from_secs(1), true));
+    let host = world.spawn(common::host("sus-1").drift(Duration::from_secs(1)));
     world.converge(&v1, &["sus-1"]).await;
 
     let unit = |note: &str| serde_json::json!({"target": "sus-1", "unit": "app", "note": note});

@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use buckle_api::{
-    DriftItem, HostDetail, StackDetail, StackOutputView, StackReader, StackReaderKind,
-    StackRemoval, StackState, StackSummary,
+    HostDetail, StackDetail, StackOutputView, StackReader, StackReaderKind, StackRemoval,
+    StackState, StackSummary,
 };
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
@@ -17,17 +17,18 @@ use super::host::{NotesEditor, check_row, runs};
 use super::stacks::rollout_link;
 use crate::api::{self, ApiError};
 use crate::app::{Route, use_auth};
+use crate::components::revision::RevisionAsk;
 use crate::components::ui::{Badge, HoverTip, Note, NoteKind, StatusLine, facts_list};
 use crate::components::{
-    DiffView, Empty, ErrorState, HostLink, Loading, PageHead, Panel, Refresh, RouteLink,
-    RunReportView, StackButton, icons, need, secret_text, use_stack_actions, use_stack_changes,
+    DriftPanel, Empty, ErrorState, HostLink, Loading, PageHead, Panel, Refresh, RouteLink,
+    RunReportView, StackButton, icons, need, use_stack_actions, use_stack_changes,
 };
 use crate::hooks::{RunSource, use_fetch, use_live_value, use_now, use_run_report};
 use crate::logic::format::{commit, config_duration, count, relative, timestamp};
 use crate::logic::live::{apply_fleet, apply_host_detail};
 use crate::logic::stacks::{
-    ModuleResources, What, by_module, drift_text, hcl, planned, published, reader_kind,
-    readers_text, what,
+    ModuleResources, StackAction, What, by_module, drift_text, hcl, planned, published,
+    reader_kind, readers_text, what,
 };
 use crate::logic::units::stack_target;
 
@@ -88,6 +89,11 @@ pub fn stack_page(props: &Props) -> Html {
         .as_ref()
         .and_then(|id| fleet.as_ref()?.hosts.iter().find(|h| h.id == *id).cloned());
 
+    let on_repair = admin.then(|| {
+        let stack = s.clone();
+        let ask = actions.on_ask.clone();
+        ask.reform(move |_| (stack.clone(), StackAction::Repair))
+    });
     let subtitle = html! {
         <div class="rollout-meta">
             <Badge>{ "stack" }</Badge>
@@ -115,7 +121,7 @@ pub fn stack_page(props: &Props) -> Html {
         <div class="page page--wide stack-page" data-testid="stack-page">
             <PageHead title={s.name.clone()} {subtitle} actions={page_actions} />
             { banner(s, now) }
-            if !s.drift.is_empty() { { drift(s, now) } }
+            if !s.drift.is_empty() { { drift(s, now, on_repair) } }
             <div class="grid grid--host">
                 <Panel title="Summary" class="panel--sections">
                     { summary(d, host, now) }
@@ -161,31 +167,18 @@ fn banner(s: &StackSummary, now: DateTime<Utc>) -> Html {
     }
 }
 
-fn drift(s: &StackSummary, now: DateTime<Utc>) -> Html {
+fn drift(s: &StackSummary, now: DateTime<Utc>, on_repair: Option<Callback<RevisionAsk>>) -> Html {
     let checked = s
         .drift_at
         .map(|at| format!("found {}", relative(at, now)))
         .unwrap_or_default();
     html! {
-        <Panel title="Drift" subtitle={checked}>
+        <DriftPanel target={stack_target(&s.name)} drift={s.drift.clone()} {now} {on_repair} subtitle={checked}>
             <Note kind={NoteKind::Warn} testid="stack-drift">
                 <strong>{ format!("{}.", drift_text(s.drift.len())) }</strong>
-                { format!(" Buckle does not correct stacks by itself. A re-apply puts it back; or change terraform/{} to match.", s.name) }
+                { format!(" It stays as it is until someone repairs it, or changes terraform/{} to match.", s.name) }
             </Note>
-            { for s.drift.iter().map(drift_item) }
-        </Panel>
-    }
-}
-
-fn drift_item(item: &DriftItem) -> Html {
-    html! {
-        <div class="drift">
-            <p class="drift__head">
-                <span class="mono">{ item.key.clone() }</span>
-                <span class="muted">{ secret_text(&item.summary) }</span>
-            </p>
-            if let Some(u) = &item.unified { <DiffView unified={u.clone()} bare=true /> }
-        </div>
+        </DriftPanel>
     }
 }
 

@@ -70,10 +70,10 @@ resolves secrets itself (see [Secrets](../units/secrets.md#local-mode)).
 ### Drift
 
 Once on start, as soon as its first session is established, and then every `drift.interval`, the
-agent re-plans the revision it applied and runs its units' health checks, so what changed while
-it was down (a reboot, say) is corrected straight away. A non-empty plan is drift: something changed under Buckle. With `drift.correct: true` the
-agent applies the correction and reports it; otherwise it only reports, and the host shows as
-drifted in the UI. Unattended drift correction never removes anything.
+agent re-plans the revision it applied and runs its units' health checks. A non-empty plan is
+drift: something changed outside Buckle. The agent reports it, and puts back only the units whose
+own [`drift.approval`](../units/README.md#drift) allows that, with or without a server. A repair it
+makes on its own never removes anything and never reboots.
 
 ### Local rollback
 
@@ -99,7 +99,6 @@ labels:
 state_dir: /var/lib/buckle
 drift:
   interval: 15m
-  correct: true
 vars:
   swap_mb: 512
 telemetry:
@@ -121,7 +120,6 @@ local:
 | `labels` | `{}` | Seed labels reported on connect, [typed like YAML scalars](./README.md#labels). Labels an operator sets in the UI override these. |
 | `state_dir` | `/var/lib/buckle` | Resource records, cached facts, revisions and secrets (`C:\ProgramData\buckle` on Windows). Mode 0700. |
 | `drift.interval` | `15m` | How often to re-plan the applied revision and run health checks (also once on start). |
-| `drift.correct` | `true` | Apply drift corrections; `false` only reports them. |
 | `vars` | `{}` | Host-specific variable overrides: the last, highest-precedence [vars](../units/fleet.md#vars) layer. |
 | `telemetry.otlp_endpoint` | | Where to export traces, metrics and logs. `--otel-endpoint` and `OTEL_EXPORTER_OTLP_*` take precedence. |
 | `telemetry.otlp_headers` | `{}` | Extra OTLP headers, such as an API key. |

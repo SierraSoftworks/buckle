@@ -77,6 +77,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/revisions/{id}/validate", web::post().to(revalidate))
             .route("/rollouts", web::get().to(rollouts))
             .route("/rollouts", web::post().to(start_action_rollout))
+            .route("/repairs", web::post().to(repair))
             .route("/actions", web::get().to(fleet_actions))
             .route("/units/paused", web::get().to(paused_units))
             .route("/units/{verb}", web::post().to(units_action))
@@ -974,8 +975,8 @@ async fn host_detail(state: Data, _: Authenticated, path: web::Path<String>) -> 
         .await?;
     let (facts, facts_at) = facts.unzip();
     let facts = facts.unwrap_or_default();
-    let actions = match (&record, summary.applied_revision.as_deref()) {
-        (Some(record), Some(revision)) => match state.revisions.load(revision).await {
+    let actions = match record.as_ref().map(|r| (r, r.applied_revision.as_deref())) {
+        Some((record, Some(revision))) => match state.revisions.load(revision).await {
             Ok(rev) => crate::actions::list(&rev, record, &facts),
             Err(_) => Vec::new(),
         },
@@ -1381,12 +1382,6 @@ async fn run_action(
     let (id, module, action) = path.into_inner();
     let body = body.map(|b| b.into_inner()).unwrap_or_default();
     let note = body.note;
-    let summary = summary_or_404(&state, &id).await?;
-    let revision = summary.applied_revision.clone().ok_or_else(|| {
-        ApiError::conflict(format!(
-            "{id} has no applied revision; its actions come from the revision it runs."
-        ))
-    })?;
     let lookup = id.clone();
     let (record, facts) = state
         .store
@@ -1398,6 +1393,11 @@ async fn run_action(
         })
         .await?;
     let record = record.ok_or_else(|| ApiError::not_found(format!("No target '{id}'.")))?;
+    let revision = record.applied_revision.clone().ok_or_else(|| {
+        ApiError::conflict(format!(
+            "{id} has no applied revision; its actions come from the revision it runs."
+        ))
+    })?;
     let rev = state.revisions.load(&revision).await?;
     let offered = crate::actions::list(&rev, &record, &facts);
     let info = offered
@@ -1611,6 +1611,22 @@ async fn start_action_rollout(
         crate::actions::Origin::default(),
     )
     .await?;
+    let detail = rollout_detail(&state, &id).await?;
+    Ok(HttpResponse::build(StatusCode::CREATED).json(detail.summary))
+}
+
+/// `POST /repairs`: a rollout that puts the units in scope back to the
+/// stable revision.
+async fn repair(
+    state: Data,
+    admin: Administrative,
+    body: web::Json<buckle_api::RepairRequest>,
+) -> ApiResult {
+    let buckle_api::RepairRequest { scope, note } = body.into_inner();
+    let id = state
+        .controller
+        .command(&admin.0.actor(), Command::Repair { scope, note })
+        .await?;
     let detail = rollout_detail(&state, &id).await?;
     Ok(HttpResponse::build(StatusCode::CREATED).json(detail.summary))
 }

@@ -27,6 +27,8 @@ pub struct RunContext {
     pub facts: Facts,
     /// Restrict the plan to tasks matching this filt-rs selector.
     pub select: Option<String>,
+    /// Units left out of the run that are on its revision as they are.
+    pub carried: Vec<String>,
     /// Checks waived for this run (`module/check`).
     pub waived_checks: Vec<String>,
     /// The operator forced the run despite a failing baseline.
@@ -159,6 +161,7 @@ impl EngineHost {
             .with_server_labels(ctx.server_labels.clone())
             .with_facts(ctx.facts.clone())
             .with_select(select)
+            .with_carried(ctx.carried.clone())
             .with_waived_checks(ctx.waived_checks.clone())
             .with_parallelism(self.parallelism)
             .with_stable_revision(ctx.stable_revision.clone())

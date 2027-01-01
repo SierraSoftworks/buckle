@@ -8,6 +8,7 @@ use crate::model::{
 };
 use crate::plan::RevisionId;
 use crate::task::DirSource;
+use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -163,6 +164,7 @@ pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
                     modules.push(LoadedModule {
                         config,
                         templates: unit_files(&dir).1,
+                        digest: digest(&dir, [""]).0,
                         source: Arc::new(DirSource::new(dir)),
                     });
                 }),
@@ -306,11 +308,38 @@ fn load_workload(dir: PathBuf, config: WorkloadConfig) -> LoadedWorkload {
         .collect();
     LoadedWorkload {
         task_actions: super::task_actions::name(&config, found),
+        digest: digest(&dir, [""]).0,
         config,
         source: Arc::new(DirSource::new(dir)),
         files,
         templates,
     }
+}
+
+/// The digest of the files that a bundle carries under each of `bases`,
+/// directories of `root`, and their paths relative to it.
+pub(super) fn digest<P: AsRef<Path>>(
+    root: &Path,
+    bases: impl IntoIterator<Item = P>,
+) -> (crate::Digest, Vec<PathBuf>) {
+    let mut hasher = Sha256::new();
+    let mut tree = Vec::new();
+    for base in bases {
+        for file in super::stacks::files_in(&root.join(&base)) {
+            let path = base.as_ref().join(&file);
+            let shown = path.to_string_lossy().replace('\\', "/");
+            let content = std::fs::read(root.join(&path)).unwrap_or_default();
+            for part in [shown.as_bytes(), &content] {
+                hasher.update((part.len() as u64).to_le_bytes());
+                hasher.update(part);
+            }
+            tree.push(path);
+        }
+    }
+    (
+        crate::Digest::from_hex(hex::encode(hasher.finalize())),
+        tree,
+    )
 }
 
 /// Every file under `root`, in order.

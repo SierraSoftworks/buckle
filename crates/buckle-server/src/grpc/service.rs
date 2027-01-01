@@ -1568,6 +1568,10 @@ impl FleetService {
                     action: None,
                     local: None,
                 };
+                let covered = match &outcome {
+                    Some(outcome) if r.succeeded => outcome.units(),
+                    _ => BTreeSet::new(),
+                };
                 // A placement's result speaks for one workload: the cluster
                 // is on the revision once every placement is (the
                 // controller records that).
@@ -1598,7 +1602,10 @@ impl FleetService {
                         let run = finish_run(db, run)?;
                         if let Some(a) = applied {
                             db.hosts().set_applied_revision(&run.host, &a)?;
-                            db.drift().clear(&run.host)?;
+                        }
+                        if !covered.is_empty() {
+                            db.drift()
+                                .clear(&run.host, covered.iter().map(String::as_str))?;
                         }
                         Ok(Some(run))
                     })
@@ -1684,14 +1691,34 @@ impl FleetService {
                     .map(|()| true)
             }
             agent_message::Msg::Drift(d) => {
-                let drifted =
-                    !d.plan_digest.is_empty() && (d.changes + d.removals) > 0 && !d.corrected;
+                let drifted = !d.plan_digest.is_empty() && (d.changes + d.removals) > 0;
                 let plan = d.plan_json.clone();
+                let repaired = d.repaired_units.clone();
                 let workload = Some(d.workload.clone()).filter(|w| !w.is_empty());
+                // A host's agent repairs what may be repaired unasked; for
+                // the rest the controller does.
+                if !target.is_empty()
+                    && let Ok(plan) = serde_json::from_slice::<buckle_core::plan::Plan>(&plan)
+                {
+                    let units = plan.changed_units().into_iter();
+                    self.controller.drifted(
+                        &target,
+                        workload.clone(),
+                        units
+                            .map(|(unit, deletes)| (unit.to_owned(), deletes))
+                            .collect(),
+                    );
+                }
                 self.store
                     .call(move |db| {
-                        db.drift()
-                            .record_for(&h, workload.as_deref(), drifted, &plan, now)
+                        db.drift().record_for(
+                            &h,
+                            workload.as_deref(),
+                            drifted,
+                            &plan,
+                            &repaired,
+                            now,
+                        )
                     })
                     .await
                     .map(|()| true)
@@ -2121,13 +2148,14 @@ impl Fleet for FleetService {
         };
         let host = authed.host.clone();
         let now = self.now();
-        let abandoned = {
+        let (abandoned, known) = {
             let (h, hello2) = (host.clone(), hello.clone());
             let labels: BTreeMap<String, String> = hello.labels.clone().into_iter().collect();
             let tags = authed.tags.clone();
             self.store
                 .call(move |db| {
                     db.hosts().set_verified_tags(&h, tags.as_deref())?;
+                    let known = db.hosts().target(&h)?.and_then(|r| r.applied_revision);
                     db.hosts().record_hello(
                         &h,
                         &hello2.agent_version,
@@ -2153,7 +2181,7 @@ impl Fleet for FleetService {
                         &hello2.unreported_local_runs,
                         now,
                     )?);
-                    Ok(closed)
+                    Ok((closed, known))
                 })
                 .await
                 .map_err(internal)?
@@ -2177,6 +2205,7 @@ impl Fleet for FleetService {
             host: host.clone(),
             applied_revision: (!hello.applied_revision.is_empty())
                 .then(|| hello.applied_revision.clone()),
+            known_revision: known,
             last_plan_digest: (!hello.last_plan_digest.is_empty())
                 .then(|| hello.last_plan_digest.clone()),
             unreported_apply_revisions: hello.unreported_apply_revisions.clone(),

@@ -28,6 +28,7 @@ pub mod stacks;
 pub mod targets;
 pub mod task_actions;
 pub mod trust;
+mod unit_inputs;
 pub mod validate;
 
 #[cfg(test)]
@@ -39,6 +40,7 @@ pub use planner::action_step_key;
 pub use stack_inputs::{StackInputs, hcl_string};
 pub use stacks::{LoadedStack, Variable, VariableForm, stack_context};
 pub use targets::{selected_workloads, validate_targets};
+pub use unit_inputs::UnitInputs;
 pub use validate::{
     HostSummary, ValidationIssue, ValidationReport, cluster_context, host_context,
     outputs_for_cluster, outputs_for_host, placement_context, reads_unknown_facts,
@@ -180,6 +182,8 @@ pub struct LoadedWorkload {
     /// The `action` blocks of its job specs, named: implicit actions of
     /// the workload ([`task_actions`]).
     pub task_actions: Vec<task_actions::TaskAction>,
+    /// Changes when a file of the unit does.
+    pub digest: crate::Digest,
 }
 
 impl std::fmt::Debug for LoadedWorkload {
@@ -207,6 +211,8 @@ pub struct LoadedModule {
     pub source: Arc<dyn Source>,
     /// Templates keyed by relative path, for includes.
     pub templates: Vec<(PathBuf, String)>,
+    /// Changes when a file of the unit does.
+    pub digest: crate::Digest,
 }
 
 /// Inputs to a plan or apply for one host.
@@ -227,6 +233,9 @@ pub struct Inputs {
     pub facts: Facts,
     /// Restrict to tasks matching this selector (e.g. `task.tags contains "network"`).
     pub select: Option<crate::Filter>,
+    /// Modules that `select` leaves out and that are on the revision as they
+    /// are: a success records them as applied at it too.
+    pub carried: Vec<String>,
     /// Checks waived for this run: `module/check`.
     pub waived_checks: Vec<String>,
     pub parallelism: usize,
@@ -290,6 +299,7 @@ impl Inputs {
             state,
             facts: Facts::new(),
             select: None,
+            carried: Vec::new(),
             waived_checks: Vec::new(),
             parallelism: std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -369,6 +379,12 @@ impl Inputs {
     /// Restricts the run to tasks matching a selector over the task scope.
     pub fn with_select(mut self, select: Option<crate::Filter>) -> Self {
         self.select = select;
+        self
+    }
+
+    /// The modules `select` leaves out that are on the revision as they are.
+    pub fn with_carried(mut self, carried: Vec<String>) -> Self {
+        self.carried = carried;
         self
     }
 
@@ -488,6 +504,16 @@ pub struct ApplyOutcome {
     /// not reached by then were left for after the reboot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reboot: Option<crate::reboot::RebootRequest>,
+}
+
+impl ApplyOutcome {
+    /// The units the run covered, those it removed included.
+    pub fn units(&self) -> std::collections::BTreeSet<String> {
+        let removed = self.removals_run.iter();
+        let removed = removed.filter_map(|r| r.resource.split_once('/').map(|(unit, _)| unit));
+        let units = self.module_results.iter().map(|m| m.module.as_str());
+        units.chain(removed).map(str::to_owned).collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

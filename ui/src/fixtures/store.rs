@@ -1033,7 +1033,6 @@ pub fn start_rollout(revision: &str, note: &str) -> Result<RolloutSummary, ApiEr
             RolloutState::Planning
         };
         detail.summary.triggered_by = actor();
-        detail.summary.reapply = rev.is_stable;
         detail.summary.started_at = Utc::now();
         detail.summary.current_phase = None;
         detail.events.clear();
@@ -1218,6 +1217,41 @@ pub fn start_action_rollout(
                 body.note
             ),
         );
+        s.outbox.push(LiveEvent::RolloutChanged {
+            rollout: summary.clone(),
+        });
+        Ok(summary)
+    })
+}
+
+/// The demo's rollout under way would have the server refuse: the demo
+/// starts the repair anyway.
+pub fn repair(scope: buckle_api::RepairScope, note: &str) -> Result<RolloutSummary, ApiError> {
+    admin()?;
+    let stable = with(|s| Ok(s.revisions.iter().find(|r| r.is_stable).cloned()))?
+        .ok_or_else(|| ApiError::Conflict("There is no stable revision yet.".into()))?;
+    let held = stable.rollout_id.clone();
+    let started = start_rollout(&stable.id, note)?;
+    with(|s| {
+        if let Some(r) = s.revisions.iter_mut().find(|r| r.id == stable.id) {
+            r.rollout_id = held.clone();
+        }
+        let detail = s
+            .rollouts
+            .iter_mut()
+            .find(|r| r.summary.id == started.id)
+            .ok_or_else(|| ApiError::NotFound("The repair is gone.".into()))?;
+        detail.summary.revision_message = format!("Repair {scope}");
+        detail.summary.state = RolloutState::Planning;
+        for phase in &mut detail.phases {
+            phase.hosts.retain(|h| scope.covers_target(&h.host));
+        }
+        let hosts = detail.phases.iter().map(|p| p.hosts.len() as u32);
+        detail.summary.hosts_total = hosts.sum();
+        detail.summary.hosts_done = 0;
+        detail.summary.hosts_failed = 0;
+        detail.summary.repair = Some(scope.clone());
+        let summary = detail.summary.clone();
         s.outbox.push(LiveEvent::RolloutChanged {
             rollout: summary.clone(),
         });

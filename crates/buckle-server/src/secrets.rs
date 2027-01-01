@@ -132,7 +132,7 @@ impl ServerSecrets {
 
     /// The declared secrets that some module's or vars overlay's `when`
     /// tests.
-    fn condition_names(revision: &Revision) -> BTreeSet<String> {
+    pub fn condition_names(revision: &Revision) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
         for module in &revision.modules {
             if let Some(when) = &module.config.when {
@@ -190,6 +190,19 @@ impl ServerSecrets {
         store
     }
 
+    /// The secrets `names` that `revision` declares and the outputs `reads`
+    /// lists, for the server itself to compare.
+    pub async fn store(
+        &self,
+        revision: &Revision,
+        names: &BTreeSet<String>,
+        reads: &BTreeSet<OutputRef>,
+    ) -> SecretStore {
+        let mut store = self.resolve(revision, names).await;
+        store.extend(&self.outputs.pick(reads));
+        store
+    }
+
     /// Resolves `names` (which must be declared by the revision) into a bundle,
     /// with the outputs `reads` lists. Secrets that fail to resolve are left out
     /// and logged by name; outputs no stack has published are left out.
@@ -199,10 +212,10 @@ impl ServerSecrets {
         names: &BTreeSet<String>,
         reads: &BTreeSet<OutputRef>,
     ) -> SecretBundle {
-        let mut store = self.resolve(revision, names).await;
-        store.extend(&self.outputs.pick(reads));
         SecretBundle {
-            secrets: store
+            secrets: self
+                .store(revision, names, reads)
+                .await
                 .export(&TransportSink)
                 .into_iter()
                 .map(|(name, fingerprint, value)| SecretValue {

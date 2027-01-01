@@ -43,6 +43,9 @@ pub struct HostRecord {
     pub arch: Option<String>,
     pub agent_version: Option<String>,
     pub applied_revision: Option<String>,
+    /// The revision a rollout found a host to be on without applying
+    /// anything there (see [`HostRecord::revision`]).
+    pub settled_revision: Option<String>,
     pub last_plan_digest: Option<String>,
     pub connection: LinkState,
     pub auth_method: Option<String>,
@@ -70,6 +73,13 @@ pub struct HostRecord {
 pub const WORKLOAD_AUTH_PREFIX: &str = "workload_identity:";
 
 impl HostRecord {
+    /// The revision the target is on: the one it last applied, or a later
+    /// one that gives its units nothing else.
+    pub fn revision(&self) -> Option<&str> {
+        let settled = self.settled_revision.as_deref();
+        settled.or(self.applied_revision.as_deref())
+    }
+
     /// For an executor running inside a cluster, the cluster it speaks for.
     /// Such a host runs no modules of its own; it only executes for that
     /// cluster and the targets scoped to it.
@@ -127,7 +137,7 @@ pub struct Hosts<'c> {
     caches: &'c Caches,
 }
 
-const COLUMNS: &str = "host_id, agent_labels, labels, status, notes, token_hash, platform, arch, agent_version, applied_revision, last_plan_digest, connection, auth_method, first_seen, last_seen, health, health_at, drifted, kind, cluster, steward, reachable, reachable_error, drift_at, verified_tags, stack";
+const COLUMNS: &str = "host_id, agent_labels, labels, status, notes, token_hash, platform, arch, agent_version, applied_revision, last_plan_digest, connection, auth_method, first_seen, last_seen, health, health_at, drifted, kind, cluster, steward, reachable, reachable_error, drift_at, verified_tags, stack, settled_revision";
 
 pub(crate) fn status_str(s: HostStatus) -> &'static str {
     match s {
@@ -191,6 +201,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<RawHost> {
         drift_at: r.get(23)?,
         verified_tags: r.get(24)?,
         stack: r.get(25)?,
+        settled_revision: r.get(26)?,
     })
 }
 
@@ -221,6 +232,7 @@ struct RawHost {
     drift_at: Option<String>,
     verified_tags: Option<String>,
     stack: Option<String>,
+    settled_revision: Option<String>,
 }
 
 impl RawHost {
@@ -244,6 +256,7 @@ impl RawHost {
             arch: self.arch,
             agent_version: self.agent_version,
             applied_revision: self.applied_revision,
+            settled_revision: self.settled_revision,
             last_plan_digest: self.last_plan_digest,
             connection: if self.connection == "online" {
                 LinkState::Online
@@ -437,7 +450,7 @@ impl<'c> Hosts<'c> {
         let none_if_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
         self.conn
             .execute(
-                "UPDATE hosts SET agent_version = ?2, platform = COALESCE(?3, platform), arch = COALESCE(?4, arch), agent_labels = ?5, applied_revision = COALESCE(?6, applied_revision), last_plan_digest = COALESCE(?7, last_plan_digest), connection = 'online', last_seen = ?8 WHERE host_id = ?1",
+                "UPDATE hosts SET agent_version = ?2, platform = COALESCE(?3, platform), arch = COALESCE(?4, arch), agent_labels = ?5, settled_revision = CASE WHEN applied_revision = ?6 THEN settled_revision END, applied_revision = COALESCE(?6, applied_revision), last_plan_digest = COALESCE(?7, last_plan_digest), connection = 'online', last_seen = ?8 WHERE host_id = ?1",
                 params![
                     id,
                     agent_version,
@@ -563,7 +576,19 @@ impl<'c> Hosts<'c> {
     pub fn set_applied_revision(&self, id: &str, revision: &str) -> Result<()> {
         self.conn
             .execute(
-                "UPDATE hosts SET applied_revision = ?2 WHERE host_id = ?1",
+                "UPDATE hosts SET settled_revision = CASE WHEN applied_revision = ?2 THEN settled_revision END, applied_revision = ?2 WHERE host_id = ?1",
+                params![id, revision],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Records that host `id` is on `revision` as it is: nothing it is given
+    /// differs from what it last applied.
+    pub fn settle(&self, id: &str, revision: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE hosts SET settled_revision = ?2 WHERE host_id = ?1",
                 params![id, revision],
             )
             .map_err(db_error)?;
@@ -635,28 +660,22 @@ impl<'c> Hosts<'c> {
         Ok(())
     }
 
-    /// Forgets the host, its facts, its drift, its health and the reports it
-    /// sent.
+    /// Forgets the target and everything known of its current state.
     pub fn delete(&self, id: &str) -> Result<bool> {
-        self.conn
-            .execute("DELETE FROM health_events WHERE host = ?1", params![id])
-            .map_err(db_error)?;
-        self.conn
-            .execute("DELETE FROM health_status WHERE host = ?1", params![id])
-            .map_err(db_error)?;
-        self.conn
-            .execute("DELETE FROM host_facts WHERE host_id = ?1", params![id])
-            .map_err(db_error)?;
+        for (table, column) in [
+            ("health_events", "host"),
+            ("health_status", "host"),
+            ("host_facts", "host_id"),
+            ("host_drift", "host_id"),
+            ("paused_units", "target"),
+            ("placements", "target"),
+            ("agent_reports", "host"),
+        ] {
+            self.conn
+                .execute(&format!("DELETE FROM {table} WHERE {column} = ?1"), [id])
+                .map_err(db_error)?;
+        }
         self.caches.forget_facts(id);
-        self.conn
-            .execute("DELETE FROM host_drift WHERE host_id = ?1", params![id])
-            .map_err(db_error)?;
-        self.conn
-            .execute("DELETE FROM paused_units WHERE target = ?1", params![id])
-            .map_err(db_error)?;
-        self.conn
-            .execute("DELETE FROM agent_reports WHERE host = ?1", params![id])
-            .map_err(db_error)?;
         let n = self
             .conn
             .execute("DELETE FROM hosts WHERE host_id = ?1", params![id])

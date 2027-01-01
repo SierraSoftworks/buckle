@@ -610,7 +610,7 @@ async fn a_host_paused_while_connected_stops_correcting_drift() {
     fake.with_plans(&rev("rev1"), vec![plan.clone(), drift.clone()]);
     let mut h = Harness::start(Setup {
         runner: fake.clone(),
-        yaml: "drift: { interval: 10m, correct: true }\n".into(),
+        yaml: "drift: { interval: 10m }\n".into(),
         ..Default::default()
     })
     .await;
@@ -633,7 +633,10 @@ async fn a_host_paused_while_connected_stops_correcting_drift() {
         })
         .await;
     assert_eq!(reported.changes, 1, "drift is still reported");
-    assert!(!reported.corrected, "but a paused host does not correct it");
+    assert!(
+        reported.repaired_units.is_empty(),
+        "but a paused host does not repair it"
+    );
     assert_eq!(fake.applies().len(), 1);
     h.stop().await.expect("clean exit");
 }
@@ -648,7 +651,7 @@ async fn a_resumed_module_is_caught_up_by_a_drift_pass_at_once() {
     );
     let mut h = Harness::start(Setup {
         runner: fake.clone(),
-        yaml: "drift: { interval: 10h, correct: true }\n".into(),
+        yaml: "drift: { interval: 10h }\n".into(),
         ..Default::default()
     })
     .await;
@@ -1300,7 +1303,7 @@ async fn drift_passes_plan_and_correct_in_drift_mode() {
     fake.with_plans(&rev("rev1"), vec![plan.clone(), drift]);
     let mut h = Harness::start(Setup {
         runner: fake.clone(),
-        yaml: "drift: { interval: 10m, correct: true }\n".into(),
+        yaml: "drift: { interval: 10m }\n".into(),
         ..Default::default()
     })
     .await;
@@ -1321,7 +1324,7 @@ async fn drift_passes_plan_and_correct_in_drift_mode() {
             _ => None,
         })
         .await;
-    assert!(reported.corrected);
+    assert!(!reported.repaired_units.is_empty());
     let flags = fake.drift_flags();
     // The approved apply: a normal plan and apply.
     assert_eq!(flags[0], ("plan", rev("rev1"), false));

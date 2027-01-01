@@ -1,5 +1,5 @@
 //! Reboots a run asks for: after the result is stored, once, and never from
-//! an unattended drift correction.
+//! an unattended repair.
 
 use super::fake_server::ServerSession;
 use super::*;
@@ -155,7 +155,7 @@ async fn a_reboot_that_cannot_start_is_reported_and_forgotten() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_drift_correction_never_reboots() {
+async fn a_repair_never_reboots() {
     let plan = plan_with_changes(&rev("rev1"), 2);
     let drift = plan_with_changes(&rev("rev1"), 1);
     let runner = FakeHost::new();
@@ -171,16 +171,16 @@ async fn a_drift_correction_never_reboots() {
         }
         outcome
     });
-    let (h, mut session) = start(runner.clone(), "drift: { interval: 10m, correct: true }\n").await;
+    let (h, mut session) = start(runner.clone(), "drift: { interval: 10m }\n").await;
     let result = roll_out(&h, &mut session, "rev1").await;
     assert!(result.reboot.is_none());
-    let corrected = session
+    let repaired = session
         .expect(|m| match m {
-            pb::agent_message::Msg::Drift(d) => Some(d.corrected),
+            pb::agent_message::Msg::Drift(d) => Some(!d.repaired_units.is_empty()),
             _ => None,
         })
         .await;
-    assert!(corrected);
+    assert!(repaired);
     tokio::time::sleep(Duration::from_secs(120)).await;
     assert_eq!(runner.reboots(), 0);
     assert_eq!(pending(&h), None);

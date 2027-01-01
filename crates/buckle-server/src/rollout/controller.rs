@@ -8,9 +8,8 @@ use super::bake::{self, BakeWindow};
 use super::limits::{self, Usage};
 use super::link::HostLink;
 use super::model::{
-    AppliedStack, GateRuntime, HostPhase, HostRuntime, PauseInfo, PhaseRuntime, PlanAttempt,
-    RebootWait, RolloutAction, RolloutHostRecord, RolloutRecord, RolloutRuntime, STRAGGLERS,
-    WaitKind, Waiting,
+    GateRuntime, HostPhase, HostRuntime, PauseInfo, PhaseRuntime, PlanAttempt, RebootWait,
+    RolloutAction, RolloutHostRecord, RolloutRecord, RolloutRuntime, STRAGGLERS, WaitKind, Waiting,
 };
 use super::stages;
 use super::view;
@@ -28,6 +27,7 @@ use buckle_proto::v1::{
 };
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
+use placements::HostWork;
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -37,6 +37,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::Span;
 
 mod maintenance;
+mod placements;
+mod repair;
 mod stacks;
 pub use maintenance::NODE_OP_PREFIX;
 
@@ -154,6 +156,8 @@ pub struct ControllerDeps {
 pub struct Connected {
     pub host: String,
     pub applied_revision: Option<String>,
+    /// The revision it was last known to have applied, before it said so.
+    pub known_revision: Option<String>,
     pub last_plan_digest: Option<String>,
     /// Revisions whose Apply is running on the agent, or ran with a result
     /// the server has not acknowledged yet (it follows the Welcome).
@@ -265,6 +269,12 @@ pub enum Command {
         targets: BTreeMap<String, String>,
         note: String,
     },
+    /// Put units back to the stable revision they have drifted from; replies
+    /// with the rollout's id.
+    Repair {
+        scope: buckle_api::RepairScope,
+        note: String,
+    },
     /// Run an action of `module` (a cluster's: a workload) on `target`
     /// from `revision`, its applied revision; replies with the run's id.
     RunAction {
@@ -351,6 +361,7 @@ impl Command {
             Command::Reject { .. } => "rollout.reject",
             Command::RunAction { .. } => "host.action.run",
             Command::StartAction { .. } => "rollout.action.start",
+            Command::Repair { .. } => "rollout.repair.start",
             Command::MoveLease { .. } => "target.steward.move",
             Command::CheckDrift { .. } => "host.drift.check",
             Command::NodeOperation { .. } => "target.node",
@@ -419,6 +430,14 @@ enum Input {
     RevisionAdded(String),
     HostChanged(String),
     HostRegistered(String),
+    /// A drift check of `target` (a cluster or a stack; of one `unit` when
+    /// it names one) found `units`, and whether putting each back deletes
+    /// something.
+    Drifted {
+        target: String,
+        unit: Option<String>,
+        units: BTreeMap<String, bool>,
+    },
     /// `host` reported on a cluster `target` it does not steward: its lane
     /// is released unless the lease is (again) its.
     StaleSteward {
@@ -483,6 +502,16 @@ impl ControllerHandle {
     /// An operator changed a host's status, labels, or forgot it.
     pub fn host_changed(&self, host: &str) {
         let _ = self.tx.send(Input::HostChanged(host.to_owned()));
+    }
+
+    /// A drift check of cluster or stack `target` (of one `unit`, when it
+    /// names one) found `units`; see [`buckle_core::plan::Plan::changed_units`].
+    pub fn drifted(&self, target: &str, unit: Option<String>, units: BTreeMap<String, bool>) {
+        let _ = self.tx.send(Input::Drifted {
+            target: target.to_owned(),
+            unit,
+            units,
+        });
     }
 
     /// `host` sent a watch report about a cluster it does not steward.
@@ -1005,11 +1034,15 @@ struct Controller {
     stacks: HashMap<String, KnownStack>,
     /// Why no host can run a stack, for those none can.
     no_runner: HashMap<String, String>,
-    /// What each stack last applied (kv `stack.applied/`), by name, for
-    /// those whose last apply finished well.
-    applied_stacks: HashMap<String, AppliedStack>,
-    /// Those whose entry changed since the last checkpoint.
-    applied_dirty: BTreeSet<String>,
+    /// What each unit last applied on each target.
+    applied: placements::Applied,
+    /// What drifted and may be repaired unasked.
+    drifted: repair::Drifted,
+    /// What a revision's units are made of, for the one last asked about.
+    unit_inputs: Option<(
+        String,
+        Arc<HashMap<String, buckle_core::engine::UnitInputs>>,
+    )>,
     /// Stacks destroyed, and still to be forgotten (see
     /// [`Controller::retire_stack`]).
     destroyed: Vec<String>,
@@ -1290,18 +1323,11 @@ impl Controller {
                     out,
                     db.kv().get(keys::STABLE_REVISION)?,
                     (excluded, seen, pending, executors, paused),
-                    (stacks, db.kv().with_prefix(keys::STACK_APPLIED_PREFIX)?),
+                    (stacks, db.placements().all()?),
                 ))
             })
             .await?;
         let (stacks, applied) = stacks;
-        let applied_stacks = applied
-            .into_iter()
-            .filter_map(|(k, v)| {
-                let name = k.strip_prefix(keys::STACK_APPLIED_PREFIX)?;
-                Some((name.to_owned(), serde_json::from_str(&v).ok()?))
-            })
-            .collect();
         let (excluded, host_seen, pending, executors, paused) = excluded;
         let stacks = stacks.into_iter().map(KnownStack::of).collect();
         let mut replay = Vec::new();
@@ -1480,9 +1506,10 @@ impl Controller {
             clusters: HashMap::new(),
             stacks,
             no_runner: HashMap::new(),
-            applied_stacks,
-            applied_dirty: BTreeSet::new(),
+            applied: placements::Applied::new(applied),
+            unit_inputs: None,
             destroyed: Vec::new(),
+            drifted: Default::default(),
             states: deps.states,
             host_seen,
             flush_retry: None,
@@ -1759,6 +1786,9 @@ impl Controller {
         self.live[ri].hosts[hi].state = state;
         self.touch_host(ri, hi);
         self.on_row_state(ri, hi, state);
+        if state == HostPhase::Healthy {
+            self.placements_applied(ri, hi);
+        }
         if state.finished() || state == HostPhase::Held {
             self.live[ri].host_spans.remove(&host);
             self.live[ri].hosts[hi].runtime.released = false;
@@ -1918,6 +1948,11 @@ impl Controller {
             Input::RevisionAdded(id) => self.on_revision_added(&id).await,
             Input::HostChanged(host) => self.on_host_changed(&host).await,
             Input::HostRegistered(host) => self.on_host_registered(&host).await,
+            Input::Drifted {
+                target,
+                unit,
+                units,
+            } => self.drifted.found(target, unit.as_deref(), units),
             Input::StaleSteward { host, target } => self.on_stale_steward(&host, &target),
             Input::Durable {
                 host,
@@ -2016,6 +2051,9 @@ impl Controller {
                 Some(name) => self.dns_names.insert(c.host.clone(), name.clone()),
                 None => self.dns_names.remove(&c.host),
             };
+        }
+        if c.new_session {
+            self.check_applied(&c);
         }
         for ri in 0..self.live.len() {
             let rows: Vec<usize> = (0..self.live[ri].hosts.len())
@@ -2242,6 +2280,8 @@ impl Controller {
                 continue;
             }
             let unit_approval = self.unit_approval(ri, hi, &plan).await;
+            let inputs = self.plan_inputs(ri, hi, &plan).await;
+            let drifted = self.plan_drifted(ri, hi, &plan).await;
             let h = &self.live[ri].hosts[hi];
             // The agent refused an Apply because its fresh plan differs from
             // the approved digest: the fresh plan comes back as a PlanResult
@@ -2303,6 +2343,8 @@ impl Controller {
                 h.runtime.destructive = plan.destructive;
                 h.runtime.deferred_modules = plan.deferred_modules.clone();
                 h.runtime.unit_approval = unit_approval;
+                h.runtime.take_inputs(inputs);
+                h.runtime.drifted = drifted;
                 self.touch_host(ri, hi);
                 if !forced && !from.is_empty() && from != plan.digest {
                     let key = self.row_key(ri, hi);
@@ -2373,6 +2415,8 @@ impl Controller {
                 h.runtime.destructive = plan.destructive;
                 h.runtime.deferred_modules = plan.deferred_modules.clone();
                 h.runtime.unit_approval = unit_approval;
+                h.runtime.take_inputs(inputs);
+                h.runtime.drifted = drifted;
                 // A new plan: what failed before no longer describes it.
                 h.runtime.failed_checks.clear();
                 h.runtime.failed_module = None;
@@ -2887,6 +2931,7 @@ impl Controller {
                 self.on_connected(Connected {
                     host: host.to_owned(),
                     applied_revision: r.applied_revision.clone(),
+                    known_revision: r.applied_revision.clone(),
                     last_plan_digest: r.last_plan_digest.clone(),
                     ..Default::default()
                 })
@@ -3490,6 +3535,9 @@ impl Controller {
         facts: &Arc<serde_json::Value>,
         unit: &str,
     ) {
+        // Suspending it stopped its jobs: it is not as it last applied.
+        let path = self.unit_path(TargetKind::Workload, &record.id, unit);
+        self.applied.remove(&record.id, &path);
         for ri in 0..self.live.len() {
             if self.live[ri].record.runtime.action.is_some() {
                 continue;
@@ -3675,6 +3723,41 @@ impl Controller {
         Ok(session)
     }
 
+    /// Refuses, with `advice`, while a rollout is under way or queued.
+    fn nothing_under_way(&self, advice: &'static [&'static str]) -> Result<(), CommandError> {
+        let busy = self
+            .live
+            .iter()
+            .find(|l| l.record.is_active() || l.record.state == RolloutState::Detected);
+        let Some(live) = busy else { return Ok(()) };
+        let id = &live.record.id;
+        let name = buckle_api::rollout_name(id).unwrap_or_else(|| id.clone());
+        Err(CommandError {
+            kind: CommandErrorKind::Conflict,
+            error: buckle_core::error::user(format!("Rollout {name} is under way."), advice),
+        })
+    }
+
+    /// Adds rollout `record` of `revision`, still to be frozen, and returns
+    /// its index.
+    fn open_rollout(&mut self, mut record: RolloutRecord, revision: Arc<Revision>) -> usize {
+        let span = run_span(&record.id, &record.revision, None);
+        record.runtime.trace_id = trace_id_of(&span);
+        record.runtime.traceparent = traceparent_of(&span);
+        self.live.push(Live {
+            record,
+            hosts: Vec::new(),
+            approvals: Vec::new(),
+            revision,
+            span,
+            phase_spans: HashMap::new(),
+            host_spans: HashMap::new(),
+            dirty: true,
+            dirty_hosts: BTreeSet::new(),
+        });
+        self.live.len() - 1
+    }
+
     /// Starts an action rollout (see [`Command::StartAction`]): refused
     /// while another rollout is under way or queued, and without a stable
     /// revision (whose phases it follows).
@@ -3685,19 +3768,7 @@ impl Controller {
         targets: BTreeMap<String, String>,
         note: &str,
     ) -> Result<String, CommandError> {
-        if let Some(l) = self
-            .live
-            .iter()
-            .find(|l| l.record.is_active() || l.record.state == RolloutState::Detected)
-        {
-            return Err(CommandError::conflict(
-                format!(
-                    "Rollout {} is under way.",
-                    buckle_api::rollout_name(&l.record.id).unwrap_or_else(|| l.record.id.clone())
-                ),
-                &["Run the action once it has finished, or abort it."],
-            ));
-        }
+        self.nothing_under_way(&["Run the action once it has finished, or abort it."])?;
         if targets.is_empty() {
             return Err(CommandError::invalid(
                 format!("No target offers {}.", action.label),
@@ -3739,25 +3810,7 @@ impl Controller {
                 ..Default::default()
             },
         };
-        let span = run_span(&id, &stable, None);
-        self.live.push(Live {
-            record,
-            hosts: Vec::new(),
-            approvals: Vec::new(),
-            revision: rev,
-            span,
-            phase_spans: HashMap::new(),
-            host_spans: HashMap::new(),
-            dirty: true,
-            dirty_hosts: BTreeSet::new(),
-        });
-        let ri = self.live.len() - 1;
-        {
-            let trace = trace_id_of(&self.live[ri].span);
-            let tp = traceparent_of(&self.live[ri].span);
-            self.live[ri].record.runtime.trace_id = trace;
-            self.live[ri].record.runtime.traceparent = tp;
-        }
+        let ri = self.open_rollout(record, rev);
         let message = if note.is_empty() {
             format!(
                 "rollout of {} on {n} targets created by {actor}",
@@ -4011,6 +4064,7 @@ impl Controller {
                 targets,
                 note,
             } => self.start_action(actor, action, targets, &note).await,
+            Command::Repair { scope, note } => self.repair(actor, scope, &note).await,
             Command::Approve {
                 rollout,
                 phase,
@@ -4088,9 +4142,13 @@ impl Controller {
                         &["Only a running or paused rollout can be rolled back."],
                     ));
                 }
-                if self.live[ri].record.runtime.reapply {
+                let record = &self.live[ri].record;
+                if record.runtime.repair.is_some()
+                    || (record.runtime.previous_stable.is_none()
+                        && self.stable.as_deref() == Some(record.revision.as_str()))
+                {
                     return Err(CommandError::conflict(
-                        "A re-apply cannot be rolled back: it applies the revision the fleet was already on.",
+                        "This rollout cannot be rolled back: it is of the revision the fleet was already on.",
                         &["Pause or abort it, or start a rollout of an older revision."],
                     ));
                 }
@@ -4884,10 +4942,8 @@ impl Controller {
         let policy = rev.fleet.rollout.clone();
         let now = self.now();
         let id = self.new_rollout_id().await?;
-        let busy = self
-            .live
-            .iter()
-            .any(|l| l.record.is_active() || l.record.state == RolloutState::Detected);
+        self.yield_repairs(&id);
+        let busy = self.nothing_under_way(&[]).is_err();
         let record = RolloutRecord {
             id: id.clone(),
             revision: revision.to_owned(),
@@ -4902,25 +4958,7 @@ impl Controller {
                 ..Default::default()
             },
         };
-        let span = run_span(&id, revision, None);
-        self.live.push(Live {
-            record,
-            hosts: Vec::new(),
-            approvals: Vec::new(),
-            revision: rev,
-            span,
-            phase_spans: HashMap::new(),
-            host_spans: HashMap::new(),
-            dirty: true,
-            dirty_hosts: BTreeSet::new(),
-        });
-        let ri = self.live.len() - 1;
-        {
-            let trace = trace_id_of(&self.live[ri].span);
-            let tp = traceparent_of(&self.live[ri].span);
-            self.live[ri].record.runtime.trace_id = trace;
-            self.live[ri].record.runtime.traceparent = tp;
-        }
+        let ri = self.open_rollout(record, rev);
         self.command_audit(
             actor,
             "rollout.detected",
@@ -5007,6 +5045,7 @@ impl Controller {
         let hosts = self.load_targets(Some(revision)).await?;
         let now = self.now();
         let live = &mut self.live[ri];
+        let repair = live.record.runtime.repair.clone();
         let policy = &live.record.policy;
         let phases = crate::fleet::effective_phases(policy);
         live.record.runtime.phases = phases
@@ -5015,7 +5054,11 @@ impl Controller {
                 name: p.name.clone(),
                 state: PhaseState::Pending,
                 parallel: p.parallel,
-                approval: p.approval,
+                // What a repair asks for is for its units to say.
+                approval: match repair {
+                    Some(_) => ApprovalPolicy::Auto,
+                    None => p.approval,
+                },
                 bake_seconds: p.bake.unwrap_or(policy.health.bake).as_secs(),
                 max_failures: p.max_failures,
                 virtual_stage: false,
@@ -5027,17 +5070,15 @@ impl Controller {
                 open_stage: 0,
                 target_bake_seconds: Some(0),
                 window_ended: false,
+                unchanged: 0,
             })
             .collect();
-        // An action rollout has nothing to roll back to, and nor has a
-        // re-apply of the revision the fleet is already on.
-        live.record.runtime.reapply =
-            only.is_none() && self.stable.as_deref() == Some(live.record.revision.as_str());
-        live.record.runtime.previous_stable = match &only {
-            Some(_) => None,
-            None if live.record.runtime.reapply => None,
-            None => self.stable.clone(),
-        };
+        // An action rollout has nothing to roll back to, and nor has one of
+        // the revision the fleet is already on.
+        live.record.runtime.previous_stable = self
+            .stable
+            .clone()
+            .filter(|stable| only.is_none() && *stable != live.record.revision);
         live.record.started_at = now;
         let (id, revision) = (live.record.id.clone(), live.revision.clone());
         let rollout_revision = live.record.revision.clone();
@@ -5049,6 +5090,18 @@ impl Controller {
             .map(|a| a.module.clone());
         let mut rows = Vec::new();
         let mut untargeted = Vec::new();
+        let (mut going, mut stacks) = (BTreeSet::new(), None);
+        if only.is_none() {
+            let laid_out = self.stack_rows(ri, &phases).await;
+            let names = laid_out.rows.iter();
+            going.extend(
+                names
+                    .filter_map(|r| buckle_core::stacks::of_target(&r.host))
+                    .map(str::to_owned),
+            );
+            stacks = Some(laid_out);
+        }
+        let given = self.given(&revision).await;
         for (host, facts) in &hosts {
             self.host_seen
                 .insert(host.id.clone(), (host.status, host.effective_labels()));
@@ -5071,7 +5124,22 @@ impl Controller {
                 && self.placements_supported(&host.id, &revision.fleet, &hosts)
             {
                 for p in self.placements(&revision, &ctx, host, facts, &phases).await {
+                    let unchanged = match &repair {
+                        Some(scope) => {
+                            let at = (host, facts);
+                            if p.removal
+                                || !self.repairs(&given, &revision, scope, at, Some(&p.workload))
+                            {
+                                continue;
+                            }
+                            false
+                        }
+                        None => !self.placement_work(&given, &revision, &ctx, host, &p, &going),
+                    };
                     match p.phase {
+                        Some(pi) if unchanged => {
+                            self.live[ri].record.runtime.phases[pi].unchanged += 1
+                        }
                         Some(pi) => rows.push(placement_row(
                             &id,
                             &host.id,
@@ -5100,7 +5168,25 @@ impl Controller {
                 }
                 _ => (host.kind, String::new()),
             };
-            match crate::fleet::phase_for(&ctx, &phases) {
+            let phase = crate::fleet::phase_for(&ctx, &phases);
+            let mut units = None;
+            if let Some(scope) = &repair {
+                if !self.repairs(&given, &revision, scope, (host, facts), None) {
+                    continue;
+                }
+                units = (!scope.units.is_empty()).then(|| scope.units.clone());
+            } else if kind == TargetKind::Host && only.is_none() {
+                let (work, unchanged) = self.host_work(&given, &revision, host, facts, &going);
+                if let Some(pi) = phase {
+                    self.live[ri].record.runtime.phases[pi].unchanged += unchanged;
+                }
+                match work {
+                    HostWork::Nothing if phase.is_some() => continue,
+                    HostWork::Units(changed) => units = Some(changed),
+                    HostWork::Nothing | HostWork::Everything => {}
+                }
+            }
+            match phase {
                 Some(pi) => rows.push(RolloutHostRecord {
                     rollout: id.clone(),
                     host: host.id.clone(),
@@ -5118,17 +5204,25 @@ impl Controller {
                         revision: target_revision,
                         phase_index: Some(pi),
                         kind,
+                        units,
                         ..Default::default()
                     },
                 }),
                 None => untargeted.push(buckle_api::placement_key(&host.id, Some(&workload))),
             }
         }
-        if only.is_none() {
-            let stacks = self.stack_rows(ri, &phases).await;
+        if let Some(stacks) = stacks {
+            for stack in &stacks.settled {
+                if let Some(pi) = stack.phase_index {
+                    self.live[ri].record.runtime.phases[pi].unchanged += 1;
+                }
+            }
             rows.extend(stacks.rows);
             untargeted.extend(stacks.untargeted);
             self.live[ri].record.runtime.settled_stacks = stacks.settled;
+        }
+        for row in &mut rows {
+            row.runtime.repair = repair.is_some();
         }
         let live = &mut self.live[ri];
         live.hosts.extend(rows);
@@ -5269,6 +5363,23 @@ impl Controller {
                 }
             }
         }
+        // What it is recorded to run and the above does not know of: left by
+        // a removal that did not get through, or from a revision that cannot
+        // be read any more.
+        let prefix = format!("{}/", self.cluster_driver(&record.id).as_str());
+        for name in self.applied.units(&record.id) {
+            let Some(name) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            if !names.contains(name) && !out.iter().any(|p| p.workload == name) {
+                out.push(Placement {
+                    workload: name.to_owned(),
+                    phase: crate::fleet::phase_for(cluster, phases),
+                    removal: true,
+                    after: Vec::new(),
+                });
+            }
+        }
         // The placement that runs this server goes in the last phase, where
         // it waits for everything else (see [`Controller::own_wait`]).
         if let Some(own) = self.options.own.as_ref().filter(|o| o.target == record.id) {
@@ -5404,7 +5515,10 @@ impl Controller {
                             .iter()
                             .find(|(h, _)| h.id == row.host)
                             .map(|(h, f)| (h, f));
-                        let names = crate::views::selected_modules(revision, None, ctx);
+                        let mut names = crate::views::selected_modules(revision, None, ctx);
+                        if let Some(units) = &row.runtime.units {
+                            names.retain(|n| units.contains(n));
+                        }
                         runs.insert(hi, names.iter().map(|n| format!("module:{n}")).collect());
                         let modules = names
                             .into_iter()
@@ -5471,6 +5585,12 @@ impl Controller {
                 steps.truncate(1);
                 for step in &mut steps {
                     step.modules = None;
+                }
+            }
+            // The one step of a host whose other units are left alone.
+            if let Some(units) = &self.live[ri].hosts[hi].runtime.units {
+                for step in steps.iter_mut().filter(|s| s.modules.is_none()) {
+                    step.modules = Some(units.clone());
                 }
             }
             let runs = runs.remove(&hi).unwrap_or_default();
@@ -6074,6 +6194,7 @@ impl Controller {
             select: self.row_select(ri, hi),
             force_plan: h.runtime.force_plan,
             approval_digest: h.runtime.approval_digest.clone().unwrap_or_default(),
+            carried_units: self.carried_units(ri, hi),
         }
     }
 
@@ -6144,7 +6265,7 @@ impl Controller {
             self.live[ri].hosts[hi].runtime.server_boot = Some(self.boot.clone());
         }
         self.set_host_state(ri, hi, HostPhase::Applying, "apply sent");
-        self.stack_apply_sent(ri, hi);
+        self.placements_applying(ri, hi);
         self.touch_host(ri, hi);
         self.send_to(ri, hi, server_message::Msg::Apply(apply));
     }
@@ -6235,6 +6356,9 @@ impl Controller {
             return ApprovalPolicy::Auto;
         }
         let row = &live.hosts[hi];
+        if row.runtime.repair {
+            return self.repair_approval(ri, hi, plan);
+        }
         let kind = row.runtime.kind;
         // `None` when `revision` has no such unit.
         let declared = |revision: &Revision, name: &str| match kind {
@@ -6544,6 +6668,8 @@ impl Controller {
                 reason: format!("rollout {rollout} is being rolled back"),
                 rollout_id: rollout,
                 traceparent: traceparent_of(&span).unwrap_or_default(),
+                select: self.live[ri].hosts[hi].runtime.covered().select(),
+                carried_units: self.carried_units(ri, hi),
             }),
         );
     }
@@ -6936,6 +7062,7 @@ impl Controller {
             }
             changed |= self.drive_maintenance().await;
             changed |= self.start_next_queued().await;
+            changed |= self.repair_unasked().await;
             if !changed {
                 break;
             }
@@ -7961,14 +8088,15 @@ impl Controller {
     }
 
     async fn complete(&mut self, ri: usize) {
-        // An action rollout promotes nothing and has no stragglers.
-        if self.live[ri].record.runtime.action.is_some() {
-            self.finish(
-                ri,
-                RolloutState::Completed,
-                "controller",
-                "every phase ran the action, baked and passed its gate",
-            );
+        // An action and a repair promote nothing and have no stragglers.
+        let runtime = &self.live[ri].record.runtime;
+        let why = match (&runtime.action, &runtime.repair) {
+            (Some(_), _) => Some("every phase ran the action, baked and passed its gate"),
+            (_, Some(_)) => Some("everything in scope was put back, baked and passed its gate"),
+            (None, None) => None,
+        };
+        if let Some(why) = why {
+            self.finish(ri, RolloutState::Completed, "controller", why);
             self.live[ri].record.runtime.end_reason = None;
             return;
         }
@@ -8048,6 +8176,7 @@ impl Controller {
             // the whole `bake` on its own.
             target_bake_seconds: None,
             window_ended: false,
+            unchanged: 0,
         });
         self.live[ri].record.runtime.current_phase = si;
         self.live[ri].record.runtime.stragglers_open = true;
@@ -8070,6 +8199,7 @@ impl Controller {
         // Targets that appeared since the freeze, and carried stragglers.
         let candidates = self.load_targets(None).await.unwrap_or_default();
         let fleet = self.live[ri].revision.clone();
+        let given = self.given(&fleet).await;
         for (host, facts) in &candidates {
             let carried_here = carried.contains(&host.id);
             if host.status != HostStatus::Active || host.executor_of().is_some() {
@@ -8084,9 +8214,21 @@ impl Controller {
             {
                 self.add_cluster_stragglers(ri, host, facts, si, carried_here)
                     .await;
+                self.settle_cluster(ri, host).await;
                 continue;
             }
             if self.live[ri].find(&host.id).is_some() {
+                continue;
+            }
+            let work = match host.kind {
+                TargetKind::Host => {
+                    self.host_work(&given, &fleet, host, facts, &BTreeSet::new())
+                        .0
+                }
+                _ => HostWork::Everything,
+            };
+            if work == HostWork::Nothing {
+                self.settle_host(ri, host).await;
                 continue;
             }
             if !carried_here {
@@ -8099,9 +8241,49 @@ impl Controller {
                     continue;
                 }
             }
-            self.add_straggler(ri, &host.id, si, host.kind);
+            self.add_straggler(ri, &host.id, si, host.kind, work);
         }
         self.settle_stacks(ri).await;
+    }
+
+    /// Host `record` is on the revision of rollout `ri` as it is.
+    async fn settle_host(&mut self, ri: usize, record: &crate::store::HostRecord) {
+        let revision = self.live[ri].record.revision.clone();
+        if record.revision() == Some(revision.as_str()) {
+            return;
+        }
+        let id = record.id.clone();
+        if let Err(error) = self
+            .store
+            .call(move |db| db.hosts().settle(&id, &revision))
+            .await
+        {
+            tracing::warn!(host = %record.id, %error, "the revision an unchanged host is on could not be recorded");
+        }
+    }
+
+    /// Cluster `record` is on the revision of rollout `ri` when nothing of
+    /// it had anything to do there.
+    async fn settle_cluster(&mut self, ri: usize, record: &crate::store::HostRecord) {
+        let revision = self.live[ri].record.revision.clone();
+        let prefix = format!("{}/", record.id);
+        let untargeted = &self.live[ri].record.runtime.untargeted;
+        if !self.live[ri].rows_of(&record.id).is_empty()
+            || untargeted.iter().any(|t| t.starts_with(&prefix))
+            || self.applied.units(&record.id).next().is_none()
+            || record.applied_revision.as_deref() == Some(revision.as_str())
+        {
+            return;
+        }
+        let id = record.id.clone();
+        if let Err(error) = self
+            .store
+            .call(move |db| db.hosts().set_applied_revision(&id, &revision))
+            .await
+        {
+            tracing::warn!(cluster = %record.id, %error, "the revision an unchanged cluster is on could not be recorded");
+        }
+        self.lease_resend.insert(record.id.clone());
     }
 
     /// Adds the placements of cluster `record` that have no row in rollout
@@ -8129,6 +8311,7 @@ impl Controller {
         let placements = self
             .placements(&revision, &ctx, record, facts, &phases)
             .await;
+        let given = self.given(&revision).await;
         let now = self.now();
         let (id, rev) = (
             self.live[ri].record.id.clone(),
@@ -8137,6 +8320,7 @@ impl Controller {
         for p in placements {
             if self.live[ri].find_row(&record.id, &p.workload).is_some()
                 || (!carried && p.phase.is_none())
+                || !self.placement_work(&given, &revision, &ctx, record, &p, &BTreeSet::new())
             {
                 continue;
             }
@@ -8170,7 +8354,14 @@ impl Controller {
         self.request_plan(ri, hi);
     }
 
-    fn add_straggler(&mut self, ri: usize, host: &str, si: usize, kind: TargetKind) {
+    fn add_straggler(
+        &mut self,
+        ri: usize,
+        host: &str,
+        si: usize,
+        kind: TargetKind,
+        work: HostWork,
+    ) {
         let now = self.now();
         let revision = self.live[ri].record.revision.clone();
         let id = self.live[ri].record.id.clone();
@@ -8193,6 +8384,7 @@ impl Controller {
                     revision,
                     phase_index: Some(si),
                     kind,
+                    units: work.units(),
                     ..Default::default()
                 },
             },
@@ -8292,8 +8484,12 @@ impl Controller {
         {
             return;
         }
-        if let Some(si) = self.live[ri].stragglers_index() {
-            self.add_straggler(ri, host, si, record.kind);
+        let Some(si) = self.live[ri].stragglers_index() else {
+            return;
+        };
+        match self.work_on(ri, &record, &facts).await {
+            HostWork::Nothing => self.settle_host(ri, &record).await,
+            work => self.add_straggler(ri, host, si, record.kind, work),
         }
     }
 
@@ -8931,8 +9127,12 @@ impl Controller {
     /// Called when a host connects (its Hello labels are stored by then),
     /// when a host's status or labels change, and when a phase ends.
     async fn admit_late_targets(&mut self, ri: usize, only: Option<&str>) {
-        // An action rollout runs on the targets it was started for.
-        if !self.live[ri].record.is_running() || self.live[ri].record.runtime.action.is_some() {
+        // An action and a repair run on the targets they were started for.
+        let runtime = &self.live[ri].record.runtime;
+        if !self.live[ri].record.is_running()
+            || runtime.action.is_some()
+            || runtime.repair.is_some()
+        {
             return;
         }
         let current = self.live[ri].record.runtime.current_phase;
@@ -8999,7 +9199,12 @@ impl Controller {
                 }
                 let all = targets.as_deref().unwrap_or_default();
                 if self.placements_supported(&host.id, &rev.fleet, all) {
+                    let given = self.given(&rev).await;
                     for p in self.placements(&rev, &ctx, host, facts, &phases).await {
+                        let going = BTreeSet::new();
+                        if !self.placement_work(&given, &rev, &ctx, host, &p, &going) {
+                            continue;
+                        }
                         if let Some(pi) = p.phase.filter(|&pi| pi > current) {
                             rows.push(placement_row(
                                 &id,
@@ -9022,6 +9227,13 @@ impl Controller {
             if pi <= current {
                 continue;
             }
+            let units = match host.kind {
+                TargetKind::Host => match self.work_on(ri, host, facts).await {
+                    HostWork::Nothing => continue,
+                    work => work.units(),
+                },
+                _ => None,
+            };
             rows.push(RolloutHostRecord {
                 rollout: id.clone(),
                 host: host.id.clone(),
@@ -9039,6 +9251,7 @@ impl Controller {
                     revision: revision.clone(),
                     phase_index: Some(pi),
                     kind: host.kind,
+                    units,
                     ..Default::default()
                 },
             });
@@ -9155,15 +9368,7 @@ impl Controller {
             .iter()
             .filter_map(|c| self.executors.get(c).map(|e| (c.clone(), e.clone())))
             .collect();
-        let applied: Vec<(String, Option<String>)> = self
-            .applied_dirty
-            .iter()
-            .map(|name| {
-                let applied = self.applied_stacks.get(name);
-                let value = applied.and_then(|a| serde_json::to_string(a).ok());
-                (format!("{}{name}", keys::STACK_APPLIED_PREFIX), value)
-            })
-            .collect();
+        let applied = self.applied.changes();
         let stewards: Vec<(String, Option<String>)> = self
             .stewards_dirty
             .iter()
@@ -9209,17 +9414,14 @@ impl Controller {
                         db.kv()
                             .set(&format!("{}{cluster}", keys::EXECUTOR_PREFIX), executor)?;
                     }
-                    for (key, value) in &applied {
-                        match value {
-                            Some(value) => db.kv().set(key, value)?,
-                            None => {
-                                db.kv().delete(key)?;
-                            }
+                    for ((target, unit), record) in &applied {
+                        match record {
+                            Some(record) => db.placements().put(record)?,
+                            None => db.placements().remove(target, unit)?,
                         }
                     }
                     for (cluster, revision) in &converged {
                         db.hosts().set_applied_revision(cluster, revision)?;
-                        db.drift().clear(cluster)?;
                     }
                     for (cluster, steward) in &s2 {
                         db.hosts().set_steward(cluster, steward.as_deref())?;
@@ -9256,7 +9458,7 @@ impl Controller {
                     self.flush_failures = 0;
                     self.pending_clear.clear();
                     self.executors_dirty.clear();
-                    self.applied_dirty.clear();
+                    self.applied.saved();
                     for (cluster, _) in &stewards {
                         if let Some(host) =
                             crate::views::load_summary(&self.store, &self.revisions, cluster).await

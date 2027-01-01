@@ -35,6 +35,11 @@ pub async fn run(args: AgentArgs) -> buckle_core::Result<i32> {
         }
         config.local_secret_exec = args.allow_secret_exec.clone();
     }
+    if config.drift.correct.is_some() {
+        tracing::warn!(
+            "`drift.correct` in agent.yaml no longer does anything; set `drift.approval: auto` in the units that should be put back unasked"
+        );
+    }
     if args.windows_service {
         #[cfg(windows)]
         return super::windows_service::run(config).await;

@@ -1375,6 +1375,7 @@ pub(super) async fn plan_action_with(
         },
         source: loaded.source.clone(),
         templates: loaded.templates.clone(),
+        digest: loaded.digest.clone(),
     };
     let ctx = planner.module_context(&contexts, &loaded.config)?;
     let prepared = planner.prepare(&synthetic, ctx, &contexts, false, state)?;

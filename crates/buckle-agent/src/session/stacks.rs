@@ -80,6 +80,7 @@ impl Lane {
             busy,
             queued,
             task,
+            revision: None,
         }
     }
 

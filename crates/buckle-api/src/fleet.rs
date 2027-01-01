@@ -8,12 +8,12 @@ pub enum HostStatus {
     /// Enrolled but awaiting an admin's approval.
     Pending,
     Active,
-    /// Kept in the fleet but excluded from rollouts and drift correction.
+    /// Kept in the fleet but excluded from rollouts and repairs.
     Paused,
 }
 
 /// A unit an operator suspended: a module on a host, or a workload on a
-/// cluster target. Rollouts, drift correction, local rollback and every
+/// cluster target. Rollouts, repairs, local rollback and every
 /// action leave it alone until it is resumed, and its checks read
 /// `paused`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
