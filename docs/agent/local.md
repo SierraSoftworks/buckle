@@ -60,6 +60,9 @@ note: the server has assigned revision 4be01c7a to this host; preview it with --
 
 <CliCommand command="plan" />
 
+It exits `0` when nothing would change, `2` when something would, and `1` when a unit could not be
+planned or the configuration is refused.
+
 Planning is read-only by construction: everything a task runs while planning goes through a guard
 that refuses writes outside the temp and state directories, so a plan cannot change the host.
 
@@ -117,7 +120,7 @@ Apply plans, prints the plan, then:
 
 If a unit fails (a task errors, or a required check keeps failing past the settle time), the run
 halts: units already running finish, nothing new starts and removals are skipped. `apply` exits
-`1` unless the run succeeded. Removing a package, user or group asks for confirmation first; `--yes` accepts it, and
+`1` unless the run succeeded and every unit could be planned. Removing a package, user or group asks for confirmation first; `--yes` accepts it, and
 without a terminal and without `--yes` the removal is refused.
 
 `--waive unit/check` lets a run pass a check you know is failing for an unrelated reason.

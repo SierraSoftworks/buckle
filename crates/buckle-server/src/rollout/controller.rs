@@ -1205,6 +1205,37 @@ fn run_span(id: &str, revision: &str, traceparent: Option<&str>) -> Span {
     span
 }
 
+/// The row of this server's own placement, now healthy, when `record` is the
+/// rollout that upgraded the server from 2.x: everything else in it had
+/// finished, and that row was being applied when the new server started.
+/// No newer server can read its revision, so none could plan it again to
+/// confirm.
+fn upgraded_by(
+    record: &RolloutRecord,
+    hosts: &mut [RolloutHostRecord],
+    own: Option<&OwnPlacement>,
+    now: DateTime<Utc>,
+) -> Option<RolloutHostRecord> {
+    let own = own?;
+    let is_own = |h: &RolloutHostRecord| h.host == own.target && h.workload == own.workload;
+    let done = |h: &RolloutHostRecord| {
+        matches!(
+            h.state,
+            HostPhase::Healthy | HostPhase::Skipped | HostPhase::Missed
+        )
+    };
+    if record.is_terminal() || !hosts.iter().all(|h| is_own(h) || done(h)) {
+        return None;
+    }
+    let row = hosts
+        .iter_mut()
+        .find(|h| is_own(h) && matches!(h.state, HostPhase::Applying | HostPhase::Baking))?;
+    row.state = HostPhase::Healthy;
+    row.runtime.applied = true;
+    row.updated_at = now;
+    Some(row.clone())
+}
+
 impl Controller {
     async fn load(deps: ControllerDeps) -> buckle_core::Result<Self> {
         let (records, stable, excluded, stacks) = deps
@@ -1273,36 +1304,77 @@ impl Controller {
         replay.sort_by_key(|(_, id, _)| *id);
         let now = deps.clock.now();
         let mut live = Vec::new();
-        let mut unloadable: Vec<(RolloutRecord, NewAudit)> = Vec::new();
+        let mut unloadable: Vec<(RolloutRecord, Option<RolloutHostRecord>, NewAudit)> = Vec::new();
+        let mut stable = stable;
         for (mut record, mut hosts, approvals) in records {
             let revision = match deps.revisions.load(&record.revision).await {
                 Ok(r) => r,
                 Err(e) => {
                     // It can never make progress: end it, saying why, rather
                     // than leaving it looking live for ever.
-                    tracing::error!(rollout = %record.id, error = %e, "a live rollout's revision could not be loaded; aborting it");
-                    let why = format!(
-                        "revision {} could not be loaded at start-up: {}",
-                        short(&record.revision),
-                        e.description()
-                    );
+                    let old_layout = buckle_core::engine::is_old_layout(&e);
+                    let why = if old_layout {
+                        format!(
+                            "revision {} is in the repository layout of Buckle 2, which this server does not read",
+                            short(&record.revision)
+                        )
+                    } else {
+                        tracing::error!(rollout = %record.id, error = %e, "a live rollout's revision could not be loaded; ending it");
+                        format!(
+                            "revision {} could not be loaded at start-up: {}",
+                            short(&record.revision),
+                            e.description()
+                        )
+                    };
                     let from = crate::store::rollouts::state_str(record.state);
-                    record.state = RolloutState::Aborted;
-                    record.finished_at = Some(now);
+                    let own = (old_layout && deps.store.restored().is_none())
+                        .then(|| upgraded_by(&record, &mut hosts, deps.options.own.as_ref(), now))
+                        .flatten();
+                    let (action, message) = if record.state == RolloutState::Completed {
+                        // Only its stragglers stage was open.
+                        (
+                            "rollout.stragglers.closed",
+                            format!("stragglers stage closed: {why}"),
+                        )
+                    } else if own.is_some() {
+                        record.state = RolloutState::Completed;
+                        record.finished_at = Some(now);
+                        stable = Some(record.revision.clone());
+                        (
+                            "rollout.completed",
+                            format!(
+                                "rollout {from} → completed: it ended by upgrading this server to {}, which is up",
+                                deps.options.version
+                            ),
+                        )
+                    } else {
+                        record.state = RolloutState::Aborted;
+                        record.finished_at = Some(now);
+                        record.runtime.end_reason = Some(why.clone());
+                        record.runtime.refused = true;
+                        (
+                            "rollout.aborted",
+                            format!("rollout {from} → aborted: {why}"),
+                        )
+                    };
                     record.runtime.stragglers_open = false;
-                    record.runtime.end_reason = Some(why.clone());
-                    record.runtime.refused = true;
+                    if record.state == RolloutState::Completed {
+                        for phase in &mut record.runtime.phases {
+                            phase.state = PhaseState::Done;
+                        }
+                    }
+                    let to = crate::store::rollouts::state_str(record.state);
                     let audit = NewAudit {
                         at: now,
                         actor: "controller".into(),
-                        action: "rollout.aborted".into(),
+                        action: action.into(),
                         outcome: "ok".into(),
                         subject: Some(record.id.clone()),
-                        message: format!("rollout {from} → aborted: {why}"),
-                        detail: Some(serde_json::json!({"from": from, "to": "aborted"})),
+                        message,
+                        detail: Some(serde_json::json!({"from": from, "to": to})),
                         trace_id: record.runtime.trace_id.clone(),
                     };
-                    unloadable.push((record, audit));
+                    unloadable.push((record, own, audit));
                     continue;
                 }
             };
@@ -1344,11 +1416,18 @@ impl Controller {
             });
         }
         if !unloadable.is_empty() {
+            let stable = stable.clone();
             deps.store
                 .transaction(move |db| {
-                    for (r, a) in &unloadable {
+                    for (r, own, a) in &unloadable {
                         db.rollouts().save(r)?;
+                        if let Some(h) = own {
+                            db.rollouts().save_host(h)?;
+                        }
                         db.audit().add(a)?;
+                    }
+                    if let Some(stable) = &stable {
+                        db.kv().set(keys::STABLE_REVISION, stable)?;
                     }
                     Ok(())
                 })
@@ -1815,7 +1894,7 @@ impl Controller {
             Input::Connected(c) => self.on_connected(c).await,
             Input::Disconnected(host) => self.on_disconnected(&host),
             Input::Agent(host, m) => match m {
-                agent_message::Msg::Plan(p) => self.on_plan(&host, p),
+                agent_message::Msg::Plan(p) => self.on_plan(&host, p).await,
                 agent_message::Msg::Result(r) => self.on_apply_result(&host, r),
                 agent_message::Msg::Health(h) => self.on_health(&host, h),
                 agent_message::Msg::Rollback(r) => self.on_local_rollback(&host, r),
@@ -2113,7 +2192,7 @@ impl Controller {
         }
     }
 
-    fn on_plan(&mut self, host: &str, plan: PlanResult) {
+    async fn on_plan(&mut self, host: &str, plan: PlanResult) {
         let target = plan.target.clone();
         for ri in 0..self.live.len() {
             // An action rollout plans nothing: a plan (a drift check's) is
@@ -2149,7 +2228,7 @@ impl Controller {
                 self.on_confirmation(ri, hi, &plan);
                 continue;
             }
-            let unit_approval = self.unit_approval(ri, hi, &plan);
+            let unit_approval = self.unit_approval(ri, hi, &plan).await;
             let h = &self.live[ri].hosts[hi];
             // The agent refused an Apply because its fresh plan differs from
             // the approved digest: the fresh plan comes back as a PlanResult
@@ -5442,10 +5521,7 @@ impl Controller {
         let spec = self.clusters.get(cluster)?;
         let fleet = &live.revision.fleet;
         let record = |id: &str| targets.iter().find(|(h, _)| h.id == id);
-        let nodes_filter = spec
-            .nodes
-            .as_deref()
-            .and_then(|raw| buckle_core::Filter::new(raw).ok());
+        let nodes_filter = spec.nodes.as_deref().and_then(crate::fleet::stored_select);
         Some(
             rows.iter()
                 .map(|&i| &live.hosts[i])
@@ -6137,27 +6213,54 @@ impl Controller {
         })
     }
 
-    /// The strictest `approval` among the units that `plan` changes. An
+    /// The strictest `approval` among the units that `plan` changes: that of
+    /// the revision the target runs for one that is gone from this one. An
     /// action has none: whoever runs it has asked for it.
-    fn unit_approval(&self, ri: usize, hi: usize, plan: &PlanResult) -> ApprovalPolicy {
+    async fn unit_approval(&self, ri: usize, hi: usize, plan: &PlanResult) -> ApprovalPolicy {
         let live = &self.live[ri];
         if live.record.runtime.action.is_some() {
             return ApprovalPolicy::Auto;
         }
-        let kind = live.hosts[hi].runtime.kind;
-        serde_json::from_slice(&plan.plan_json)
+        let row = &live.hosts[hi];
+        let kind = row.runtime.kind;
+        // `None` when `revision` has no such unit.
+        let declared = |revision: &Revision, name: &str| match kind {
+            TargetKind::Host => revision.module(name).map(|m| m.config.approval),
+            TargetKind::Cluster | TargetKind::Workload => {
+                revision.workload(name).map(|w| w.config.approval)
+            }
+            // Its row carries its own.
+            TargetKind::Stack => Some(None),
+        };
+        let mut approval = ApprovalPolicy::Auto;
+        let mut gone = Vec::new();
+        let changed = serde_json::from_slice(&plan.plan_json)
             .map(|plan| bake::planned(&plan))
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|name| match kind {
-                TargetKind::Host => live.revision.module(name)?.config.approval,
-                TargetKind::Cluster | TargetKind::Workload => {
-                    live.revision.workload(name)?.config.approval
-                }
-                // Its row carries its own.
-                TargetKind::Stack => None,
-            })
-            .fold(ApprovalPolicy::Auto, ApprovalPolicy::stricter)
+            .unwrap_or_default();
+        for name in changed {
+            match declared(&live.revision, &name) {
+                Some(own) => approval = approval.stricter(own.unwrap_or(ApprovalPolicy::Auto)),
+                None => gone.push(name),
+            }
+        }
+        if gone.is_empty() {
+            return approval;
+        }
+        let target = row.host.clone();
+        let applied = self
+            .store
+            .call(move |db| Ok(db.hosts().target(&target)?.and_then(|h| h.applied_revision)))
+            .await
+            .ok()
+            .flatten();
+        if let Some(applied) = applied
+            && let Ok(was) = self.revisions.load(&applied).await
+        {
+            for own in gone.iter().filter_map(|name| declared(&was, name)?) {
+                approval = approval.stricter(own);
+            }
+        }
+        approval
     }
 
     /// The modules a successful run changed, from its outcome; from older
@@ -8605,7 +8708,7 @@ impl Controller {
             None => self
                 .clusters
                 .get(target)
-                .and_then(|spec| buckle_core::Filter::new(spec.executors.as_deref()?).ok()),
+                .and_then(|spec| crate::fleet::stored_trust(spec.executors.as_deref()?, fleet)),
         };
         let parent = match declared {
             Some(d) => d.cluster.as_deref(),
@@ -8628,7 +8731,12 @@ impl Controller {
                 continue;
             }
             match h.executor_of() {
-                Some(c) if c == target || parent == Some(c) => inside.push(h.id.clone()),
+                Some(c)
+                    if (c == target || parent == Some(c))
+                        && crate::workload::still_admitted(h, fleet, self.clusters.get(c)) =>
+                {
+                    inside.push(h.id.clone())
+                }
                 Some(_) => {}
                 None => {
                     // The same trust decision IssueIdentity makes, so a

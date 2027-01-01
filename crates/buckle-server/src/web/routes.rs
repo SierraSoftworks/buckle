@@ -83,7 +83,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/actions/runs", web::get().to(action_runs))
             .route("/stacks", web::get().to(stacks))
             .route("/stacks/{name}", web::get().to(stack))
-            .route("/terraform/{name}/unlock", web::post().to(stack_unlock))
+            .route("/stacks/{name}/unlock", web::post().to(stack_unlock))
             .route("/schedules", web::get().to(schedules))
             .route("/schedules/{name}", web::get().to(schedule))
             .route("/rollouts/{id}", web::get().to(rollout))
@@ -1033,7 +1033,8 @@ async fn cluster_view(
         .cluster
         .as_ref()
         .and_then(|c| c.spec.executors.as_deref())
-        .and_then(|s| buckle_core::Filter::new(s).ok());
+        .and_then(|s| crate::fleet::stored_trust(s, &revision.fleet));
+    let stored = summary.cluster.as_ref().map(|c| c.spec.clone());
     let fleet = revision.fleet.clone();
     let Ok((Some(record), executors)) = state
         .store
@@ -1045,7 +1046,10 @@ async fn cluster_view(
                 }
                 let speaks = match h.executor_of() {
                     // An in-cluster executor speaks for its own cluster only.
-                    Some(c) => c == id || parent.as_deref() == Some(c),
+                    Some(c) => {
+                        (c == id || parent.as_deref() == Some(c))
+                            && crate::workload::still_admitted(&h, &fleet, stored.as_ref())
+                    }
                     None => match &selector {
                         Some(f) => crate::fleet::trust_context(&h, &fleet).matches(f),
                         None => false,
@@ -1467,7 +1471,16 @@ async fn units_action(
             "Send a note saying why: it is shown with the unit and kept in the audit log.",
         ));
     }
-    if unit.is_none() && !body.workload {
+    // A unit by its path says itself what it runs on.
+    let path = unit.and_then(|u| u.parse::<buckle_core::model::UnitId>().ok());
+    let (unit, workload) = match &path {
+        Some(path) => (
+            Some(path.id.as_str()),
+            path.driver != buckle_core::model::Driver::Host,
+        ),
+        None => (unit, body.workload),
+    };
+    if unit.is_none() && !workload {
         return Err(ApiError::bad_request(
             "Name the unit in `unit`: a host is paused as a whole with POST /hosts/{id}/pause.",
         ));
@@ -1482,7 +1495,7 @@ async fn units_action(
                 &state.revisions,
                 target,
                 selector.as_ref(),
-                body.workload,
+                workload,
                 unit,
             )
             .await?;

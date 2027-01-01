@@ -35,8 +35,11 @@ name everywhere.
 | `nomad`, `kubernetes` | the clusters in [`fleet.targets`](./fleet.md#targets) | [the resources to register](./clusters.md) |
 | `terraform` | the `terraform` targets in `fleet.targets` | [the process OpenTofu runs in](./terraform.md) |
 
-The unit's own files sit beside its `unit.yaml`, in any folders below it. A folder whose name
-starts with `_` or `.` is not a unit, so `_shared/` holds what several units use.
+The unit's own files sit beside its `unit.yaml`, in any folders below it. `_shared/`
+holds what several units of a driver use, and folders that start with `.` are skipped.
+
+A unit's name is its path, `nomad/grafana`, wherever one is asked for. The commands that run on a
+host take a host unit's id alone too: `buckle health --unit docker`.
 
 ## unit.yaml
 

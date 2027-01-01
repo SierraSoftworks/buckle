@@ -303,7 +303,7 @@ fn validate_tree(cache: &RevisionCache, record: &mut RevisionRecord) -> Result<O
     let revision =
         match buckle_core::engine::loader::load_dir(&dir, RevisionId::new(record.id.clone())) {
             Err(e) => {
-                record.errors = vec![error_text(&e)];
+                record.errors = buckle_core::engine::loader::problems(&e);
                 return Ok(none());
             }
             Ok(r) => r,
@@ -361,17 +361,6 @@ pub fn summary(
         module_count: record.module_count,
         workload_count: record.workload_count.unwrap_or(0),
     }
-}
-
-fn error_text(e: &buckle_core::Error) -> String {
-    let mut text = e.description().to_string();
-    let mut cause: Option<&dyn std::error::Error> = std::error::Error::source(e);
-    while let Some(c) = cause {
-        text.push_str(": ");
-        text.push_str(&c.to_string());
-        cause = c.source();
-    }
-    text
 }
 
 fn io_error(e: std::io::Error) -> buckle_core::Error {
@@ -468,6 +457,8 @@ mod tests {
         std::fs::create_dir_all(tree.join("host/a")).unwrap();
         std::fs::write(tree.join("buckle.yaml"), "version: 3\n").unwrap();
         std::fs::write(tree.join("host/a/unit.yaml"), "spec:\n  tasks: {{{ broken").unwrap();
+        std::fs::create_dir_all(tree.join("host/b")).unwrap();
+        std::fs::write(tree.join("host/b/unit.yaml"), "bogus: 1\n").unwrap();
         let rec = builder
             .build(
                 CommitInfo {
@@ -485,6 +476,11 @@ mod tests {
         assert!(
             rec.errors[0].contains("host/a/unit.yaml"),
             "{:?}",
+            rec.errors
+        );
+        assert!(
+            rec.errors.len() == 2 && rec.errors[1].starts_with("host/b/unit.yaml"),
+            "each problem is its own entry: {:?}",
             rec.errors
         );
         assert!(rec.tarball_digest.is_none());

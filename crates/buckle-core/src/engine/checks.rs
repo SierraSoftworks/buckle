@@ -198,14 +198,7 @@ pub(super) async fn run_scope(
     let targets: Vec<&super::LoadedModule> = match modules {
         Some(names) => names
             .iter()
-            .map(|n| {
-                inputs.revision.module(n).ok_or_else(|| {
-                    crate::error::user(
-                        format!("There is no unit named '{n}' in this configuration."),
-                        &["Check the unit name; `buckle plan` lists the units selected for this host."],
-                    )
-                })
-            })
+            .map(|n| inputs.revision.host_unit(n))
             .collect::<crate::Result<Vec<_>>>()?,
         None => planner.select(&contexts)?.order,
     };

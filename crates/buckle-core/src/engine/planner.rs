@@ -1207,7 +1207,7 @@ impl<'a> Planner<'a> {
             .map(|record| {
                 let task = crate::task::registry().get(record.key.kind.as_str()).copied();
                 let summary = match (record.removal, task) {
-                    (RemovalPolicy::Leave, _) => "released: left in place (policy leave)".to_owned(),
+                    (RemovalPolicy::Leave, _) => "released: left in place".to_owned(),
                     (RemovalPolicy::Cleanup, Some(t)) => t.describe_removal(record),
                     (RemovalPolicy::Cleanup, None) => format!(
                         "the task kind '{}' is no longer available; the resource will be forgotten but not cleaned up",

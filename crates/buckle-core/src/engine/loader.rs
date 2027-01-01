@@ -82,6 +82,21 @@ fn id_problem(id: &str) -> Option<String> {
     })
 }
 
+/// What starts each entry of an error that lists several problems.
+const PROBLEM: &str = "\n  - ";
+
+/// Each problem that made [`load_dir`] refuse a configuration.
+pub fn problems(error: &crate::Error) -> Vec<String> {
+    let text = crate::error::one_line(error);
+    if super::is_old_layout(error) {
+        return vec![text];
+    }
+    match text.split_once(&format!(" units cannot be read:{PROBLEM}")) {
+        Some((_, list)) => list.split(PROBLEM).map(str::to_owned).collect(),
+        None => vec![text],
+    }
+}
+
 /// Reads `buckle.yaml`, every `DRIVER/ID/unit.yaml`, `schedules/*.yaml` and
 /// the `vars` files. What is wrong with any unit is reported together.
 pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
@@ -108,6 +123,19 @@ pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
     let mut problems: Vec<String> = Vec::new();
     for driver in Driver::ALL {
         let parent = root.join(driver.as_str());
+        for file in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+            let path = file.path();
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            if path.is_file()
+                && path.extension().is_some_and(|e| e == "yaml" || e == "yml")
+                && !stem.starts_with('.')
+            {
+                problems.push(format!(
+                    "{} is not in a unit's folder; a unit is {driver}/{stem}/{UNIT_FILE}",
+                    shown(root, &path)
+                ));
+            }
+        }
         for name in folders(&parent) {
             if name == SHARED {
                 continue;
@@ -115,9 +143,13 @@ pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
             let dir = parent.join(&name);
             let path = UnitId::new(driver, &name);
             if !dir.join(UNIT_FILE).is_file() {
-                problems.push(format!(
-                    "{path}/ has no {UNIT_FILE}; what the units of a driver share goes in {driver}/{SHARED}/"
-                ));
+                let misnamed = ["unit.yml", "module.yaml", "workload.yaml", "stack.yaml"]
+                    .into_iter()
+                    .find(|f| dir.join(f).is_file());
+                problems.push(match misnamed {
+                    Some(file) => format!("{path}/{file} has to be called {UNIT_FILE}"),
+                    None => format!("{path}/ has no {UNIT_FILE}; what the units of a driver share goes in {driver}/{SHARED}/"),
+                });
                 continue;
             }
             if let Some(problem) = id_problem(&name) {
@@ -143,7 +175,7 @@ pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
                     .map(|config| stacks.push(super::stacks::load(root, config))),
             };
             if let Err(e) = loaded {
-                problems.push(e.message().to_owned());
+                problems.push(crate::error::one_line(&e));
             }
         }
     }
@@ -162,11 +194,14 @@ pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
         }
     }
     if !problems.is_empty() {
-        let list: Vec<String> = problems.iter().map(|p| format!("  - {p}")).collect();
         return Err(crate::error::user(
             match &problems[..] {
                 [one] => one.clone(),
-                _ => format!("{} units cannot be read:\n{}", list.len(), list.join("\n")),
+                _ => format!(
+                    "{} units cannot be read:{PROBLEM}{}",
+                    problems.len(),
+                    problems.join(PROBLEM)
+                ),
             },
             &["Fix what is listed and run `buckle validate` again."],
         ));
@@ -374,6 +409,11 @@ mod tests {
 
     #[rstest::rstest]
     #[case::no_unit_file(&[("host/half/notes.md", "")], &["host/half/ has no unit.yaml", "host/_shared/"])]
+    #[case::another_name(&[("host/half/unit.yml", "")], &["host/half/unit.yml has to be called unit.yaml"])]
+    #[case::no_folder(&[("host/half.yaml", "")], &["host/half/unit.yaml"])]
+    #[case::a_key_written_twice(&[("host/a/unit.yaml", "vars:\n  x: 1\n  x: 2\n")], &["host/a/unit.yaml", "twice", "\"x\""])]
+    #[case::old_removal(&[("host/a/unit.yaml", "removal: { policy: leave }\n")], &["`removal: keep`"])]
+    #[case::tasks_as_spec(&[("host/a/unit.yaml", "spec: []\n")], &["spec: { tasks: […] }"])]
     #[case::not_a_driver(&[("docker/web/unit.yaml", "")], &["docker/web/unit.yaml", "driver's folder"])]
     #[case::a_name_no_path_can_hold(&[("host/a@b/unit.yaml", "")], &["'a@b' cannot name a unit"])]
     #[case::every_problem_at_once(

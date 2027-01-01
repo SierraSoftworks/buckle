@@ -5,7 +5,9 @@
 use crate::store::HostRecord;
 use buckle_api::TargetKind;
 use buckle_core::model::{Driver, FleetConfig, PhasePolicy, RolloutPolicy, UnitId};
-use buckle_core::selectors::{HostContext, HostIdentity, Labels, PluginIdentity, UnitScope};
+use buckle_core::selectors::{
+    HostContext, HostIdentity, Labels, PluginIdentity, SelectorUse, UnitScope, selector_problems,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -200,6 +202,27 @@ pub fn effective_phases(policy: &RolloutPolicy) -> Vec<PhasePolicy> {
     }
 }
 
+/// The trust selector `raw`, kept in the database: written through the API,
+/// or by a 2.x server. One that reads what this version does not know would
+/// see nulls, and let everyone in once negated, so it matches no one.
+pub fn stored_trust(raw: &str, fleet: &FleetConfig) -> Option<buckle_core::Filter> {
+    let reserved = fleet.reserved_labels();
+    stored(raw, SelectorUse::Trust { reserved })
+}
+
+/// As [`stored_trust`], for a selector of hosts.
+pub fn stored_select(raw: &str) -> Option<buckle_core::Filter> {
+    stored(raw, SelectorUse::Select)
+}
+
+fn stored(raw: &str, used: SelectorUse<'_>) -> Option<buckle_core::Filter> {
+    if let Some(problem) = selector_problems(raw, used).first() {
+        tracing::warn!(selector = %raw, "a stored selector {problem}; it matches nothing until the target is saved again");
+        return None;
+    }
+    buckle_core::Filter::new(raw).ok()
+}
+
 /// How the cluster target `name` grants identities: its `fleet.targets`
 /// declaration in `fleet`, else the stored cluster record (one created
 /// through the API, or no longer declared). `None` when neither defines it.
@@ -221,13 +244,15 @@ pub fn cluster_trust(
     }
     let record = stored.filter(|r| r.id == name && r.kind == TargetKind::Cluster)?;
     let info = record.cluster.as_ref()?;
-    // An unparseable selector matches no one.
-    let filter = |s: Option<&str>| s.and_then(|s| buckle_core::Filter::new(s).ok());
     Some(crate::identity::ClusterTrust {
         target: name.to_owned(),
         cluster: info.spec.cluster.clone().unwrap_or_else(|| name.to_owned()),
-        nodes: filter(info.spec.nodes.as_deref()),
-        executors: filter(info.spec.executors.as_deref()),
+        nodes: info.spec.nodes.as_deref().and_then(stored_select),
+        executors: info
+            .spec
+            .executors
+            .as_deref()
+            .and_then(|s| stored_trust(s, fleet)),
         scoped: info.spec.cluster.is_some(),
         buckle_jwt: ClusterIdentity::parse(&info.spec.identity) == Ok(ClusterIdentity::BuckleJwt),
     })
@@ -241,6 +266,21 @@ pub fn phase_for(ctx: &HostContext, phases: &[PhasePolicy]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Once negated, a name that this version does not know would let
+    /// everyone in.
+    #[rstest::rstest]
+    #[case::ours("plugin.host == \"a\"", true)]
+    #[case::from_2x("!(host.labels.zone == \"public\")", false)]
+    #[case::bare("zone != \"public\"", false)]
+    fn a_stored_selector_with_an_unknown_name_matches_nobody(
+        #[case] raw: &str,
+        #[case] usable: bool,
+    ) {
+        let fleet = FleetConfig::parse("version: 3\n").unwrap();
+        assert_eq!(stored_trust(raw, &fleet).is_some(), usable);
+    }
+
     use rstest::rstest;
 
     const FLEET: &str = r#"

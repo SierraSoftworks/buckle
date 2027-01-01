@@ -3873,6 +3873,14 @@ async fn admins_suspend_and_resume_units_by_target_or_selector() {
             StatusCode::NOT_FOUND,
         ),
         (
+            "one it does not run, by its path",
+            buckle_api::UnitsRequest {
+                unit: Some("host/db".into()),
+                ..web(Some("pi-1"), None, "why")
+            },
+            StatusCode::NOT_FOUND,
+        ),
+        (
             "an agent that cannot hold it",
             web(Some("old"), None, "why"),
             StatusCode::CONFLICT,
@@ -3882,8 +3890,11 @@ async fn admins_suspend_and_resume_units_by_target_or_selector() {
         assert_eq!(resp.status(), status, "{what}");
     }
 
-    let resp =
-        test::call_service(&app, post("suspend", web(None, Some("true"), "kernel CVE"))).await;
+    let by_path = buckle_api::UnitsRequest {
+        unit: Some("host/web".into()),
+        ..web(None, Some("true"), "kernel CVE")
+    };
+    let resp = test::call_service(&app, post("suspend", by_path)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let done: buckle_api::UnitsResponse = test::read_body_json(resp).await;
     let outcome: Vec<(&str, bool, bool)> = done
@@ -4130,7 +4141,7 @@ async fn a_stack_is_unlocked_with_a_reason_and_its_name() {
     let (cookie, token) = csrf(&app).await;
     let unlock = |reason: &str, confirm: &str| {
         test::TestRequest::post()
-            .uri("/api/v1/terraform/dns/unlock")
+            .uri("/api/v1/stacks/dns/unlock")
             .cookie(cookie.clone())
             .insert_header((auth::CSRF_HEADER, token.clone()))
             .set_json(buckle_api::UnlockStack {

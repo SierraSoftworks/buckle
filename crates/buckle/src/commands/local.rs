@@ -115,7 +115,8 @@ pub struct ApplyArgs {
     /// Apply without confirming removals of packages, users or groups.
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Waive these checks (unit/check) for this run.
+    /// A health check that may fail in this run, as `buckle health` names it
+    /// (`UNIT/CHECK`).
     #[arg(long = "waive")]
     pub waive_checks: Vec<String>,
     /// Do not reboot when the run asks for it (`system.reboot`); say so instead.
@@ -150,7 +151,7 @@ pub struct StatusArgs {
 pub struct HealthArgs {
     #[command(flatten)]
     pub local: LocalArgs,
-    /// Only these units.
+    /// Only this unit, by its path (`host/web`) or its id. Repeatable.
     #[arg(long = "unit", alias = "module")]
     pub modules: Vec<String>,
     #[command(flatten)]
@@ -284,13 +285,7 @@ impl Local {
             .resolve_all(&revision.fleet.secrets)
             .await?;
         let select = match &args.select {
-            Some(text) => Some(buckle_core::Filter::new(text.clone()).map_err(|e| {
-                buckle_core::error::wrap_user(
-                    e,
-                    format!("The selector '{text}' is not a valid filt-rs expression."),
-                    &["Example: --select 'task.tags contains \"network\"'."],
-                )
-            })?),
+            Some(text) => Some(buckle_core::selectors::task_selector(text)?),
             None => None,
         };
         // Planning may write validator candidates under `<state_dir>/tmp`
@@ -331,7 +326,7 @@ pub(crate) async fn plan_to(args: PlanArgs, out: &mut dyn Write) -> buckle_core:
             );
         }
     }
-    Ok(if plan.is_empty() { 0 } else { 2 })
+    Ok(plan.exit_code())
 }
 
 /// Whether a Buckle agent enrolled with a server keeps its state in
@@ -361,15 +356,16 @@ pub async fn apply(args: ApplyArgs) -> buckle_core::Result<i32> {
         );
     }
     let mut local = Local::load(&args.local, "apply").await?;
-    local.inputs = local.inputs.with_waived_checks(args.waive_checks.clone());
+    let waived = local.inputs.revision.waivers(&args.waive_checks)?;
+    local.inputs = local.inputs.with_waived_checks(waived);
     let (plan, facts) = Engine::plan(&local.inputs).await?;
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let _ = out.write_all(render::render_plan(&plan, WORKING_TREE, Some(&facts.tree)).as_bytes());
     drop(out);
     if plan.is_empty() {
-        println!("nothing to do");
-        return Ok(0);
+        println!("{}", render::nothing_applied(plan.failed()));
+        return Ok(plan.exit_code());
     }
     let cautionary: Vec<String> = plan
         .removals
@@ -650,8 +646,20 @@ pub(crate) async fn validate_to(
     out: &mut dyn Write,
 ) -> buckle_core::Result<i32> {
     buckle_std::ensure_linked();
-    let revision =
-        buckle_core::engine::loader::load_dir(&args.config, RevisionId::new(WORKING_TREE))?;
+    let loaded = buckle_core::engine::loader::load_dir(&args.config, RevisionId::new(WORKING_TREE));
+    let revision = match loaded {
+        Ok(revision) => revision,
+        // What is wrong with the files is what the command reports, one
+        // problem a line like the rest, for editors and CI to read.
+        Err(e) if e.is(buckle_core::error::Kind::User) => {
+            for problem in buckle_core::engine::loader::problems(&e) {
+                let _ = writeln!(out, "error: {problem}");
+            }
+            let _ = writeln!(out, "\n{}", e.advice().join("\n"));
+            return Ok(1);
+        }
+        Err(e) => return Err(e),
+    };
     let mut report = buckle_core::engine::validate(&revision)?;
     let labels: Labels = args
         .labels
@@ -911,6 +919,46 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+    }
+
+    /// A unit that could not be planned is not "nothing would change".
+    #[tokio::test]
+    async fn a_unit_that_cannot_be_planned_fails_the_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), "cli.test_file");
+        std::fs::write(dir.path().join("alpha-aarch64.txt"), "").unwrap();
+        std::fs::write(
+            dir.path().join("host/beta/unit.yaml"),
+            "vars: { at: '{{ target.labels.rack | upper }}' }\nspec:\n  tasks:\n    - cli.test_file: { path: '{{ vars.at }}' }\n",
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let code = plan_to(
+            PlanArgs {
+                local: local_args(dir.path(), OutputFormat::Text),
+                agent: Default::default(),
+            },
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("beta  could not be planned"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_selector_over_a_name_that_does_not_exist_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), "cli.test_file");
+        let mut local = local_args(dir.path(), OutputFormat::Text);
+        local.select = Some("module.name == \"alpha\"".into());
+        let args = PlanArgs {
+            local,
+            agent: Default::default(),
+        };
+        let err = plan_to(args, &mut Vec::new()).await.unwrap_err();
+        assert!(err.message().contains("module.name"), "{}", err.message());
     }
 
     #[tokio::test]

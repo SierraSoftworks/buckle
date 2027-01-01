@@ -12,7 +12,6 @@ use buckle_api::{
     StackReader, StackReaderKind, StackRollout, StackRunner, StackState, StackStateRef,
     StackSummary,
 };
-use buckle_core::Filter;
 use buckle_core::engine::Revision;
 use buckle_core::model::{Driver, Need};
 use buckle_core::stacks::{OutputRef, StackOutput};
@@ -148,8 +147,8 @@ fn summary(
 ) -> buckle_core::Result<StackSummary> {
     let name = stack_name(&row).to_owned();
     let info = row.stack.clone().unwrap_or_default();
-    let selector = Filter::new(&info.runner_hosts).ok();
-    let waiting = revision.zip(selector).and_then(|(revision, selector)| {
+    let waiting = revision.and_then(|revision| {
+        let selector = crate::fleet::stored_trust(&info.runner_hosts, &revision.fleet)?;
         without_runner(&info.runner, &selector, &revision.fleet, hosts, lacks)
     });
     let applied: Option<AppliedStack> = db

@@ -655,7 +655,7 @@ impl FleetService {
                 let clusters = db.hosts().clusters()?;
                 let mut out = crate::workload::candidates(revision.as_deref(), &clusters);
                 for c in &mut out {
-                    c.learned = db.kv().get(&crate::workload::learned_key(&c.issuer))?;
+                    c.learned = db.kv().get(&crate::workload::learned_key(c))?;
                 }
                 Ok(out)
             })
@@ -679,12 +679,12 @@ impl FleetService {
         let issued_hash = auth::hash_token(&issued);
         let now = self.now();
         let learn = verified.learn.clone();
-        let (cluster, issuer) = (verified.cluster.clone(), verified.issuer.clone());
+        let cluster = verified.cluster.clone();
         let outcome = self
             .store
             .transaction(move |db| {
-                if let Some(keys) = &learn {
-                    db.kv().set(&crate::workload::learned_key(&issuer), keys)?;
+                if let Some((key, keys)) = &learn {
+                    db.kv().set(key, keys)?;
                 }
                 match db.hosts().target(&id)? {
                     Some(h) if h.executor_of() != Some(cluster.as_str()) => Ok(Err(h.id)),

@@ -118,13 +118,13 @@ pub fn stacks() -> Html {
             .map(|h| (h.id.as_str(), h))
             .collect();
         html! {
-            <Panel title="Runners" subtitle="The agents that plan and apply stacks">
+            <Panel title="Targets" subtitle="Where stacks are planned and applied, and the agents that do it">
                 <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true attrs={yewi::attrs! { "data-testid" => "runners-table" }}>
                     <thead><tr>
-                        <th scope="col">{ "Runner" }</th>
+                        <th scope="col">{ "Target" }</th>
                         <th scope="col">{ "Hosts" }</th>
                         <th scope="col">{ "Applying" }</th>
-                        <th scope="col">{ "Chosen from" }</th>
+                        <th scope="col">{ "Served by" }</th>
                     </tr></thead>
                     <tbody>{ for l.runners.iter().map(|r| runner_row(r, &hosts, now)) }</tbody>
                 </yewi::SimpleTable>

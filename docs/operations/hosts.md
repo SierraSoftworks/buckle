@@ -48,15 +48,18 @@ linked to where it is resumed.
 The API does the same for one unit or many:
 
 ```sh
-curl -X POST "$BUCKLE/api/v1/units/suspend" -d '{
+jar=$(mktemp); token=$(curl -s -c "$jar" "$BUCKLE/api/v1/csrf" | jq -r .token)
+curl -b "$jar" -H "x-csrf-token: $token" "$BUCKLE/api/v1/units/suspend" --json '{
   "selector": "target.id == \"nomad-public\"", "workload": true,
   "note": "CVE in the ingress image", "review_at": "2026-12-01T09:00:00Z"
 }'
-curl -X POST "$BUCKLE/api/v1/units/resume" -d '{"target": "edge-1", "unit": "cloudflared", "note": "patched"}'
+curl -b "$jar" -H "x-csrf-token: $token" "$BUCKLE/api/v1/units/resume" --json '{
+  "target": "edge-1", "unit": "host/cloudflared", "note": "patched"
+}'
 ```
 
 * **Scope.** `target` names one host or cluster, or `selector` picks them (on a cluster each unit is read by
-  itself, so `unit.*` works). `unit` names the unit;
+  itself, so `unit.*` works). `unit` names the unit by its path;
   without it, `"workload": true` takes every workload of the clusters matched. The response
   lists each unit with the run of its hook, or why it was left as it was.
 * **While suspended.** Rollouts, drift correction, local rollback and every action leave the

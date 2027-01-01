@@ -147,6 +147,7 @@ fn module_file(module: &str) -> String {
 /// its templates compile and read names that exist, and so do its selectors.
 pub(super) struct Texts<'a> {
     secrets: BTreeSet<&'a str>,
+    groups: BTreeSet<&'a str>,
     pub templater: Templater,
 }
 
@@ -154,6 +155,13 @@ impl<'a> Texts<'a> {
     pub fn new(revision: &'a Revision) -> Self {
         Self {
             secrets: revision.fleet.secrets.keys().map(String::as_str).collect(),
+            groups: revision
+                .fleet
+                .fleet
+                .groups
+                .keys()
+                .map(String::as_str)
+                .collect(),
             templater: Templater::new(),
         }
     }
@@ -198,6 +206,27 @@ impl<'a> Texts<'a> {
         }
     }
 
+    /// The groups that the selector `raw` names and the fleet does not
+    /// declare: nothing is in one.
+    fn groups(&self, raw: &str) -> Vec<String> {
+        GROUP_REF
+            .captures_iter(raw)
+            .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+            .map(|m| m.as_str())
+            .filter(|g| {
+                !self
+                    .groups
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(g))
+            })
+            .map(|g| {
+                format!(
+                    "reads the group '{g}', which `fleet.groups` in buckle.yaml does not declare"
+                )
+            })
+            .collect()
+    }
+
     /// A selector that chooses what something applies to.
     pub fn selector(
         &self,
@@ -210,7 +239,71 @@ impl<'a> Texts<'a> {
         for problem in selector_problems(raw, SelectorUse::Select) {
             report.error(owner, at, problem);
         }
+        for problem in self.groups(raw) {
+            report.error(owner, at, problem);
+        }
     }
+}
+
+/// The literal of `target.groups contains "x"` and of `"x" in target.groups`.
+static GROUP_REF: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)target\.groups\s+contains(?:_cs)?\s+["']([^"']+)["']|["']([^"']+)["']\s+in(?:_cs)?\s+target\.groups"#,
+    )
+    .expect("static regex compiles")
+});
+
+/// What `spec` gets wrong by the kind's own `schema`: a key it does not
+/// take, or one that it needs and is not there. A spec in a short form (a
+/// text, a list) is read on the host alone.
+fn spec_problems(schema: &schemars::Schema, spec: &serde_yaml::Value) -> Vec<String> {
+    let (Some(fields), Some(map)) = (
+        schema.get("properties").and_then(|p| p.as_object()),
+        spec.as_mapping(),
+    ) else {
+        return Vec::new();
+    };
+    let given: Vec<&str> = map.keys().filter_map(|k| k.as_str()).collect();
+    let mut out: Vec<String> = Vec::new();
+    if schema.get("additionalProperties") == Some(&serde_json::Value::Bool(false))
+        || schema.get("unevaluatedProperties") == Some(&serde_json::Value::Bool(false))
+    {
+        out.extend(given.iter().filter(|k| !fields.contains_key(**k)).map(|k| {
+            let takes: Vec<&str> = fields.keys().map(String::as_str).collect();
+            format!("does not take `{k}`; it takes {}", takes.join(", "))
+        }));
+    }
+    let required = schema.get("required").and_then(|r| r.as_array());
+    out.extend(
+        required
+            .into_iter()
+            .flatten()
+            .filter_map(|k| k.as_str())
+            .filter(|k| !given.contains(k))
+            .map(|k| format!("needs `{k}`")),
+    );
+    out
+}
+
+/// Why the file that the task `decl` names cannot be there, when its name
+/// is known before the host is.
+fn missing_file(module: &super::LoadedModule, decl: &TaskDecl) -> Option<String> {
+    if !["file.copy", "file.template", "file.tree"].contains(&decl.kind.as_str()) {
+        return None;
+    }
+    let src = decl.spec.get("src")?.as_str()?;
+    if Templater::needs_render(src) || module.source.has(src.as_ref()) != Some(false) {
+        return None;
+    }
+    let beside = format!("files/{src}");
+    let hint = match module.source.has(beside.as_ref()) {
+        Some(true) => format!("; `{beside}` is, so move it beside unit.yaml"),
+        _ => String::new(),
+    };
+    Some(format!(
+        "names the file '{src}', which is not in {}/{hint}",
+        module.config.path()
+    ))
 }
 
 /// Collects every string scalar in a YAML value.
@@ -409,6 +502,15 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
             let location = format!("{file} when");
             texts.selector(&mut report, Some(name), &location, when.raw());
         }
+        for (key, value) in &m.config.labels {
+            if !(value.is_string() || value.is_bool() || value.is_number()) {
+                report.error(
+                    Some(name),
+                    format!("{file} labels.{key}"),
+                    "a label must be a string, number or boolean",
+                );
+            }
+        }
         for (k, v) in &m.config.vars {
             let mut strings = Vec::new();
             yaml_strings(v, &mut strings);
@@ -431,12 +533,20 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
             if let Some(problem) = after_unsupported(decl) {
                 report.error(Some(name), location, problem);
             }
-            if crate::task::registry().get(decl.kind.as_str()).is_none() {
-                report.error(
+            match crate::task::registry().get(decl.kind.as_str()) {
+                None => report.error(
                     Some(name),
                     location,
                     format!("'{}' is not a task kind this Buckle knows about", decl.kind),
-                );
+                ),
+                Some(kind) => {
+                    for problem in spec_problems(&kind.schema(), &decl.spec) {
+                        report.error(Some(name), location, problem);
+                    }
+                }
+            }
+            if let Some(problem) = missing_file(m, decl) {
+                report.error(Some(name), location, problem);
             }
             let mut strings = Vec::new();
             yaml_strings(&decl.spec, &mut strings);
@@ -512,18 +622,37 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
         }
         for (i, h) in m.config.health.iter().enumerate() {
             let location = format!("{file} health[{i}] ({})", h.display_name());
-            if crate::health::registry()
-                .get(h.check.kind.as_str())
-                .is_none()
-            {
-                report.error(
+            match crate::health::registry().get(h.check.kind.as_str()) {
+                None => report.error(
                     Some(name),
                     &location,
                     format!(
                         "'{}' is not a health check kind this Buckle knows about",
                         h.check.kind
                     ),
-                );
+                ),
+                Some(kind) => {
+                    for problem in spec_problems(&kind.schema(), &h.check.spec) {
+                        report.error(Some(name), &location, problem);
+                    }
+                }
+            }
+            if h.check.kind == "filter"
+                && let Some(expr) = h.check.spec.get("expr").and_then(|e| e.as_str())
+                && !Templater::needs_render(expr)
+            {
+                let location = format!("{location} expr");
+                match crate::Filter::new(expr) {
+                    Ok(_) => texts.selector(&mut report, Some(name), &location, expr),
+                    Err(e) => report.error(
+                        Some(name),
+                        &location,
+                        format!(
+                            "is not a valid selector: {}",
+                            crate::model::brief(&e.to_string())
+                        ),
+                    ),
+                }
             }
             let mut strings = Vec::new();
             yaml_strings(&h.check.spec, &mut strings);

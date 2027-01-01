@@ -417,7 +417,11 @@ pub(crate) async fn apply(
     };
     let progress = Progress::new(&mut *out, asked.interactive);
     let ran = run(&args.agent, args.no_wait, request, notes, Some(progress)).await?;
-    applied(&ran, &asked.waive, out);
+    // As the report names them: the unit's id and the check.
+    let waived: Vec<String> = (asked.waive.iter())
+        .map(|w| w.strip_prefix("host/").unwrap_or(w).to_owned())
+        .collect();
+    applied(&ran, &waived, out);
     if let Some(note) = ran.note(Revision::Applied) {
         let _ = writeln!(notes, "{note}");
     }
@@ -428,7 +432,8 @@ pub(crate) async fn apply(
 fn applied(ran: &Ran, waived: &[String], out: &mut dyn Write) {
     match &ran.outcome {
         None => {
-            let _ = writeln!(out, "nothing to do");
+            let failed = ran.plan.iter().flat_map(|(plan, _)| plan.failed());
+            let _ = writeln!(out, "{}", render::nothing_applied(failed));
         }
         Some((outcome, rebooting)) => {
             let _ = writeln!(out);

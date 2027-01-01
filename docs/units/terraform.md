@@ -58,7 +58,8 @@ The [shared keys](./README.md#unit-yaml) work as for any unit, with these differ
 
 `buckle validate` also reads the `.tf` files. It rejects a `backend` or `cloud` block (Buckle keeps
 the state), a `.tfstate` file, a file that does not parse and a shared module that is not in the
-repository, and warns when `.terraform.lock.hcl` is missing.
+repository, and warns when `.terraform.lock.hcl` is missing. `tofu init` writes none for a unit without
+providers, so the warning is fine there.
 
 ## Outputs
 

@@ -97,10 +97,29 @@ pub fn validate_targets(revision: &Revision) -> ValidationReport {
                 "lists no `spec.resources` (jobs, volumes, secrets, manifests, …), so nothing is applied for it",
             );
         }
-        for (cluster, decl) in &revision.fleet.fleet.clusters {
+        let clusters = &revision.fleet.fleet.clusters;
+        let mut runs = false;
+        for (cluster, decl) in clusters {
             if selects(revision, w, cluster, decl) {
+                runs = true;
                 validate_bounds(&mut report, revision, w, cluster);
             }
+        }
+        if !runs {
+            let known: Vec<&str> = clusters
+                .iter()
+                .filter(|(_, d)| d.kind == cfg.kind)
+                .map(|(name, _)| name.as_str())
+                .collect();
+            report.warning(
+                Some(name),
+                &file,
+                if known.is_empty() {
+                    format!("runs nowhere: buckle.yaml declares no target with `driver: {}`", cfg.kind)
+                } else {
+                    format!("runs nowhere: its `when` selects none of the {} targets ({}), and where it runs now it is removed", cfg.kind, known.join(", "))
+                },
+            );
         }
         for duplicate in cfg.duplicates() {
             report.error(
@@ -712,6 +731,7 @@ mod tests {
 
     const FLEET: &str = "version: 3
 fleet:
+  groups: { nomad: 'true' }
   targets:
     home-nomad: { driver: nomad, served_by: 'plugin.host == \"pi\"', hosts: 'target.groups contains \"nomad\"' }
 secrets:
@@ -727,6 +747,7 @@ fleet:
 
     const SCOPED_FLEET: &str = "version: 3
 fleet:
+  groups: { nomad: 'true' }
   targets:
     nomad: { driver: nomad, served_by: 'plugin.host == \"z2\"', hosts: 'true', spec: { api: 'http://nomad:4646', identity: local } }
     public: { driver: nomad, spec: { cluster: nomad, namespaces: [edge, public] } }
@@ -916,6 +937,10 @@ fleet:
         &[("buckle.yaml", SCOPED_FLEET), ("nomad/a/unit.yaml", "when: 'target.id == \"nomad\"'\nspec:\n  namespace: edge\n  resources: [a.nomad.hcl]\n"), ("nomad/a/a.nomad.hcl", "job {}")],
         "which belongs to the scoped target 'public'"
     )]
+    #[case::a_group_nobody_declares(
+        &[("buckle.yaml", FLEET), ("nomad/a/unit.yaml", "when: 'target.groups contains \"nomda\"'\n")],
+        "reads the group 'nomda'"
+    )]
     fn invalid_configurations_are_reported(#[case] files: &[(&str, &str)], #[case] needle: &str) {
         let errors = errors(files);
         assert!(
@@ -965,6 +990,7 @@ fleet:
 fleet:
   groups:
     home-cluster: 'target.labels.site == \"home\"'
+    nomad: 'true'
   targets:
     home-nomad: { driver: nomad, labels: { site: home }, served_by: 'plugin.labels.role == \"server\"', hosts: 'target.groups contains \"nomad\"', spec: { identity: 'secret://NOMAD_TOKEN' } }
     team-a: { driver: nomad, spec: { cluster: home-nomad, namespaces: [team-a] } }
@@ -1027,6 +1053,8 @@ spec:
             ),
             ("nomad/b/b.nomad.hcl", ""),
             ("nomad/b/b.volume.hcl", ""),
+            ("nomad/c/unit.yaml", "when: 'target.id == \"nas\"'\n"),
+            ("kubernetes/d/unit.yaml", ""),
         ]);
         let report = validate_targets(&rev);
         assert!(report.is_ok(), "{report}");
@@ -1034,6 +1062,8 @@ spec:
         for needle in [
             "nothing is applied",
             "job b.nomad.hcl before volume b.volume.hcl",
+            "nomad/c/unit.yaml: runs nowhere: its `when` selects none",
+            "kubernetes/d/unit.yaml: runs nowhere: buckle.yaml declares no target",
         ] {
             assert!(
                 warnings.iter().any(|w| w.contains(needle)),

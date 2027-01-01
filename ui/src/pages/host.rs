@@ -761,7 +761,7 @@ pub(super) fn labels_editor(props: &LabelsProps) -> Html {
     let labels = html! {
             <div class="labels">
                 <div class="labels__edit">
-                    <h3 class="subhead">{ "Reported by the agent" }</h3>
+                    <h3 class="subhead">{ if props.aside.is_none() { "Reported by the agent" } else { "From buckle.yaml" } }</h3>
                     <p>{ for h.agent_labels.iter().map(|(k, v)| html! { <span class="label">{ format!("{k}={v}") }</span> }) }
                         if h.agent_labels.is_empty() { <span class="muted">{ "none" }</span> }</p>
                     if !h.reserved_labels.is_empty() {

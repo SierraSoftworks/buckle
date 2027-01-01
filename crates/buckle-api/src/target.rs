@@ -123,7 +123,7 @@ impl ClusterScope {
 /// What makes a target a cluster: the same fields as a `fleet.targets`
 /// entry in `buckle.yaml`, so a declared cluster and one created through
 /// `POST /api/v1/targets` are described alike. Selectors are selector text
-/// over `host.*`.
+/// over `target.*`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterSpec {
     pub kind: ClusterKind,
@@ -137,12 +137,12 @@ pub struct ClusterSpec {
     /// links beside each workload. Absent: `api`, when it is an HTTP URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<String>,
-    /// Which hosts are members of the cluster.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Which hosts are members of the cluster (`hosts` in buckle.yaml).
+    #[serde(default, alias = "hosts", skip_serializing_if = "Option::is_none")]
     pub nodes: Option<String>,
     /// Which plugins may speak for the cluster, a selector over `plugin.*`.
-    /// Absent: only one inside it, by `trust`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Absent: only one inside it, by `trust` (`served_by` in buckle.yaml).
+    #[serde(default, alias = "served_by", skip_serializing_if = "Option::is_none")]
     pub executors: Option<String>,
     /// How an executor authenticates: `buckle_jwt` (default), `local`,
     /// `workload` or `secret://NAME`.

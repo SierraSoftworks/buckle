@@ -7,6 +7,22 @@ pub use human_errors::{Error, Kind, ResultExt, pretty, system, user, wrap_system
 /// The crate-wide result type.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// What `error` says and what caused it on one line, without its advice:
+/// for lists of problems, where the advice would repeat under each.
+pub fn one_line(error: &Error) -> String {
+    let mut text = error.description();
+    let mut cause = std::error::Error::source(error);
+    while let Some(c) = cause {
+        text.push_str(": ");
+        text.push_str(&match c.downcast_ref::<Error>() {
+            Some(inner) => inner.description(),
+            None => c.to_string(),
+        });
+        cause = c.source();
+    }
+    text
+}
+
 /// Conversions from foreign error types into [`Error`] with sensible kinds.
 pub trait HumanizableError {
     fn to_human_error(self) -> Error;

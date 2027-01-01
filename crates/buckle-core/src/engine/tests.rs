@@ -3911,6 +3911,18 @@ async fn waived_checks_do_not_fail_the_module() {
     );
 }
 
+#[rstest::rstest]
+#[case::by_id("m/flaky", Some("m/flaky"))]
+#[case::by_path("host/m/flaky", Some("m/flaky"))]
+#[case::an_unknown_check("m/flakey", None)]
+#[case::an_unknown_unit("host/x/flaky", None)]
+#[case::no_check("m", None)]
+fn a_waiver_names_a_check_that_exists(#[case] typed: &str, #[case] waived: Option<&str>) {
+    let rev = revision("r1", "version: 3\n", vec![health_module("wv", 1)]);
+    let found = rev.waivers(&[typed.to_owned()]);
+    assert_eq!(found.ok(), waived.map(|w| vec![w.to_owned()]));
+}
+
 #[tokio::test]
 async fn engine_health_runs_the_checks_of_selected_modules_once() {
     let rev = revision(

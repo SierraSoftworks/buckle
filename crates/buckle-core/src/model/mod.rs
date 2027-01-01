@@ -27,6 +27,7 @@ pub use stack::{
 };
 pub use target::{IssuerDecl, keys_problem};
 pub use task_decl::{RetryPolicy, TaskDecl};
+pub(crate) use unit::brief;
 pub(crate) use unit::moved_key;
 pub use unit::{DriftPolicy, Driver, Need, UnitId, UnitRemoval, selector_labels};
 pub use workload::{
@@ -85,11 +86,25 @@ pub const CONFIG_VERSION: u32 = 3;
 
 impl FleetConfig {
     pub fn parse(yaml: &str) -> crate::Result<Self> {
-        let raw: RawFleetConfig = serde_yaml::from_str(yaml).map_err(|e| {
+        let invalid = |why: &str| {
             crate::error::user(
-                format!("buckle.yaml is not valid: {}.", unit::brief(&e.to_string())),
+                format!("buckle.yaml is not valid: {why}."),
                 &["Fix the file and run `buckle validate` again."],
             )
+        };
+        let read: Result<serde_yaml::Value, _> = serde_yaml::from_str(yaml);
+        if let Some(twice) = read.as_ref().err().and_then(unit::repeated) {
+            return Err(invalid(&twice));
+        }
+        let raw: RawFleetConfig = serde_yaml::from_str(yaml).map_err(|e| {
+            let text = unit::brief(&e.to_string());
+            let key = text
+                .split_once("unknown field `")
+                .and_then(|(_, rest)| rest.split('`').next());
+            match key.and_then(|k| Some((k, target::moved_key(k)?))) {
+                Some((key, now)) => invalid(&format!("{text}; `{key}` {now}")),
+                None => invalid(&text),
+            }
         })?;
         if raw.version != CONFIG_VERSION {
             return Err(crate::error::user(
@@ -790,6 +805,28 @@ impl<'de> Deserialize<'de> for KindSpec {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[rstest::rstest]
+    #[case::two_targets_of_one_name(
+        "fleet:\n  targets:\n    nas: { driver: nomad }\n    nas: { driver: terraform }\n",
+        "writes twice the key \"nas\""
+    )]
+    #[case::a_target_no_id_can_hold(
+        "fleet:\n  targets:\n    a/b: { driver: nomad }\n",
+        "cannot name a target"
+    )]
+    #[case::a_list_as_a_label(
+        "fleet:\n  targets:\n    a: { driver: terraform, labels: { x: [1] } }\n",
+        "the label 'x'"
+    )]
+    #[case::an_old_key(
+        "fleet:\n  clusters: {}\n",
+        "`clusters` is now part of `fleet.targets`"
+    )]
+    fn what_is_wrong_with_the_fleet_is_named(#[case] yaml: &str, #[case] says: &str) {
+        let err = FleetConfig::parse(&format!("version: 3\n{yaml}")).unwrap_err();
+        assert!(err.message().contains(says), "{}", err.message());
+    }
 
     const FLEET: &str = r#"
 version: 3

@@ -7,7 +7,9 @@
 
 use super::validate::ValidationReport;
 use crate::model::FleetConfig;
-use crate::selectors::{Labels, PluginIdentity, SelectorUse, references, selector_problems};
+use crate::selectors::{
+    Labels, PluginIdentity, SelectorUse, admits_workload, literals, references, selector_problems,
+};
 
 /// The agent of an enrolled host, as `fleet`'s trust selectors see it:
 /// `tags` are its verified tags (`None` when the server did not authenticate
@@ -95,12 +97,33 @@ pub(super) fn validate_trust(report: &mut ValidationReport, fleet: &FleetConfig)
                 let location = format!("buckle.yaml fleet.targets.{name}.served_by");
                 let reads = references(filter.raw());
                 let reads = |key: &str| reads.iter().any(|k| k == key);
-                if reads("plugin.issuer") && !reads("plugin.subject") {
-                    report.error(
-                        None,
-                        &location,
-                        "takes every job or service account of an issuer, so whatever runs there could serve this target; read `plugin.subject` too, as in `plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"`",
-                    );
+                let issuers = &fleet.fleet.issuers;
+                if reads("plugin.issuer") || reads("plugin.subject") {
+                    if fleet.fleet.runners.contains_key(name) {
+                        report.error(
+                            None,
+                            &location,
+                            "names a job or service account, and only enrolled hosts can serve a terraform target; select them with `plugin.host`, `plugin.tags` or `plugin.labels`",
+                        );
+                    } else if !literals(filter.raw()).iter().any(|subject| {
+                        issuers
+                            .keys()
+                            .any(|issuer| admits_workload(filter, issuer, subject))
+                    }) && !filter.raw().to_ascii_lowercase().contains(" matches ")
+                    {
+                        report.error(
+                            None,
+                            &location,
+                            format!(
+                                "has to name both an entry of `fleet.issuers` ({}) and one of its jobs or service accounts, as in `plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"`; otherwise it lets in nobody, or whatever else runs there",
+                                if issuers.is_empty() {
+                                    "it has none".to_owned()
+                                } else {
+                                    issuers.keys().cloned().collect::<Vec<_>>().join(", ")
+                                }
+                            ),
+                        );
+                    }
                 }
                 selector(report, location, filter.raw());
             }
@@ -202,8 +225,28 @@ fleet:
         0
     )]
     #[case::served_by_one_job(
-        "{ driver: nomad, served_by: 'plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"' }",
+        "{ driver: nomad, served_by: 'plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }",
         0,
+        0
+    )]
+    #[case::served_by_a_job_of_any_issuer(
+        "{ driver: nomad, served_by: 'plugin.subject == \"default/buckle\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }",
+        1,
+        0
+    )]
+    #[case::served_by_an_issuer_or_a_job(
+        "{ driver: nomad, served_by: 'plugin.issuer == \"nomad\" || plugin.subject == \"default/buckle\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }",
+        1,
+        0
+    )]
+    #[case::served_by_an_issuer_nobody_declares(
+        "{ driver: nomad, served_by: 'plugin.issuer == \"k3s\" && plugin.subject == \"default/buckle\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }",
+        1,
+        0
+    )]
+    #[case::terraform_served_by_a_job(
+        "{ driver: terraform, served_by: 'plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }",
+        1,
         0
     )]
     #[case::audience_of_a_cluster(

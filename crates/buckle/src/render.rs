@@ -104,10 +104,10 @@ pub fn render_plan(plan: &Plan, revision: &str, facts: Option<&serde_json::Value
         for removal in &plan.removals {
             let mut details = vec![removal.summary.clone()];
             details.push(format!(
-                "policy {}",
+                "removal: {}",
                 match removal.policy {
-                    RemovalPolicy::Cleanup => "cleanup",
-                    RemovalPolicy::Leave => "leave",
+                    RemovalPolicy::Cleanup => "remove",
+                    RemovalPolicy::Leave => "keep",
                 }
             ));
             if let Some(rev) = &removal.introduced_in {
@@ -334,6 +334,20 @@ fn module_header(module: &ModuleOutcome) -> String {
         parts.push(duration(module.duration_ms));
     }
     format!("{}  {}", module.module, parts.join(" · "))
+}
+
+/// How an apply ends that had nothing to change; `failed` are the units that
+/// could not be planned.
+pub fn nothing_applied<'a>(failed: impl Iterator<Item = &'a str>) -> String {
+    let failed: Vec<&str> = failed.collect();
+    if failed.is_empty() {
+        "nothing to do".to_owned()
+    } else {
+        format!(
+            "nothing applied: {} could not be planned",
+            failed.join(", ")
+        )
+    }
 }
 
 /// The outcome of an apply as a tree: each module with its state, each step

@@ -142,13 +142,7 @@ impl EngineHost {
     fn inputs(&self, job: &Job) -> buckle_core::Result<Inputs> {
         let Job { revision, ctx } = job;
         let select = match &ctx.select {
-            Some(text) => Some(buckle_core::Filter::new(text.clone()).map_err(|e| {
-                buckle_core::error::wrap_user(
-                    e,
-                    format!("The task selector '{text}' is not a valid filt-rs expression."),
-                    &["Check the selector sent with the plan request, e.g. 'task.tags contains \"network\"'."],
-                )
-            })?),
+            Some(text) => Some(buckle_core::selectors::task_selector(text)?),
             None => None,
         };
         let mut inputs = Inputs::new(

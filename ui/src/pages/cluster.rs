@@ -326,7 +326,7 @@ pub fn cluster_page(props: &Props) -> Html {
             },
         ),
         (
-            "Nodes",
+            "Hosts",
             match spec.as_ref().and_then(|s| s.nodes.clone()) {
                 Some(n) => html! { <code class="mono small">{ n }</code> },
                 None => match spec.as_ref().and_then(|s| s.cluster.clone()) {

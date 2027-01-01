@@ -180,8 +180,9 @@ it takes the [lease](../units/fleet.md#stewards) of that cluster and its scoped 
 secrets. Each session issues it a fresh per-host token for its other calls.
 A server that cannot reach the cluster pins the issuer's `keys`; the executor relays the key set it
 reads inside the cluster (`workload_identity.jwks_url`), which the server keeps under kv
-`trust/<cluster>/jwks` once the token verified against a key it already trusted and the relayed
-set holds that same key, so it follows key rotation without a relay ever adding trust.
+`trust/<cluster>/<issuer>/<digest of the issuer's declaration>/jwks` once the token verified against
+a key it already trusted and the relayed set holds that same key. So it follows key rotation, for
+that cluster and that issuer only, and a changed declaration starts from its own `keys` again.
 
 **Add a cluster** on the Hosts page (or `GET /api/v1/targets/{id}/executor`) renders a Nomad
 executor: a `buckle-executor` job running `ghcr.io/sierrasoftworks/buckle` with a `buckle`

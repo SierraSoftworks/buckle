@@ -199,12 +199,14 @@ async fn a_relayed_key_set_is_learned_only_when_it_holds_the_trusted_key() {
     );
 
     let rotated = jwks(&[&CLUSTER, &ROTATED]);
-    let learned = trust
+    let (key, learned) = trust
         .verify(std::slice::from_ref(&c), &token, Some(&rotated))
         .await
         .unwrap()
         .learn
         .expect("the rotated set is learned");
+
+    assert_eq!(key, learned_key(&c));
 
     // After rotation the cluster signs with the new key the pinned set lacks.
     let after = mint(&ROTATED, "k2", &nomad_claims("buckle-executor"));
@@ -220,6 +222,52 @@ async fn a_relayed_key_set_is_learned_only_when_it_holds_the_trusted_key() {
     };
     let again = trust.verify(&[c], &after, Some(&learned)).await.unwrap();
     assert_eq!(again.learn, None, "nothing new to learn");
+}
+
+/// What one cluster's executor relays says nothing for another of the same
+/// issuer, nor once the issuer is declared with other keys.
+#[test]
+fn learned_keys_are_for_one_cluster_and_one_declaration() {
+    let home = pinned("home", &[&CLUSTER]);
+    let keys = [
+        learned_key(&home),
+        learned_key(&pinned("edge", &[&CLUSTER])),
+        learned_key(&pinned("home", &[&ROTATED])),
+    ];
+    assert_eq!(keys[0], learned_key(&home));
+    assert!(keys[0] != keys[1] && keys[0] != keys[2], "{keys:?}");
+}
+
+/// A cluster's executor is let go of once `served_by` or the issuers no
+/// longer take it, without waiting for it to reconnect.
+#[rstest::rstest]
+#[case::as_it_enrolled(
+    "plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"",
+    "nomad",
+    true
+)]
+#[case::another_job(
+    "plugin.issuer == \"nomad\" && plugin.subject == \"default/other\"",
+    "nomad",
+    false
+)]
+#[case::hosts_only("plugin.host == \"a\"", "nomad", false)]
+#[case::the_issuer_left(
+    "plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"",
+    "k3s",
+    false
+)]
+fn an_executor_serves_only_while_the_repository_takes_it(
+    #[case] served_by: &str,
+    #[case] issuer: &str,
+    #[case] serves: bool,
+) {
+    let fleet = buckle_core::model::FleetConfig::parse(&format!(
+        "version: 3\nfleet:\n  targets:\n    home: {{ driver: nomad, served_by: '{served_by}' }}\n  issuers: {{ {issuer}: {{ jwks: 'http://a' }} }}\n"
+    ))
+    .unwrap();
+    let job = ("nomad", "default/buckle");
+    assert_eq!(takes("home", job, &fleet, None), serves);
 }
 
 #[tokio::test]

@@ -9,14 +9,16 @@
 //!
 //! Keys come from three places: the URL the server fetches (cached for an
 //! hour, refetched at most once a minute for an unknown `kid`), the keys
-//! pinned in the configuration, and keys learned from the executor. An executor relays the key set it reads inside the
-//! cluster; the server learns it only once the token has verified against
-//! a key it already trusted and the relayed set holds that same key, so a
-//! relay can follow the cluster's key rotation but never introduce trust.
+//! pinned in the configuration, and keys learned from the executor. An
+//! executor relays the key set it reads inside the cluster; the server
+//! learns it, for that cluster alone, only once the token has verified
+//! against a key it already trusted and the relayed set holds that same
+//! key. So a relay follows the cluster's key rotation, and could at most
+//! say who else speaks for the cluster it already serves.
 
 use buckle_api::ClusterTrust;
 use buckle_core::engine::Revision;
-use buckle_core::selectors::{PluginIdentity, references};
+use buckle_core::selectors::admits_workload;
 use jsonwebtoken::jwk::{Jwk, JwkSet};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -40,9 +42,55 @@ const ACCEPTED_ALGORITHMS: &[jsonwebtoken::Algorithm] = &[
     jsonwebtoken::Algorithm::EdDSA,
 ];
 
-/// The kv key holding the key set learned for an issuer.
-pub fn learned_key(issuer: &str) -> String {
-    format!("trust/{issuer}/jwks")
+/// Where the key set learned from the executors of one cluster is kept:
+/// what a cluster's executor relays is trusted for that cluster alone, and
+/// only while the issuer is declared as it was.
+pub fn learned_key(c: &Candidate) -> String {
+    use sha2::{Digest, Sha256};
+    let mut declared = Sha256::new();
+    for part in [&c.trust.jwks_url, &c.trust.keys, &c.trust.issuer] {
+        let part = part.as_deref().unwrap_or_default();
+        declared.update((part.len() as u64).to_le_bytes());
+        declared.update(part);
+    }
+    let digest = hex::encode(declared.finalize());
+    format!("trust/{}/{}/{}/jwks", c.cluster, c.issuer, &digest[..16])
+}
+
+/// Whether `host`, an executor inside a cluster, may still serve it: the
+/// job it proved to be is one that the cluster's declaration in `fleet`, or
+/// its `stored` spec when it has none, takes now.
+pub fn still_admitted(
+    host: &crate::store::HostRecord,
+    fleet: &buckle_core::model::FleetConfig,
+    stored: Option<&buckle_api::ClusterSpec>,
+) -> bool {
+    match (host.executor_of(), host.workload()) {
+        (Some(cluster), Some(job)) => takes(cluster, job, fleet, stored),
+        _ => false,
+    }
+}
+
+fn takes(
+    cluster: &str,
+    (issuer, subject): (&str, &str),
+    fleet: &buckle_core::model::FleetConfig,
+    stored: Option<&buckle_api::ClusterSpec>,
+) -> bool {
+    match fleet.fleet.clusters.get(cluster) {
+        Some(declared) => {
+            fleet.fleet.issuers.contains_key(issuer)
+                && declared
+                    .served_by
+                    .as_ref()
+                    .is_some_and(|f| admits_workload(f, issuer, subject))
+        }
+        None => stored.is_some_and(|spec| {
+            spec.trust
+                .as_ref()
+                .is_some_and(|t| t.subjects(spec.kind).iter().any(|s| s == subject))
+        }),
+    }
 }
 
 /// A cluster that might accept a token of an issuer.
@@ -68,23 +116,10 @@ pub enum Accepts {
 }
 
 impl Accepts {
-    /// A selector that reads no `plugin.subject` was not written with the
-    /// jobs of an issuer in mind (`plugin.host != "edge"`), so it lets none
-    /// of them in.
     fn admits(&self, issuer: &str, subject: &str) -> bool {
         match self {
             Accepts::Subjects(subjects) => subjects.iter().any(|s| s == subject),
-            Accepts::Plugins(served_by) => {
-                references(served_by.raw())
-                    .iter()
-                    .any(|k| k == "plugin.subject")
-                    && PluginIdentity {
-                        issuer: Some(issuer.to_owned()),
-                        subject: Some(subject.to_owned()),
-                        ..Default::default()
-                    }
-                    .matches(served_by)
-            }
+            Accepts::Plugins(served_by) => admits_workload(served_by, issuer, subject),
         }
     }
 }
@@ -137,10 +172,10 @@ pub struct Verified {
     pub cluster: String,
     pub issuer: String,
     pub subject: String,
-    /// A key set to remember for the issuer, when the executor relayed one
-    /// that holds the key that verified its token and differs from what
-    /// was learned before.
-    pub learn: Option<String>,
+    /// A key set to remember and where ([`learned_key`]), when the executor
+    /// relayed one that holds the key that verified its token and differs
+    /// from what was learned before.
+    pub learn: Option<(String, String)>,
 }
 
 struct Cached {
@@ -214,7 +249,8 @@ impl WorkloadTrust {
                     cluster: c.cluster.clone(),
                     issuer: c.issuer.clone(),
                     subject,
-                    learn: learnable(relayed, &kid, &jwk, c.learned.as_deref()),
+                    learn: learnable(relayed, &kid, &jwk, c.learned.as_deref())
+                        .map(|keys| (learned_key(c), keys)),
                 })
             }
             _ => Err(format!(

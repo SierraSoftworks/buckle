@@ -393,7 +393,10 @@ impl Harness {
         let now = self.clock.now();
         let (h, method) = (
             host.to_owned(),
-            format!("{}{cluster}", crate::store::WORKLOAD_AUTH_PREFIX),
+            format!(
+                "{}{cluster}|nomad|default/buckle",
+                crate::store::WORKLOAD_AUTH_PREFIX
+            ),
         );
         self.store
             .call(move |db| {
@@ -1258,6 +1261,28 @@ async fn a_units_approval_holds_beside_the_phases(
     assert_eq!(h.applies().is_empty(), asks);
 }
 
+/// Removing a unit is a change to it too: the `approval` it had when it was
+/// last applied holds for that.
+#[tokio::test(start_paused = true)]
+async fn removing_a_unit_waits_for_the_approval_it_asked_for() {
+    let mut h = Harness::new().await;
+    let phases = "  phases:\n    - { name: all, select: 'true' }\n";
+    let other = ("host/other/unit.yaml", "");
+    let web = ("host/web/unit.yaml", "approval: required\n");
+    h.revision_with("r1", phases, "", &[web, other]).await;
+    h.revision_with("r2", phases, "", &[other]).await;
+    h.enrol("a", "web").await;
+    h.script("a", |s| s.host_changes = Some(vec!["web".into()]));
+    h.store
+        .call(|db| db.hosts().set_applied_revision("a", "r1"))
+        .await
+        .unwrap();
+    h.connect("a", Some("r1"));
+    let id = h.start("r2").await;
+    h.wait_state(&id, RolloutState::AwaitingApproval).await;
+    assert!(h.applies().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failing_baseline_holds_the_host_until_forced() {
     let mut h = Harness::new().await;
@@ -1894,13 +1919,7 @@ async fn a_module_rollback_during_bake_fails_the_host_and_pauses() {
     let a = host(&hosts, "a");
     assert_eq!(a.state, HostPhase::Failed);
     assert_eq!(a.runtime.failed_module.as_deref(), Some("web"));
-    assert!(
-        a.runtime
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("module(s) web")
-    );
+    assert!(a.runtime.error.as_deref().unwrap().contains("unit(s) web"));
     assert_eq!(a.result.as_ref().unwrap()["kind"], "module_rollback");
 }
 
@@ -3926,6 +3945,11 @@ impl Harness {
     }
 }
 
+/// Puts revision `id` back in the 2.x layout, as a 2.x server left it.
+fn as_2x(h: &Harness, id: &str) {
+    std::fs::write(h.revisions.dir(id).join("buckle.yaml"), "version: 2\n").unwrap();
+}
+
 /// A host update that changes neither status nor effective labels (a notes
 /// edit) re-sends nothing; a label change pushes the update and re-sends
 /// what is in flight.
@@ -3982,6 +4006,25 @@ async fn a_host_update_resends_in_flight_work_only_when_labels_or_status_change(
     assert_eq!(updates.len(), 1, "the label change reaches the agent");
     let (_, hosts) = h.wait_state(&id, RolloutState::Completed).await;
     assert_eq!(host(&hosts, "a").state, HostPhase::Healthy);
+}
+
+/// A rollout that had completed stays so when its revision cannot be loaded
+/// any more: only the stage that waited for stragglers closes.
+#[tokio::test(start_paused = true)]
+async fn a_completed_rollout_stays_completed_when_its_revision_cannot_load() {
+    let mut h = Harness::new().await;
+    h.revision("r1", "  phases:\n    - { name: web, select: 'true' }\n")
+        .await;
+    h.enrol("a", "web").await;
+    h.connect("a", None);
+    let id = h.start("r1").await;
+    h.wait_state(&id, RolloutState::Completed).await;
+    as_2x(&h, "r1");
+    h.restart_with_fresh_cache().await;
+    let (r, _) = h.snapshot(&id).await;
+    assert_eq!(r.state, RolloutState::Completed);
+    assert!(!r.runtime.stragglers_open);
+    assert_eq!(r.runtime.end_reason, None);
 }
 
 /// A live rollout whose revision cannot be loaded at start-up is ended as
@@ -4774,8 +4817,13 @@ async fn a_cluster_is_staged_between_its_nodes_modules_and_applied_through_an_ex
 #[tokio::test(start_paused = true)]
 async fn an_in_cluster_executor_serves_only_its_cluster() {
     let mut h = Harness::new().await;
+    let inside = NOMAD_CLUSTER.replace(
+        "plugin.labels.tier == \"nomad\"",
+        "plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"",
+    );
+    assert_ne!(inside, NOMAD_CLUSTER);
     let other = format!(
-        "{NOMAD_CLUSTER}    lab-nomad: {{ driver: nomad, served_by: 'plugin.host == \"lab-1\"' }}\n"
+        "{inside}    lab-nomad: {{ driver: nomad, served_by: 'plugin.host == \"lab-1\"' }}\n  issuers: {{ nomad: {{ jwks: 'http://nomad:4646/jwks' }} }}\n"
     );
     h.revision_with("r1", ONE_PHASE_ALL, &other, FLAT).await;
     h.enrol("n1", "nomad").await;
@@ -7514,6 +7562,44 @@ enum Restarted {
     BakingOnAnEarlierVersion,
     /// On the previous version, with its store put back.
     Restored,
+}
+
+/// Upgraded from 2.x by a commit in the old layout, which nothing can plan
+/// any more: the rollout that ends with the server's own placement is
+/// complete, since the server is up, and any other is aborted in a sentence.
+#[rstest::rstest]
+#[case::all_but_itself_done(false)]
+#[case::others_still_to_do(true)]
+#[tokio::test(start_paused = true)]
+async fn the_upgrade_from_2x_ends_its_own_rollout(#[case] others: bool) {
+    let mut h = self_hosted().await;
+    let silent = if others { "postgres" } else { "app" };
+    h.script("n1", |s| s.silent_workload = Some(silent.into()));
+    h.connect("n1", None);
+    let id = h.start("r1").await;
+    h.wait(&id, "the last apply", |_, rows| {
+        placement(rows, CLUSTER, silent).state == HostPhase::Applying
+    })
+    .await;
+    as_2x(&h, "r1");
+    h.restart_with_fresh_cache().await;
+    let (r, rows) = h.snapshot(&id).await;
+    let reason = r.runtime.end_reason.clone().unwrap_or_default();
+    if others {
+        assert_eq!(r.state, RolloutState::Aborted);
+        assert!(
+            reason.contains("Buckle 2") && reason.len() < 200,
+            "{reason}"
+        );
+    } else {
+        assert_eq!((r.state, reason.as_str()), (RolloutState::Completed, ""));
+        assert_eq!(placement(&rows, CLUSTER, "app").state, HostPhase::Healthy);
+        let stable = h
+            .store
+            .call(|db| db.kv().get(crate::store::kv::keys::STABLE_REVISION))
+            .await;
+        assert_eq!(stable.unwrap().as_deref(), Some("r1"));
+    }
 }
 
 /// The server that restarts during its own placement settles the row:

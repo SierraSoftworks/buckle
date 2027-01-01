@@ -375,12 +375,14 @@ struct TerraformSpec {
     timeouts: StackTimeouts,
 }
 
-/// What becomes of a key that 2.x wrote in `unit.yaml`, `unit.yaml` or
-/// `unit.yaml` and a `unit.yaml` does not take where it stands.
+/// What becomes of a key that 2.x wrote in a unit's own file (`module.yaml`,
+/// say) and a `unit.yaml` does not take where it stands.
 pub(crate) fn moved_key(key: &str) -> Option<&'static str> {
     Some(match key {
         "name" => "remove it, since the folder names the unit",
-        "tags" => "write each as one of the `labels`, read as `unit.labels.*`",
+        "tags" => {
+            "write each as a label, `tags: [edge]` as `labels: { edge: true }`, read as `unit.labels.edge`"
+        }
         "runner" => "remove it; the unit runs on the `terraform` target its `when` selects",
         "watch" => "`watch: { drift: … }` is now `drift: { every: … }`",
         "tasks" | "handlers" | "actions" | "facts" | "disrupts" | "resources" | "namespace"
@@ -395,7 +397,31 @@ fn parse<S: for<'de> Deserialize<'de> + Default>(
     unit: &UnitId,
     yaml: &str,
 ) -> crate::Result<Unit<S>> {
-    let empty = serde_yaml::from_str(yaml).is_ok_and(|v: serde_yaml::Value| v.is_null());
+    let read: Result<serde_yaml::Value, _> = serde_yaml::from_str(yaml);
+    if let Some(twice) = read.as_ref().err().and_then(repeated) {
+        return Err(refuse(unit, &twice));
+    }
+    let empty = read.as_ref().is_ok_and(|v| v.is_null());
+    let read = read.unwrap_or_default();
+    if let Some(policy) = read.get("removal").and_then(|r| r.get("policy")) {
+        let new = match policy.as_str() {
+            Some("leave") => "keep",
+            _ => "remove",
+        };
+        return Err(refuse(
+            unit,
+            &format!("`removal: {{ policy: … }}` is now `removal: {new}`"),
+        ));
+    }
+    if read
+        .get("spec")
+        .is_some_and(|s| !s.is_mapping() && !s.is_null())
+    {
+        return Err(refuse(
+            unit,
+            "`spec` holds the driver's own keys, as in `spec: { tasks: […] }`",
+        ));
+    }
     serde_yaml::from_str(if empty { "{}" } else { yaml }).map_err(|e| {
         let text = brief(&e.to_string());
         let moved = text.split_once("unknown field `").and_then(|(_, rest)| {
@@ -407,6 +433,14 @@ fn parse<S: for<'de> Deserialize<'de> + Default>(
             None => refuse(unit, &text),
         }
     })
+}
+
+/// Says so when `error` is about a key that is written twice, of which YAML
+/// readers would take the last without a word.
+pub(crate) fn repeated(error: &serde_yaml::Error) -> Option<String> {
+    let text = error.to_string();
+    text.contains("duplicate entry with key")
+        .then(|| text.replace("duplicate entry with key", "writes twice the key"))
 }
 
 /// `text` without the advice an error inside it (a selector's) brings along.
@@ -481,6 +515,9 @@ fn handler(raw: &str) -> Result<String, String> {
         None => Ok(raw.to_owned()),
         Some((unit, name)) => match unit.strip_prefix("host/") {
             Some(id) => Ok(format!("{id}:{name}")),
+            None if unit.contains('/') => Err(format!(
+                "`notify` names '{raw}', and only host units have handlers"
+            )),
             None => Err(format!(
                 "`notify` names the handler '{raw}' of another unit; write that unit's path, as in `host/{unit}:{name}`"
             )),

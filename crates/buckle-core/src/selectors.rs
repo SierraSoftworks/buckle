@@ -85,6 +85,62 @@ pub fn references(raw: &str) -> Vec<String> {
     out
 }
 
+static WORD: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"[A-Za-z_0-9][A-Za-z0-9_.:/-]*(\s*\()?").expect("static regex compiles")
+});
+
+/// The words of a selector that stand alone where a key would (`groups` in
+/// `groups contains "x"`), which no context has.
+fn bare_words(raw: &str) -> Vec<String> {
+    const LANGUAGE: &[&str] = &[
+        "true",
+        "false",
+        "null",
+        "contains",
+        "in",
+        "startswith",
+        "endswith",
+        "like",
+        "matches",
+        "contains_cs",
+        "in_cs",
+        "startswith_cs",
+        "endswith_cs",
+        "like_cs",
+    ];
+    WORD.captures_iter(&QUOTED.replace_all(raw, "\"\""))
+        .filter(|c| c.get(1).is_none())
+        .map(|c| c[0].to_owned())
+        .filter(|w| !w.contains('.') && !w.starts_with(|c: char| c.is_ascii_digit()))
+        .filter(|w| !LANGUAGE.contains(&w.as_str()))
+        .collect()
+}
+
+/// The text literals of a selector, without their quotes.
+pub(crate) fn literals(raw: &str) -> Vec<String> {
+    QUOTED
+        .find_iter(raw)
+        .map(|m| m.as_str()[1..m.len() - 1].to_owned())
+        .collect()
+}
+
+/// Whether `served_by` lets in the job or service account `subject` of the
+/// fleet's `issuer`. It has to name both: one that would also take another
+/// subject, or the same subject of any issuer, was not written for this one
+/// (`plugin.host != "edge"`) and lets it in by accident.
+pub fn admits_workload(served_by: &crate::Filter, issuer: &str, subject: &str) -> bool {
+    const NOBODY: &str = "\u{0}";
+    let takes = |issuer: &str, subject: &str| {
+        PluginIdentity {
+            issuer: Some(issuer.to_owned()),
+            subject: Some(subject.to_owned()),
+            ..Default::default()
+        }
+        .matches(served_by)
+    };
+    takes(issuer, subject) && !takes(issuer, NOBODY) && !takes(NOBODY, subject)
+}
+
 /// What a selector decides, and so what it may read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectorUse<'a> {
@@ -95,10 +151,39 @@ pub enum SelectorUse<'a> {
     Trust { reserved: &'a [String] },
 }
 
+/// A selector over the tasks of a run (`--select`), refused when it reads a
+/// key that does not exist.
+pub fn task_selector(raw: &str) -> crate::Result<filt_rs::Filter> {
+    const ADVICE: &[&str] = &[
+        "Example: --select 'task.tags contains \"network\"', or --select 'unit.path == \"host/web\"'.",
+    ];
+    let filter = filt_rs::Filter::new(raw).map_err(|e| {
+        crate::error::wrap_user(
+            e,
+            format!("The selector '{raw}' is not a valid filt-rs expression."),
+            ADVICE,
+        )
+    })?;
+    match selector_problems(raw, SelectorUse::Select).as_slice() {
+        [] => Ok(filter),
+        problems => Err(crate::error::user(
+            format!("The selector '{raw}' {}.", problems.join("; ")),
+            ADVICE,
+        )),
+    }
+}
+
 /// Why each key that `raw` reads is not one it can, in words that follow
 /// the selector's name. Such a key is always null, so the selector would
 /// quietly match nothing, or everything once negated.
 pub fn selector_problems(raw: &str, used: SelectorUse<'_>) -> Vec<String> {
+    let bare = bare_words(raw).into_iter().map(|word| {
+        let example = match used {
+            SelectorUse::Select => "`target.groups` or `unit.labels.tier`",
+            SelectorUse::Trust { .. } => "`plugin.host` or `plugin.tags`",
+        };
+        format!("reads `{word}`, which does not exist: keys are written in full, as in {example}, and text goes in quotes")
+    });
     references(raw)
         .iter()
         .filter_map(|key| {
@@ -146,6 +231,7 @@ pub fn selector_problems(raw: &str, used: SelectorUse<'_>) -> Vec<String> {
             };
             (!known).then(|| format!("reads `{key}`, which does not exist"))
         })
+        .chain(bare)
         .collect()
 }
 
@@ -812,6 +898,11 @@ mod tests {
     #[case::old_kind("cluster.kind == \"nomad\"", Some("now `target.driver`"))]
     #[case::old_name("workload.name == \"a\"", Some("now `unit.id`"))]
     #[case::a_typo("target.label.x == 1", Some("does not exist"))]
+    #[case::a_bare_word("!(groups contains \"x\") && 1 < 2", Some("reads `groups`"))]
+    #[case::words_of_the_language(
+        "!(target.groups contains \"x\") && target.id in [\"a b\"] && target.facts.n > 1.5 && true",
+        None
+    )]
     #[case::trust_only("plugin.host == \"a\"", Some("only `served_by`"))]
     fn a_selector_says_which_of_its_names_are_wrong(
         #[case] raw: &str,
@@ -826,6 +917,7 @@ mod tests {
 
     #[rstest]
     #[case::fine(r#"plugin.host == "a" || plugin.labels.Zone == "home""#, None)]
+    #[case::a_bare_word("zone != \"public\"", Some("reads `zone`"))]
     #[case::unreserved("plugin.labels.role == \"x\"", Some("fleet.labels.reserved"))]
     #[case::a_target("target.labels.zone == \"x\"", Some("decides trust"))]
     #[case::old("host.id == \"a\"", Some("plugin.host"))]

@@ -413,7 +413,7 @@ describe("every page renders in demo mode", () => {
     // A module with drift starts open, tagging each resource for cleanup or not.
     const swappiness = page.locator("#units .run-step[data-resource='sysctl.param[vm.swappiness]']");
     await swappiness.waitFor();
-    assert.match(await swappiness.textContent(), /forget only/);
+    assert.match(await swappiness.textContent(), /keep/);
     // Each check reads once, with a mark per recent rollout.
     const nomad = page.locator('#units tr[data-module="nomad"]');
     if ((await page.locator('#units tr[data-detail-of="nomad"]').count()) === 0) await nomad.click();

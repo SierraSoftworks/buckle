@@ -35,6 +35,11 @@ pub trait Source: Send + Sync {
 
     /// Lists files under `path` (relative), recursively, as relative paths.
     async fn list(&self, path: &Path) -> crate::Result<Vec<PathBuf>>;
+
+    /// Whether `path` is there, for a source that can say without reading.
+    fn has(&self, _path: &Path) -> Option<bool> {
+        None
+    }
 }
 
 /// A [`Source`] over a directory on disk.
@@ -104,6 +109,10 @@ impl Source for DirSource {
         }
         out.sort();
         Ok(out)
+    }
+
+    fn has(&self, path: &Path) -> Option<bool> {
+        Some(self.resolve(path).is_ok_and(|p| p.exists()))
     }
 }
 

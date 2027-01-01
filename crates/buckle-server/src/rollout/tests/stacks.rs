@@ -429,6 +429,19 @@ async fn a_removed_stack_is_let_go_of(#[case] removal: &str, #[case] destroys: b
     let state = br#"{"serial":1,"lineage":"l","meta":{},"encrypted_data":"x"}"#.to_vec();
     h.states.write("dns", state, false).await.unwrap();
 
+    // Its row follows whichever revision was synced last; what it last
+    // applied is what counts.
+    let other = if destroys { "" } else { "removal: purge\n" };
+    let stale = format!("{}{other}", DNS.1);
+    h.revision_with("r0", PHASES, RUNNERS, &[(DNS.0, &stale), TF])
+        .await;
+    let r0 = h.revisions.load("r0").await.unwrap();
+    let now = h.clock.now();
+    h.store
+        .call(move |db| crate::targets::sync_declared(db, &r0, now))
+        .await
+        .unwrap();
+
     h.script("web-1", |s| s.unchanged = false);
     h.script("pi-1", |s| s.target_digest = Some("destroy".into()));
     h.revision_with("r2", PHASES, RUNNERS, &[]).await;

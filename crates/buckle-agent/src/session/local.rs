@@ -392,7 +392,7 @@ impl Shared {
                 let tree = facts.tree.clone();
                 self.remember_facts(facts).await;
                 tracing::info!(digest = %plan.digest.short(), changes = plan.changes(), "planned for a local caller");
-                let exit_code = if plan.is_empty() { 0 } else { 2 };
+                let exit_code = plan.exit_code();
                 run.tell(Event::Plan {
                     plan: Box::new(plan),
                     facts: tree,
@@ -603,6 +603,7 @@ impl Shared {
         }
         self.ensure_secrets(revision, &rev).await;
         let whole = select.is_none();
+        let waive = rev.waivers(&waive)?;
         let mut ctx = self.context(revision, select, waive, false).await;
         ctx.drift = true;
         let catching_up = !resumed.is_empty();
@@ -628,7 +629,7 @@ impl Shared {
                     })
                     .await;
             }
-            return Ok(0);
+            return Ok(plan.exit_code());
         }
         tracing::info!(digest = %plan.digest.short(), changes = plan.changes(), "applying for a local caller");
         let outcome = self

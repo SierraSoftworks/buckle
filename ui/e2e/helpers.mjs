@@ -113,7 +113,9 @@ export async function offered(split) {
   const toggle = s.locator(".yi-split-button__toggle");
   if (!(await toggle.count())) return { face, menu: [] };
   await toggle.click();
-  const menu = (await s.getByRole("menuitem").allTextContents()).map((t) => t.trim());
+  const items = s.getByRole("menuitem");
+  await items.first().waitFor();
+  const menu = (await items.allTextContents()).map((t) => t.trim());
   await s.page().keyboard.press("Escape");
   return { face, menu };
 }

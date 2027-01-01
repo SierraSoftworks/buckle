@@ -640,6 +640,28 @@ impl Plan {
         self.changes() == 0 && self.removals.is_empty()
     }
 
+    /// The units that are selected but could not be planned. Applying the
+    /// plan fails for each, so a plan without changes that has any is not
+    /// a host in its desired state.
+    pub fn failed(&self) -> impl Iterator<Item = &str> {
+        self.indeterminate
+            .iter()
+            .filter(|i| i.plan_error)
+            .map(|i| i.module.as_str())
+    }
+
+    /// The exit code of a command that only plans: 1 when a unit could not
+    /// be planned, 2 when something would change, 0 when nothing would.
+    pub fn exit_code(&self) -> i32 {
+        if self.failed().next().is_some() {
+            1
+        } else if self.is_empty() {
+            0
+        } else {
+            2
+        }
+    }
+
     /// Whether any step (a deferred module's preview included) deletes
     /// something or any removal will run.
     pub fn is_destructive(&self) -> bool {

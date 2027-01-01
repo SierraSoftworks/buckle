@@ -104,7 +104,7 @@ pub(super) fn load(root: &Path, config: StackConfig) -> LoadedStack {
     while let Some((from, source)) = queue.pop() {
         let Some(path) = resolve(&from, &source).filter(|p| root.join(p).is_dir()) else {
             declared.problems.push(format!(
-                "{} uses the unit '{source}', which is not a directory of this repository",
+                "{} uses the Terraform module '{source}', which is not a directory of this repository",
                 from.to_string_lossy().replace('\\', "/")
             ));
             continue;

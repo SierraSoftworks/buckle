@@ -34,6 +34,7 @@ pub mod validate;
 mod tests;
 
 pub use context::{host_labels, layer_vars_over, merged_labels, render_vars};
+pub use legacy::is_old_layout;
 pub use planner::action_step_key;
 pub use stack_inputs::{StackInputs, hcl_string};
 pub use stacks::{LoadedStack, Variable, VariableForm, stack_context};
@@ -87,6 +88,47 @@ impl Revision {
     /// The module with this name, if the revision has one.
     pub fn module(&self, name: &str) -> Option<&LoadedModule> {
         self.modules.iter().find(|m| m.config.name == name)
+    }
+
+    /// The unit of a host that a command names, by its path (`host/web`) or
+    /// by its id alone.
+    pub fn host_unit(&self, name: &str) -> crate::Result<&LoadedModule> {
+        self.module(name.strip_prefix("host/").unwrap_or(name))
+            .ok_or_else(|| {
+                crate::error::user(
+                    format!("There is no unit named '{name}' in this configuration."),
+                    &["Check the unit's name; `buckle plan` lists the units selected for this host."],
+                )
+            })
+    }
+
+    /// The health checks to waive, as reports name them (`UNIT/CHECK`), from
+    /// what an operator typed (`host/UNIT/CHECK` too). One that no unit
+    /// declares is refused: it would waive nothing.
+    pub fn waivers(&self, typed: &[String]) -> crate::Result<Vec<String>> {
+        let known = |name: &str| {
+            name.split_once('/').is_some_and(|(unit, check)| {
+                self.module(unit)
+                    .is_some_and(|m| m.config.health.iter().any(|h| h.display_name() == check))
+            })
+        };
+        typed
+            .iter()
+            .map(|name| {
+                let name = name.trim();
+                let short = name.strip_prefix("host/").unwrap_or(name);
+                [name, short]
+                    .into_iter()
+                    .find(|n| known(n))
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        crate::error::user(
+                            format!("There is no health check '{name}' to waive."),
+                            &["Write it as `buckle health` lists it: UNIT/CHECK."],
+                        )
+                    })
+            })
+            .collect()
     }
 
     /// The workload with this name, if the revision has one.

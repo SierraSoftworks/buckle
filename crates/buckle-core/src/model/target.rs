@@ -140,6 +140,32 @@ pub(super) struct Targets {
 
 /// Sorts the targets by driver. A scoped target takes what it leaves out
 /// from the cluster it is a part of.
+/// What became of a key that 2.x wrote under `fleet`, a cluster, a runner, a
+/// secret or an identity.
+pub(super) fn moved_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "clusters" | "runners" => "is now part of `fleet.targets`, each with its `driver`",
+        "stacks" | "state_key" => "is now `fleet.state.key`",
+        "kind" => "is now `driver`",
+        "executors" => "is now `served_by`, over `plugin.*`",
+        "nodes" => "is now `hosts`",
+        "hosts" => "is now `allow`, over `plugin.*`",
+        "trust" => "is now an entry of `fleet.issuers`, named in `served_by`",
+        "api" | "ui" | "identity" | "cluster" | "namespaces" | "watch" | "pools"
+        | "maintenance" | "parallel" | "env" => "goes under `spec`",
+        _ => return None,
+    })
+}
+
+/// Why `name` cannot be a target's: ids, paths and addresses hold it.
+fn name_problem(name: &str) -> Option<&'static str> {
+    let valid = name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    (!valid).then_some("cannot name a target; use letters, digits, '-', '_' and '.', starting with a letter or digit")
+}
+
 pub(super) fn sort(targets: IndexMap<String, TargetDecl>) -> crate::Result<Targets> {
     let fail = |name: &str, why: String| {
         crate::error::user(
@@ -150,6 +176,19 @@ pub(super) fn sort(targets: IndexMap<String, TargetDecl>) -> crate::Result<Targe
     let mut out = Targets::default();
     let mut specs: IndexMap<String, (ClusterDecl, bool, bool)> = IndexMap::new();
     for (name, decl) in targets {
+        if let Some(problem) = name_problem(&name) {
+            return Err(fail(&name, problem.to_owned()));
+        }
+        if let Some((key, _)) = decl
+            .labels
+            .iter()
+            .find(|(_, v)| !(v.is_string() || v.is_bool() || v.is_number()))
+        {
+            return Err(fail(
+                &name,
+                format!("has the label '{key}', which is not a string, number or boolean"),
+            ));
+        }
         let driver: Driver = decl
             .driver
             .parse()

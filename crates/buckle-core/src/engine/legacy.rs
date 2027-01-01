@@ -26,6 +26,17 @@ static OUTPUT: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"\bstacks\s*(?:\.\w|\[)"#).expect("static regex compiles")
 });
 
+const OLD_LAYOUT: &str =
+    "This repository is in the layout of Buckle 2, which Buckle 3 does not read.";
+
+/// A change that this many units need is listed once, for all of them.
+const SHARED: usize = 3;
+
+/// Whether `error` refuses a repository for its 2.x layout.
+pub fn is_old_layout(error: &crate::Error) -> bool {
+    error.message().starts_with(OLD_LAYOUT)
+}
+
 /// The error for a repository that is still in the old layout, or has parts
 /// that are; `None` when it has none.
 pub(super) fn refusal(root: &Path, fleet: &str) -> Option<crate::Error> {
@@ -46,9 +57,30 @@ pub(super) fn refusal(root: &Path, fleet: &str) -> Option<crate::Error> {
 
     let mut out = String::new();
     section(&mut out, "buckle.yaml", fleet_changes(&yaml, fleet));
-    for (path, manifest, driver) in &units {
-        let (title, changes) = unit_changes(root, path, manifest, *driver);
-        section(&mut out, &title, changes);
+    let changes: Vec<(String, Vec<String>)> = units
+        .iter()
+        .map(|(path, manifest, driver)| unit_changes(root, path, manifest, *driver))
+        .collect();
+    let mut shared: indexmap::IndexMap<&str, usize> = indexmap::IndexMap::new();
+    for change in changes.iter().flat_map(|(_, c)| c) {
+        *shared.entry(change).or_default() += 1;
+    }
+    shared.retain(|_, units| *units >= SHARED);
+    section(
+        &mut out,
+        "In every unit that has it",
+        shared.keys().map(|c| (*c).to_owned()).collect(),
+    );
+    for (title, changes) in &changes {
+        let own: Vec<String> = changes
+            .iter()
+            .filter(|c| !shared.contains_key(c.as_str()))
+            .cloned()
+            .collect();
+        let _ = write!(out, "\n{title}\n");
+        for change in own {
+            let _ = writeln!(out, "  - {change}");
+        }
     }
     for id in super::loader::folders(&root.join("terraform")) {
         if !root.join("terraform").join(&id).join("unit.yaml").is_file() && !id.starts_with('_') {
@@ -76,10 +108,7 @@ pub(super) fn refusal(root: &Path, fleet: &str) -> Option<crate::Error> {
         }
     }
     Some(crate::error::user(
-        format!(
-            "This repository is in the layout of Buckle 2, which Buckle 3 does not read. What has to change:\n{}",
-            out.trim_end()
-        ),
+        format!("{OLD_LAYOUT} What has to change:\n{}", out.trim_end()),
         &[
             "Move it in one commit, as https://buckle.sierrasoftworks.com/operations/upgrading.html#from-2-x-to-3-0 describes, and run `buckle validate` again.",
         ],
@@ -157,7 +186,7 @@ fn unit_changes(
         }
     });
     let mut out = vec![format!("`{manifest}` is now `unit.yaml`")];
-    if root.join(path).join("files").is_dir() {
+    if driver != Driver::Terraform && root.join(path).join("files").is_dir() {
         out.push("what is in `files/` goes beside it".to_owned());
     }
     let keys = yaml.as_mapping().into_iter().flatten();
@@ -265,7 +294,7 @@ fn old_names(text: &str, yaml: &Value) -> Vec<String> {
             continue;
         };
         match key {
-            "when" | "select" | "nodes" => read(source),
+            "when" | "select" | "nodes" | "expr" => read(source),
             "executors" | "hosts" => trusted.extend(
                 references(source)
                     .into_iter()
@@ -310,7 +339,7 @@ fn old_names(text: &str, yaml: &Value) -> Vec<String> {
     {
         let at = lines(&|l| OUTPUT.is_match(l));
         out.push(format!(
-            "{at}`stacks.NAME.outputs.KEY` is now `units['terraform/NAME'].outputs.KEY`"
+            "{at}`stacks.NAME.outputs.KEY` is now `units['terraform/NAME'].outputs.KEY`; put a value that holds it in double quotes"
         ));
     }
     out

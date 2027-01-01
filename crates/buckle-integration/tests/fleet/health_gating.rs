@@ -190,7 +190,7 @@ async fn a_check_failing_through_settle_during_bake_fails_the_host_and_breaches_
     assert!(
         row.error
             .as_deref()
-            .is_some_and(|e| e.contains("bake regression") || e.contains("rolled module(s) app")),
+            .is_some_and(|e| e.contains("bake regression") || e.contains("rolled unit(s) app")),
         "{:?}",
         row.error
     );
