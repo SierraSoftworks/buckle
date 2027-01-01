@@ -872,14 +872,28 @@ fn audit_noun(kind: TargetKind) -> &'static str {
 
 /// The resources a target converged to, from the plans that put each of its
 /// placements where it is (the first of them that names one: the newest), or
-/// where none is recorded yet, from its latest healthy row.
-fn resources(db: &crate::store::Db<'_>, target: &str) -> buckle_core::Result<Vec<ResourceSummary>> {
-    let placements = db.placements().of(target)?;
+/// where none is recorded yet, from its latest healthy row. Those of `unit`
+/// (its name) alone when that is given.
+fn resources(
+    db: &crate::store::Db<'_>,
+    target: &str,
+    unit: Option<&str>,
+) -> buckle_core::Result<Vec<ResourceSummary>> {
+    let placements = match unit {
+        Some(unit) => db.placements().named(target, unit)?,
+        None => db.placements().of(target)?,
+    };
+    if placements.is_empty() && db.placements().count_of(target)? > 0 {
+        return Ok(Vec::new());
+    }
+    let path = placements.first().filter(|_| unit.is_some());
     let placed: HashMap<&str, &PlacementRecord> = placements
         .iter()
         .filter_map(|p| Some((p.unit.split_once('/')?.1, p)))
         .collect();
-    let mut rows = db.rollouts().rows_behind(target)?;
+    let mut rows = db
+        .rollouts()
+        .rows_behind(target, path.map(|p| p.unit.as_str()))?;
     if placed.is_empty() {
         rows.extend(db.rollouts().latest_healthy_for_host(target)?);
     }
@@ -897,6 +911,7 @@ fn resources(db: &crate::store::Db<'_>, target: &str) -> buckle_core::Result<Vec
                 let placement = placed.get(resource.module.as_str());
                 let by = placement.map(|p| p.rollout.as_deref());
                 if !placed.is_empty() && by != Some(Some(row.rollout.as_str()))
+                    || unit.is_some_and(|unit| *unit != *resource.module)
                     || !seen.insert(resource.clone())
                 {
                     continue;
@@ -1002,30 +1017,66 @@ async fn stored_report(
     Ok(report)
 }
 
-async fn host_detail(state: Data, _: Authenticated, path: web::Path<String>) -> ApiResult {
+/// The most units a target has for its detail to say all there is of each.
+const WHOLE_DETAIL: u32 = 200;
+
+/// How many failing units a partial detail gives the checks of.
+const PARTIAL_CHECKS: usize = 50;
+
+/// `?unit=NAME`: what a target's detail says of one of its units.
+#[derive(Deserialize, Default)]
+struct UnitQuery {
+    #[serde(default)]
+    unit: Option<String>,
+}
+
+async fn host_detail(
+    state: Data,
+    _: Authenticated,
+    path: web::Path<String>,
+    query: web::Query<UnitQuery>,
+) -> ApiResult {
     let id = path.into_inner();
+    let unit = query.into_inner().unit.filter(|u| !u.is_empty());
+    let only = unit.clone();
     let summary = summary_or_404(&state, &id).await?;
     let lookup = id.clone();
-    let (paused_units, facts, resources, runs, health, checks, drift, latest, record) = state
+    let (paused_units, facts, units, runs, health, mut drift, latest, record) = state
         .store
         .read(move |db| {
+            let only = only.as_deref();
+            let partial = only.is_none() && db.placements().count_of(&lookup)? > WHOLE_DETAIL;
+            let (resources, checks) = match partial {
+                true => {
+                    let mut checks = Vec::new();
+                    let failing = db.health().failing_units(&lookup)?;
+                    for unit in failing.iter().take(PARTIAL_CHECKS) {
+                        checks.extend(db.health().checks(&lookup, Some(unit))?);
+                    }
+                    (Vec::new(), checks)
+                }
+                false => (
+                    resources(db, &lookup, only)?,
+                    db.health().checks(&lookup, only)?,
+                ),
+            };
             Ok((
                 db.paused().of(&lookup)?,
                 db.hosts().latest_facts(&lookup)?,
-                resources(db, &lookup)?,
+                (partial, resources, checks),
                 // Newest first, the run in progress included.
                 db.runs().page(&lookup, None, 20)?.0,
                 db.health().for_host(&lookup, 100)?,
-                db.health().checks(&lookup, None)?,
                 db.drift().for_host(&lookup)?,
                 db.runs().latest_for_host(&lookup)?,
                 db.hosts().target(&lookup)?,
             ))
         })
         .await?;
+    let (partial, resources, health_checks) = units;
     let (facts, facts_at) = facts.unzip();
     let facts = facts.unwrap_or_default();
-    let actions = match record.as_ref().map(|r| (r, r.applied_revision.as_deref())) {
+    let mut actions = match record.as_ref().map(|r| (r, r.applied_revision.as_deref())) {
         Some((record, Some(revision))) => match state.revisions.load(revision).await {
             Ok(rev) => crate::actions::list(&rev, record, &facts),
             Err(_) => Vec::new(),
@@ -1036,16 +1087,26 @@ async fn host_detail(state: Data, _: Authenticated, path: web::Path<String>) -> 
         Some(run) => Some(stored_report(&state, run).await?),
         None => None,
     };
-    let (workloads, executors) = cluster_view(&state, &summary, &facts).await;
+    let (mut workloads, executors) = cluster_view(&state, &summary, &facts).await;
+    if partial {
+        workloads.clear();
+        actions.clear();
+    }
+    if let Some(unit) = &unit {
+        workloads.retain(|w| w.name == *unit);
+        actions.retain(|a| a.module == *unit);
+        drift.retain(|d| d.module == *unit);
+    }
     Ok(HttpResponse::Ok().json(HostDetail {
         summary,
         facts: Arc::unwrap_or_clone(facts),
         facts_at,
+        partial,
         resources,
         drift,
         recent_runs: runs.into_iter().map(|r| run_dto(&state, r)).collect(),
         health_results: health.into_iter().map(health_dto).collect(),
-        health_checks: checks,
+        health_checks,
         latest_run,
         workloads,
         executors,
@@ -1146,7 +1207,7 @@ async fn host_facts(state: Data, _: Authenticated, path: web::Path<String>) -> A
 async fn host_state(state: Data, _: Authenticated, path: web::Path<String>) -> ApiResult {
     let id = path.into_inner();
     summary_or_404(&state, &id).await?;
-    let converged = state.store.read(move |db| resources(db, &id)).await?;
+    let converged = state.store.read(move |db| resources(db, &id, None)).await?;
     Ok(HttpResponse::Ok().json(converged))
 }
 

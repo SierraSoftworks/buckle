@@ -2,6 +2,8 @@
 //! sign-in against an in-process identity provider (wiremock) that serves
 //! discovery and a JWKS for an RSA key generated here.
 
+mod scale;
+
 use super::*;
 use crate::clock::TokioClock;
 use crate::config::{OidcConfig, WebConfig};

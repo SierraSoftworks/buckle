@@ -1,11 +1,11 @@
 //! Converts persisted rollout records into the `buckle-api` DTOs the UI reads.
 
-use super::model::{HostPhase, HostRuntime, PhaseRuntime, RolloutHostRecord, RolloutRecord};
+use super::model::{HostPhase, PhaseRuntime, RolloutHostRecord, RolloutRecord};
 use crate::store::{ApprovalRecord, Db, PlanDoc, Progress};
 use buckle_api::RolloutNodeState as NodeState;
 use buckle_api::{
     AuditEntry, PlanGroup, RolloutDetail, RolloutEvent, RolloutHost, RolloutPhase, RolloutSummary,
-    Stands, State, Status, TargetKind,
+    Stands, State, Status,
 };
 use buckle_core::model::{ApprovalPolicy, Parallelism};
 use std::borrow::Cow;

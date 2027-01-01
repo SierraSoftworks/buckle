@@ -2626,6 +2626,7 @@ fn cluster_detail(host: &HostSummary, now: DateTime<Utc>) -> HostDetail {
         .find(|r| r.local.is_none())
         .map(|r| super::runs::report_for(&host.id, r, now));
     HostDetail {
+        partial: false,
         summary: host.clone(),
         facts: json!({"cluster": {"kind": "nomad", "nodes": if home { 8 } else { 0 }}}),
         facts_at: home.then(|| now - Duration::minutes(2)),
@@ -2883,6 +2884,7 @@ pub fn host_detail(host: &HostSummary, now: DateTime<Utc>) -> HostDetail {
         }
     }
     HostDetail {
+        partial: false,
         summary: host.clone(),
         facts: if pending {
             json!({"os": {"family": "debian"}, "net": {"hostname": host.id}})
@@ -2912,6 +2914,7 @@ pub(super) fn stack_record(
 ) -> HostDetail {
     let recent_runs = super::runs::summaries(&summary, now);
     HostDetail {
+        partial: false,
         latest_run: recent_runs
             .first()
             .map(|r| super::runs::report_for(&summary.id, r, now)),

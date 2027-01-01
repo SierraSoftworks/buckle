@@ -838,6 +838,7 @@ mod tests {
         )]);
         report.host = "pi-1".into();
         let mut detail = HostDetail {
+            partial: false,
             summary: host("pi-1", HealthSummary::Healthy),
             facts: serde_json::Value::Null,
             facts_at: None,

@@ -495,8 +495,8 @@ impl Controller {
     ) -> Vec<((String, String), Option<Status>)> {
         // Of a unit in several rollouts, the newest under way has the say.
         let several = self.live.len() > 1;
-        let mut words: BTreeMap<(String, String), ((bool, usize), Option<Status>)> =
-            BTreeMap::new();
+        type Said = ((bool, usize), Option<Status>);
+        let mut words: BTreeMap<(String, String), Said> = BTreeMap::new();
         if !self
             .live
             .iter()

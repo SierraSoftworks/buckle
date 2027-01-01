@@ -202,15 +202,7 @@ pub fn cluster_status(
             buckle_core::engine::selected_workloads(r, &ctx).len() as u32
         })
         .unwrap_or_default();
-    let mut failing: Vec<String> = db
-        .health()
-        .current(&host.id)?
-        .into_iter()
-        .filter(|c| c.required && c.status == "fail")
-        .map(|c| c.module)
-        .collect();
-    failing.sort();
-    failing.dedup();
+    let failing = db.health().failing_units(&host.id)?;
 
     // Modules started and not finished in the run in progress, each with
     // its latest progress message.

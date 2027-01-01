@@ -197,6 +197,16 @@ impl<'c> HealthEvents<'c> {
             .map_err(db_error)
     }
 
+    /// The units of `host` that a required check fails on now, by name.
+    pub fn failing_units(&self, host: &str) -> Result<Vec<String>> {
+        let mut query = self
+            .conn
+            .prepare_cached("SELECT DISTINCT module FROM health WHERE host = ?1 AND until IS NULL AND required AND status = 'fail' ORDER BY module")
+            .map_err(db_error)?;
+        let rows = query.query_map([host], |r| r.get(0));
+        rows.and_then(Iterator::collect).map_err(db_error)
+    }
+
     /// Forgets rows that ended before `cutoff`, and all but the newest
     /// [`HEALTH_KEPT`] ended rows of a check; how many went.
     pub fn prune(&self, cutoff: DateTime<Utc>) -> Result<usize> {
@@ -290,10 +300,14 @@ impl<'c> HealthEvents<'c> {
     pub fn checks(&self, host: &str, module: Option<&str>) -> Result<Vec<HostCheck>> {
         let read_at = self.read_at(host)?;
         // The index has each check's rows together.
-        let rows = self.select(
-            "WHERE host = ?1 AND (?2 IS NULL OR module = ?2) ORDER BY module, check_name, at DESC, id DESC",
-            params![host, module],
-        )?;
+        let by_check = "ORDER BY module, check_name, at DESC, id DESC";
+        let rows = match module {
+            Some(module) => self.select(
+                &format!("WHERE host = ?1 AND module = ?2 {by_check}"),
+                [host, module],
+            )?,
+            None => self.select(&format!("WHERE host = ?1 {by_check}"), [host])?,
+        };
         let current: HashSet<(String, String)> = rows
             .iter()
             .filter(|r| r.until.is_none())

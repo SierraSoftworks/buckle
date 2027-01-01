@@ -211,6 +211,11 @@ pub struct HostDetail {
     /// The facts tree.
     pub facts: serde_json::Value,
     pub facts_at: Option<DateTime<Utc>>,
+    /// It has too many units to say all there is of each at once: this is
+    /// without their resources, workloads and actions, and with the checks
+    /// of failing ones only. `?unit=NAME` gives all of one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     pub resources: Vec<ResourceSummary>,
     pub recent_runs: Vec<RunSummary>,
     pub health_results: Vec<HealthResultDto>,

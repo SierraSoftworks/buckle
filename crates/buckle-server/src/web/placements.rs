@@ -122,7 +122,7 @@ pub struct SinceQuery {
 /// begun from an older copy of the database.
 fn epoch() -> &'static str {
     static EPOCH: OnceLock<String> = OnceLock::new();
-    EPOCH.get_or_init(|| hex::encode(uuid::Uuid::new_v4().as_bytes()[..4].to_vec()))
+    EPOCH.get_or_init(|| hex::encode(&uuid::Uuid::new_v4().as_bytes()[..4]))
 }
 
 /// `GET /changes`.

@@ -97,26 +97,24 @@ async fn a_hand_edit_is_reported_as_drift_and_repaired_where_its_unit_approves(
     };
     assert_eq!(host.file(APP_CONF), Some(app));
 
-    // The drift pass's health results are the host's between-rollout health.
-    let health = eventually("drift-scope health results", WAIT, async || {
-        let results: Vec<HealthResultDto> = world
-            .api()
-            .try_get("/api/v1/hosts/drift-1/health")
-            .await
-            .ok_or("unavailable")?;
-        results
-            .iter()
-            .any(|r| r.scope == "drift")
-            .then_some(results.clone())
-            .ok_or(format!("{results:?}"))
+    // Each pass reads the health between rollouts too: what reads as before
+    // is not written again, and the host says when it was last read.
+    let read_at = async || {
+        let host: HostDetail = world.api().get("/api/v1/hosts/drift-1").await;
+        host.summary.health_at
+    };
+    let before = read_at().await;
+    eventually("another reading of its checks", WAIT, async || {
+        (read_at().await > before)
+            .then_some(())
+            .ok_or(format!("last read at {before:?}"))
     })
     .await;
-    let drift: Vec<&HealthResultDto> = health.iter().filter(|r| r.scope == "drift").collect();
-    assert!(
-        drift
-            .iter()
-            .all(|r| r.module == "app" && r.check == "healthy" && r.status == "pass"),
-        "{drift:?}"
+    let health: Vec<HealthResultDto> = world.api().get("/api/v1/hosts/drift-1/health").await;
+    assert_eq!(health.len(), 1, "{health:?}");
+    assert_eq!(
+        (&*health[0].module, &*health[0].check, &*health[0].status),
+        ("app", "healthy", "pass")
     );
     world.shutdown().await;
 }

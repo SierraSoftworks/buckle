@@ -453,6 +453,9 @@ pub fn cluster_page(props: &Props) -> Html {
                 <DriftPanel target={c.id.clone()} drift={d.drift.clone()} {now} on_repair={admin.then(|| repairs.open.clone())}
                     subtitle="Changed outside Buckle since the revision was applied" />
             }
+            if d.partial {
+                <p class="muted" data-testid="partial">{ "This cluster has too many workloads to show what each one manages here. Open one under Workloads for that." }</p>
+            }
             <ModulesPanel detail={d.clone()} cluster=true on_action={on_action.clone()} on_check_drift={on_check_drift.clone()} newest={newest.clone()} picked={(*picked).clone()}
                 on_pause={admin.then(|| unit_pause.on_ask.clone())} reachable={can_act}
                 on_pick={{ let picked = picked.clone(); Callback::from(move |run| picked.set(run)) }} />

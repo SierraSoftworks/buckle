@@ -78,6 +78,22 @@ impl<'c> Placements<'c> {
         self.select("WHERE target = ?1 ORDER BY unit", [target])
     }
 
+    /// The units called `name` on `target`.
+    pub fn named(&self, target: &str, name: &str) -> Result<Vec<PlacementRecord>> {
+        self.select(
+            "WHERE target = ?1 AND substr(unit, instr(unit, '/') + 1) = ?2 ORDER BY unit",
+            [target, name],
+        )
+    }
+
+    /// How many units there are on `target`.
+    pub fn count_of(&self, target: &str) -> Result<u32> {
+        self.conn
+            .prepare_cached("SELECT COUNT(*) FROM placements WHERE target = ?1")
+            .and_then(|mut q| q.query_row([target], |r| r.get(0)))
+            .map_err(db_error)
+    }
+
     /// Writes what it last applied.
     pub fn put(&self, record: &PlacementRecord) -> Result<()> {
         self.conn

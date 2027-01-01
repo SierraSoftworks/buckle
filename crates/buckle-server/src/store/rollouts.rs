@@ -7,7 +7,7 @@ use crate::rollout::model::HostPhase;
 pub use crate::rollout::model::{RolloutHostRecord, RolloutRecord};
 use buckle_api::{ChangeCounts, RolloutState};
 use buckle_core::Result;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 
 /// Repository over `rollouts` and `rollout_hosts`.
 pub struct Rollouts<'c> {
@@ -605,16 +605,24 @@ impl Rollouts<'_> {
             .transpose()
     }
 
-    /// The rows that put `host`'s placements where they are, newest first.
-    pub fn rows_behind(&self, host: &str) -> Result<Vec<RolloutHostRecord>> {
+    /// The rows that put `host`'s placements where they are (that of `unit`,
+    /// a path, alone when given), newest first.
+    pub fn rows_behind(&self, host: &str, unit: Option<&str>) -> Result<Vec<RolloutHostRecord>> {
+        let only = match unit {
+            Some(_) => " AND p.unit = ?2",
+            None => "",
+        };
         let mut stmt = self
             .conn
             .prepare_cached(&format!(
-                "SELECT {H_COLUMNS} FROM rollout_hosts WHERE rowid IN ({ROWS_BEHIND} AND p.target = ?1) AND state IN ('healthy', 'rolled_back') ORDER BY updated_at DESC, rowid DESC"
+                "SELECT {H_COLUMNS} FROM rollout_hosts WHERE rowid IN ({ROWS_BEHIND} AND p.target = ?1{only}) AND state IN ('healthy', 'rolled_back') ORDER BY updated_at DESC, rowid DESC"
             ))
             .map_err(db_error)?;
         let rows = stmt
-            .query_map(params![host], h_row)
+            .query_map(
+                params_from_iter([Some(host), unit].into_iter().flatten()),
+                h_row,
+            )
             .map_err(db_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db_error)?;
