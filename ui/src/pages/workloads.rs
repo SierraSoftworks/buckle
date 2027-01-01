@@ -125,7 +125,7 @@ pub fn workloads() -> Html {
                         on_change={on_show} />
                 </div>
                 if all.is_empty() {
-                    <Empty title="No workloads" message="Workloads appear once a cluster's revision selects them: add workloads/NAME/workload.yaml." />
+                    <Empty title="No workloads" message="Workloads appear once a cluster's revision selects them: add nomad/NAME/unit.yaml or kubernetes/NAME/unit.yaml." />
                 } else if rows.is_empty() {
                     <Empty title="No workloads match" message="Clear the search or show all." />
                 } else {

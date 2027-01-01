@@ -69,7 +69,7 @@ pub fn schedule_page(props: &Props) -> Html {
 
 fn summary(d: &ScheduleDetail, now: DateTime<Utc>) -> Html {
     let s = &d.schedule;
-    let noun = if s.workload { "Workload" } else { "Module" };
+    let noun = if s.workload { "Workload" } else { "Unit" };
     facts_list(vec![
         (
             "Action",

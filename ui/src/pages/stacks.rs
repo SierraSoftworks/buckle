@@ -77,7 +77,7 @@ pub fn stacks() -> Html {
         (None, None) => html! { <Loading label="Loading stacks…" /> },
         (Some(list), _) if list.stacks.is_empty() => html! {
             <Empty title="No stacks"
-                message="A Terraform root module becomes a stack with a stack.yaml beside it, under stacks/NAME." />
+                message="A Terraform root module becomes a stack with a unit.yaml beside it, under terraform/NAME." />
         },
         (Some(list), _) => {
             let rows: Vec<&StackSummary> = list

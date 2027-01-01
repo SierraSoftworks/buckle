@@ -104,11 +104,11 @@ pub fn run_action(props: &RunActionProps) -> Html {
     let listed_error = offered.error.as_ref().map(|e| e.to_string());
 
     html! {
-            <Confirm title="Run a module action across hosts" confirm_label={label} danger={confirm}
+            <Confirm title="Run a unit's action across hosts" confirm_label={label} danger={confirm}
                 note=true note_required={confirm} note_placeholder="Why, for the audit log"
                 busy={*busy} error={(*error).clone().or(listed_error)} {on_confirm} {on_cancel}>
                 <yewi::Field label="Targets">
-        <yewi::TextInput mono=true placeholder={"every host offering the action, or a selector: host.labels.role == \"web\""} value={(*selector).clone()} on_input={on_selector} />
+        <yewi::TextInput mono=true placeholder={"every host offering the action, or a selector: target.labels.role == \"web\""} value={(*selector).clone()} on_input={on_selector} />
     </yewi::Field>
                 <yewi::Field label="Action">
                     <yewi::NativeSelect on_change={on_pick} disabled={actions.is_empty()}
@@ -116,7 +116,7 @@ pub fn run_action(props: &RunActionProps) -> Html {
                         options={actions.iter().map(|f| (AttrValue::from(fleet_key(f)), AttrValue::from(format!("{} · {}", f.action.module, f.action.label)))).collect::<std::rc::Rc<[_]>>()} />
                 </yewi::Field>
                 if actions.is_empty() && !offered.loading {
-                    <p class="muted">{ "No host the selector matches offers a module action." }</p>
+                    <p class="muted">{ "No host the selector matches offers a unit's action." }</p>
                 }
                 if let Some(f) = &current {
                     if let Some(d) = &f.action.description { <p>{ d.clone() }</p> }

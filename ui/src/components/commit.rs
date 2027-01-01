@@ -123,7 +123,8 @@ pub fn commit_card(props: &CommitCardProps) -> Html {
         </span>
     });
     let sizes = [
-        c.modules.map(|m| count(m as usize, "module", "modules")),
+        c.modules
+            .map(|m| count(m as usize, "host unit", "host units")),
         c.workloads
             .filter(|w| *w > 0)
             .map(|w| count(w as usize, "workload", "workloads")),

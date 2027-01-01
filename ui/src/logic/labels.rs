@@ -30,7 +30,7 @@ pub struct RowError {
 }
 
 /// Whether a label key is one filt-rs selectors can address as
-/// `host.labels.<key>`: letters, digits, `_`, `-`, `.` and `/`, starting
+/// `target.labels.<key>`: letters, digits, `_`, `-`, `.` and `/`, starting
 /// with a letter or digit.
 pub fn valid_key(key: &str) -> bool {
     let mut chars = key.chars();

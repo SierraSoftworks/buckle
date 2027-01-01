@@ -88,7 +88,7 @@ pub fn clusters() -> Html {
         (Some(f), _) if f.clusters.is_empty() => (
             html! {
                 <Empty title="No clusters"
-                    message="Declare one under fleet.clusters in buckle.yaml, or add a Nomad cluster the repository does not declare.">
+                    message="Declare one as a nomad or kubernetes target under fleet.targets in buckle.yaml, or add a Nomad cluster the repository does not declare.">
                     if auth.is_admin() {
                         <Button kind={Kind::Primary} onclick={add.clone()}>{ "Add a cluster…" }</Button>
                     }
@@ -186,7 +186,7 @@ pub fn steward_cell(
             </> }
         }
         None => {
-            html! { <span class="muted" title="No connected agent its executors selector matches holds its lease.">{ "none yet" }</span> }
+            html! { <span class="muted" title="No connected agent its served_by selector matches holds its lease.">{ "none yet" }</span> }
         }
     }
 }

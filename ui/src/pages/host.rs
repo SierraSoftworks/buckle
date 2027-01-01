@@ -245,7 +245,7 @@ pub fn host_page(props: &Props) -> Html {
             action_items(
                 &crate::logic::pause::runnable(&d.actions, &d.paused_units),
                 &on_action,
-                Some("Module actions"),
+                Some("Unit actions"),
             )
         } else {
             Vec::new()
@@ -389,7 +389,7 @@ pub fn host_page(props: &Props) -> Html {
                 let newest = newest.clone();
                 Callback::from(move |run: String| {
                     picked.set((Some(&run) != newest.as_ref()).then_some(run));
-                    if let Some(el) = crate::util::window().document().and_then(|d| d.get_element_by_id("modules")) {
+                    if let Some(el) = crate::util::window().document().and_then(|d| d.get_element_by_id("units")) {
                         el.scroll_into_view();
                     }
                 })

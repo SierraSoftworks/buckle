@@ -20,7 +20,7 @@ pub const PLAN_DNS: &str = "9d41b7e2c5f8a0b3d6e9f1c4a7b0d3e6f9a2c5b8d1e4f7a0b3c6
 
 /// The host that runs them all.
 const RUNNER: &str = "pi-1";
-const SELECTOR: &str = "host.id in [\"pi-1\", \"nas-1\"]";
+const SELECTOR: &str = "plugin.host in [\"pi-1\", \"nas-1\"]";
 
 /// A resource's type and address, what happens to it, and its diff (or for
 /// a create, what it makes).
@@ -361,7 +361,7 @@ pub fn settled_row(mut entry: RolloutHost) -> RolloutHost {
 }
 
 fn site(site: Site, now: DateTime<Utc>) -> StackDetail {
-    let needs = vec!["stack:dns".to_owned()];
+    let needs = vec!["terraform/dns".to_owned()];
     let Some(age) = site.applied else {
         let mut s = summary(site.name, site.description, 0, now);
         s.applied_revision = None;

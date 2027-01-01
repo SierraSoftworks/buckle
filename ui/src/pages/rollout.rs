@@ -1108,7 +1108,7 @@ fn dialog(
             <Confirm title={format!("Continue {host} with checks waived")} confirm_label={format!("Waive {} and continue", count(checks.len(), "check", "checks"))}
                 danger=true note=true acknowledge={AttrValue::from("I understand these checks still run and report, but no longer count for this host in this rollout.")}
                 {busy} {error} on_confirm={confirm} on_cancel={close.clone()}>
-                <p>{ "Retries the host with these failing checks waived, so the run proceeds past the module and finishes the rest:" }</p>
+                <p>{ "Retries the host with these failing checks waived, so the run proceeds past the unit and finishes the rest:" }</p>
                 <ul class="confirm__facts">{ for checks.iter().map(|c| html! { <li class="mono">{ c.clone() }</li> }) }</ul>
             </Confirm>
         },

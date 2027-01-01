@@ -753,7 +753,7 @@ fn failed(start: DateTime<Utc>, now: DateTime<Utc>) -> RunReport {
                 "apt-cache policy nomad lists 1.9.3 and 1.9.4 only",
             ],
             &[
-                "Pin nomad to a version the repository still serves in modules/nomad/module.yaml, or keep 1.9.2 in a local mirror.",
+                "Pin nomad to a version the repository still serves in host/nomad/unit.yaml, or keep 1.9.2 in a local mirror.",
                 "Until then pi-5 runs nomad 1.9.3 with the stable revision's configuration: a mix of revisions.",
             ],
         ),
@@ -803,7 +803,7 @@ fn failed(start: DateTime<Utc>, now: DateTime<Utc>) -> RunReport {
                 "the running kernel (6.1.21-v8+) was built without BTF type information",
             ],
             &[
-                "Upgrade pi-5's kernel to the one the other Pis run, or select the module only where target.facts.kernel.btf is true.",
+                "Upgrade pi-5's kernel to the one the other Pis run, or select the unit only where target.facts.kernel.btf is true.",
             ],
         ),
     );
@@ -1105,7 +1105,7 @@ fn generic(host: &str, s: &RunSummary, now: DateTime<Utc>) -> RunReport {
         .map(|i| RemovalReport {
             resource: format!("common/file.copy[/etc/buckle/legacy-{i}.conf]"),
             kind: "file.copy".into(),
-            summary: format!("delete /etc/buckle/legacy-{i}.conf (module no longer declares it)"),
+            summary: format!("delete /etc/buckle/legacy-{i}.conf (unit no longer declares it)"),
             state: StepState::Changed,
             caution: false,
             error: None,

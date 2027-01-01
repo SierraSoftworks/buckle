@@ -29,6 +29,13 @@ pub fn stack_target(name: &str) -> String {
     format!("{STACK_PREFIX}{name}")
 }
 
+/// The driver and id of the unit a `needs` entry names (`nomad/grey@home`);
+/// `None` for a group.
+pub fn need_unit(entry: &str) -> Option<(&str, &str)> {
+    let unit = entry.split_once('@').map_or(entry, |(unit, _)| unit);
+    unit.split_once('/')
+}
+
 const STACK_PREFIX: &str = "stack:";
 
 /// The cluster a placement runs on, `None` for a host or cluster row.
@@ -111,6 +118,13 @@ pub fn tally(units: &[&RolloutHost], adjective: &str, names: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_need_names_a_unit_or_a_group() {
+        assert_eq!(need_unit("host/docker"), Some(("host", "docker")));
+        assert_eq!(need_unit("nomad/grey@home"), Some(("nomad", "grey")));
+        assert_eq!(need_unit("group:core"), None);
+    }
 
     fn unit(host: &str, workload: Option<&str>, changes: Option<u32>) -> RolloutHost {
         let mut h: RolloutHost = serde_json::from_value(serde_json::json!({

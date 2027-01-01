@@ -304,7 +304,7 @@ pub fn readers_text(readers: &[StackReader]) -> String {
 pub fn reader_kind(kind: StackReaderKind) -> &'static str {
     match kind {
         StackReaderKind::Stack => "stack",
-        StackReaderKind::Module => "module",
+        StackReaderKind::Module => "host unit",
         StackReaderKind::Workload => "workload",
     }
 }

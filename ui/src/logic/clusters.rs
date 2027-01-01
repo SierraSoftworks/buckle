@@ -581,7 +581,7 @@ mod tests {
     fn a_target_says_what_it_waits_for() {
         let held = buckle_api::RolloutWait {
             kind: buckle_api::RolloutWaitKind::Needs,
-            reason: "needs module:nomad: waiting for pi-1".into(),
+            reason: "needs host/nomad: waiting for pi-1".into(),
         };
         let cases = [
             // The server holds it for something it needs.

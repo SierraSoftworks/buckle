@@ -399,10 +399,10 @@ pub fn cluster_page(props: &Props) -> Html {
             if d.executors.is_empty() {
                 <p class="muted small">{ match spec.as_ref().and_then(|s| s.executors.clone()) {
                     Some(sel) => html! { <>{ "No active agent matches " }<code class="mono">{ sel }</code>{ ": nothing can apply its workloads or run its actions." }</> },
-                    None => html! { "It declares no executors selector: nothing can apply its workloads or run its actions." },
+                    None => html! { "It declares no served_by selector: nothing can apply its workloads or run its actions." },
                 } }</p>
             } else {
-                <p class="muted small">{ "The agents its executors selector matches. One holds its lease at a time: it watches the cluster and runs its workloads and actions." }</p>
+                <p class="muted small">{ "The agents its served_by selector matches. One holds its lease at a time: it watches the cluster and runs its workloads and actions." }</p>
                 <ul class="cluster-executors__list">
                     { for d.executors.iter().map(|e| {
                         let host = by_id.get(e.as_str()).copied();

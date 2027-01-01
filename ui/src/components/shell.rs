@@ -89,7 +89,7 @@ pub fn shell(props: &ShellProps) -> Html {
     };
     let docs = html! {
         <SidebarItem href={NavTarget::href(DOCS_URL).external()} icon={yi::BOOK_OPEN}
-            attrs={yewi::attrs! { "title" => "Modules, tasks, the command line and runbooks" }}>
+            attrs={yewi::attrs! { "title" => "Units, tasks, the command line and runbooks" }}>
             { "Documentation" }
         </SidebarItem>
     };

@@ -719,7 +719,7 @@ pub fn active_rollout(now: DateTime<Utc>) -> RolloutDetail {
                 c.step = 1;
                 c.waiting = Some(buckle_api::RolloutWait {
                     kind: buckle_api::RolloutWaitKind::Needs,
-                    reason: "needs module:nomad: waiting for lab-1, lab-3".into(),
+                    reason: "needs host/nomad: waiting for lab-1, lab-3".into(),
                 });
                 c
             },
@@ -1227,7 +1227,7 @@ fn plan_doc(host: &str, digest: &str, grey: bool, nomad: bool) -> PlanView {
     if nomad {
         modules.push(ModuleView {
             module: "nomad".into(),
-            needs: vec!["tailscale".into(), "docker".into()],
+            needs: vec!["host/tailscale".into(), "host/docker".into()],
             steps: vec![
                 step(
                     "nomad",
@@ -1288,7 +1288,7 @@ fn plan_doc(host: &str, digest: &str, grey: bool, nomad: bool) -> PlanView {
             removal(
                 "file.template",
                 "/var/www/grey/config.yaml",
-                "module no longer selected · delete file (content still matches what Buckle wrote)",
+                "unit no longer selected · delete file (content still matches what Buckle wrote)",
                 true,
                 false,
                 Some(OLD_REV),
@@ -1341,8 +1341,8 @@ fn plan_doc(host: &str, digest: &str, grey: bool, nomad: bool) -> PlanView {
         held: vec![],
         indeterminate: vec![],
         skipped: vec![
-            "backup: host.groups contains \"storage\"".into(),
-            "caddy: host.labels.role == \"edge\"".into(),
+            "backup: target.groups contains \"storage\"".into(),
+            "caddy: target.labels.role == \"edge\"".into(),
         ],
         warnings: if grey {
             vec![
@@ -1476,7 +1476,7 @@ fn workload_plan(cluster: &str) -> PlanView {
             },
             ModuleView {
                 module: "atuin".into(),
-                needs: vec!["postgresql".into()],
+                needs: vec!["nomad/postgresql".into()],
                 steps: vec![
                     step(
                         "atuin",
@@ -1516,7 +1516,7 @@ fn workload_plan(cluster: &str) -> PlanView {
         deferred: vec![],
         held: vec![],
         indeterminate: vec![],
-        skipped: vec!["grafana: cluster.labels.site == \"lab\"".into()],
+        skipped: vec!["grafana: target.labels.site == \"lab\"".into()],
         warnings: vec![],
     }
 }
@@ -1795,7 +1795,7 @@ pub fn rollouts(now: DateTime<Utc>) -> Vec<RolloutDetail> {
         action_rollout(
             "c41d7e2a9f0b4e6c",
             ("caddy", "reload", "Reload caddy"),
-            Some("module:caddy"),
+            Some("host/caddy"),
             RolloutState::Completed,
             (3, 3, 0),
             "Alice Operator <alice@example.com>",
@@ -1806,7 +1806,7 @@ pub fn rollouts(now: DateTime<Utc>) -> Vec<RolloutDetail> {
             action_rollout(
                 "5e2a9d4c7b1f3a60",
                 ("packages", "upgrade-reboot", "Upgrade packages and reboot"),
-                Some("host.groups contains \"home\""),
+                Some("target.groups contains \"home\""),
                 RolloutState::Completed,
                 (4, 4, 0),
                 "schedule:weekly-upgrades",
@@ -1819,7 +1819,7 @@ pub fn rollouts(now: DateTime<Utc>) -> Vec<RolloutDetail> {
             action_rollout(
                 "8d0c6b2e4f9a1c37",
                 ("packages", "upgrade-reboot", "Upgrade packages and reboot"),
-                Some("host.groups contains \"home\""),
+                Some("target.groups contains \"home\""),
                 RolloutState::Completed,
                 (4, 3, 1),
                 "schedule:weekly-upgrades",
@@ -1831,7 +1831,7 @@ pub fn rollouts(now: DateTime<Utc>) -> Vec<RolloutDetail> {
         action_rollout(
             "9b3f0c5d1e7a4b28",
             ("grafana", "restart", "Restart"),
-            Some("workload:grafana"),
+            Some("nomad/grafana"),
             RolloutState::Aborted,
             (2, 1, 1),
             "Bob Builder <bob@example.com>",
@@ -2011,7 +2011,7 @@ pub fn schedules(
                 action: "upgrade-reboot".into(),
                 label: Some("Upgrade packages and reboot".into()),
                 workload: false,
-                selector: Some("host.groups contains \"home\"".into()),
+                selector: Some("target.groups contains \"home\"".into()),
                 approval: "auto".into(),
                 window_seconds: 7200,
                 next_at: Some(now + Duration::days(4) + Duration::hours(18)),
@@ -2080,8 +2080,8 @@ pub fn revisions(now: DateTime<Utc>) -> Vec<RevisionSummary> {
         false,
     );
     rejected.validation_errors = vec![
-        "modules/tailscale/module.yaml:14:9: unknown field `tag`, expected one of `tags`, `accept_routes`, `advertise_routes`.".into(),
-        "modules/tailscale/module.yaml: health check `tailscale/status` refers to fact `tailscale.backend_state`, which no fact provider registers.".into(),
+        "host/tailscale/unit.yaml is not valid: spec: unknown field `task`, expected one of `tasks`, `handlers`, `actions`, `disrupts`, `facts` at line 14 column 3.".into(),
+        "host/tailscale/unit.yaml: health check `tailscale/status` refers to fact `tailscale.backend_state`, which no fact provider registers.".into(),
     ];
     vec![
         r(
@@ -2133,7 +2133,7 @@ pub fn revisions(now: DateTime<Utc>) -> Vec<RevisionSummary> {
         r(
             OLD_REV,
             "Alice Operator <alice@example.com>",
-            "grey: retire the uptime module",
+            "grey: retire the uptime unit",
             Duration::days(12),
             RevisionStatus::Valid,
             None,
@@ -2207,7 +2207,7 @@ pub fn audit(now: DateTime<Utc>) -> Vec<AuditEntry> {
             "revision.valid",
             "success",
             Some(&OLDEST_REV[..7]),
-            "Revision 0aa1b2c validated (10 modules).",
+            "Revision 0aa1b2c validated (10 units).",
             None,
         ),
         e(
@@ -2473,27 +2473,29 @@ pub fn clusters(now: DateTime<Utc>) -> Vec<HostSummary> {
                 failing: Vec::new(),
             }
         };
-    let nomad =
-        |description: &str, api: &str, ui: Option<&str>, nodes: &str| buckle_api::ClusterSpec {
+    let nomad = |description: &str, api: &str, ui: Option<&str>, nodes: &str, executors: &str| {
+        buckle_api::ClusterSpec {
             kind: buckle_api::ClusterKind::Nomad,
             description: description.into(),
             api: Some(api.into()),
             ui: ui.map(Into::into),
             nodes: Some(nodes.into()),
-            executors: Some(nodes.into()),
+            executors: Some(executors.into()),
             identity: buckle_api::ClusterSpec::default_identity(),
             cluster: None,
             scope: Default::default(),
             trust: None,
             watch: None,
-        };
+        }
+    };
     let mut home = cluster(
         "home-nomad",
         nomad(
             "The home Nomad cluster.",
             "http://127.0.0.1:4646",
             Some("https://nomad.home.example:4646"),
-            "host.groups contains \"nomad\"",
+            "target.groups contains \"nomad\"",
+            "plugin.tags contains \"tag:nomad-server\"",
         ),
         true,
         &[("site", "home"), ("cluster", "home")],
@@ -2521,7 +2523,8 @@ pub fn clusters(now: DateTime<Utc>) -> Vec<HostSummary> {
             "",
             "https://nomad.lab.example:4646",
             None,
-            "host.labels.site == \"lab\"",
+            "target.labels.site == \"lab\"",
+            "plugin.labels.site == \"lab\"",
         ),
         false,
         &[("site", "lab")],
@@ -2557,7 +2560,7 @@ fn cluster_detail(host: &HostSummary, now: DateTime<Utc>) -> HostDetail {
             workload(
                 "atuin",
                 "Shell history sync.",
-                &["postgresql"],
+                &["nomad/postgresql"],
                 &["variable", "job"],
             ),
             workload("paste", "Pastebin.", &[], &["job"]),

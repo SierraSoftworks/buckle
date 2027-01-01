@@ -71,7 +71,7 @@ pub(super) fn modules_panel(props: &ModulesProps) -> Html {
     let (one, many) = if cluster {
         ("workload", "workloads")
     } else {
-        ("module", "modules")
+        ("unit", "units")
     };
     let d = &props.detail;
     let shown = props.picked.clone().or_else(|| props.newest.clone());
@@ -152,15 +152,15 @@ pub(super) fn modules_panel(props: &ModulesProps) -> Html {
         run.map(|r| r.removals.iter().collect()).unwrap_or_default();
     let body = if rows.is_empty() {
         if cluster {
-            html! { <Empty title="No workloads" message="The revision selects no workloads for this cluster. Add workloads/NAME/workload.yaml whose `when` matches it." /> }
+            html! { <Empty title="No workloads" message="The revision selects no workloads for this cluster. Add a unit of its driver, such as nomad/NAME/unit.yaml, whose `when` matches it." /> }
         } else {
-            html! { <Empty title="Nothing managed yet" message="Modules appear once a revision has been applied." /> }
+            html! { <Empty title="Nothing managed yet" message="Units appear once a revision has been applied." /> }
         }
     } else {
         html! {
             <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true class="table--workloads" attrs={yewi::attrs! { "data-testid" => many }}>
                     <thead><tr>
-                        <th scope="col">{ if cluster { "Workload" } else { "Module" } }</th>
+                        <th scope="col">{ if cluster { "Workload" } else { "Unit" } }</th>
                         <th scope="col">{ "Health" }</th>
                         <th scope="col">{ if older { "This run" } else { "Latest run" } }</th>
                         <th scope="col">{ "Resources" }</th>
@@ -217,7 +217,7 @@ pub(super) fn modules_panel(props: &ModulesProps) -> Html {
         }
     };
     html! {
-        <Panel title={if cluster { "Workloads" } else { "Modules" }} id={many}
+        <Panel title={if cluster { "Workloads" } else { "Units" }} id={many}
             {subtitle} actions={html! { <>{ back.unwrap_or_default() }{ picker }</> }}>
             { head }
             { body }
