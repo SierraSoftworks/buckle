@@ -2,14 +2,16 @@
 //! the rollout and its own actions.
 
 use buckle_api::{
-    HostRolloutState, HostSummary, PlanGroup, RolloutDetail, RolloutHost, RolloutPhase, TargetKind,
+    HostRolloutState, HostSummary, PlanGroup, RolloutDetail, RolloutHost, RolloutPhase, Status,
+    TargetKind,
 };
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 
 use super::{Ask, Scope, baking, earlier_running, failed, finished_state, tone_of_event};
 use crate::components::plan::body as plan_body;
-use crate::components::unit_card::unit_head;
+use crate::components::ui::StatusLine;
+use crate::components::unit_card::{offline, unit_head};
 use crate::components::{
     Changes, ErrorBlock, ErrorState, Kind, Loading, MenuItem, Pill, RunReportView, Segmented,
     SplitButton,
@@ -22,7 +24,7 @@ use crate::logic::pipeline::{CheckStanding, host_checks};
 use crate::logic::plan::{attempt_options, host_tally};
 use crate::logic::ticker::{Ticker, of_target};
 use crate::logic::tone::{
-    Tone, host_error_headline, host_error_tone, host_state_label, host_state_tone,
+    Tone, host_error_headline, host_error_tone, host_state_label, standing_now, tone_of,
 };
 use crate::logic::units;
 
@@ -220,15 +222,16 @@ pub(super) fn target_pane(props: &TargetPaneProps) -> Html {
     html! {
         <div class="target-pane" data-testid="rollout-target" data-target={units::key(h)}>
             <div class="target-pane__head">
-                { unit_head(h, props.target.as_ref(), props.now) }
+                { unit_head(h, props.now) }
                 if props.admin && !units::settled(h) {
                     <SplitButton items={target_menu(&props.detail, h, &props.on_ask)} small=true
                         menu_label={format!("More actions for {}", units::name(h))} testid="host-actions" />
                 }
             </div>
+            <StatusLine of={beside_error(h, props.target.as_ref())} />
             <ErrorBlock error={h.error_detail.clone()} raw={h.error.clone().map(AttrValue::from)} tone={host_error_tone(h)}
                 actions={replan.unwrap_or_default()} />
-            { for standing(h).into_iter().map(|(tone, text)| html! {
+            { for standing(h).into_iter().chain(offline(h, props.target.as_ref())).map(|(tone, text)| html! {
                 <p class={classes!("target-pane__why", tone.class())}>{ text }</p>
             }) }
             { phase.map(|p| checks(p, h)).unwrap_or_default() }
@@ -297,7 +300,7 @@ fn checks(phase: &RolloutPhase, h: &RolloutHost) -> Html {
         <ul class="tip-checks target-pane__checks" data-testid="target-checks" aria-label={format!("Health gate of {}", phase.name)}>
             { for checks.into_iter().filter(|(_, s)| *s != CheckStanding::Pending).map(|(check, standing)| html! {
                 <li data-check={check.clone()}>
-                    <Pill tone={standing.tone()} label={standing.label()} />
+                    <Pill state={standing.state()} label={standing.label()} />
                     <span class="mono">{ check }</span>
                 </li>
             }) }
@@ -305,14 +308,26 @@ fn checks(phase: &RolloutPhase, h: &RolloutHost) -> Html {
     }
 }
 
+/// How the target stands, less its error, which has a block of its own.
+fn beside_error(h: &RolloutHost, target: Option<&HostSummary>) -> Status {
+    let repeats = |e: String| h.standing.message.contains(e.trim_end_matches('.'));
+    let message = match h.state {
+        _ if !host_error_headline(h).is_some_and(repeats) => return standing_now(h, target),
+        HostRolloutState::RolledBack => "Rolled back",
+        HostRolloutState::Held => "Held",
+        _ => "",
+    };
+    Status::new(h.standing.state, message)
+}
+
 /// Why the target stands where it does, apart from its error, which has a
 /// block of its own.
 fn standing(h: &RolloutHost) -> Vec<(Tone, String)> {
-    let error = host_error_headline(h);
+    let error = h.error.as_deref().unwrap_or_default();
     card(h, None, None, h.updated_at)
         .why
         .into_iter()
-        .filter(|(_, text)| Some(text) != error.as_ref())
+        .filter(|(_, text)| !error.contains(text.trim_end_matches('.')))
         .collect()
 }
 
@@ -334,7 +349,7 @@ fn ticker_view(t: &Ticker<'_>, t0: DateTime<Utc>, now: DateTime<Utc>) -> Html {
         let label = host_state_label(seg.state);
         let span = format!("{label}: {} to {}", since(seg.from, t0), if seg.ongoing { "now".to_string() } else { since(seg.until, t0) });
         html! {
-            <span class={classes!("ticker__seg", host_state_tone(seg.state).class(), seg.ongoing.then_some("ticker__seg--ongoing"))}
+            <span class={classes!("ticker__seg", tone_of(seg.state).class(), seg.ongoing.then_some("ticker__seg--ongoing"))}
                 style={format!("left: {left:.2}%; width: {:.2}%", (right - left).max(0.4))}
                 data-state={label.replace(' ', "-")} title={span}>
                 <span class="ticker__label">{ label }</span>
@@ -348,7 +363,7 @@ fn ticker_view(t: &Ticker<'_>, t0: DateTime<Utc>, now: DateTime<Utc>) -> Html {
             _ => format!("bake ends at {}", since(until, t0)),
         };
         html! {
-            <span class={classes!("ticker__seg", "ticker__seg--planned", host_state_tone(state).class())}
+            <span class={classes!("ticker__seg", "ticker__seg--planned", tone_of(state).class())}
                 style={format!("left: {left:.2}%; width: {:.2}%", right - left)}
                 {title} />
         }

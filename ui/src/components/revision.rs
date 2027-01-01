@@ -23,9 +23,7 @@ use crate::logic::fleet_plan::Tally;
 use crate::logic::format::{
     commit, count, first_line, relative, rollout_label, rollout_note, short_duration, timestamp,
 };
-use crate::logic::tone::{
-    rollout_active, rollout_finished, rollout_state_label, rollout_state_tone,
-};
+use crate::logic::tone::{rollout_active, rollout_finished, rollout_state_label};
 
 /// What an operator can ask of a revision.
 #[derive(Clone, PartialEq)]
@@ -300,7 +298,7 @@ pub fn rollout_progress(props: &RolloutProgressProps) -> Html {
     };
     html! {
         <div class="rollout-line" data-rollout={r.id.clone()}>
-            <Pill tone={rollout_state_tone(r.state)} label={rollout_state_label(r.state)} {title} />
+            <Pill state={r.standing.state} label={rollout_state_label(r.state)} {title} />
             if let Some(c) = r.changes { <Changes tally={Tally::from(c)} /> }
             if let Some(p) = phase { <span class="muted">{ format!("in {p}") }</span> }
             if r.hosts_total > 0 {

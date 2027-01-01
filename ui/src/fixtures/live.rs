@@ -3,7 +3,7 @@
 //! `GET /events` stream feeds, so the live updates can be watched without a
 //! server.
 
-use buckle_api::{HostRolloutState, LiveEvent, RolloutEvent};
+use buckle_api::{HostRolloutState, LiveEvent, RolloutEvent, Stands as _};
 use chrono::{Duration, Utc};
 
 use super::runs::{LIVE_HOST, live_frame};
@@ -40,7 +40,7 @@ pub fn run_tick() -> Vec<LiveEvent> {
             detail.recent_runs[0] = summary;
             if let Some(host) = s.hosts.iter_mut().find(|h| h.id == LIVE_HOST) {
                 host.applied_revision = Some(revision);
-                let host = host.clone();
+                let host = host.clone().stand();
                 detail.summary = host.clone();
                 events.push(LiveEvent::HostChanged { host });
             }
@@ -95,7 +95,7 @@ pub fn tick() -> Vec<LiveEvent> {
                 if let Some((state, kind, message)) = next {
                     h.state = state;
                     h.updated_at = now;
-                    changed.push(h.clone());
+                    changed.push(h.clone().stand());
                     entries.push(RolloutEvent {
                         at: now,
                         kind: kind.into(),
@@ -115,7 +115,7 @@ pub fn tick() -> Vec<LiveEvent> {
             .flat_map(|p| &p.hosts)
             .filter(|h| h.state == HostRolloutState::Healthy)
             .count() as u32;
-        let summary = detail.summary.clone();
+        let summary = detail.summary.clone().stand();
         let mut events: Vec<LiveEvent> = changed
             .into_iter()
             .map(|host| LiveEvent::RolloutHostChanged {

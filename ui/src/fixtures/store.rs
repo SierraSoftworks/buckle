@@ -8,12 +8,13 @@
 //! demo starts from the same place.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use buckle_api::{
     AgentUpgrade, ApproveRequest, AuditEntry, Connection, ContinueRequest, Fleet, HostDetail,
     HostPatch, HostPreview, HostRolloutState, HostStatus, HostSummary, LiveEvent, Me, Page,
     PhaseState, RevisionStatus, RevisionSummary, RolloutDetail, RolloutEvent, RolloutState,
-    RolloutSummary, RunReport, RunSummary, UpgradeState,
+    RolloutSummary, RunReport, RunSummary, Stands, UpgradeState,
 };
 use buckle_api::{
     JoinMethod, JoinOptions, JoinPlatform, JoinRequest, JoinState, JoinTicket, TailscaleJoinOptions,
@@ -22,7 +23,7 @@ use chrono::Utc;
 
 use super::{data, flag, stacks};
 use crate::api::ApiError;
-use crate::logic::live;
+use crate::logic::{live, units};
 
 pub(super) struct State {
     pub hosts: Vec<HostSummary>,
@@ -118,8 +119,30 @@ impl State {
         self.audit.insert(0, entry);
     }
 
+    /// Brings how everything stands in line with what changed since.
+    fn restand(&mut self) {
+        let stacks: BTreeMap<String, buckle_api::Status> = stacks_of(self)
+            .into_iter()
+            .map(|d| (units::stack_target(&d.summary.name), d.summary.standing))
+            .collect();
+        for d in &mut self.details {
+            d.summary.failing = failing(d);
+            d.summary.restand();
+            if let Some(standing) = stacks.get(&d.summary.id) {
+                d.summary.standing = standing.clone();
+            }
+            if let Some(h) = self.hosts.iter_mut().find(|h| h.id == d.summary.id) {
+                h.failing.clone_from(&d.summary.failing);
+            }
+            d.latest_run.iter_mut().for_each(Stands::restand);
+        }
+        self.hosts.iter_mut().for_each(Stands::restand);
+        self.clusters.iter_mut().for_each(Stands::restand);
+        self.rollouts.iter_mut().for_each(restand_rollout);
+    }
+
     fn host_changed(&mut self, id: &str) -> Option<HostSummary> {
-        let host = self.hosts.iter().find(|h| h.id == id)?.clone();
+        let host = self.hosts.iter().find(|h| h.id == id)?.clone().stand();
         if let Some(d) = self.details.iter_mut().find(|d| d.summary.id == id) {
             d.summary = host.clone();
         }
@@ -144,7 +167,49 @@ thread_local! {
 }
 
 pub(super) fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
-    STATE.with(|s| f(&mut s.borrow_mut()))
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.restand();
+        f(&mut s)
+    })
+}
+
+/// The required checks that fail on a host.
+fn failing(d: &HostDetail) -> Vec<String> {
+    let host = d.summary.kind == buckle_api::TargetKind::Host;
+    d.health_checks
+        .iter()
+        .filter(|c| host && c.required && c.status == "fail")
+        .map(|c| format!("{}/{}", c.module, c.check))
+        .collect()
+}
+
+fn restand_rollout(r: &mut RolloutDetail) {
+    use buckle_api::{PhaseState, State, Status};
+    r.summary.restand();
+    let mut before: Vec<String> = Vec::new();
+    for p in &mut r.phases {
+        p.restand();
+        for h in &mut p.hosts {
+            h.restand();
+            // Nobody can approve it yet.
+            if h.needs_approval && h.standing.state == State::NeedsYou && !before.is_empty() {
+                let have = if before.len() == 1 { "has" } else { "have" };
+                let what = &h.standing.message;
+                let message = format!("{what} once {} {have} finished", before.join(", "));
+                h.standing = Status::new(State::Waiting, message);
+            }
+        }
+        if !matches!(p.state, PhaseState::Done | PhaseState::Skipped) {
+            before.push(p.name.clone());
+        }
+    }
+}
+
+/// A rollout with how it and all in it stand, as the server sends it.
+fn stood(mut r: RolloutDetail) -> RolloutDetail {
+    restand_rollout(&mut r);
+    r
 }
 
 /// The events produced since the last call, and the attention list when
@@ -152,6 +217,14 @@ pub(super) fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
 pub fn drain() -> Vec<LiveEvent> {
     with(|s| {
         let mut out = std::mem::take(&mut s.outbox);
+        for event in &mut out {
+            match event {
+                LiveEvent::HostChanged { host } => host.restand(),
+                LiveEvent::RolloutChanged { rollout } => rollout.restand(),
+                LiveEvent::RolloutHostChanged { host, .. } => host.restand(),
+                _ => {}
+            }
+        }
         let list = attention_of(s);
         if list.items != s.attention {
             s.attention.clone_from(&list.items);
@@ -746,6 +819,10 @@ fn stacks_of(s: &State) -> Vec<buckle_api::StackDetail> {
     s.stacks
         .iter()
         .map(|d| stacks::in_rollout(d.clone(), active))
+        .map(|mut d| {
+            d.summary.restand();
+            d
+        })
         .collect()
 }
 
@@ -1326,7 +1403,7 @@ pub fn approve(id: &str, request: &ApproveRequest) -> Result<RolloutDetail, ApiE
                 request.note
             ),
         );
-        Ok(snapshot)
+        Ok(stood(snapshot))
     })
 }
 
@@ -1396,7 +1473,7 @@ pub fn rollout_action(id: &str, action: &str, note: &str) -> Result<RolloutDetai
         };
         detail.summary.state = next;
         if next == RolloutState::Paused {
-            detail.summary.pause_reason = Some(format!("Paused by {}. {note}", actor()));
+            detail.summary.pause_reason = Some(format!("paused by {}", actor()));
         } else if next == RolloutState::Rolling {
             detail.summary.pause_reason = None;
         }
@@ -1436,7 +1513,7 @@ pub fn rollout_action(id: &str, action: &str, note: &str) -> Result<RolloutDetai
             id,
             format!("{} {action} rollout {id}. {note}", actor()),
         );
-        Ok(snapshot)
+        Ok(stood(snapshot))
     })
 }
 
@@ -1482,7 +1559,7 @@ pub fn reject(id: &str, reason: &str) -> Result<RolloutDetail, ApiError> {
             id,
             format!("{} rejected the rollout: {reason}", actor()),
         );
-        Ok(snapshot)
+        Ok(stood(snapshot))
     })
 }
 
@@ -1516,7 +1593,7 @@ fn host_entry(
     });
     s.outbox.extend(timeline(&snapshot, before));
     s.record(&actor(), "rollout.host", host, message);
-    Ok(snapshot)
+    Ok(stood(snapshot))
 }
 
 /// A host re-planned (retried): its plan and error are gone until it answers.
@@ -1585,7 +1662,7 @@ pub fn rollout_phase_action(
         );
         s.outbox.extend(timeline(&snapshot, before));
         s.record(&actor(), "rollout.phase", phase, message);
-        Ok(snapshot)
+        Ok(stood(snapshot))
     })
 }
 

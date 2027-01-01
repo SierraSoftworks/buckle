@@ -171,6 +171,41 @@ async fn me(
     test::read_body_json(resp).await
 }
 
+/// A check that an earlier revision ran keeps its last reading, which says
+/// nothing of the host once it runs another.
+#[actix_web::test]
+async fn a_host_fails_only_the_checks_it_still_runs() {
+    let e = env(WebConfig::default()).await;
+    add_host(&e.store, "seer", HostStatus::Active).await;
+    let failing = e
+        .store
+        .call(|db| {
+            let reading = |check: &str| crate::store::HealthEventRecord {
+                host: "seer".into(),
+                rollout: None,
+                scope: "drift".into(),
+                module: "web".into(),
+                check: check.into(),
+                kind: "http.get".into(),
+                required: true,
+                status: "fail".into(),
+                reason: None,
+                at: chrono::Utc::now(),
+            };
+            db.health().record("r1", &[reading("old")])?;
+            db.health().record("r2", &[reading("new")])?;
+            let mut host = db.hosts().get("seer")?.unwrap();
+            host.health = buckle_api::HealthSummary::Failing;
+            host.applied_revision = Some("r2".into());
+            let facts = Default::default();
+            let mut summary = crate::views::host_summary(&host, &facts, None);
+            crate::views::detail_summary(db, &host, &facts, None, &mut summary)?;
+            Ok(summary.failing)
+        })
+        .await;
+    assert_eq!(failing.unwrap(), ["web/new"]);
+}
+
 #[actix_web::test]
 async fn me_names_the_configured_environment() {
     let production = buckle_api::Environment {
@@ -811,6 +846,10 @@ async fn cluster_targets_are_declared_or_created_and_listed_beside_hosts() {
     )
     .await;
     assert_eq!(hosts.len(), 1, "the host list stays hosts only");
+    for target in hosts.iter().chain([declared]) {
+        let message = &target.standing.message;
+        assert!(!message.is_empty(), "{} says how it stands", target.id);
+    }
 
     // A declared Nomad cluster has an executor job; a host has none.
     let executor = |id: &str| {
@@ -4050,6 +4089,11 @@ async fn stacks_are_listed_with_their_runners_and_what_reads_them() {
     let ids = |of: &[buckle_api::HostSummary]| of.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
     assert_eq!(ids(&fleet.stacks), ["stack:dns", "stack:site"]);
     assert_eq!(ids(&fleet.hosts), ["pi"]);
+    let standing = list.stacks.iter().map(|s| &s.standing);
+    assert!(
+        fleet.stacks.iter().map(|s| &s.standing).eq(standing),
+        "a stack stands the same wherever it is asked for"
+    );
 
     let body = test::call_and_read_body(&app, get("/api/v1/stacks/dns")).await;
     assert!(!String::from_utf8_lossy(&body).contains("hunter22"));

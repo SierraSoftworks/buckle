@@ -229,6 +229,10 @@ pub struct RolloutRuntime {
     /// Why the rollout ended, when it did not complete.
     #[serde(default)]
     pub end_reason: Option<String>,
+    /// It was aborted because it could not be run, not because anyone or a
+    /// newer rollout asked for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
     /// The newer rollout that skipped (or replaced) this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,

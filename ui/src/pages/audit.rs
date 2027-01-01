@@ -17,7 +17,7 @@ use crate::components::{
 use crate::hooks::{use_fetch, use_now};
 use crate::logic::filter::{and, equals};
 use crate::logic::format::{relative, subject_rollout_name, timestamp};
-use crate::logic::tone::outcome_tone;
+use crate::logic::tone::outcome_state;
 use crate::store::use_live;
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -201,7 +201,7 @@ pub fn audit() -> Html {
                                     <td title={timestamp(e.at)}>{ relative(e.at, now) }</td>
                                     <td><button type="button" class="link-btn" title="Filter by this actor" onclick={narrow("actor", e.actor.clone())}>{ e.actor.clone() }</button></td>
                                     <td><button type="button" class="link-btn mono" title="Filter by this action" onclick={narrow("action", e.action.clone())}>{ e.action.clone() }</button></td>
-                                    <td><Pill tone={outcome_tone(&e.outcome)} label={e.outcome.clone()} /></td>
+                                    <td><Pill state={outcome_state(&e.outcome)} label={e.outcome.clone()} /></td>
                                     <td>{ match (&e.subject, rollout_subject(e)) {
                                         (Some(s), Some(name)) => html! { <span class="audit__rollout">
                                             <RouteLink to={Route::rollout(s)} classes="mono" title={format!("Rollout {s}")}>{ name }</RouteLink>

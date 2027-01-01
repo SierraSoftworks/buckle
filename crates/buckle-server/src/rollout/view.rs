@@ -2,9 +2,10 @@
 
 use super::model::{HostPhase, HostRuntime, PhaseRuntime, RolloutHostRecord, RolloutRecord};
 use crate::store::{ApprovalRecord, Db, PlanDoc, Progress};
+use buckle_api::RolloutNodeState as NodeState;
 use buckle_api::{
     AuditEntry, PlanGroup, RolloutDetail, RolloutEvent, RolloutHost, RolloutPhase, RolloutSummary,
-    TargetKind,
+    Stands, State, Status, TargetKind,
 };
 use buckle_core::model::{ApprovalPolicy, Parallelism};
 use std::borrow::Cow;
@@ -72,6 +73,21 @@ pub fn needs_approval(
     })
 }
 
+/// The phases before phase `index` that have not finished: until they have,
+/// its plans can be looked at but not approved.
+pub fn unfinished_before(record: &RolloutRecord, index: usize) -> Vec<&str> {
+    let before = record.runtime.phases.iter().take(index);
+    before
+        .filter(|p| {
+            !matches!(
+                p.state,
+                buckle_api::PhaseState::Done | buckle_api::PhaseState::Skipped
+            )
+        })
+        .map(|p| p.name.as_str())
+        .collect()
+}
+
 /// The plan documents a set of rows name, as the UI reads them. Rows are
 /// read without their plans, which only what shows them needs.
 #[derive(Debug, Default)]
@@ -112,12 +128,13 @@ pub fn host(
         .phase_index
         .and_then(|i| record.runtime.phases.get(i));
     let waiting = matches!(h.state, HostPhase::Planned | HostPhase::Held);
-    RolloutHost {
+    let mut row = RolloutHost {
         host: h.host.clone(),
         workload: (!h.workload.is_empty()).then(|| h.workload.clone()),
         phase: h.phase.clone(),
         wave: h.wave,
         state: h.state.api(),
+        standing: Default::default(),
         plan_digest: h.plan_digest.clone(),
         plan_changes: h.runtime.plan_changes,
         plan_removals: h.runtime.plan_removals,
@@ -172,6 +189,78 @@ pub fn host(
             }),
         nodes: h.runtime.nodes.iter().map(|n| n.view()).collect(),
     }
+    .stand();
+    if let Some(standing) = finer(record, h, &row) {
+        row.standing = standing;
+    }
+    row
+}
+
+/// How row `h` stands, where the record says more than `row` does.
+fn finer(record: &RolloutRecord, h: &RolloutHostRecord, row: &RolloutHost) -> Option<Status> {
+    let action = record.runtime.action.as_ref().map(|a| &a.label);
+    let over = record.is_terminal() && !record.runtime.stragglers_open;
+    let nodes = &h.runtime.nodes;
+    let returning = nodes.iter().any(|n| n.state == NodeState::Undraining);
+    let first = match h.runtime.phase_index {
+        Some(i) if row.needs_approval => unfinished_before(record, i),
+        _ => Vec::new(),
+    };
+    Some(match (h.state, action) {
+        (
+            HostPhase::PlanPending
+            | HostPhase::Planned
+            | HostPhase::Held
+            | HostPhase::Baseline
+            | HostPhase::Missed,
+            _,
+        ) if over => match h.runtime.earlier.last() {
+            None => Status::new(State::Off, "Never started, the rollout ended first"),
+            // It waited for its next attempt or step.
+            Some(last) => Status::new(
+                match last.state {
+                    HostPhase::Failed => State::Failed,
+                    _ => State::Off,
+                },
+                "Stopped part way, the rollout ended first",
+            ),
+        },
+        // What it was doing is not followed any further.
+        (HostPhase::Draining | HostPhase::Applying | HostPhase::Rebooting, _)
+            if over && !returning =>
+        {
+            Status::new(State::Off, "Was being changed when the rollout ended")
+        }
+        (HostPhase::Baking | HostPhase::Undraining, _) if over && !returning => Status::new(
+            State::Off,
+            "Applied, the rollout ended before its checks did",
+        ),
+        // Nobody can approve it yet.
+        (HostPhase::Planned, _) if !first.is_empty() && row.standing.state == State::NeedsYou => {
+            let what = match action {
+                Some(label) => format!("{label} to approve"),
+                None => row.standing.message.clone(),
+            };
+            let have = if first.len() == 1 { "has" } else { "have" };
+            let when = format!("once {} {have} finished", first.join(", "));
+            Status::new(State::Waiting, format!("{what} {when}"))
+        }
+        (HostPhase::Baseline, _) => {
+            Status::new(State::Working, "Checking its health before it changes")
+        }
+        (HostPhase::RollingBack, _) => Status::new(State::Working, "Rolling back"),
+        (HostPhase::Missed, _) if row.error.is_none() => {
+            Status::new(State::Waiting, "Missed its phase, follows once it can")
+        }
+        (HostPhase::Planned, Some(label)) if row.needs_approval => {
+            Status::new(State::NeedsYou, format!("{label} to approve"))
+        }
+        (HostPhase::Applying, Some(label)) => {
+            Status::new(State::Working, format!("Running {label}"))
+        }
+        (HostPhase::Healthy, Some(label)) => Status::new(State::Ok, format!("Ran {label}")),
+        _ => return None,
+    })
 }
 
 /// Row `h`'s plan as the rollout's record of it: its current plan with what
@@ -251,12 +340,13 @@ pub fn summary(record: &RolloutRecord, progress: Progress) -> RolloutSummary {
         .iter()
         .filter(|s| s.phase_index.is_some())
         .count() as u32;
-    RolloutSummary {
+    let mut summary = RolloutSummary {
         id: record.id.clone(),
         name: buckle_api::rollout_name(&record.id),
         revision: record.revision.clone(),
         revision_message: record.runtime.revision_message.clone(),
         state: record.state,
+        standing: Default::default(),
         started_at: record.started_at,
         finished_at: record.finished_at,
         triggered_by: record.triggered_by.clone(),
@@ -288,6 +378,12 @@ pub fn summary(record: &RolloutRecord, progress: Progress) -> RolloutSummary {
         changes: None,
         reapply: record.runtime.reapply,
     }
+    .stand();
+    if record.state == buckle_api::RolloutState::Aborted && record.runtime.refused {
+        let why = summary.standing.message;
+        summary.standing = Status::new(State::Failed, why);
+    }
+    summary
 }
 
 /// Hosts grouped by plan digest, without the plans.
@@ -348,6 +444,7 @@ pub fn detail(
             RolloutPhase {
                 name: p.name.clone(),
                 state: p.state,
+                standing: Default::default(),
                 parallel: parallel_str(p.parallel),
                 approval: approval_str(p.approval),
                 bake_seconds: p.bake_seconds,
@@ -370,6 +467,7 @@ pub fn detail(
                     .count() as u32
                     + settled(record, i).len() as u32,
             }
+            .stand()
         })
         .collect();
     let events = audit

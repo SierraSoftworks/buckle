@@ -3,8 +3,8 @@
 //! things took, and what a host is doing right now.
 
 use buckle_api::{
-    LiveEvent, ModuleReport, ModuleState, RunProgress, RunReport, RunState, RunSummary, StepReport,
-    StepState,
+    LiveEvent, ModuleReport, ModuleState, RunProgress, RunReport, RunState, RunSummary, State,
+    StepReport, StepState,
 };
 use chrono::{DateTime, Utc};
 
@@ -22,17 +22,6 @@ pub fn run_label(state: RunState) -> &'static str {
         RunState::NeedsAttention => "needs attention",
         RunState::RolledBack => "rolled back",
         RunState::StalePlan => "stale plan",
-    }
-}
-
-pub fn run_tone(state: RunState) -> Tone {
-    match state {
-        RunState::Pending => Tone::Neutral,
-        RunState::Running => Tone::Active,
-        RunState::Succeeded => Tone::Ok,
-        RunState::Failed => Tone::Danger,
-        RunState::NeedsAttention | RunState::StalePlan => Tone::Warn,
-        RunState::RolledBack => Tone::Mute,
     }
 }
 
@@ -55,21 +44,6 @@ pub fn module_label(state: ModuleState) -> &'static str {
         ModuleState::Indeterminate => "indeterminate",
         ModuleState::Blocked => "blocked",
         ModuleState::Skipped => "skipped",
-    }
-}
-
-pub fn module_tone(state: ModuleState) -> Tone {
-    match state {
-        ModuleState::Pending
-        | ModuleState::Unchanged
-        | ModuleState::NotStarted
-        | ModuleState::Skipped => Tone::Neutral,
-        ModuleState::Running => Tone::Active,
-        ModuleState::Applied => Tone::Ok,
-        ModuleState::Failed | ModuleState::Unhealthy => Tone::Danger,
-        ModuleState::RolledBack => Tone::Mute,
-        ModuleState::Deferred => Tone::Info,
-        ModuleState::Indeterminate | ModuleState::Blocked => Tone::Warn,
     }
 }
 
@@ -105,36 +79,6 @@ pub fn step_label(state: StepState) -> &'static str {
     }
 }
 
-/// Pending grey, running the accent, changed green, unchanged muted, failed
-/// red, blocked amber, skipped and not run dim, rolled back purple.
-pub fn step_tone(state: StepState) -> Tone {
-    match state {
-        StepState::Pending | StepState::Unchanged | StepState::Skipped | StepState::NotRun => {
-            Tone::Neutral
-        }
-        StepState::Running => Tone::Active,
-        StepState::Changed => Tone::Ok,
-        StepState::Failed => Tone::Danger,
-        StepState::Blocked => Tone::Warn,
-        StepState::RolledBack => Tone::Mute,
-    }
-}
-
-/// A glyph per state, so the states differ by shape as well as colour.
-pub fn step_glyph(state: StepState) -> &'static str {
-    match state {
-        StepState::Pending => "○",
-        StepState::Running => "◉",
-        StepState::Changed => "✓",
-        StepState::Unchanged => "=",
-        StepState::Failed => "✕",
-        StepState::Blocked => "!",
-        StepState::Skipped => "↷",
-        StepState::NotRun => "–",
-        StepState::RolledBack => "↶",
-    }
-}
-
 /// The BEM modifier and `data-state` of a step (`run-step--not-run`).
 pub fn step_slug(state: StepState) -> &'static str {
     match state {
@@ -164,12 +108,11 @@ pub const STEP_STATES: &[StepState] = &[
     StepState::RolledBack,
 ];
 
-/// The tone of the error under a step or module of the given tone: a
-/// blocked step's reason is a warning and a rolled-back module's cause takes
-/// the rollback's colour; anything else is a failure.
-pub fn error_tone(tone: Tone) -> Tone {
-    match tone {
-        Tone::Warn | Tone::Mute => tone,
+/// The tone of the error under a step or module in the given state: a
+/// blocked step's reason is a warning, anything else a failure.
+pub fn error_tone(state: impl Into<State>) -> Tone {
+    match state.into() {
+        State::NeedsYou => Tone::Warn,
         _ => Tone::Danger,
     }
 }
@@ -294,17 +237,7 @@ pub fn elapsed_ms(
 /// Steps finished out of all of them (tasks, handlers and removals), for a
 /// progress bar.
 pub fn step_progress(r: &RunReport) -> (u32, u32) {
-    let s = &r.counts.steps;
-    let total = s.pending
-        + s.running
-        + s.changed
-        + s.unchanged
-        + s.failed
-        + s.blocked
-        + s.skipped
-        + s.not_run
-        + s.rolled_back;
-    (total - s.pending - s.running, total)
+    r.counts.steps.done()
 }
 
 /// What a live update did to the report it was offered.
@@ -815,6 +748,7 @@ pub(crate) mod tests {
 
     pub fn report(modules: Vec<ModuleReport>) -> RunReport {
         let mut r = RunReport {
+            standing: Default::default(),
             id: "run-1".into(),
             host: "pi-1".into(),
             revision: "abc".into(),
@@ -871,59 +805,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn every_step_state_has_its_own_glyph_slug_and_label() {
+    fn every_step_state_has_its_own_slug_and_label() {
         for list in [
             STEP_STATES
                 .iter()
-                .map(|s| step_glyph(*s))
+                .map(|s| step_slug(*s))
                 .collect::<Vec<_>>(),
-            STEP_STATES.iter().map(|s| step_slug(*s)).collect(),
             STEP_STATES.iter().map(|s| step_label(*s)).collect(),
         ] {
             let mut unique = list.clone();
             unique.sort();
             unique.dedup();
-            assert_eq!(
-                unique.len(),
-                STEP_STATES.len(),
-                "two states look alike: {list:?}"
-            );
+            assert_eq!(unique.len(), STEP_STATES.len(), "two alike: {list:?}");
         }
     }
 
     #[test]
-    fn step_states_take_the_colours_a_reader_expects() {
-        assert_eq!(step_tone(StepState::Pending), Tone::Neutral);
-        assert_eq!(step_tone(StepState::Running), Tone::Active);
-        assert_eq!(step_tone(StepState::Changed), Tone::Ok);
-        assert_eq!(step_tone(StepState::Unchanged), Tone::Neutral);
-        assert_eq!(step_tone(StepState::Failed), Tone::Danger);
-        assert_eq!(step_tone(StepState::Blocked), Tone::Warn);
-        assert_eq!(step_tone(StepState::Skipped), Tone::Neutral);
-        assert_eq!(step_tone(StepState::NotRun), Tone::Neutral);
-        assert_eq!(step_tone(StepState::RolledBack), Tone::Mute);
-        assert_eq!(step_glyph(StepState::Failed), "✕");
-        assert_eq!(step_slug(StepState::NotRun), "not-run");
-        assert_eq!(step_slug(StepState::RolledBack), "rolled-back");
-    }
-
-    #[test]
-    fn module_and_run_states_agree_with_the_step_colours() {
-        assert_eq!(
-            module_tone(ModuleState::Applied),
-            step_tone(StepState::Changed)
-        );
-        assert_eq!(module_tone(ModuleState::Failed), Tone::Danger);
-        assert_eq!(module_tone(ModuleState::Unhealthy), Tone::Danger);
-        assert_eq!(module_tone(ModuleState::Blocked), Tone::Warn);
-        assert_eq!(module_tone(ModuleState::Indeterminate), Tone::Warn);
-        assert_eq!(module_tone(ModuleState::RolledBack), Tone::Mute);
-        assert_eq!(module_tone(ModuleState::Running), Tone::Active);
-        assert_eq!(module_slug(ModuleState::NotStarted), "not-started");
-        assert_eq!(run_tone(RunState::Succeeded), Tone::Ok);
-        assert_eq!(run_tone(RunState::Failed), Tone::Danger);
-        assert_eq!(run_tone(RunState::NeedsAttention), Tone::Warn);
-        assert_eq!(run_label(RunState::StalePlan), "stale plan");
+    fn a_run_has_finished_once_nothing_of_it_is_to_come() {
         assert!(!run_finished(RunState::Running));
         assert!(!run_finished(RunState::Pending));
         assert!(run_finished(RunState::RolledBack));
@@ -931,10 +829,9 @@ pub(crate) mod tests {
 
     #[test]
     fn an_error_takes_the_tone_of_what_it_explains() {
-        assert_eq!(error_tone(step_tone(StepState::Blocked)), Tone::Warn);
-        assert_eq!(error_tone(module_tone(ModuleState::RolledBack)), Tone::Mute);
-        assert_eq!(error_tone(step_tone(StepState::Failed)), Tone::Danger);
-        assert_eq!(error_tone(step_tone(StepState::NotRun)), Tone::Danger);
+        assert_eq!(error_tone(StepState::Blocked), Tone::Warn);
+        assert_eq!(error_tone(ModuleState::RolledBack), Tone::Danger);
+        assert_eq!(error_tone(StepState::NotRun), Tone::Danger);
     }
 
     #[test]

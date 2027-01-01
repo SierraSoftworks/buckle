@@ -8,15 +8,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use buckle_api::{
     FleetModule, FleetPlan, FleetStep, HandlerView, HostRolloutState, HostSummary, ModuleReport,
-    ModuleState, RemovalView, RolloutDetail, RolloutHost, Shared, StepOutcome, StepState, StepView,
-    TargetRun,
+    ModuleState, RemovalView, RolloutDetail, RolloutHost, Shared, State, StepOutcome, StepState,
+    StepView, TargetRun,
 };
 
 use super::clusters;
 use super::diff::{Segment, segments};
 use super::limits;
 use super::run::{resource_module, step_key};
-use super::tone::{Tone, health_failing, host_error_headline, rollout_finished};
+use super::tone::{health_failing, host_error_headline, rollout_finished};
 use super::units;
 use super::words::{address, column, summary, verb};
 
@@ -42,14 +42,14 @@ pub enum Reach {
 impl Reach {
     /// The colour and name of each part of an area's bar, in order; what is
     /// not reached is the bar's empty track.
-    pub const PARTS: [(Reach, Tone, &'static str); 7] = [
-        (Reach::Done, Tone::Ok, "done"),
-        (Reach::Applied, Tone::Active, "applied, in flight"),
-        (Reach::Applying, Tone::Active, "applying"),
-        (Reach::Held, Tone::Warn, "held"),
-        (Reach::Failed, Tone::Danger, "failed"),
-        (Reach::RolledBack, Tone::Mute, "rolled back"),
-        (Reach::Skipped, Tone::Neutral, "skipped"),
+    pub const PARTS: [(Reach, State, &'static str); 7] = [
+        (Reach::Done, State::Ok, "done"),
+        (Reach::Applied, State::Working, "applied, in flight"),
+        (Reach::Applying, State::Working, "applying"),
+        (Reach::Held, State::NeedsYou, "held"),
+        (Reach::Failed, State::Failed, "failed"),
+        (Reach::RolledBack, State::Failed, "rolled back"),
+        (Reach::Skipped, State::Off, "skipped"),
     ];
 
     pub fn applied(self) -> bool {
@@ -59,14 +59,14 @@ impl Reach {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
-    pub tone: Tone,
+    pub state: State,
     pub text: String,
 }
 
 impl Status {
-    fn new(tone: Tone, text: impl Into<String>) -> Self {
+    fn new(state: State, text: impl Into<String>) -> Self {
         Status {
-            tone,
+            state,
             text: text.into(),
         }
     }
@@ -105,8 +105,8 @@ impl Area {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
     pub targets: Vec<String>,
-    /// [`Tone::Danger`] where it failed, [`Tone::Warn`] where it is held.
-    pub tone: Tone,
+    /// [`State::Failed`] where it failed, [`State::NeedsYou`] where it is held.
+    pub state: State,
     /// The step it stopped at, by its short name and its whole resource.
     pub step: Option<(String, String)>,
     pub said: String,
@@ -120,9 +120,9 @@ pub fn problems(d: &RolloutDetail, runs: &Runs, area: &Area) -> Vec<Problem> {
     let mut out: Vec<Problem> = Vec::new();
     for h in d.phases.iter().flat_map(|p| &p.hosts) {
         let key = units::key(h);
-        let tone = match area.on(&key) {
-            Some(Reach::Failed) => Tone::Danger,
-            Some(Reach::Held) => Tone::Warn,
+        let state = match area.on(&key) {
+            Some(Reach::Failed) => State::Failed,
+            Some(Reach::Held) => State::NeedsYou,
             _ => continue,
         };
         let module = runs
@@ -163,12 +163,12 @@ pub fn problems(d: &RolloutDetail, runs: &Runs, area: &Area) -> Vec<Problem> {
         });
         match out
             .iter_mut()
-            .find(|p| p.tone == tone && p.said == said && p.cause == cause)
+            .find(|p| p.state == state && p.said == said && p.cause == cause)
         {
             Some(p) => p.targets.push(key),
             None => out.push(Problem {
                 targets: vec![key],
-                tone,
+                state,
                 step,
                 said,
                 cause,
@@ -176,7 +176,7 @@ pub fn problems(d: &RolloutDetail, runs: &Runs, area: &Area) -> Vec<Problem> {
             }),
         }
     }
-    out.sort_by_key(|p| p.tone != Tone::Danger);
+    out.sort_by_key(|p| p.state);
     out
 }
 
@@ -219,12 +219,13 @@ impl Areas {
         self.list.iter().find(|a| a.name == name)
     }
 
-    /// The one to open first: what failed, else what is moving, else what
-    /// waits for the operator, else the first.
+    /// The one to open first: the most pressing of what is not settled or
+    /// still to come, else the first.
     pub fn first(&self) -> Option<&Area> {
-        [Tone::Danger, Tone::Active, Tone::Warn, Tone::Info]
-            .into_iter()
-            .find_map(|t| self.list.iter().find(|a| a.status.tone == t))
+        self.list
+            .iter()
+            .filter(|a| a.status.state <= State::Working)
+            .min_by_key(|a| a.status.state)
             .or(self.list.first())
     }
 }
@@ -535,7 +536,7 @@ fn status(s: &Standing, planned: bool, undecided: bool) -> Status {
     let failed = s.at(Reach::Failed);
     if !failed.is_empty() {
         return Status::new(
-            Tone::Danger,
+            State::Failed,
             if s.stopped && !s.at(Reach::Rest).is_empty() {
                 format!("Stopped by {}", named(&failed))
             } else {
@@ -545,16 +546,16 @@ fn status(s: &Standing, planned: bool, undecided: bool) -> Status {
     }
     if !planned {
         return if undecided {
-            Status::new(Tone::Warn, "Could not be planned")
+            Status::new(State::NeedsYou, "Could not be planned")
         } else if s.finished {
-            Status::new(Tone::Neutral, "Never planned")
+            Status::new(State::Off, "Never planned")
         } else {
-            Status::new(Tone::Neutral, "Not planned yet")
+            Status::new(State::Waiting, "Not planned yet")
         };
     }
     let (skipped, back) = (s.at(Reach::Skipped), s.at(Reach::RolledBack));
     if s.at(Reach::Done).len() == total {
-        return Status::new(Tone::Ok, "Done");
+        return Status::new(State::Ok, "Done");
     }
     let applying = s.at(Reach::Applying);
     if !applying.is_empty() {
@@ -567,7 +568,7 @@ fn status(s: &Standing, planned: bool, undecided: bool) -> Status {
             _ => None,
         };
         return Status::new(
-            Tone::Active,
+            State::Working,
             progress.unwrap_or_else(|| on("Applying", &applying)),
         );
     }
@@ -579,7 +580,7 @@ fn status(s: &Standing, planned: bool, undecided: bool) -> Status {
             .filter(|h| h.state == HostRolloutState::Baking)
             .collect();
         return Status::new(
-            Tone::Active,
+            State::Working,
             if baking.len() == flying.len() {
                 on("Baking", &baking)
             } else {
@@ -589,7 +590,7 @@ fn status(s: &Standing, planned: bool, undecided: bool) -> Status {
     }
     let held = s.at(Reach::Held);
     if !held.is_empty() {
-        return Status::new(Tone::Warn, on("Held", &held));
+        return Status::new(State::NeedsYou, on("Held", &held));
     }
     let rest = s.at(Reach::Rest);
     if let Some(phase) = s
@@ -597,7 +598,14 @@ fn status(s: &Standing, planned: bool, undecided: bool) -> Status {
         .iter()
         .find(|p| rest.iter().any(|h| h.phase == **p))
     {
-        return Status::new(Tone::Info, format!("Needs approval in {phase}"));
+        // Until the stages before it are done, nobody can give it.
+        let now = rest
+            .iter()
+            .any(|h| h.phase == **phase && h.standing.state == State::NeedsYou);
+        return match now {
+            true => Status::new(State::NeedsYou, format!("Needs approval in {phase}")),
+            false => Status::new(State::Waiting, format!("Needs approval in {phase} later")),
+        };
     }
     if let Some(w) = rest
         .iter()
@@ -605,30 +613,27 @@ fn status(s: &Standing, planned: bool, undecided: bool) -> Status {
         .find(clusters::Waiting::blocked)
         .filter(|_| !s.finished)
     {
-        return Status::new(Tone::Warn, w.describe());
+        return Status::new(State::NeedsYou, w.describe());
     }
     if applied == 0 && !back.is_empty() {
-        return Status::new(Tone::Mute, on("Rolled back", &back));
+        return Status::new(State::Failed, on("Rolled back", &back));
     }
     if applied > 0 {
-        let tone = if s.finished || rest.is_empty() {
-            Tone::Neutral
+        let state = if s.finished || rest.is_empty() {
+            State::Off
         } else {
-            Tone::Active
+            State::Working
         };
-        return Status::new(tone, partly());
+        return Status::new(state, partly());
     }
     if skipped.len() == total {
-        return Status::new(Tone::Neutral, "Skipped");
+        return Status::new(State::Off, "Skipped");
     }
-    Status::new(
-        Tone::Neutral,
-        if s.finished {
-            "Never started"
-        } else {
-            "Not started"
-        },
-    )
+    if s.finished {
+        Status::new(State::Off, "Never started")
+    } else {
+        Status::new(State::Waiting, "Not started")
+    }
 }
 
 /// `Deploying, server 1/2 healthy`, from the step that says how far it got.
@@ -636,41 +641,6 @@ fn deploying(m: &ModuleReport) -> Option<String> {
     let said = super::run::current_step(m)?.result.as_deref()?;
     let said = said.strip_prefix("deploying: ")?;
     Some(format!("Deploying, {said}"))
-}
-
-/// Where one step of an area stands on one target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mark {
-    Done,
-    Running,
-    Failed,
-    Blocked,
-    Back,
-    Wait,
-}
-
-impl Mark {
-    pub(super) fn of(state: StepState) -> Mark {
-        match state {
-            StepState::Changed | StepState::Unchanged => Mark::Done,
-            StepState::Running => Mark::Running,
-            StepState::Failed => Mark::Failed,
-            StepState::Blocked => Mark::Blocked,
-            StepState::RolledBack => Mark::Back,
-            StepState::Pending | StepState::Skipped | StepState::NotRun => Mark::Wait,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Mark::Done => "done",
-            Mark::Running => "running",
-            Mark::Failed => "failed",
-            Mark::Blocked => "blocked",
-            Mark::Back => "rolled back",
-            Mark::Wait => "not started",
-        }
-    }
 }
 
 /// One resource an area changes on a target, and where it stands there.
@@ -681,9 +651,23 @@ pub struct Item {
     pub kind: String,
     /// Its name, as the target has it.
     pub name: String,
-    pub mark: Mark,
+    pub state: State,
     /// Why it failed, or how far it is.
     pub said: Option<String>,
+}
+
+impl Item {
+    /// What its state is called for a resource.
+    pub fn word(&self) -> &'static str {
+        match self.state {
+            State::Ok => "done",
+            State::Working => "running",
+            State::Failed => "failed",
+            State::NeedsYou => "blocked",
+            State::Waiting => "not started",
+            State::Off => "rolled back",
+        }
+    }
 }
 
 /// How far a target is through an area, and how the target is.
@@ -702,24 +686,24 @@ pub struct TargetProgress {
 impl TargetProgress {
     /// The colour and name of each part of its bar, in order; what has not
     /// started is the bar's empty track.
-    const PARTS: [(Mark, Tone); 5] = [
-        (Mark::Done, Tone::Ok),
-        (Mark::Running, Tone::Active),
-        (Mark::Failed, Tone::Danger),
-        (Mark::Blocked, Tone::Warn),
-        (Mark::Back, Tone::Mute),
+    const PARTS: [(State, &'static str); 5] = [
+        (State::Ok, "done"),
+        (State::Working, "running"),
+        (State::Failed, "failed"),
+        (State::NeedsYou, "blocked"),
+        (State::Off, "rolled back"),
     ];
 
-    pub fn count(&self, mark: Mark) -> usize {
-        self.items.iter().filter(|i| i.mark == mark).count()
+    pub fn count(&self, state: State) -> usize {
+        self.items.iter().filter(|i| i.state == state).count()
     }
 
-    /// How many of its resources stand where: how many, in which colour,
+    /// How many of its resources stand where: how many, in which state,
     /// called what.
-    pub fn parts(&self) -> Vec<(usize, Tone, &'static str)> {
+    pub fn parts(&self) -> Vec<(usize, State, &'static str)> {
         Self::PARTS
             .iter()
-            .map(|(mark, tone)| (self.count(*mark), *tone, mark.label()))
+            .map(|(state, label)| (self.count(*state), *state, *label))
             .collect()
     }
 }
@@ -839,13 +823,7 @@ pub fn progress(
             })
         })
         .collect();
-    let rank = |t: &TargetProgress| {
-        [Tone::Danger, Tone::Warn, Tone::Active, Tone::Ok, Tone::Info]
-            .iter()
-            .position(|tone| *tone == t.health.tone)
-            .unwrap_or(usize::MAX)
-    };
-    out.sort_by_key(rank);
+    out.sort_by_key(|t| t.health.state);
     out
 }
 
@@ -930,31 +908,37 @@ fn item(
             .flat_map(|m| m.steps.iter().chain(&m.handlers))
             .find(|s| s.id == id)
     });
-    let state = step.map(|s| s.state).or_else(|| {
+    let ran = step.map(|s| s.state).or_else(|| {
         run?.report
             .removals
             .iter()
             .find(|r| r.resource == id)
             .map(|r| r.state)
     });
-    let mark = match (state, reach) {
-        (Some(s), Reach::RolledBack) if Mark::of(s) == Mark::Done => Mark::Back,
-        (Some(s), _) => Mark::of(s),
+    let state = match ran {
+        // Undone with the rest of its module: not what went wrong.
+        Some(StepState::RolledBack) => State::Off,
+        Some(StepState::Changed | StepState::Unchanged) | None if reach == Reach::RolledBack => {
+            State::Off
+        }
+        Some(StepState::Skipped | StepState::NotRun) => State::Waiting,
+        Some(state) => state.into(),
         // Already in place by the time it was reached.
-        (None, r) if r.applied() => Mark::Done,
-        (None, Reach::RolledBack) => Mark::Back,
-        (None, _) => Mark::Wait,
+        None if reach.applied() => State::Ok,
+        None => State::Waiting,
     };
-    let said = step.and_then(|s| match mark {
-        Mark::Failed | Mark::Blocked => s.error.as_ref().map(|e| e.message.clone()),
-        Mark::Running => s.result.clone(),
+    let said = match state {
+        State::Failed | State::NeedsYou => step
+            .and_then(|s| s.error.as_ref())
+            .map(|e| e.message.clone()),
+        State::Working => step.and_then(|s| s.result.clone()),
         _ => None,
-    });
+    };
     Item {
         kind: p.kind.clone(),
         name: own_text(plan, &p.name, target),
         resource: id,
-        mark,
+        state,
         said,
     }
 }
@@ -980,50 +964,55 @@ fn stands(h: &RolloutHost, reach: Reach, target: Option<&HostSummary>) -> (Statu
     use HostRolloutState as S;
     let failing =
         (!h.failed_checks.is_empty()).then(|| format!("{} failing", h.failed_checks.join(", ")));
-    let say = |tone, text: &str, note: Option<String>| (Status::new(tone, text), note);
+    let say = |state, text: &str, note: Option<String>| (Status::new(state, text), note);
     let ill = health_failing(h, target);
     match reach {
-        Reach::Done | Reach::Applied if ill => say(Tone::Danger, "health failing", failing),
+        Reach::Done | Reach::Applied if ill => say(State::Failed, "health failing", failing),
         Reach::Done if h.state == S::Failed => {
             let at = h.failed_module.as_ref();
             say(
-                Tone::Danger,
+                State::Failed,
                 "failed",
                 Some(at.map_or("on something else".into(), |m| format!("at {m}"))),
             )
         }
-        Reach::Done if h.state == S::Healthy => say(Tone::Ok, "healthy", None),
-        Reach::Done => say(Tone::Ok, "applied", None),
-        Reach::Applied if h.state == S::Baking => say(Tone::Active, "baking", None),
-        Reach::Applied if h.state == S::Rebooting => say(Tone::Active, "rebooting", None),
+        Reach::Done if h.state == S::Healthy => say(State::Ok, "healthy", None),
+        Reach::Done => say(State::Ok, "applied", None),
+        Reach::Applied if h.state == S::Baking => say(State::Working, "baking", None),
+        Reach::Applied if h.state == S::Rebooting => say(State::Working, "rebooting", None),
         Reach::Applied => say(
-            Tone::Active,
+            State::Working,
             "applied",
             Some("still on other modules".into()),
         ),
-        Reach::Applying => say(Tone::Active, "applying", None),
+        Reach::Applying => say(State::Working, "applying", None),
         Reach::Failed if h.needs_attention => say(
-            Tone::Danger,
+            State::Failed,
             "failed",
             Some("and so did its rollback".into()),
         ),
-        Reach::Failed => say(Tone::Danger, "failed", failing),
-        Reach::RolledBack => say(Tone::Mute, "rolled back", None),
-        Reach::Skipped => say(Tone::Neutral, "skipped", None),
-        Reach::Held => say(Tone::Warn, "held", failing),
+        Reach::Failed => say(State::Failed, "failed", failing),
+        Reach::RolledBack => say(State::Failed, "rolled back", None),
+        Reach::Skipped => say(State::Off, "skipped", None),
+        Reach::Held => say(State::NeedsYou, "held", failing),
         Reach::Rest if h.state == S::Failed => say(
-            Tone::Neutral,
+            State::Waiting,
             "not reached",
             Some("it failed before this".into()),
         ),
-        Reach::Rest if h.needs_approval => say(Tone::Info, "needs approval", None),
+        Reach::Rest if h.needs_approval && h.standing.state == State::NeedsYou => {
+            say(State::NeedsYou, "needs approval", None)
+        }
+        Reach::Rest if h.needs_approval => {
+            say(State::Waiting, "waiting", Some(h.standing.message.clone()))
+        }
         Reach::Rest => match clusters::waiting(h) {
-            Some(w) if w.blocked() => say(Tone::Warn, "waiting", Some(w.describe())),
-            Some(w) => say(Tone::Neutral, "waiting", Some(w.describe())),
+            Some(w) if w.blocked() => say(State::NeedsYou, "waiting", Some(w.describe())),
+            Some(w) => say(State::Waiting, "waiting", Some(w.describe())),
             None if matches!(h.state, S::Applying | S::Baking) => {
-                say(Tone::Neutral, "still to come", None)
+                say(State::Waiting, "still to come", None)
             }
-            None => say(Tone::Neutral, "waiting", Some("for its turn".into())),
+            None => say(State::Waiting, "waiting", Some("for its turn".into())),
         },
     }
 }
@@ -1044,7 +1033,12 @@ mod tests {
                 .iter()
                 .filter(|(_, p, _)| *p == name)
                 .map(|(t, p, state)| {
+                    let stands = match *state {
+                        "planned" => State::NeedsYou,
+                        _ => State::Waiting,
+                    };
                     json!({"host": t, "phase": p, "wave": 1, "state": state, "updated_at": now,
+                        "standing": buckle_api::Status::new(stands, ""),
                         "failed_module": (*state == "failed").then_some("web")})
                 })
                 .collect();
@@ -1107,69 +1101,75 @@ mod tests {
             &'a str,
             &'a [(&'a str, &'a str, &'a str)],
             &'a [(&'a str, &'a str, &'a str)],
-            (Tone, &'a str, usize),
+            (State, &'a str, usize),
         );
         let cases: &[Case] = &[
             (
                 "all healthy",
                 &[("a", "home", "healthy"), ("b", "home", "healthy")],
                 &[],
-                (Tone::Ok, "Done", 2),
+                (State::Ok, "Done", 2),
             ),
             (
                 "a failure outranks what is under way",
                 &[("a", "home", "failed"), ("b", "home", "applying")],
                 &[("b", "running", "running")],
-                (Tone::Danger, "Failed on a", 0),
+                (State::Failed, "Failed on a", 0),
             ),
             (
                 "applying",
                 &[("a", "home", "healthy"), ("b", "home", "applying")],
                 &[("b", "running", "running")],
-                (Tone::Active, "Applying on b", 1),
+                (State::Working, "Applying on b", 1),
             ),
             (
                 "applied where the target is on another module",
                 &[("a", "home", "applying"), ("b", "home", "pending")],
                 &[("a", "applied", "changed")],
-                (Tone::Active, "Applied on 1 of 2", 1),
+                (State::Working, "Applied on 1 of 2", 1),
             ),
             (
                 "not reached on a target that is on another module",
                 &[("a", "home", "applying")],
                 &[("a", "pending", "pending")],
-                (Tone::Neutral, "Not started", 0),
+                (State::Waiting, "Not started", 0),
             ),
             (
                 "baking",
                 &[("a", "home", "baking"), ("b", "cloud", "planned")],
                 &[],
-                (Tone::Active, "Baking on a", 1),
+                (State::Working, "Baking on a", 1),
             ),
             (
                 "waiting for an approval",
                 &[("a", "home", "healthy"), ("b", "cloud", "planned")],
                 &[],
-                (Tone::Info, "Needs approval in cloud", 1),
+                (State::NeedsYou, "Needs approval in cloud", 1),
+            ),
+            (
+                "an approval nobody can give yet",
+                &[("a", "home", "healthy"), ("b", "cloud", "pending")],
+                &[],
+                (State::Waiting, "Needs approval in cloud later", 1),
             ),
             (
                 "held",
                 &[("a", "home", "held"), ("b", "home", "healthy")],
                 &[],
-                (Tone::Warn, "Held on a", 1),
+                (State::NeedsYou, "Held on a", 1),
             ),
             (
                 "undone",
                 &[("a", "home", "rolled_back")],
                 &[("a", "applied", "changed")],
-                (Tone::Mute, "Rolled back on a", 0),
+                (State::Failed, "Rolled back on a", 0),
             ),
         ];
         for (what, targets, ran, (tone, text, applied)) in cases {
             let got = areas(&rollout(targets), &runs(ran), &["cloud"]);
             let web = got.get("web").expect("the area");
             assert_eq!(
-                (web.status.tone, web.status.text.as_str(), web.applied()),
+                (web.status.state, web.status.text.as_str(), web.applied()),
                 (*tone, *text, *applied),
                 "{what}"
             );
@@ -1292,21 +1292,21 @@ mod tests {
         let targets = BTreeMap::from([("e".to_owned(), ill)]);
         let all = areas(&d, &runs, &[]);
         let got = progress(&d, &runs, all.get("web").unwrap(), &targets);
-        let read: Vec<(&str, Vec<Mark>, Tone)> = got
+        let read: Vec<(&str, Vec<State>, State)> = got
             .iter()
             .map(|t| {
-                let marks = t.items.iter().map(|i| i.mark).collect();
-                (t.target.as_str(), marks, t.health.tone)
+                let marks = t.items.iter().map(|i| i.state).collect();
+                (t.target.as_str(), marks, t.health.state)
             })
             .collect();
         assert_eq!(
             read,
             [
-                ("c", vec![Mark::Failed, Mark::Wait], Tone::Danger),
-                ("e", vec![Mark::Done, Mark::Done], Tone::Danger),
-                ("b", vec![Mark::Running, Mark::Wait], Tone::Active),
-                ("a", vec![Mark::Done, Mark::Done], Tone::Ok),
-                ("d", vec![Mark::Wait, Mark::Wait], Tone::Neutral),
+                ("c", vec![State::Failed, State::Waiting], State::Failed),
+                ("e", vec![State::Ok, State::Ok], State::Failed),
+                ("b", vec![State::Working, State::Waiting], State::Working),
+                ("d", vec![State::Waiting, State::Waiting], State::Waiting),
+                ("a", vec![State::Ok, State::Ok], State::Ok),
             ],
             "what is wrong comes first"
         );

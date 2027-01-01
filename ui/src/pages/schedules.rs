@@ -2,7 +2,7 @@
 //! line: what it runs and where, when it fires next and how its latest
 //! occurrence went. Click a row to open the schedule.
 
-use buckle_api::{ScheduleInfo, ScheduleOccurrence};
+use buckle_api::{ScheduleInfo, ScheduleOccurrence, State};
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -13,7 +13,7 @@ use crate::components::timeline::{cron_text, schedule_label};
 use crate::components::{Empty, ErrorState, Loading, PageHead, Panel, Pill, Refresh, RouteLink};
 use crate::hooks::{use_fetch, use_now};
 use crate::logic::format::{count, relative, rollout_label, timestamp};
-use crate::logic::tone::{Tone, rollout_state_label, rollout_state_tone};
+use crate::logic::tone::rollout_state_label;
 
 #[function_component(Schedules)]
 pub fn schedules() -> Html {
@@ -89,7 +89,7 @@ pub fn outcome(o: &ScheduleOccurrence, now: DateTime<Utc>, progress: bool) -> Ht
                 { rollout_label(&r.id) }
             </RouteLink>
             if !progress {
-                <Pill tone={rollout_state_tone(r.state)} label={rollout_state_label(r.state)} />
+                <Pill state={r.standing.state} label={rollout_state_label(r.state)} title={r.standing.message.clone()} />
             }
             if !progress && r.hosts_failed > 0 {
                 <span class="text-danger">{ format!("{} failed", r.hosts_failed) }</span>
@@ -99,12 +99,12 @@ pub fn outcome(o: &ScheduleOccurrence, now: DateTime<Utc>, progress: bool) -> Ht
     }
     if let Some(why) = &o.waiting {
         return html! { <span class="schedule-outcome">
-            <Pill tone={Tone::Info} label="waiting" title={Some(AttrValue::from(why.clone()))} />{ at }
+            <Pill state={State::Waiting} label="waiting" title={Some(AttrValue::from(why.clone()))} />{ at }
         </span> };
     }
     let why = o.skipped.clone().unwrap_or_default();
     html! { <span class="schedule-outcome">
-        <Pill tone={Tone::Neutral} label="skipped" title={Some(AttrValue::from(why.clone()))} />{ at }
+        <Pill state={State::Off} label="skipped" title={Some(AttrValue::from(why.clone()))} />{ at }
         <span class="cell-sub">{ why }</span>
     </span> }
 }

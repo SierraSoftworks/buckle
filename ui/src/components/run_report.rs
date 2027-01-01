@@ -8,7 +8,7 @@
 //! a run in progress, so a live update only changes states.
 
 use crate::components::ui::Badge;
-use buckle_api::{ModuleReport, RemovalReport, RunReport, StepReport, StepState};
+use buckle_api::{ModuleReport, RemovalReport, RunReport, State, StepReport, StepState};
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 
@@ -17,7 +17,7 @@ use super::diff::secret_text;
 use super::error_block::ErrorBlock;
 use super::icons;
 use super::link::RouteLink;
-use super::ui::{Button, Kind, Pill, TraceLink};
+use super::ui::{Button, Kind, Pill, TraceLink, state_icon};
 use crate::app::Route;
 use crate::hooks::use_now;
 use crate::logic::fleet_plan::Tally;
@@ -27,10 +27,10 @@ use crate::logic::format::{
 use crate::logic::health::{Bucket, CheckState, current_state, timeline};
 use crate::logic::run::{
     current_step, elapsed_ms, error_tone, expanded_by_default, local_run_title, module_has_problem,
-    module_label, module_slug, module_tally, module_tone, resource_module, run_finished, run_label,
-    run_tally, run_tone, step_glyph, step_key, step_label, step_progress, step_slug, step_tone,
+    module_label, module_slug, module_tally, resource_module, run_finished, run_label, run_tally,
+    step_key, step_label, step_progress, step_slug,
 };
-use crate::logic::tone::{Tone, check_status_tone};
+use crate::logic::tone::{Tone, check_state, tone_of};
 
 #[derive(Properties, PartialEq)]
 pub struct RunReportProps {
@@ -169,7 +169,7 @@ pub fn run_summary(r: &RunReport, now: DateTime<Utc>, noun: &str) -> Html {
 pub fn module_steps(m: &ModuleReport, now: DateTime<Utc>, live: bool) -> Html {
     html! { <>
         if let Some(note) = &m.note { <p class="run-module__note">{ note.clone() }</p> }
-        <ErrorBlock error={m.error.clone()} tone={error_tone(module_tone(m.state))}
+        <ErrorBlock error={m.error.clone()} tone={error_tone(m.state)}
             context={AttrValue::from(format!("{} {}", m.name, module_label(m.state)))} />
         if m.steps.is_empty() {
             <p class="muted small">{ "No steps." }</p>
@@ -202,31 +202,26 @@ fn removal_problem(x: &RemovalReport) -> bool {
 fn summary(r: &RunReport, now: DateTime<Utc>, in_rollout: bool, noun: &str) -> Html {
     let s = &r.counts.steps;
     let live = !run_finished(r.state);
+    let steps = |state: StepState, n: u32| (step_label(state), n, tone_of(state));
     let mut counts = vec![
         ("changed", s.changed, Tone::Ok),
         ("unchanged", s.unchanged, Tone::Neutral),
     ];
     // While it runs these can still move; once it has finished a zero is
     // noise and only what happened is listed.
-    for (label, n, tone) in [
-        ("failed", s.failed, Tone::Danger),
-        ("blocked", s.blocked, Tone::Warn),
-        ("pending", s.pending, Tone::Neutral),
-    ] {
-        if live || n > 0 {
-            counts.push((label, n, tone));
-        }
-    }
-    for (label, n, tone) in [
-        ("running", s.running, Tone::Active),
-        ("rolled back", s.rolled_back, Tone::Mute),
-        ("not run", s.not_run, Tone::Neutral),
-        ("skipped", s.skipped, Tone::Neutral),
-    ] {
-        if n > 0 {
-            counts.push((label, n, tone));
-        }
-    }
+    let open = [
+        steps(StepState::Failed, s.failed),
+        steps(StepState::Blocked, s.blocked),
+        steps(StepState::Pending, s.pending),
+    ];
+    counts.extend(open.into_iter().filter(|(_, n, _)| live || *n > 0));
+    let rest = [
+        steps(StepState::Running, s.running),
+        steps(StepState::RolledBack, s.rolled_back),
+        steps(StepState::NotRun, s.not_run),
+        steps(StepState::Skipped, s.skipped),
+    ];
+    counts.extend(rest.into_iter().filter(|(_, n, _)| *n > 0));
     let took = elapsed_ms(None, r.started_at, r.finished_at, now, live).map(millis);
     let tally = run_tally(r);
     let (done, total) = step_progress(r);
@@ -244,7 +239,7 @@ fn summary(r: &RunReport, now: DateTime<Utc>, in_rollout: bool, noun: &str) -> H
         .count();
     html! { <>
         <div class="run__summary">
-            <Pill tone={run_tone(r.state)} label={run_label(r.state)} />
+            <Pill state={State::from(r.state)} label={run_label(r.state)} />
             <ul class="run__counts" aria-label="Steps by state">
                 { for counts.into_iter().map(|(label, n, tone)| html! {
                     <li class={classes!("run-count", tone.class(), (n == 0).then_some("run-count--zero"))}
@@ -335,7 +330,7 @@ fn module_row(
                 <button type="button" class="run-module__row" aria-expanded={open.to_string()}
                     aria-controls={body_id.clone()}>
                     <span class="run-module__chevron" aria-hidden="true">{ icons::chevron() }</span>
-                    <Pill tone={module_tone(m.state)} label={module_label(m.state)} />
+                    <Pill state={State::from(m.state)} label={module_label(m.state)} />
                     <span class="run-module__title">
                         <span class="run-module__name mono">{ m.name.clone() }</span>
                         { aside }
@@ -352,7 +347,7 @@ fn module_row(
             if open {
                 <div class="run-module__body" id={body_id}>
                     if let (Some(note), Some(_)) = (&m.note, current) { <p class="run-module__note">{ note.clone() }</p> }
-                    <ErrorBlock error={m.error.clone()} tone={error_tone(module_tone(m.state))}
+                    <ErrorBlock error={m.error.clone()} tone={error_tone(m.state)}
                         context={AttrValue::from(format!("{} {}", m.name, module_label(m.state)))} />
                     if m.steps.is_empty() {
                         <p class="muted small">{ empty }</p>
@@ -412,7 +407,7 @@ fn step_row(s: &StepReport, now: DateTime<Utc>, live: bool, caution: bool) -> Ht
     .map(millis);
     html! {
         <li class={classes!("run-step", format!("run-step--{slug}"))} data-step={s.id.clone()} data-state={slug}>
-            <span class={classes!("run-step__glyph", step_tone(s.state).class())} aria-hidden="true">{ step_glyph(s.state) }</span>
+            { state_icon(s.state.into()) }
             <div class="run-step__main">
                 <div class="run-step__head">
                     if let Some(name) = &s.name { <span class="run-step__name">{ name.clone() }</span> }
@@ -431,7 +426,7 @@ fn step_row(s: &StepReport, now: DateTime<Utc>, live: bool, caution: bool) -> Ht
                 if let Some(output) = s.output.as_deref().filter(|t| !t.trim().is_empty()) {
                     <StepOutput output={AttrValue::from(output.to_owned())} />
                 }
-                <ErrorBlock error={s.error.clone()} tone={error_tone(step_tone(s.state))} />
+                <ErrorBlock error={s.error.clone()} tone={error_tone(s.state)} />
             </div>
             <span class="run-step__duration">{ took.unwrap_or_default() }</span>
         </li>
@@ -497,7 +492,7 @@ fn health_bucket(b: &Bucket<'_>, t0: DateTime<Utc>) -> Html {
         <ul class="hbar__checks">
             { for b.checks.iter().map(|c| html! {
                 <li class="hbar__check" data-check={c.reading.check.clone()} data-state={c.state.slug()}>
-                    <Pill tone={check_status_tone(&c.reading.status)} label={c.reading.status.clone()} />
+                    <Pill state={check_state(&c.reading.status)} label={c.reading.status.clone()} />
                     <span class="mono">{ c.reading.check.clone() }</span>
                     <Badge>{ c.reading.scope.clone() }</Badge>
                     if !c.reading.required { <span class="muted small">{ "informational" }</span> }
@@ -510,7 +505,7 @@ fn health_bucket(b: &Bucket<'_>, t0: DateTime<Utc>) -> Html {
         </ul>
     </> };
     html! {
-        <HealthSlice class={classes!("hbar__bucket", state.tone().class())} state={state.slug()}
+        <HealthSlice class={classes!("hbar__bucket", tone_of(state.state()).class())} state={state.slug()}
             label={format!("{}: {span}", state.label())} {pop} />
     }
 }

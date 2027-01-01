@@ -77,6 +77,9 @@ pub struct RolloutHost {
     pub phase: String,
     pub wave: Option<u32>,
     pub state: HostRolloutState,
+    /// How it stands, in one state and a sentence ([`crate::Status`]).
+    #[serde(default)]
+    pub standing: crate::Status,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,7 +134,7 @@ pub struct RolloutHost {
     #[serde(default, alias = "stage")]
     pub step: u32,
     /// For a cluster: the host agent speaking for it in this rollout, once
-    /// one is picked (`None` reads "awaiting executor").
+    /// one is picked (`None`: no agent can run it yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
     /// The bake window the current step resolved to from what its run
@@ -291,6 +294,9 @@ pub struct HostReboot {
 pub struct RolloutPhase {
     pub name: String,
     pub state: PhaseState,
+    /// How it stands, in one state and a sentence ([`crate::Status`]).
+    #[serde(default)]
+    pub standing: crate::Status,
     pub parallel: String,
     pub approval: String,
     pub bake_seconds: u64,
@@ -339,6 +345,9 @@ pub struct RolloutSummary {
     /// started before the body was kept carry the subject alone.
     pub revision_message: String,
     pub state: RolloutState,
+    /// How it stands, in one state and a sentence ([`crate::Status`]).
+    #[serde(default)]
+    pub standing: crate::Status,
     pub started_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<DateTime<Utc>>,

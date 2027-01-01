@@ -209,7 +209,7 @@ const SHOTS = [
     setup: async (p) => {
       await p.getByTestId("rollout-controls").first().getByRole("button", { name: "Pause", exact: true }).click();
       await dialog(p).getByRole("button", { name: "Pause rollout" }).click();
-      await p.locator(".page-head .pill", { hasText: "paused" }).waitFor();
+      await p.locator(".page-head .standing", { hasText: "Paused" }).waitFor();
       await openActions(p);
     },
     target: (p) => [p.locator(".page-head"), p.getByTestId("rollout-controls").getByRole("menu")],

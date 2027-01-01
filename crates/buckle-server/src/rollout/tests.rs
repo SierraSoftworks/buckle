@@ -1076,8 +1076,20 @@ async fn a_phase_is_approved_only_once_the_phases_before_it_finish() {
         "{}",
         early.error
     );
+    let stands = |r: &RolloutRecord, hosts: &[RolloutHostRecord]| {
+        super::view::host(r, host(hosts, "w1"), &[]).standing
+    };
+    let (r, hosts) = h.snapshot(&id).await;
+    let early = stands(&r, &hosts);
+    assert_eq!(early.state, buckle_api::State::Waiting);
+    assert!(
+        early.message.ends_with("once canary has finished"),
+        "{early:?}"
+    );
 
     h.wait_state(&id, RolloutState::AwaitingApproval).await;
+    let (r, hosts) = h.snapshot(&id).await;
+    assert_eq!(stands(&r, &hosts).state, buckle_api::State::NeedsYou);
     h.command(approve()).await.unwrap();
     h.wait_state(&id, RolloutState::Completed).await;
 }
@@ -3602,8 +3614,19 @@ async fn abort_stops_the_rollout_where_it_is() {
     })
     .await
     .unwrap();
-    let (r, _) = h.snapshot(&id).await;
+    let (r, hosts) = h.snapshot(&id).await;
     assert_eq!(r.state, RolloutState::Aborted);
+    let standing = super::view::summary(&r, Default::default()).standing;
+    assert_eq!(standing.state, buckle_api::State::Off, "as asked");
+    for left in hosts.iter().filter(|h| h.state == HostPhase::Planned) {
+        let standing = super::view::host(&r, left, &[]).standing;
+        assert_eq!(standing.state, buckle_api::State::Off, "{standing:?}");
+        assert!(standing.message.contains("Never started"), "{standing:?}");
+    }
+    // What it had begun neither still runs nor was never started.
+    let w1 = super::view::host(&r, host(&hosts, "w1"), &[]).standing;
+    assert_eq!(w1.state, buckle_api::State::Off, "{w1:?}");
+    assert!(!w1.message.contains("Never started"), "{w1:?}");
     assert!(r.finished_at.is_some());
     assert!(!r.runtime.stragglers_open);
     assert!(r.runtime.end_reason.unwrap().contains("aborted by alice"));
@@ -3688,8 +3711,10 @@ async fn rollback_leaves_skipped_hosts_and_ignores_forward_results() {
         }),
     );
     h.idle(5).await;
-    let (_, hosts) = h.snapshot(&id).await;
+    let (r, hosts) = h.snapshot(&id).await;
     assert_eq!(host(&hosts, "b").state, HostPhase::RollingBack);
+    let standing = super::view::host(&r, host(&hosts, "b"), &[]).standing;
+    assert_eq!(standing.message, "Rolling back", "which `applying` hides");
     h.handle.agent_message(
         "b",
         AMsg::Result(ApplyResult {
@@ -6867,6 +6892,8 @@ async fn a_needs_cycle_refuses_the_rollout() {
     .await;
     let id = h.start("r1").await;
     let (r, _) = h.wait_state(&id, RolloutState::Aborted).await;
+    let standing = super::view::summary(&r, Default::default()).standing;
+    assert_eq!(standing.state, buckle_api::State::Failed, "nobody asked");
     let why = r.runtime.end_reason.unwrap_or_default();
     assert!(why.contains("cycle") && why.contains("group:db"), "{why}");
     h.idle(600).await;

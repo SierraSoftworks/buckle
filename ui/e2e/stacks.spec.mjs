@@ -10,10 +10,10 @@ describe("the stacks page", () => {
   test("says where each stack stands, and opens one from its row", async () => {
     const { page, close } = await open("/stacks");
     for (const [name, want] of [
-      ["dns", /needs approval.*rollout #42/s],
-      ["grey-site", /in sync/],
-      ["roadmap-site", /drifted.*1 resource/s],
-      ["schemas-site", /no state/],
+      ["dns", /waiting.*to approve once home has finished.*rollout #42/s],
+      ["grey-site", /In sync/],
+      ["roadmap-site", /needs you.*1 resource changed/s],
+      ["schemas-site", /waiting.*Nothing applied yet/s],
     ]) {
       await eventually(async () => assert.match(await row(page, name).textContent(), want));
     }
@@ -25,7 +25,7 @@ describe("the stacks page", () => {
   });
 
   test("narrows to those that need a look", async () => {
-    const { page, close } = await open("/stacks");
+    const { page, close } = await open("/stacks", { flags: "awaiting" });
     await page.getByTestId("stacks-view").getByRole("radio", { name: "Needs attention" }).click();
     await eventually(async () => assert.equal(await row(page, "grey-site").count(), 0));
     await row(page, "dns").waitFor();
@@ -120,7 +120,7 @@ describe("a stack in a rollout", () => {
   test("without anything new to plan it shows as done, with nothing to decide", async () => {
     const { page, close } = await open("/rollouts/42");
     const block = page.locator('.stage[data-stage="home"] .block[data-host="stack:backups"]');
-    assert.match(await block.getAttribute("class"), /block--healthy/);
+    assert.match(await block.getAttribute("class"), /state--ok/);
     await block.click();
     const pane = page.locator('[data-testid="rollout-target"][data-target="stack:backups"]');
     await eventually(async () => assert.match(await pane.textContent(), /Not planned: nothing it is given changed/));

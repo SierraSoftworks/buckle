@@ -6,6 +6,7 @@
 
 use crate::fleet::HealthResultDto;
 use crate::plan::DiffKind;
+use crate::status::Stands;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -227,6 +228,9 @@ pub struct RunReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_id: Option<String>,
     pub state: RunState,
+    /// How it stands, in one state and a sentence ([`crate::Status`]).
+    #[serde(default)]
+    pub standing: crate::Status,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -281,7 +285,8 @@ pub struct RunProgress {
 }
 
 impl RunReport {
-    /// Recomputes `counts` from the modules, steps, handlers and removals.
+    /// Recomputes `counts` from the modules, steps, handlers and removals, and
+    /// with them how the run stands.
     pub fn recount(&mut self) {
         let mut counts = RunCounts::default();
         for module in &self.modules {
@@ -307,6 +312,7 @@ impl RunReport {
             counts.steps.add(removal.state);
         }
         self.counts = counts;
+        self.restand();
     }
 
     /// Modules that need a reader's attention, in plan order.
@@ -325,6 +331,18 @@ impl RunReport {
 }
 
 impl StepCounts {
+    /// How many are over, out of how many.
+    pub fn done(&self) -> (u32, u32) {
+        let over = self.changed
+            + self.unchanged
+            + self.failed
+            + self.blocked
+            + self.skipped
+            + self.not_run
+            + self.rolled_back;
+        (over, over + self.pending + self.running)
+    }
+
     fn add(&mut self, state: StepState) {
         match state {
             StepState::Pending => self.pending += 1,
@@ -394,6 +412,7 @@ mod tests {
             plan_digest: "d1".into(),
             rollout_id: None,
             state: RunState::Running,
+            standing: Default::default(),
             started_at: None,
             finished_at: None,
             updated_at: Utc::now(),

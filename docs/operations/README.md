@@ -20,15 +20,17 @@ without them. Destructive actions ask for the rollout, host or commit to be type
 
 ## The overview
 
-The overview is the place to start. Its top bar counts every host and workload by its state right
-now; click a part to list those hosts. The **latest rollout** card is the same card as on Rollouts:
+The overview is the place to start. Everything in Buckle is in one of six states, each with its own
+mark and colour, followed by a sentence on why: **OK**, **Waiting**, **Working**, **Needs you**,
+**Failed** or **Off**. The top bar counts every host and workload by these; click a part to list
+them. The **latest rollout** card is the same card as on Rollouts:
 the rollout's name and commit, then its state, what it changes, the stage it is in and its progress,
 with the decision it is waiting on at its top right.
 
 <Screenshot name="overview-rollout" alt="The latest rollout card, with its name, commit, state, changes and the Approve split button" />
 
 **Fleet** draws every host once, as a block in the stage of the latest rollout it belongs to, and
-the hosts outside that rollout last. A block's colour is its state; hover it for where the
+the hosts outside that rollout last. A block's mark and colour are its state; hover it for where the
 host stands and why, and click it to open the host.
 
 <Screenshot name="overview-fleet" alt="The fleet map: one block per host, grouped by rollout stage" />

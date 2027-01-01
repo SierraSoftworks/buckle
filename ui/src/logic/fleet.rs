@@ -1,112 +1,44 @@
 //! The fleet at a glance (design §07, §12): how many hosts and workloads
-//! are healthy, deploying, failing, held, offline or drifted, and which
-//! agents need someone to look at them.
+//! are in each state, and which agents need someone to look at them.
 
 use std::collections::BTreeMap;
 
-use buckle_api::{Connection, HealthSummary, HostStatus, HostSummary, UpgradeState};
+use buckle_api::{Connection, HostStatus, HostSummary, State, UpgradeState};
 
-/// Where a host stands now, by its health and connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Bucket {
-    Healthy,
-    Failing,
-    Held,
-    Offline,
-    Unknown,
-}
+use super::tone::slug;
 
-impl Bucket {
-    /// The hosts-table filter for it.
-    pub fn filter(self) -> &'static str {
-        match self {
-            Bucket::Healthy => "healthy",
-            Bucket::Failing => "failing",
-            Bucket::Held => "held",
-            Bucket::Offline => "offline",
-            Bucket::Unknown => "unknown",
-        }
-    }
-}
-
-/// Which health bucket a host falls in. An offline host's last reading is not
-/// a statement about now, so offline wins over health; drift is orthogonal
-/// and counted separately by [`rollup`].
-pub fn bucket(host: &HostSummary) -> Bucket {
-    if host.connection == Connection::Offline {
-        return Bucket::Offline;
-    }
-    match host.health {
-        HealthSummary::Healthy => Bucket::Healthy,
-        HealthSummary::Failing => Bucket::Failing,
-        HealthSummary::Held => Bucket::Held,
-        HealthSummary::Unknown => Bucket::Unknown,
-    }
-}
-
-/// Whether a host passes a hosts-table filter named by [`Bucket::filter`] (or
-/// `pending`/`paused` for registration status).
+/// Whether a host passes a hosts-table filter: a state's [`slug`], or none.
 pub fn matches_filter(host: &HostSummary, filter: &str) -> bool {
-    match filter {
-        "" | "all" => true,
-        "pending" => host.status == HostStatus::Pending,
-        "paused" => host.status == HostStatus::Paused,
-        "drifted" => host.drifted,
-        other => bucket(host).filter() == other,
-    }
+    matches!(filter, "" | "all") || slug(host.standing.state) == filter
 }
 
-/// The fleet right now: every registered host and every workload of the
-/// clusters, each counted once by its state. Hosts still awaiting
-/// registration count apart (`pending`); drift is orthogonal and counted
-/// on top.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The fleet right now: every host and every workload of the clusters, each
+/// counted once by its state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FleetStates {
-    pub hosts: usize,
-    pub workloads: usize,
-    pub healthy: usize,
-    pub deploying: usize,
-    pub held: usize,
-    pub failing: usize,
-    pub offline: usize,
-    pub unknown: usize,
-    pub pending: usize,
-    pub drifted: usize,
+    pub hosts: BTreeMap<State, usize>,
+    pub workloads: BTreeMap<State, usize>,
 }
 
 impl FleetStates {
-    /// Everything the bar spans.
-    pub fn total(&self) -> usize {
-        self.hosts + self.workloads + self.pending
+    pub fn count(&self, state: State) -> usize {
+        let of = |m: &BTreeMap<State, usize>| m.get(&state).copied().unwrap_or_default();
+        of(&self.hosts) + of(&self.workloads)
     }
 }
 
 pub fn fleet_states(hosts: &[HostSummary], clusters: &[HostSummary]) -> FleetStates {
     let mut s = FleetStates::default();
-    let add = |s: &mut FleetStates, b: Bucket, n: usize| match b {
-        Bucket::Healthy => s.healthy += n,
-        Bucket::Failing => s.failing += n,
-        Bucket::Held => s.held += n,
-        Bucket::Offline => s.offline += n,
-        Bucket::Unknown => s.unknown += n,
-    };
     for h in hosts {
-        if h.status == HostStatus::Pending {
-            s.pending += 1;
-            continue;
-        }
-        s.hosts += 1;
-        s.drifted += h.drifted as usize;
-        add(&mut s, bucket(h), 1);
+        *s.hosts.entry(h.standing.state).or_default() += 1;
     }
     for c in clusters {
         let status = c.cluster_status.clone().unwrap_or_default();
         let n = status.workloads as usize;
-        s.workloads += n;
-        // A cluster has no agent of its own (its connection says nothing):
-        // with no host to speak for it, its workloads have no reading.
+        let mut add = |state, n| *s.workloads.entry(state).or_default() += n;
+        // With no host to speak for the cluster, nothing is known of them.
         if status.executor.is_none() {
-            add(&mut s, Bucket::Unknown, n);
+            add(State::Waiting, n);
             continue;
         }
         let failing = status.failing.len().min(n);
@@ -116,9 +48,9 @@ pub fn fleet_states(hosts: &[HostSummary], clusters: &[HostSummary]) -> FleetSta
             .filter(|d| !status.failing.contains(&d.workload))
             .count()
             .min(n - failing);
-        s.failing += failing;
-        s.deploying += deploying;
-        add(&mut s, Bucket::Healthy, n - failing - deploying);
+        add(State::Failed, failing);
+        add(State::Working, deploying);
+        add(State::Ok, n - failing - deploying);
     }
     s
 }
@@ -189,10 +121,12 @@ pub fn agents_behind<'a>(hosts: &'a [HostSummary], target: &str) -> Behind<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use buckle_api::{HealthSummary, Stands};
     use chrono::Utc;
 
     fn host(id: &str) -> HostSummary {
         HostSummary {
+            standing: Default::default(),
             id: id.into(),
             kind: Default::default(),
             cluster: None,
@@ -217,6 +151,7 @@ mod tests {
             notes: String::new(),
             upgrade: None,
             cluster_status: None,
+            failing: Vec::new(),
         }
     }
 
@@ -255,9 +190,7 @@ mod tests {
         offline.health = HealthSummary::Failing; // a stale reading is not failing now
         let mut drifted = host("d");
         drifted.drifted = true;
-        let mut pending = host("e");
-        pending.status = HostStatus::Pending;
-        let hosts = [host("a"), failing, offline, drifted, pending];
+        let hosts = [host("a"), failing, offline, drifted].map(Stands::stand);
         let clusters = [
             // `api` fails while it deploys: counted once, as failing.
             cluster(5, Some("seer"), &["api"], &["api", "web"]),
@@ -265,28 +198,28 @@ mod tests {
         ];
 
         let s = fleet_states(&hosts, &clusters);
-        assert_eq!((s.hosts, s.workloads, s.pending), (4, 7, 1));
-        assert_eq!(s.healthy, 2 + 3);
+        let counts = State::ALL.map(|state| (state, s.count(state)));
         assert_eq!(
-            (s.failing, s.deploying, s.offline, s.unknown),
-            (1 + 1, 1, 1, 2)
+            counts,
+            [
+                (State::Waiting, 1 + 2),
+                (State::Working, 1),
+                (State::NeedsYou, 1),
+                (State::Ok, 1 + 3),
+                (State::Failed, 1 + 1),
+                (State::Off, 0),
+            ]
         );
-        assert_eq!(s.drifted, 1);
-        let parts =
-            s.healthy + s.deploying + s.held + s.failing + s.offline + s.unknown + s.pending;
-        assert_eq!(parts, s.total(), "the parts make up the whole");
     }
 
     #[test]
-    fn hosts_table_filters_match_the_tiles() {
-        let mut offline = host("c");
-        offline.connection = Connection::Offline;
-        assert!(matches_filter(&offline, "offline"));
-        assert!(!matches_filter(&offline, "healthy"));
-        assert!(matches_filter(&offline, "all"));
-        let mut pending = host("p");
-        pending.status = HostStatus::Pending;
-        assert!(matches_filter(&pending, "pending"));
+    fn the_hosts_table_filters_by_state() {
+        let mut drifted = host("d");
+        drifted.drifted = true;
+        let drifted = drifted.stand();
+        assert!(matches_filter(&drifted, "needs-you"));
+        assert!(!matches_filter(&drifted, "ok"));
+        assert!(matches_filter(&drifted, "all"));
     }
 
     #[test]

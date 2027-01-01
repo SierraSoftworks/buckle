@@ -12,14 +12,15 @@ use yew_router::prelude::*;
 
 use crate::api;
 use crate::app::{Route, use_auth};
+use crate::components::ui::StatusLine;
 use crate::components::{
-    Empty, ErrorState, HostLink, Loading, PageHead, Panel, Pill, Refresh, RouteLink, Segmented,
+    Empty, ErrorState, HostLink, Loading, PageHead, Panel, Refresh, RouteLink, Segmented,
     StackButton, use_stack_actions, use_stack_changes,
 };
 use crate::hooks::{use_fetch, use_live_value, use_now};
 use crate::logic::format::{commit, count, relative, relative_opt, rollout_label, timestamp};
 use crate::logic::live::apply_fleet;
-use crate::logic::stacks::{StackAction, search_matches, standing};
+use crate::logic::stacks::{StackAction, attention, search_matches};
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Query {
@@ -83,7 +84,7 @@ pub fn stacks() -> Html {
                 .stacks
                 .iter()
                 .filter(|s| search_matches(s, &query.q))
-                .filter(|s| query.show != "attention" || standing(s).attention())
+                .filter(|s| query.show != "attention" || attention(s))
                 .collect();
             html! { <>
                 <div class="toolbar">
@@ -174,19 +175,14 @@ fn row(
         let (on_open, name) = (on_open.clone(), s.name.clone());
         Callback::from(move |e: MouseEvent| on_open.emit((e, name.clone())))
     };
-    let st = standing(s);
     html! {
-        <tr data-stack={s.name.clone()} data-state={st.label.replace(' ', "-")} class="yi-table__row yi-table__row--clickable" {onclick}>
+        <tr data-stack={s.name.clone()} data-state={s.standing.state.label().replace(' ', "-")} class="yi-table__row yi-table__row--clickable" {onclick}>
             <td class="stack-name">
                 <RouteLink to={Route::Stack { name: s.name.clone() }} classes={classes!("mono", "strong")}>{ s.name.clone() }</RouteLink>
                 if !s.info.description.is_empty() { <span class="cell-sub">{ s.info.description.clone() }</span> }
             </td>
-            <td>
-                { match st.tone {
-                    Some(tone) => html! { <Pill {tone} label={st.label.clone()} /> },
-                    None => html! { <span class="muted">{ st.label.clone() }</span> },
-                } }
-                if let Some(d) = &st.detail { <span class="cell-sub">{ d.clone() }</span> }
+            <td class="cell-state">
+                <StatusLine of={s.standing.clone()} />
                 if s.rollout.is_some() { <span class="cell-sub">{ rollout_link(s) }</span> }
             </td>
             <td>{ s.resources.map(|n| n.to_string()).unwrap_or_else(|| "—".into()) }</td>

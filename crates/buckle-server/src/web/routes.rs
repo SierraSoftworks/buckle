@@ -6,6 +6,7 @@ use crate::rollout::Command;
 use crate::store::{AuditFilter, NewAudit, kv::keys};
 use actix_web::http::StatusCode;
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, web};
+use buckle_api::Stands as _;
 use buckle_api::{
     ActionRequest, ApproveRequest, ClusterInfo, ContinueRequest, CreateTarget, CsrfToken, Fleet,
     FleetCounts, HealthResultDto, HealthSummary, HostDetail, HostPatch, HostPreview, HostStatus,
@@ -494,7 +495,8 @@ async fn summaries_of(
     kind: Option<TargetKind>,
 ) -> Result<Vec<buckle_api::HostSummary>, ApiError> {
     let fleet = crate::views::reference_revision_synced(&state.store, &state.revisions).await;
-    let rows = state
+    let upgrades = state.upgrades.all();
+    Ok(state
         .store
         .read(move |db| {
             let records = match kind {
@@ -509,19 +511,21 @@ async fn summaries_of(
             for h in records {
                 let facts = db.hosts().facts_or_null(&h.id)?;
                 let mut s = crate::views::host_summary(&h, &facts, fleet.as_deref());
-                s.cluster_status = crate::views::cluster_status(db, &h, &facts, fleet.as_deref())?;
-                out.push(s);
+                crate::views::detail_summary(db, &h, &facts, fleet.as_deref(), &mut s)?;
+                s.upgrade = upgrades.get(&s.id).cloned();
+                out.push(s.stand());
+            }
+            if kind == Some(TargetKind::Stack) && !out.is_empty() {
+                let mut standings = crate::views::stacks::standings(db, fleet.as_deref())?;
+                for s in &mut out {
+                    if let Some(standing) = standings.remove(&s.id) {
+                        s.standing = standing;
+                    }
+                }
             }
             Ok(out)
         })
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|mut s| {
-            s.upgrade = state.upgrades.get(&s.id);
-            s
-        })
-        .collect())
+        .await?)
 }
 
 /// The summary rows of the hosts.
@@ -801,7 +805,10 @@ async fn summary_or_404(state: &AppState, id: &str) -> Result<buckle_api::HostSu
     let mut summary = crate::views::load_summary(&state.store, &state.revisions, id)
         .await
         .ok_or_else(|| ApiError::not_found(format!("No target '{id}'.")))?;
-    summary.upgrade = state.upgrades.get(id);
+    if let Some(upgrade) = state.upgrades.get(id) {
+        summary.upgrade = Some(upgrade);
+        summary.restand();
+    }
     Ok(summary)
 }
 

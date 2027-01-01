@@ -1,12 +1,9 @@
 //! The rollout pipeline (design §10, §12): stages as columns, every host a
-//! rounded block coloured by its rollout state and health, the gate before
+//! rounded block with the mark of its state, the gate before
 //! each stage drawn as a barrier, and the bake countdown on the stage header.
 //! Hover or focus a block for its target's card; press it to open the target
 //! (its page, or wherever `on_pick` shows it). A stage's hosts come first,
-//! as squares; its Terraform stacks follow as round blocks, then each
-//! cluster's workloads in a section under the cluster's name, as diamonds.
-//! A block is hollow while it waits for an earlier step, a need, its runner
-//! or its cluster's steward.
+//! then its Terraform stacks and each cluster's workloads, under a heading.
 //!
 //! The rollout page and the Overview draw the same pipeline: what either
 //! needs of the fleet and of the targets' runs, it hands over whole, and
@@ -14,7 +11,7 @@
 
 use std::rc::Rc;
 
-use buckle_api::{Fleet, HostRolloutState, HostSummary, RolloutDetail, RolloutHost, TargetKind};
+use buckle_api::{Fleet, HostRolloutState, HostSummary, RolloutDetail, RolloutHost, State};
 use chrono::{DateTime, Utc};
 use gloo_timers::callback::Timeout;
 use wasm_bindgen::JsCast;
@@ -33,14 +30,12 @@ use crate::api;
 use crate::app::Route;
 use crate::hooks::{Fetch, use_fetch, use_live_value};
 use crate::logic::areas::Runs;
-use crate::logic::clusters::waiting;
 use crate::logic::format::config_duration;
 use crate::logic::live::apply_fleet;
 use crate::logic::pipeline::{Gate, GateKind, GateState, OUTSIDE_STAGE, Stage, fleet_map, layout};
 use crate::logic::run::doing;
 use crate::logic::tone::{
-    LEGEND, block_look, host_state_class, host_state_label, outside_block_look, phase_state_label,
-    phase_state_tone,
+    block_look, host_state_label, outside_block_look, phase_state_label, state_class,
 };
 use crate::logic::units;
 
@@ -67,7 +62,7 @@ pub struct PipelineProps {
     /// not what has left the fleet since.
     #[prop_or_default]
     pub whole_fleet: bool,
-    /// A key to the block colours below the stages.
+    /// A key to the blocks' marks below the stages.
     #[prop_or_default]
     pub legend: bool,
     /// The targets to pick out, by key: the others are dimmed.
@@ -292,7 +287,7 @@ pub fn pipeline(props: &PipelineProps) -> Html {
             </div>
             { card.unwrap_or_default() }
             if props.legend {
-                { legend(units().any(|h| !matches!(h.kind, TargetKind::Host | TargetKind::Stack)), units().any(|h| h.kind == TargetKind::Stack), units().any(|h| h.removal)) }
+                { legend(units().any(|h| h.removal)) }
             }
             if !p.duplicates.is_empty() {
                 <p class="pipeline__note muted">
@@ -308,7 +303,7 @@ fn target<'a>(props: &'a PipelineProps, h: &RolloutHost) -> Option<&'a HostSumma
     props.fleet.as_ref()?.targets().find(|t| t.id == h.host)
 }
 
-fn legend(has_cluster: bool, has_stack: bool, has_removal: bool) -> Html {
+fn legend(has_removal: bool) -> Html {
     let item = |class: Classes, label: &'static str| {
         html! {
             <li class="legend__item">
@@ -317,18 +312,11 @@ fn legend(has_cluster: bool, has_stack: bool, has_removal: bool) -> Html {
         }
     };
     html! {
-        <ul class="legend" aria-label="Block colours">
-            { for LEGEND.iter().map(|s| item(classes!(host_state_class(*s)), host_state_label(*s))) }
-            { item(classes!("block--healthy", "block--regressed"), "health failing") }
-            { item(classes!("block--planned", "block--needs-approval"), "needs approval") }
-            { item(classes!("block--failed", "block--attention"), "needs attention") }
-            if has_stack { { item(classes!("block--healthy", "block--stack"), "stack") } }
-            if has_cluster { { item(classes!("block--healthy", "block--cluster"), "workload") } }
-            if has_cluster || has_stack {
-                { item(classes!("block--planned", "block--cluster", "block--waiting"), "waiting (need, limit, steward, runner)") }
-            }
+        <ul class="legend" aria-label="Block marks">
+            { for State::ALL.iter().map(|s| item(classes!(state_class(*s)), s.label())) }
+            { item(classes!("state--failed", "block--attention"), "rollback failed") }
             if has_removal {
-                { item(classes!("block--planned", "block--cluster", "block--removal"), "removing") }
+                { item(classes!("state--waiting", "block--removal"), "removing") }
             }
         </ul>
     }
@@ -392,6 +380,9 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
     if c.failed > 0 {
         tally.push(format!("{} failed", c.failed));
     }
+    if c.rolled_back > 0 {
+        tally.push(format!("{} rolled back", c.rolled_back));
+    }
     if c.held > 0 {
         tally.push(format!("{} held", c.held));
     }
@@ -418,14 +409,13 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
         }
         _ => html! {},
     };
-    let style = format!("--per-row: {}", stage.per_row);
     html! {
         <section class={classes!("stage", phase.virtual_stage.then_some("stage--virtual"))}
             data-stage={phase.name.clone()} aria-label={format!("Stage {}", phase.name)}>
             <header class="stage__head">
                 <div class="stage__title">
                     <h3 class="stage__name">{ phase.name.clone() }</h3>
-                    <Pill tone={phase_state_tone(phase.state)} label={phase_state_label(phase.state)} />
+                    <Pill state={phase.standing.state} label={phase_state_label(phase.state)} title={phase.standing.message.clone()} />
                 </div>
                 <div class="stage__meta">
                     <span>{ tally.join(" · ") }</span>
@@ -444,16 +434,27 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
             if stage.counts.total == 0 {
                 <p class="stage__empty muted">{ "Nothing to roll" }</p>
             }
+            { sections(stage, |h| block(h, props, on_pick)) }
+        </section>
+    }
+}
+
+/// A stage's blocks: its hosts, then its stacks and each cluster's workloads
+/// under a heading, which is what tells them apart.
+fn sections(stage: &Stage, block: impl Fn(&RolloutHost) -> Html) -> Html {
+    let style = format!("--per-row: {}", stage.per_row);
+    html! {
+        <>
             if !stage.targets.is_empty() {
                 <div class="stage__blocks" style={style.clone()} role="list">
-                    { for stage.targets.iter().map(|h| block(h, props, on_pick)) }
+                    { for stage.targets.iter().map(|h| block(h)) }
                 </div>
             }
             if !stage.stacks.is_empty() {
                 <div class="stage__cluster" data-testid="stage-stacks">
                     <RouteLink to={Route::Stacks} classes={classes!("stage__cluster-label")}>{ "Stacks" }</RouteLink>
                     <div class="stage__blocks" style={style.clone()} role="list" aria-label="Stacks">
-                        { for stage.stacks.iter().map(|h| block(h, props, on_pick)) }
+                        { for stage.stacks.iter().map(|h| block(h)) }
                     </div>
                 </div>
             }
@@ -463,18 +464,17 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
                         { c.cluster.to_owned() }
                     </RouteLink>
                     <div class="stage__blocks" style={style.clone()} role="list" aria-label={format!("Workloads on {}", c.cluster)}>
-                        { for c.units.iter().map(|h| block(h, props, on_pick)) }
+                        { for c.units.iter().map(|h| block(h)) }
                     </div>
                 </div>
             }) }
-        </section>
+        </>
     }
 }
 
 /// The fleet map's trailing stage: targets the rollout did not include
 /// (registered since, or not selected by any phase), by their own health.
 fn outside_column(stage: &Stage, props: &PipelineProps) -> Html {
-    let style = format!("--per-row: {}", stage.per_row);
     html! {
         <section class="stage stage--virtual stage--outside" data-stage={OUTSIDE_STAGE} aria-label="Not in this rollout">
             <header class="stage__head">
@@ -488,17 +488,15 @@ fn outside_column(stage: &Stage, props: &PipelineProps) -> Html {
                     <span>{ "registered since, or in no phase" }</span>
                 </div>
             </header>
-            <div class="stage__blocks" {style} role="list">
-                { for stage.hosts().map(|h| {
-                    let look = outside_block_look(h, target(props, h));
-                    html! {
-                        <RouteLink to={Route::unit(h)}
-                            classes={classes!(look.classes.clone())}
-                            label={format!("{}: {}", units::name(h), look.label)}
-                            data_host={h.host.clone()} data_state="outside" />
-                    }
-                }) }
-            </div>
+            { sections(stage, |h| {
+                let look = outside_block_look(h, target(props, h));
+                html! {
+                    <RouteLink to={Route::unit(h)}
+                        classes={classes!(look.classes)}
+                        label={format!("{}: {}", units::name(h), look.label)}
+                        data_host={h.host.clone()} data_state="outside" />
+                }
+            }) }
         </section>
     }
 }
@@ -506,10 +504,6 @@ fn outside_column(stage: &Stage, props: &PipelineProps) -> Html {
 fn block(entry: &RolloutHost, props: &PipelineProps, on_pick: &Option<Callback<String>>) -> Html {
     let key = units::key(entry);
     let mut look = block_look(entry, target(props, entry));
-    if let Some(w) = waiting(entry) {
-        look.classes.push("block--waiting");
-        look.label.push_str(&format!(", {}", w.describe()));
-    }
     let selected = props.selected.as_deref() == Some(key.as_str());
     if selected {
         look.classes.push("block--selected");

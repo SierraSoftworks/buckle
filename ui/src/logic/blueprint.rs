@@ -5,10 +5,9 @@
 //! and resources the latest run is removing join their module, tagged for
 //! cleanup, until the removal finishes.
 
-use buckle_api::{DriftItem, ResourceSummary, RunReport, StepState};
+use buckle_api::{DriftItem, ResourceSummary, RunReport, State, StepState};
 
 use super::run::resource_module;
-use super::tone::Tone;
 
 /// Where one resource stands now, worst first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,27 +45,13 @@ impl ResourceState {
         }
     }
 
-    pub fn tone(self) -> Tone {
+    pub fn state(self) -> State {
         match self {
-            Self::Failed => Tone::Danger,
-            Self::Blocked | Self::Drifted => Tone::Warn,
-            Self::RolledBack => Tone::Mute,
-            Self::Applying | Self::Removing => Tone::Active,
-            Self::Pending => Tone::Neutral,
-            Self::InSync => Tone::Ok,
-        }
-    }
-
-    pub fn glyph(self) -> &'static str {
-        match self {
-            Self::Failed => "✕",
-            Self::Blocked => "!",
-            Self::Drifted => "≠",
-            Self::RolledBack => "↶",
-            Self::Applying => "◉",
-            Self::Removing => "−",
-            Self::Pending => "○",
-            Self::InSync => "✓",
+            Self::Failed | Self::RolledBack => State::Failed,
+            Self::Blocked | Self::Drifted => State::NeedsYou,
+            Self::Applying | Self::Removing => State::Working,
+            Self::Pending => State::Waiting,
+            Self::InSync => State::Ok,
         }
     }
 

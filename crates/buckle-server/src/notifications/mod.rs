@@ -204,19 +204,7 @@ impl Notifier {
                     s.cluster_status =
                         crate::views::cluster_status(db, &h, &facts, fleet.as_deref())?;
                     if s.kind == TargetKind::Host {
-                        // Only the checks of the revision the host runs: a
-                        // check since removed keeps its last reading.
-                        let current: Vec<_> = db
-                            .health()
-                            .checks(&h.id)?
-                            .into_iter()
-                            .filter(|c| {
-                                s.applied_revision.as_ref().is_none_or(|applied| {
-                                    c.history.first().is_none_or(|e| &e.revision == applied)
-                                })
-                            })
-                            .collect();
-                        checks.push((h.id.clone(), current));
+                        checks.push((h.id.clone(), crate::views::running_checks(db, &h)?));
                     }
                     targets.push(s);
                 }

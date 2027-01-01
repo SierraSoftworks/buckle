@@ -8,9 +8,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::components::ui::Badge;
+use crate::components::ui::{Badge, StatusLine};
 use buckle_api::{
-    AgentUpgrade, Connection, HostCheck, HostDetail, HostPatch, HostPreview, HostStatus,
+    AgentUpgrade, Connection, HostCheck, HostDetail, HostPatch, HostPreview, HostStatus, State,
     UpgradeState,
 };
 use chrono::{DateTime, Utc};
@@ -26,8 +26,8 @@ use crate::components::{
     Button, Confirm, DiffView, Empty, ErrorBlock, ErrorState, JsonTree, Kind, Loading, MenuItem,
     PageHead, Panel, Pill, Refresh, RouteLink, SplitButton, TraceLink, action_items,
     changes::{RunChanges, Took},
-    host_state_pills, target_items, use_drift_check, use_host_approval, use_target_actions,
-    use_toast, use_unit_changes, use_unit_pause,
+    target_items, use_drift_check, use_host_approval, use_target_actions, use_toast,
+    use_unit_changes, use_unit_pause,
 };
 use crate::hooks::{use_debounced, use_fetch, use_live_value, use_now};
 use crate::logic::controls::{TargetAction, TargetStanding, head_actions};
@@ -39,7 +39,7 @@ use crate::logic::health::CheckState;
 use crate::logic::labels::{Change, Row, changes, effective, join, split};
 use crate::logic::live::{apply_fleet, apply_host_detail};
 use crate::logic::run::{local_run_title, newest_run};
-use crate::logic::tone::{Tone, check_status_tone, outcome_tone};
+use crate::logic::tone::{check_state, outcome_state, tone_of};
 use crate::store::use_live;
 
 #[derive(Properties, PartialEq)]
@@ -285,17 +285,16 @@ pub fn host_page(props: &Props) -> Html {
     let offline = h.connection == Connection::Offline;
     let subtitle = html! {
         <div class="rollout-meta">
-            { host_state_pills(h) }
+            <StatusLine of={h.standing.clone()} />
             // The clusters whose lease it holds.
             { for fleet.as_ref().into_iter().flat_map(|f| &f.clusters).filter(|c| {
                 c.cluster_status.as_ref().and_then(|s| s.steward.as_deref()) == Some(h.id.as_str())
             }).map(|c| html! {
                 <RouteLink to={Route::Cluster { id: c.id.clone() }} classes={classes!("pill-link")}>
-                    <Pill tone={Tone::Info} label={format!("stewards {}", c.id)}
-                        title={format!("It holds {}'s lease: it watches the cluster and runs its workloads and actions.", c.id)} />
+                    <Badge title={format!("It holds {}'s lease: it watches the cluster and runs its workloads and actions.", c.id)}>{ format!("stewards {}", c.id) }</Badge>
                 </RouteLink>
             }) }
-            <span class="muted">{ format!("{} · last seen {}", if offline { "offline" } else { "online" }, relative_opt(h.last_seen, now)) }</span>
+            <span class="muted">{ format!("{} · last seen {}", if offline { "agent offline" } else { "agent online" }, relative_opt(h.last_seen, now)) }</span>
         </div>
     };
 
@@ -421,10 +420,10 @@ fn agent_version(
     let version = html! { <span class="mono">{ running.unwrap_or("—").to_string() }</span> };
     let status = match upgrade {
         Some(u) if u.state == UpgradeState::Failed => html! {
-            <Pill tone={Tone::Danger} label={format!("upgrade to {} failed", u.version)} title={u.error.clone()} />
+            <Pill state={State::Failed} label={format!("upgrade to {} failed", u.version)} title={u.error.clone()} />
         },
         Some(u) => html! {
-            <Pill tone={Tone::Active} label={format!("upgrading to {}", u.version)}
+            <Pill state={State::Working} label={format!("upgrading to {}", u.version)}
                 title={format!("Requested by {} {}; installs once the agent is idle.", u.requested_by, relative(u.requested_at, now))} />
         },
         None => match desired {
@@ -451,7 +450,7 @@ pub(super) fn check_row(c: &HostCheck, now: DateTime<Utc>) -> Html {
     let state = CheckState::of(&c.status, c.required);
     html! {
         <li class="checks__item" data-check={format!("{}/{}", c.module, c.check)} data-state={state.slug()}>
-            <Pill tone={check_status_tone(&c.status)} label={c.status.clone()} />
+            <Pill state={check_state(&c.status)} label={c.status.clone()} />
             <span class="mono">{ c.check.clone() }</span>
             <Badge>{ c.kind.clone() }</Badge>
             if !c.required { <span class="muted small">{ "informational" }</span> }
@@ -470,7 +469,7 @@ pub(super) fn check_row(c: &HostCheck, now: DateTime<Utc>) -> Html {
                         timestamp(e.first_at), timestamp(e.last_at),
                     );
                     html! {
-                        <li class={classes!("check-history__epoch", worst.tone().class())}
+                        <li class={classes!("check-history__epoch", tone_of(worst.state()).class())}
                             data-state={worst.slug()} title={title.clone()} aria-label={title} />
                     }
                 }) }
@@ -524,8 +523,8 @@ pub(super) fn runs(
                                 </td>
                             }
                             <td>
-                                <Pill tone={outcome_tone(&r.outcome)} label={r.outcome.replace('_', " ")} />
-                                if let Some(e) = &r.error { <ErrorBlock raw={e.clone()} tone={outcome_tone(&r.outcome)} compact=true /> }
+                                <Pill state={outcome_state(&r.outcome)} label={r.outcome.replace('_', " ")} />
+                                if let Some(e) = &r.error { <ErrorBlock raw={e.clone()} tone={tone_of(outcome_state(&r.outcome))} compact=true /> }
                             </td>
                             <td><RunChanges changes={r.changes} removals={r.removals} /></td>
                             <td>{ if r.finished_at > r.started_at {
@@ -784,7 +783,7 @@ pub(super) fn labels_editor(props: &LabelsProps) -> Html {
                                         } }
                                     }
                                     if r.value.is_none() {
-                                        <Pill tone={Tone::Warn} label="needs a value" title="A host is approved once every reserved label has a value" />
+                                        <Pill state={State::NeedsYou} label="needs a value" title="A host is approved once every reserved label has a value" />
                                     }
                                     if r.conflicts() {
                                         <span class="kv-row__note text-warn" data-testid="reserved-conflict">

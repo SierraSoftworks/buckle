@@ -17,9 +17,9 @@ use super::host::{NotesEditor, check_row, runs};
 use super::stacks::rollout_link;
 use crate::api::{self, ApiError};
 use crate::app::{Route, use_auth};
-use crate::components::ui::{Badge, HoverTip, Note, NoteKind, facts_list};
+use crate::components::ui::{Badge, HoverTip, Note, NoteKind, StatusLine, facts_list};
 use crate::components::{
-    DiffView, Empty, ErrorState, HostLink, Loading, PageHead, Panel, Pill, Refresh, RouteLink,
+    DiffView, Empty, ErrorState, HostLink, Loading, PageHead, Panel, Refresh, RouteLink,
     RunReportView, StackButton, icons, secret_text, use_stack_actions, use_stack_changes,
 };
 use crate::hooks::{RunSource, use_fetch, use_live_value, use_now, use_run_report};
@@ -27,9 +27,8 @@ use crate::logic::format::{commit, config_duration, count, relative, timestamp};
 use crate::logic::live::{apply_fleet, apply_host_detail};
 use crate::logic::stacks::{
     ModuleResources, What, by_module, drift_text, hcl, planned, published, reader_kind,
-    readers_text, standing,
+    readers_text, what,
 };
-use crate::logic::tone::{Tone, health_label, health_tone};
 use crate::logic::units::stack_target;
 
 #[derive(Properties, PartialEq)]
@@ -83,7 +82,6 @@ pub fn stack_page(props: &Props) -> Html {
         };
     };
     let s = &d.summary;
-    let st = standing(s);
     let admin = auth.is_admin();
     let host = s
         .host
@@ -92,11 +90,8 @@ pub fn stack_page(props: &Props) -> Html {
 
     let subtitle = html! {
         <div class="rollout-meta">
-            <Pill tone={Tone::Info} label="stack" />
-            if let (Some(tone), true) = (st.tone, st.what != What::Failing) { <Pill {tone} label={st.label.clone()} /> }
-            if s.health != buckle_api::HealthSummary::Unknown {
-                <Pill tone={health_tone(s.health)} label={health_label(s.health)} />
-            }
+            <Badge>{ "stack" }</Badge>
+            <StatusLine of={s.standing.clone()} />
             <span class="muted">
                 if s.rollout.is_some() { { rollout_link(s) }{ " · " } }
                 { format!("runs on {}", s.info.runner) }
@@ -119,7 +114,7 @@ pub fn stack_page(props: &Props) -> Html {
     html! {
         <div class="page page--wide stack-page" data-testid="stack-page">
             <PageHead title={s.name.clone()} {subtitle} actions={page_actions} />
-            { banner(s, st.what, now) }
+            { banner(s, now) }
             if !s.drift.is_empty() { { drift(s, now) } }
             <div class="grid grid--host">
                 <Panel title="Summary" class="panel--sections">
@@ -149,15 +144,15 @@ pub fn stack_page(props: &Props) -> Html {
 }
 
 /// What keeps the stack where it is, where that calls for someone.
-fn banner(s: &StackSummary, what: What, now: DateTime<Utc>) -> Html {
-    match (what, &s.lock, &s.waiting) {
+fn banner(s: &StackSummary, now: DateTime<Utc>) -> Html {
+    match (what(s), &s.lock, &s.waiting) {
         (What::Stranded, Some(lock), _) => html! {
             <Note kind={NoteKind::Danger} testid="stack-locked">
                 <strong>{ format!("{} went offline during an {}.", lock.host, lock.operation) }</strong>
                 { format!(" It took the lock {}, and no other host runs the stack until that is released. When the host returns, it hands over the state it kept and the lock is released. Unlock the stack only if the host is gone for good.", relative(lock.since, now)) }
             </Note>
         },
-        (What::NoRunner, _, Some(why)) => html! {
+        (What::Settled, _, Some(why)) => html! {
             <Note kind={NoteKind::Warn} testid="stack-waiting">
                 <strong>{ "No host can run it." }</strong>{ format!(" {why}.") }
             </Note>

@@ -3,13 +3,14 @@
 //! placements read (a meter and a chip per cluster), the revision applied,
 //! drift and when it was last read. Click a row for the workload's page.
 
-use buckle_api::HostDetail;
+use buckle_api::{HostDetail, State};
 use serde::{Deserialize, Serialize};
 use yew::prelude::*;
 use yew_router::prelude::*;
 
 use crate::api::{self, ApiError};
 use crate::app::{Route, use_auth};
+use crate::components::ui::state_icon;
 use crate::components::{
     Empty, ErrorState, Loading, Meter, PageHead, Panel, Pill, Refresh, RouteLink, Segment,
     Segmented, WorkloadActions, use_workload_rollout,
@@ -17,7 +18,6 @@ use crate::components::{
 use crate::hooks::{use_fetch, use_now};
 use crate::logic::clusters::WorkloadState;
 use crate::logic::format::{commit, count, relative_opt, timestamp};
-use crate::logic::tone::Tone;
 use crate::logic::workloads::{FleetWorkload, gather, matches};
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -34,16 +34,6 @@ pub(crate) async fn cluster_details() -> Result<Vec<HostDetail>, ApiError> {
     let fleet = api::fleet().await?;
     let details = futures::future::join_all(fleet.clusters.iter().map(|c| api::host(&c.id))).await;
     details.into_iter().collect()
-}
-
-pub(crate) fn state_tone(s: WorkloadState) -> Tone {
-    match s {
-        WorkloadState::Failing => Tone::Danger,
-        WorkloadState::Deploying => Tone::Active,
-        WorkloadState::Suspended => Tone::Mute,
-        WorkloadState::Running => Tone::Ok,
-        WorkloadState::NotApplied => Tone::Neutral,
-    }
 }
 
 fn attention(w: &FleetWorkload) -> bool {
@@ -177,7 +167,7 @@ pub(crate) fn placement_chip(name: &str, cluster: &str, state: WorkloadState) ->
                 "data-host" => cluster.to_owned(),
                 "data-state" => state.label().replace(' ', "-"),
             }}>
-            <yewi::StatusDot tone={state_tone(state).yi()} />
+            { state_icon(state.into()) }
             { cluster.to_owned() }
         </yewi::Tag>
     }
@@ -195,10 +185,26 @@ fn row(
     };
     let tally = |s: WorkloadState| w.placements.iter().filter(|p| p.row.state == s).count();
     let segments = vec![
-        Segment::new(tally(WorkloadState::Running), Tone::Ok, "running"),
-        Segment::new(tally(WorkloadState::Deploying), Tone::Active, "deploying"),
-        Segment::new(tally(WorkloadState::Failing), Tone::Danger, "failing"),
-        Segment::new(tally(WorkloadState::Suspended), Tone::Mute, "suspended"),
+        Segment::new(
+            tally(WorkloadState::Running),
+            State::from(WorkloadState::Running),
+            "running",
+        ),
+        Segment::new(
+            tally(WorkloadState::Deploying),
+            State::from(WorkloadState::Deploying),
+            "deploying",
+        ),
+        Segment::new(
+            tally(WorkloadState::Failing),
+            State::from(WorkloadState::Failing),
+            "failing",
+        ),
+        Segment::new(
+            tally(WorkloadState::Suspended),
+            State::from(WorkloadState::Suspended),
+            "suspended",
+        ),
     ];
     let state = w.state();
     let reasons: Vec<String> = w
@@ -228,7 +234,7 @@ fn row(
                     Some((at, rev)) => html! { <span class="mono" title={format!("{rev}, applied {}", timestamp(*at))}>{ commit(rev) }</span> },
                     None => html! { <span class="muted">{ "nothing yet" }</span> },
                 } }
-                if w.drifted() { { " " }<Pill tone={Tone::Warn} label="drifted" /> }
+                if w.drifted() { { " " }<Pill state={State::NeedsYou} label="drifted" /> }
             </td>
             <td class="nowrap" title={w.read_at().map(timestamp)}>{ relative_opt(w.read_at(), now) }</td>
             if let Some(on_action) = on_action {

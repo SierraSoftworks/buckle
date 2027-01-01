@@ -6,6 +6,7 @@ use crate::stacks::{Published, Recorded, recorded};
 use crate::store::kv::keys;
 use crate::store::{Db, HostRecord};
 use crate::targets::{runner_hosts, runner_lacks, stack_name, without_runner};
+use buckle_api::Stands as _;
 use buckle_api::{
     Connection, HostRolloutState, RunnerHost, StackDetail, StackList, StackLock, StackOutputView,
     StackReader, StackReaderKind, StackRollout, StackRunner, StackState, StackStateRef,
@@ -28,6 +29,18 @@ fn hosts(db: &Db<'_>) -> buckle_core::Result<Targets> {
         out.push((host, facts));
     }
     Ok(out)
+}
+
+/// How each stack stands, by target id: the fleet's row of a stack knows
+/// neither its lock nor its rollout.
+pub fn standings(
+    db: &Db<'_>,
+    revision: Option<&Revision>,
+) -> buckle_core::Result<BTreeMap<String, buckle_api::Status>> {
+    let stacks = list(db, revision)?.stacks.into_iter();
+    Ok(stacks
+        .map(|s| (buckle_core::stacks::target(&s.name), s.standing))
+        .collect())
 }
 
 /// Every stack, and the runners `revision` (the reference one) declares.
@@ -145,7 +158,8 @@ fn summary(
             .iter()
             .any(|(h, _)| h.id == id && h.connection == Connection::Online)
     };
-    Ok(StackSummary {
+    let summary = StackSummary {
+        standing: Default::default(),
         declared: revision.is_some_and(|r| r.stack(&name).is_some()),
         health: row.health,
         health_at: row.health_at,
@@ -174,7 +188,8 @@ fn summary(
         notes: row.notes,
         info,
         name,
-    })
+    };
+    Ok(summary.stand())
 }
 
 /// Stack `name` with all there is to say about it; `None` when there is no

@@ -163,8 +163,8 @@ stack and nothing is corrected; a re-apply does that, once its plan is approved.
 
 ## In the UI
 
-**Stacks** lists each stack with the one thing to know about it: awaiting approval, locked, drifted
-or in sync. Below them are the runners, with what keeps a host from running stacks.
+**Stacks** lists each stack with its [state](../operations/README.md#the-overview) and why: changes
+to approve, who holds its lock, drift, or in sync. Below them are the runners, with what keeps a host from running stacks.
 
 <Screenshot name="stacks-list" alt="The Stacks page: each stack with its status, resources and last apply, and the runners below" />
 

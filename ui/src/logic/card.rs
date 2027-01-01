@@ -2,12 +2,12 @@
 //! it does, what to do about it, and how far it is through what it changes.
 
 use buckle_api::{
-    FleetPlan, HostRolloutState, ModuleReport, ModuleState, RolloutHost, StepReport, StepState,
-    TargetRun,
+    FleetPlan, HostRolloutState, ModuleReport, ModuleState, RolloutHost, State, StepReport,
+    StepState, TargetRun,
 };
 use chrono::{DateTime, Utc};
 
-use super::areas::{Mark, changed_on};
+use super::areas::changed_on;
 use super::clusters;
 use super::format::{count, millis};
 use super::run::{
@@ -20,7 +20,7 @@ use super::words::{column, summary};
 /// One module of a target, as its card lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
-    pub mark: Mark,
+    pub state: State,
     pub name: String,
     pub note: String,
     /// How long it took, or has been at it.
@@ -53,7 +53,7 @@ pub fn card(
     };
     let more = modules.len().saturating_sub(MAX_MODULES);
     if more > 0 {
-        let settled = |l: &Line| matches!(l.mark, Mark::Done | Mark::Wait);
+        let settled = |l: &Line| matches!(l.state, State::Ok | State::Waiting | State::Off);
         let mut order: Vec<usize> = (0..modules.len()).collect();
         order.sort_by_key(|i| settled(&modules[*i]));
         order.truncate(MAX_MODULES);
@@ -75,12 +75,14 @@ pub fn card(
     }
 }
 
+/// What its `standing` leaves out.
 fn why(h: &RolloutHost) -> Vec<(Tone, String)> {
+    let adds = |text: &str| !h.standing.message.contains(text.trim_end_matches('.'));
     let mut out = Vec::new();
     let error = host_error_headline(h);
     // The headline may say already that the rollback failed.
     let said = error.as_ref().is_some_and(|e| e.contains("roll"));
-    out.extend(error.map(|e| (host_error_tone(h), e)));
+    out.extend(error.filter(|e| adds(e)).map(|e| (host_error_tone(h), e)));
     if h.needs_attention {
         let text = if said {
             "It may be on a mix of revisions."
@@ -90,7 +92,7 @@ fn why(h: &RolloutHost) -> Vec<(Tone, String)> {
         out.push((Tone::Danger, text.into()));
     }
     let waits = clusters::waiting(h);
-    if let Some(w) = &waits {
+    if let Some(w) = waits.filter(|w| h.waiting.is_some() && adds(&w.describe())) {
         let tone = if w.blocked() {
             Tone::Warn
         } else {
@@ -105,10 +107,7 @@ fn why(h: &RolloutHost) -> Vec<(Tone, String)> {
             | HostRolloutState::Planned
             | HostRolloutState::Held
     );
-    if h.needs_approval && !started {
-        out.push((Tone::Info, format!("Waits for {} to be approved.", h.phase)));
-    }
-    if !h.baseline_failing.is_empty() && !started {
+    if !h.baseline_failing.is_empty() && !started && adds(&h.baseline_failing.join(", ")) {
         out.push((
             Tone::Warn,
             format!(
@@ -128,8 +127,6 @@ fn why(h: &RolloutHost) -> Vec<(Tone, String)> {
             Tone::Neutral,
             "Not planned: nothing it is given changed since it last applied.".into(),
         ));
-    } else if units::unchanged(h) {
-        out.push((Tone::Neutral, "Already as configured.".into()));
     } else if h.drifted_from.is_some() && !started {
         out.push((
             Tone::Warn,
@@ -167,17 +164,7 @@ fn ran(run: &TargetRun, now: DateTime<Utc>) -> Vec<Line> {
                 || !matches!(m.state, ModuleState::Pending | ModuleState::Unchanged)
         })
         .map(|m| Line {
-            mark: match m.state {
-                ModuleState::Applied | ModuleState::Unchanged => Mark::Done,
-                ModuleState::Running => Mark::Running,
-                ModuleState::Failed | ModuleState::Unhealthy => Mark::Failed,
-                ModuleState::Blocked | ModuleState::Indeterminate => Mark::Blocked,
-                ModuleState::RolledBack => Mark::Back,
-                ModuleState::Pending
-                | ModuleState::Deferred
-                | ModuleState::NotStarted
-                | ModuleState::Skipped => Mark::Wait,
-            },
+            state: m.state.into(),
             name: m.name.clone(),
             note: said(m, run.earlier.get(&m.name).copied()),
             time: elapsed_ms(
@@ -207,7 +194,7 @@ fn ran(run: &TargetRun, now: DateTime<Utc>) -> Vec<Line> {
             .find(|s| states.contains(s))
             .unwrap_or(states[0]);
         out.push(Line {
-            mark: Mark::of(worst),
+            state: worst.into(),
             name: module.to_owned(),
             note: count(states.len(), "removal", "removals"),
             time: None,
@@ -246,6 +233,7 @@ fn said(m: &ModuleReport, attempt: Option<u32>) -> String {
         (_, Some(n)) => format!("applied by attempt {n}"),
         (ModuleState::Unhealthy, _) => "a health check failed".into(),
         (ModuleState::Blocked, _) => "blocked by what it needs".into(),
+        (ModuleState::RolledBack, _) => "rolled back".into(),
         (ModuleState::Skipped, _) => "skipped".into(),
         (ModuleState::NotStarted, _) => "not reached".into(),
         _ => changes(m.steps.len()),
@@ -263,7 +251,7 @@ fn changes(n: usize) -> String {
 fn planned(plan: &FleetPlan, target: &str) -> Vec<Line> {
     let on = |hosts: &[String]| hosts.iter().any(|h| h == target);
     let line = |name: &str, note: String| Line {
-        mark: Mark::Wait,
+        state: State::Waiting,
         name: name.to_owned(),
         note,
         time: None,
@@ -310,6 +298,7 @@ fn planned(plan: &FleetPlan, target: &str) -> Vec<Line> {
 mod tests {
     use super::*;
     use crate::logic::run::tests::{module, report, step};
+    use buckle_api::Stands;
     use serde_json::json;
 
     fn host(more: serde_json::Value) -> RolloutHost {
@@ -330,30 +319,32 @@ mod tests {
     }
 
     #[test]
-    fn a_card_says_why_a_target_stands_where_it_does() {
-        for (what, more, says, fix) in [
+    fn a_card_adds_only_what_the_targets_standing_leaves_out() {
+        let failed = json!({"state": "failed", "error_detail":
+            {"kind": "user", "message": "no port", "advice": ["add one"]}});
+        for (more, adds, fix) in [
+            (failed, None, Some("add one")),
             (
-                "failed",
-                json!({"state": "failed", "error_detail": {"kind": "user", "message": "no port", "advice": ["add one"]}}),
-                "no port",
-                Some("add one"),
-            ),
-            (
-                "queued",
                 json!({"waiting": {"kind": "limit", "reason": "nomad is on 1 of 1"}}),
-                "nomad is on 1 of 1",
+                None,
                 None,
             ),
             (
-                "gated",
-                json!({"needs_approval": true}),
-                "Waits for home to be approved.",
+                json!({"needs_approval": true,
+                    "waiting": {"kind": "limit", "reason": "nomad is on 1 of 1"}}),
+                Some("nomad is on 1 of 1"),
+                None,
+            ),
+            (
+                json!({"needs_approval": true, "baseline_failing": ["nomad/api"]}),
+                Some("Already failing before this rollout: nomad/api."),
                 None,
             ),
         ] {
-            let c = card(&host(more), None, None, Utc::now());
-            assert_eq!(c.why[0].1, says, "{what}");
-            assert_eq!(c.fix.as_deref(), fix, "{what}");
+            let host = host(more.clone()).stand();
+            let c = card(&host, None, None, Utc::now());
+            assert_eq!(c.why.first().map(|(_, w)| w.as_str()), adds, "{more}");
+            assert_eq!(c.fix.as_deref(), fix, "{more}");
         }
     }
 
@@ -379,16 +370,16 @@ mod tests {
             ])),
             Utc::now(),
         );
-        let said: Vec<(Mark, &str)> = c
+        let said: Vec<(State, &str)> = c
             .modules
             .iter()
-            .map(|l| (l.mark, l.note.as_str()))
+            .map(|l| (l.state, l.note.as_str()))
             .collect();
         assert_eq!(
             said,
             [
-                (Mark::Done, "1 change"),
-                (Mark::Running, "step 2 of 2: nomad.hcl")
+                (State::Ok, "1 change"),
+                (State::Working, "step 2 of 2: nomad.hcl")
             ]
         );
     }

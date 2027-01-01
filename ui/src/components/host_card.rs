@@ -1,19 +1,18 @@
 //! A host's name as a link that, hovered or focused, summarises the host:
-//! its connection, health and status as pills, then what it runs. The same
+//! how it stands, then what it runs. The same
 //! card wherever a host is named, so hovering answers "how is it?" and a
 //! click opens the host for everything else. A cluster's card tallies its
 //! workloads and names what it is deploying and who speaks for it.
 
-use buckle_api::{Connection, HealthSummary, HostStatus, HostSummary, UpgradeState};
+use buckle_api::{HostSummary, UpgradeState};
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 
 use super::link::RouteLink;
-use super::ui::{HoverTip, Pill};
+use super::ui::{Badge, HoverTip, StatusLine};
 use crate::app::Route;
 use crate::logic::clusters::deploying_text;
 use crate::logic::format::{commit, count, relative, relative_opt};
-use crate::logic::tone::{Tone, health_label, health_tone, host_status_label, host_status_tone};
 
 #[derive(Properties, PartialEq)]
 pub struct HostLinkProps {
@@ -43,29 +42,17 @@ pub fn host_link(props: &HostLinkProps) -> Html {
     }
 }
 
-/// The pills that say how a host stands: its health (or that it is
-/// offline), then only what is out of the ordinary (paused, pending, drift).
-pub fn host_state_pills(h: &HostSummary) -> Html {
-    let offline = h.connection == Connection::Offline;
-    html! { <>
-        // A cluster target has no agent of its own: its badge replaces the
-        // connection, and health shows once something has read it.
-        if let Some(c) = &h.cluster {
-            <Pill tone={Tone::Info} label={format!("{} cluster", c.spec.kind)}
-                title={if c.declared { "a cluster target declared in buckle.yaml" } else { "a cluster target created through the API" }} />
-            if h.health != HealthSummary::Unknown {
-                <Pill tone={health_tone(h.health)} label={health_label(h.health)} />
-            }
-        } else if offline {
-            <Pill tone={Tone::Neutral} label="offline" title={format!("last reading: {}", health_label(h.health))} />
-        } else {
-            <Pill tone={health_tone(h.health)} label={health_label(h.health)} />
-        }
-        if h.status != HostStatus::Active {
-            <Pill tone={host_status_tone(h.status)} label={host_status_label(h.status)} />
-        }
-        if h.drifted { <Pill tone={Tone::Warn} label="drifted" /> }
-    </> }
+/// What kind of cluster a target is, where it is one.
+pub fn cluster_badge(h: &HostSummary) -> Html {
+    let Some(c) = &h.cluster else {
+        return html! {};
+    };
+    let title = if c.declared {
+        "a cluster target declared in buckle.yaml"
+    } else {
+        "a cluster target created through the API"
+    };
+    html! { <Badge {title}>{ format!("{} cluster", c.spec.kind) }</Badge> }
 }
 
 fn host_card(h: &HostSummary, now: DateTime<Utc>) -> Html {
@@ -85,7 +72,8 @@ fn host_card(h: &HostSummary, now: DateTime<Utc>) -> Html {
         <span class="host-card" data-testid="host-card">
             <span class="host-card__head">
                 <strong class="mono">{ h.id.clone() }</strong>
-                { host_state_pills(h) }
+                { cluster_badge(h) }
+                <StatusLine of={h.standing.clone()} />
             </span>
             <span class="host-card__facts">
                 if !platform.is_empty() { <span>{ platform }</span> }
@@ -110,7 +98,8 @@ fn cluster_card(h: &HostSummary, c: &buckle_api::ClusterInfo, now: DateTime<Utc>
         <span class="host-card" data-testid="host-card">
             <span class="host-card__head">
                 <strong class="mono">{ h.id.clone() }</strong>
-                { host_state_pills(h) }
+                { cluster_badge(h) }
+                <StatusLine of={h.standing.clone()} />
             </span>
             <span class="host-card__facts">
                 <span>{ count(status.workloads as usize, "workload", "workloads") }

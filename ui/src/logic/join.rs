@@ -135,6 +135,7 @@ mod tests {
 
     fn host(id: &str, first_seen: DateTime<Utc>) -> HostSummary {
         HostSummary {
+            standing: Default::default(),
             id: id.into(),
             kind: Default::default(),
             cluster: None,
@@ -159,6 +160,7 @@ mod tests {
             notes: String::new(),
             upgrade: None,
             cluster_status: None,
+            failing: Vec::new(),
         }
     }
 

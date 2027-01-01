@@ -20,10 +20,10 @@ use yew_router::prelude::{use_location, use_navigator};
 use crate::api::{self, ApiError};
 use crate::app::{Route, use_auth};
 use crate::components::revision::RevisionAsk;
-use crate::components::ui::{Badge, Copyable, Note, NoteKind};
+use crate::components::ui::{Badge, Copyable, Note, NoteKind, StatusLine};
 use crate::components::{
     Button, Changes, Commit, CommitCard, Confirm, ErrorState, Kind, Loading, MenuItem, PageHead,
-    Panel, Pill, Pipeline, Refresh, RouteLink, SplitButton, TraceLink, secret_text, use_fleet,
+    Panel, Pipeline, Refresh, RouteLink, SplitButton, TraceLink, secret_text, use_fleet,
     use_revision_actions, use_toast,
 };
 use crate::hooks::{use_debounced, use_fetch, use_live_value, use_now, use_rollout_runs};
@@ -34,7 +34,7 @@ use crate::logic::format::{count, relative, rollout_label, short, since, timesta
 use crate::logic::live::{apply_rollout, rollout_refetch_at};
 use crate::logic::pipeline::{self, GateKind, GateState, layout};
 use crate::logic::plan::approval_scope;
-use crate::logic::tone::{Tone, rollout_finished, rollout_state_label, rollout_state_tone};
+use crate::logic::tone::{Tone, rollout_finished};
 use crate::logic::units;
 use crate::store::use_live;
 
@@ -242,7 +242,7 @@ pub fn rollout_page(props: &Props) -> Html {
     let subtitle = html! { <>
         if let Some(a) = &s.action {
             <p class="rollout-action" data-testid="rollout-action">
-                <Pill tone={Tone::Info} label="action" />{ " " }
+                <Badge>{ "action" }</Badge>{ " " }
                 <span class="strong">{ a.label.clone() }</span>{ " " }
                 <Badge mono=true>{ format!("{}/{}", a.module, a.action) }</Badge>
                 <span class="muted">{ match &a.selector {
@@ -255,16 +255,16 @@ pub fn rollout_page(props: &Props) -> Html {
                 link=false body=true boxed=true {now} />
         }
         <div class="rollout-meta">
-            <Pill tone={rollout_state_tone(s.state)} label={rollout_state_label(s.state)} />
+            <StatusLine of={s.standing.clone()} />
             if s.reapply {
-                <span title="A rollout of the revision the fleet was already on, to correct drift">
-                    <Pill tone={Tone::Info} label="re-apply" />
-                </span>
+                <Badge title="A rollout of the revision the fleet was already on, to correct drift">{ "re-apply" }</Badge>
             }
             if let Some(f) = &d.fleet { <Changes tally={fleet_tally(f)} /> }
             <span class="muted">{ format!("{} · started {}", s.triggered_by, relative(s.started_at, now)) }</span>
             if let Some(f) = s.finished_at { <span class="muted">{ format!("finished {}", relative(f, now)) }</span> }
-            if let Some(p) = next {
+            // Where it waits for just this approval, its status says so; whoever
+            // cannot give it still learns who can.
+            if let Some(p) = next.filter(|_| !admin || s.state != RolloutState::AwaitingApproval) {
                 <span class="approval-wanted tone-info" data-testid="approval-wanted"
                     title={(!admin).then_some("Approving needs an administrator (admin_acl).")}>{ approval_wanted(&d, p, &plan_groups) }</span>
             }
@@ -337,14 +337,16 @@ pub fn rollout_page(props: &Props) -> Html {
     html! {
         <div class="page page--wide">
             <PageHead title={format!("Rollout {}", rollout_label(&s.id))} {subtitle} actions={head_actions} />
-            if let Some(reason) = &s.pause_reason {
+            // Why it is paused is in its status line above.
+            if let Some(reason) = s.pause_reason.as_ref().filter(|_| admin || s.state != RolloutState::Paused) {
                 <yewi::Banner tone={if s.state == RolloutState::Paused { yewi::Tone::Warn } else { yewi::Tone::Info }}>
-                    <strong>{ if s.state == RolloutState::Paused { "Paused: " } else { "Stopped: " } }</strong>{ reason.clone() }
-                    if admin && s.state == RolloutState::Paused {
-                        <span class="muted">{ if failed(&d).is_empty() {
-                            " Resume, roll back or abort the rollout."
+                    if s.state != RolloutState::Paused {
+                        <strong>{ "Stopped: " }</strong>{ reason.clone() }
+                    } else {
+                        <span>{ if failed(&d).is_empty() {
+                            "Resume, roll back or abort the rollout."
                         } else {
-                            " Retry what failed once its cause is fixed, act on each from its card in the pipeline, or skip this phase, roll back or abort the rollout."
+                            "Retry what failed once its cause is fixed, act on each from its card in the pipeline, or skip this phase, roll back or abort the rollout."
                         } }</span>
                     }
                 </yewi::Banner>
@@ -1150,10 +1152,8 @@ fn timeline(events: Vec<&RolloutEvent>, t0: DateTime<Utc>) -> Html {
 }
 
 fn tone_of_event(kind: &str) -> Tone {
-    if kind.contains("fail") || kind.contains("abort") {
+    if kind.contains("fail") || kind.contains("abort") || kind.contains("rollback") {
         Tone::Danger
-    } else if kind.contains("rollback") {
-        Tone::Mute
     } else if kind.contains("held")
         || kind.contains("paused")
         || kind.contains("check_failing")

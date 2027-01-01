@@ -341,6 +341,7 @@ mod tests {
 
     fn host_entry(digest: Option<&str>) -> RolloutHost {
         RolloutHost {
+            standing: Default::default(),
             host: "pi-1".into(),
             phase: "canary".into(),
             wave: None,
@@ -406,6 +407,7 @@ mod tests {
             group("ffff0000", &["elsewhere"], None, 9),
         ];
         let host = |name: &str, digest: Option<&str>| RolloutHost {
+            standing: Default::default(),
             host: name.into(),
             phase: "cloud".into(),
             wave: None,

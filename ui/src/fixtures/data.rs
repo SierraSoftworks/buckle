@@ -311,6 +311,7 @@ pub fn hosts(now: DateTime<Utc>) -> Vec<HostSummary> {
             let groups = groups_for(&effective);
             let offline = s.offline_mins.is_some();
             HostSummary {
+                standing: Default::default(),
                 id: s.id.clone(),
                 kind: Default::default(),
                 cluster: None,
@@ -374,6 +375,7 @@ pub fn hosts(now: DateTime<Utc>) -> Vec<HostSummary> {
                 },
                 upgrade: None,
                 cluster_status: None,
+                failing: Vec::new(),
             }
         })
         .collect()
@@ -389,6 +391,7 @@ fn entry(
     mins_ago: i64,
 ) -> RolloutHost {
     RolloutHost {
+        standing: Default::default(),
         host: host.into(),
         phase: phase.into(),
         wave: Some(wave),
@@ -460,6 +463,7 @@ fn phase(
     hosts: Vec<RolloutHost>,
 ) -> RolloutPhase {
     RolloutPhase {
+        standing: Default::default(),
         name: name.into(),
         state,
         parallel: parallel.into(),
@@ -666,7 +670,7 @@ pub fn active_rollout(now: DateTime<Utc>) -> RolloutDetail {
     cloud_hosts.push(dns);
     let cloud = phase(
         "cloud",
-        PhaseState::AwaitingApproval,
+        PhaseState::Pending,
         "50%",
         "if_destructive",
         300,
@@ -770,6 +774,7 @@ pub fn active_rollout(now: DateTime<Utc>) -> RolloutDetail {
 
     RolloutDetail {
         summary: RolloutSummary {
+            standing: Default::default(),
             id: "42".into(),
             name: None,
             revision: NEW_REV.into(),
@@ -839,6 +844,9 @@ pub fn hold_at_cloud_gate(detail: &mut RolloutDetail, now: DateTime<Utc>) {
                 }
             }
         }
+    }
+    if let Some(cloud) = detail.phases.iter_mut().find(|p| p.name == "cloud") {
+        cloud.state = PhaseState::AwaitingApproval;
     }
     detail.summary.state = RolloutState::AwaitingApproval;
     detail.summary.current_phase = Some("cloud".into());
@@ -1667,6 +1675,7 @@ fn finished(
     }
     RolloutDetail {
         summary: RolloutSummary {
+            standing: Default::default(),
             id: id.into(),
             name: None,
             revision: rev.into(),
@@ -1731,6 +1740,7 @@ fn finished(
 fn skipped(id: &str, rev: &str, message: &str, by: &str, at: DateTime<Utc>) -> RolloutDetail {
     RolloutDetail {
         summary: RolloutSummary {
+            standing: Default::default(),
             id: id.into(),
             name: None,
             revision: rev.into(),
@@ -2435,6 +2445,7 @@ pub fn clusters(now: DateTime<Utc>) -> Vec<HostSummary> {
         |id: &str, spec: buckle_api::ClusterSpec, declared: bool, seed: &[(&str, &str)]| {
             let seed = labels(seed);
             HostSummary {
+                standing: Default::default(),
                 id: id.into(),
                 kind: buckle_api::TargetKind::Cluster,
                 cluster: Some(buckle_api::ClusterInfo { spec, declared }),
@@ -2459,6 +2470,7 @@ pub fn clusters(now: DateTime<Utc>) -> Vec<HostSummary> {
                 notes: String::new(),
                 upgrade: None,
                 cluster_status: None,
+                failing: Vec::new(),
             }
         };
     let nomad =

@@ -2,7 +2,7 @@
 //! now, each with how the latest run went there; and every occurrence,
 //! newest first, with the rollout it started (or why it started none).
 
-use buckle_api::{ScheduleDetail, ScheduleOccurrence, ScheduleTarget, TargetKind};
+use buckle_api::{ScheduleDetail, ScheduleOccurrence, ScheduleTarget, State, TargetKind};
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 
@@ -17,7 +17,7 @@ use crate::components::{
 };
 use crate::hooks::{use_fetch, use_now};
 use crate::logic::format::{relative, short_duration, timestamp};
-use crate::logic::tone::{host_state_label, host_state_tone};
+use crate::logic::tone::host_state_label;
 
 #[derive(Properties, PartialEq)]
 pub struct Props {
@@ -138,7 +138,7 @@ fn targets(list: &[ScheduleTarget], now: DateTime<Utc>) -> Html {
                     <td>
                         { match &t.last {
                             Some(r) => html! { <>
-                                <Pill tone={host_state_tone(r.state)} label={host_state_label(r.state)} />
+                                <Pill state={State::from(r.state)} label={host_state_label(r.state)} />
                                 if let Some(e) = &r.error { <span class="cell-sub text-danger">{ e.clone() }</span> }
                             </> },
                             None => html! { <span class="muted">{ "not in its latest run" }</span> },

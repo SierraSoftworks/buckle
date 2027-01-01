@@ -8,11 +8,11 @@ describe("every page renders in demo mode", () => {
   test("overview shows the fleet in one bar and the latest rollout's card", async () => {
     const { page, close } = await open("/");
     assert.equal(await heading(page), "Overview");
-    // Every host and workload by its state now, in one bar; drift on top.
+    // Every host and workload by its state now, in one bar.
     const bar = page.getByTestId("fleet-bar");
     await bar.waitFor();
     const legend = await bar.locator(".fleet-bar__legend").textContent();
-    for (const want of [/\d+ healthy/, /\d+ failing/, /\d+ held/, /\d+ offline/, /\d+ drifted/]) assert.match(legend, want);
+    for (const want of [/\d+ ok/, /\d+ failed/, /\d+ needs you/, /\d+ waiting/]) assert.match(legend, want);
     assert.match(await bar.textContent(), /\d+ hosts.*\d+ workloads/);
     assert.match(await bar.getByRole("link", { name: /\d+ workloads/ }).getAttribute("href"), /\/workloads$/);
     // The latest rollout: its name leads the subject, and the card carries
@@ -28,14 +28,13 @@ describe("every page renders in demo mode", () => {
     await page.locator('.overview__fleet .stage[data-stage="not in this rollout"] a.block').first().waitFor();
     const drawn = await page.locator(".overview__fleet a.block").count();
     const hosts = Number((await bar.locator(".fleet-bar__total").first().textContent()).match(/\d+/)[0]);
-    const pending = Number((legend.match(/(\d+) awaiting approval/) ?? [0, 0])[1]);
     // Workloads are drawn beside the hosts but are not counted with them.
-    const workloads = await page.locator(".overview__fleet a.block.block--cluster").count();
+    const workloads = await page.locator(".overview__fleet [data-cluster] a.block").count();
     // So are the stacks, those the rollout leaves out beside the rest.
-    const stacks = page.locator(".overview__fleet a.block.block--stack");
-    assert.equal(drawn - workloads - (await stacks.count()), hosts + pending, "every host in the fleet is on the map");
+    const stacks = page.locator(".overview__fleet [data-testid='stage-stacks'] a.block");
+    assert.equal(drawn - workloads - (await stacks.count()), hosts, "every host in the fleet is on the map");
     for (const [stage, name] of [["cloud", "dns"], ["home", "backups"], ["not in this rollout", "grey-site"]]) {
-      await page.locator(`.overview__fleet .stage[data-stage="${stage}"] .block--stack[data-host="stack:${name}"]`).waitFor();
+      await page.locator(`.overview__fleet .stage[data-stage="${stage}"] .block[data-host="stack:${name}"]`).waitFor();
     }
     assert.ok(workloads >= 1, "workloads are on the map");
     assert.equal(await page.locator(".gitlog__item").count(), 5);
@@ -255,9 +254,9 @@ describe("every page renders in demo mode", () => {
     const rows = page.getByTestId("hosts-table").locator("tbody tr");
     assert.equal(await rows.first().getAttribute("data-host"), "rpi-new");
     assert.equal(await rows.count(), 27);
-    await page.getByRole("link", { name: /^Failing/ }).click();
+    await page.getByRole("link", { name: /^failed/ }).click();
     await eventually(async () => assert.equal(await rows.count(), 2));
-    assert.match(page.url(), /show=failing/);
+    assert.match(page.url(), /show=failed/);
     await page.getByRole("combobox", { name: "Search hosts" }).fill("hz-");
     await eventually(async () => assert.equal(await rows.count(), 1));
     await close();
@@ -485,9 +484,9 @@ describe("every page renders in demo mode", () => {
     const dialog = page.getByRole("alertdialog", { name: /Re-apply/ });
     await dialog.getByRole("button", { name: "Re-apply", exact: true }).click();
     await page.waitForURL(/\/rollouts\/43$/);
-    await page.locator(".page-head .pill", { hasText: "re-apply" }).waitFor();
+    await page.locator(".page-head .badge", { hasText: "re-apply" }).waitFor();
     // Queued behind the running rollout, it offers no re-apply of its own.
-    await page.locator(".page-head .pill", { hasText: "detected" }).waitFor();
+    await page.locator(".page-head .standing", { hasText: "Queued" }).waitFor();
     assert.equal(await page.getByRole("button", { name: "Re-apply…" }).count(), 0);
     await close();
   });
@@ -499,7 +498,7 @@ describe("every page renders in demo mode", () => {
     const typed = (await dialog.getByRole("button", { name: /Roll back to/ }).textContent()).replace("Roll back to", "").trim();
     await dialog.getByRole("textbox", { name: /Type/ }).fill(typed);
     await dialog.getByRole("button", { name: /Roll back to/ }).click();
-    await page.locator(".page-head .pill", { hasText: "detected" }).waitFor();
+    await page.locator(".page-head .standing", { hasText: "Queued" }).waitFor();
     await page.getByRole("link", { name: "Overview" }).first().click();
     const card = page.locator(".overview__rollout");
     await eventually(async () => assert.equal((await card.locator(".commit__rollout").textContent()).trim(), "#42"));

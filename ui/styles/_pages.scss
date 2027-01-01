@@ -43,25 +43,14 @@
     text-decoration: none;
     font-variant-numeric: tabular-nums;
 
-    &::before {
-      content: "";
-      display: inline-block;
-      width: 8px;
-      height: 8px;
-      margin-right: 0.35rem;
-      border-radius: 2px;
-      background: var(--tone, var(--yi-neutral));
-      vertical-align: 0;
+    .state-icon {
+      --state-size: 12px;
+
+      margin: -2px 0.35rem 0 0;
     }
 
     &:hover {
       color: var(--yi-fg);
-    }
-
-    // Drift is counted on top of the states, not as a part of the bar.
-    &--aside::before {
-      background: transparent;
-      box-shadow: inset 0 0 0 1.5px var(--tone);
     }
   }
 
@@ -966,10 +955,6 @@
   font-weight: 600;
 }
 
-.cell-state .pill + .pill {
-  margin-left: 0.25rem;
-}
-
 // One line per host where the page is wide enough: labels are what a row
 // is most often scanned for (groups, derived from them, are on the card).
 [data-testid="hosts-table"] .cell-labels {
@@ -1063,10 +1048,11 @@
 }
 
 .placement-chip {
-  gap: 0.35rem;
   text-decoration: none;
 
-  .yi-status-dot {
+  .state-icon {
+    --state-size: 12px;
+
     margin-right: 0.35rem;
   }
 }
@@ -1099,7 +1085,7 @@ tr[id] {
   }
 }
 
-// A pill that opens what it names.
+// A badge that opens what it names.
 .pill-link {
   text-decoration: none;
 }

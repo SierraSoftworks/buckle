@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use buckle_api::{
     DiffKind, FleetPlan, FleetStep, HostSummary, PlanGroup, RemovalView, RolloutDetail, Shared,
-    StepOutcome, StepView,
+    State, StepOutcome, StepView,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -18,19 +18,17 @@ use super::target::{TargetPane, approvable_alone};
 use super::{Ask, failed};
 use crate::components::diff::FactExemplars;
 use crate::components::plan::{Mark as Change, mark as change_mark};
-use crate::components::ui::{Badge, Note, NoteKind};
-use crate::components::unit_card::mark;
+use crate::components::ui::{Badge, Note, NoteKind, state_icon};
 use crate::components::{
     Button, Countdown, DiffView, Meter, Pill, PlanGroupView, Segment, Segmented, icons, secret_text,
 };
 use crate::logic::areas::{
-    Area, Areas, Mark, Problem, Reach, Runs, TargetProgress, module_of, problems, progress,
-    warnings,
+    Area, Areas, Problem, Reach, Runs, TargetProgress, module_of, problems, progress, warnings,
 };
 use crate::logic::fleet_plan::{Phases, scope_label, scope_title, unit_label};
 use crate::logic::format::count;
 use crate::logic::limits;
-use crate::logic::tone::{Tone, rollout_finished};
+use crate::logic::tone::{Tone, rollout_finished, tone_of};
 use crate::logic::units;
 use crate::logic::words::{address, step_does, verb};
 
@@ -161,7 +159,7 @@ fn item(a: &Area, props: &ChangesProps, areas_shown: bool) -> Html {
     };
     let segments: Vec<Segment> = Reach::PARTS
         .iter()
-        .map(|(reach, tone, label)| Segment::new(a.count(*reach), *tone, label))
+        .map(|(reach, state, label)| Segment::new(a.count(*reach), *state, label))
         .collect();
     let total = a.targets.len();
     html! {
@@ -173,7 +171,7 @@ fn item(a: &Area, props: &ChangesProps, areas_shown: bool) -> Html {
                     { format!("{}/{total}", a.applied()) }
                 </span>
                 if a.unplanned.is_none() { <Meter {segments} {total} class="area__meter" /> }
-                <span class={classes!("area__status", a.status.tone.class())}>{ a.status.text.clone() }</span>
+                <span class={classes!("area__status", tone_of(a.status.state).class())}>{ a.status.text.clone() }</span>
             </button>
         </li>
     }
@@ -272,20 +270,20 @@ fn problem(props: &ChangesProps, a: &Area, p: &Problem) -> Html {
         }
         names => names.join(", "),
     };
-    let verb = if p.tone == Tone::Danger {
+    let verb = if p.state == State::Failed {
         "failed"
     } else if names.len() == 1 {
         "is held"
     } else {
         "are held"
     };
-    let stops = p.tone == Tone::Danger
+    let stops = p.state == State::Failed
         && a.count(Reach::Rest) > 0
         && limits::lines(&props.detail)
             .iter()
             .any(|l| l.name == a.name && l.stopped());
     let all = failed(&props.detail).len();
-    let retry = (props.admin && p.tone == Tone::Danger).then(|| {
+    let retry = (props.admin && p.state == State::Failed).then(|| {
         let (label, ask) = match (p.targets.as_slice(), names.as_slice()) {
             ([t], [name]) => (format!("Retry {name}"), Ask::Host("retry", t.clone())),
             _ => (format!("Retry all {all} failed"), Ask::Action("retry")),
@@ -303,7 +301,7 @@ fn problem(props: &ChangesProps, a: &Area, p: &Problem) -> Html {
         }
     };
     html! {
-        <Note kind={if p.tone == Tone::Danger { NoteKind::Danger } else { NoteKind::Warn }} aside={retry.unwrap_or_default()} testid="area-problem">
+        <Note kind={if p.state == State::Failed { NoteKind::Danger } else { NoteKind::Warn }} aside={retry.unwrap_or_default()} testid="area-problem">
             <strong>
                 { format!("{who} {verb}") }
                 if let Some((step, resource)) = &p.step { { " at " }<span title={resource.clone()}>{ secret_text(step) }</span> }
@@ -583,12 +581,12 @@ fn target_row(props: &TargetRowProps) -> Html {
     };
     let label = unit_label(&t.target);
     let (parts, total, done) = match more {
-        true => (t.parts(), t.items.len(), t.count(Mark::Done)),
+        true => (t.parts(), t.items.len(), t.count(State::Ok)),
         // Nothing to go by but how far the target got.
         false => (
             Reach::PARTS
                 .iter()
-                .map(|(r, tone, label)| (usize::from(*r == t.reach), *tone, *label))
+                .map(|(r, state, label)| (usize::from(*r == t.reach), *state, *label))
                 .collect(),
             1,
             usize::from(t.reach.applied()),
@@ -596,7 +594,7 @@ fn target_row(props: &TargetRowProps) -> Html {
     };
     let segments: Vec<Segment> = parts
         .into_iter()
-        .map(|(n, tone, label)| Segment::new(n, tone, label))
+        .map(|(n, state, label)| Segment::new(n, state, label))
         .collect();
     html! {
         <li class="target" data-target={t.target.clone()}>
@@ -609,7 +607,7 @@ fn target_row(props: &TargetRowProps) -> Html {
                     { format!("{done}/{total}") }
                 </span>
                 <span class="target__health">
-                    <Pill tone={t.health.tone} label={t.health.text.clone()} />
+                    <Pill state={t.health.state} label={t.health.text.clone()} />
                     if let Some(until) = t.until { <span class="muted"><Countdown {until} />{ " left" }</span> }
                     if let Some(note) = &t.note { <span class="muted">{ secret_text(note) }</span> }
                 </span>
@@ -621,11 +619,11 @@ fn target_row(props: &TargetRowProps) -> Html {
             if open {
                 <ul class="target__items">
                     { for t.items.iter().map(|i| html! {
-                        <li class="target__item" data-resource={i.resource.clone()} data-state={i.mark.label()}>
-                            { mark(i.mark) }
+                        <li class="target__item" data-resource={i.resource.clone()} data-state={i.word()}>
+                            { state_icon(i.state) }
                             <span class="change__resource">{ secret_text(&i.name) }</span>
                             <span class="change__kind">{ i.kind.clone() }</span>
-                            <span class="target__state">{ i.mark.label() }</span>
+                            <span class="target__state">{ i.word() }</span>
                             if let Some(said) = &i.said { <span class="target__said">{ secret_text(said) }</span> }
                         </li>
                     }) }

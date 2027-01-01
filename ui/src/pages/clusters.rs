@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::components::ui::Badge;
-use buckle_api::{ClusterStatus, HealthSummary, HostStatus, HostSummary};
+use crate::components::ui::{Badge, StatusLine};
+use buckle_api::{ClusterStatus, HostSummary, State};
 use serde::{Deserialize, Serialize};
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -15,14 +15,13 @@ use yew_router::prelude::*;
 use crate::api;
 use crate::app::{Route, use_auth};
 use crate::components::{
-    Button, Empty, ErrorState, HostLink, Kind, Loading, MenuItem, PageHead, Panel, Pill, Refresh,
+    Button, Empty, ErrorState, HostLink, Kind, Loading, MenuItem, PageHead, Panel, Refresh,
     SplitButton, icons,
 };
 use crate::hooks::{use_fetch, use_live_value, use_now};
 use crate::logic::clusters::deploying_text;
 use crate::logic::format::{commit, count, relative_opt, timestamp};
 use crate::logic::live::apply_fleet;
-use crate::logic::tone::{Tone, health_label, health_tone, host_status_label, host_status_tone};
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Query {
@@ -42,13 +41,9 @@ fn search_matches(c: &HostSummary, q: &str) -> bool {
         || spec.is_some_and(|s| s.kind.as_str().contains(&q))
 }
 
-/// Whether a cluster wants a look: a failing check, or no host to speak
-/// for the workloads it has.
+/// Whether a cluster wants a look.
 fn needs_attention(c: &HostSummary) -> bool {
-    let status = c.cluster_status.clone().unwrap_or_default();
-    c.health == HealthSummary::Failing
-        || !status.failing.is_empty()
-        || (status.workloads > 0 && status.executor.is_none())
+    c.standing.state <= State::NeedsYou
 }
 
 #[function_component(Clusters)]
@@ -174,24 +169,6 @@ pub fn clusters() -> Html {
     }
 }
 
-/// The pills a cluster row carries: its health once read, then only the
-/// unusual (deploying, paused, drifted).
-pub fn cluster_state_pills(c: &HostSummary) -> Html {
-    let status = c.cluster_status.clone().unwrap_or_default();
-    html! { <>
-        if c.health != HealthSummary::Unknown {
-            <Pill tone={health_tone(c.health)} label={health_label(c.health)} />
-        }
-        if !status.deploying.is_empty() {
-            <Pill tone={Tone::Active} label="deploying" title={deploying_text(&status.deploying)} />
-        }
-        if c.status != HostStatus::Active {
-            <Pill tone={host_status_tone(c.status)} label={host_status_label(c.status)} />
-        }
-        if c.drifted { <Pill tone={Tone::Warn} label="drifted" /> }
-    </> }
-}
-
 /// The host speaking for a cluster, with its card, and whether it is gone.
 pub fn steward_cell(
     status: &ClusterStatus,
@@ -238,7 +215,7 @@ fn row(
                     if !c.cluster.as_ref().is_some_and(|i| i.declared) { { " · added through the API" } }
                 </span>
             </td>
-            <td class="cell-state nowrap">{ cluster_state_pills(c) }</td>
+            <td class="cell-state nowrap"><StatusLine of={c.standing.clone()} /></td>
             <td>
                 { count(status.workloads as usize, "workload", "workloads") }
                 if !status.failing.is_empty() {

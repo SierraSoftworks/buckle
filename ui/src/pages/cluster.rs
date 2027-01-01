@@ -9,27 +9,26 @@
 
 use std::collections::BTreeMap;
 
-use crate::components::ui::Badge;
+use crate::components::ui::{Badge, StatusLine};
 use buckle_api::{Connection, HostStatus, HostSummary};
 use yew::prelude::*;
 use yew_router::prelude::*;
 
-use super::clusters::{cluster_state_pills, steward_cell};
+use super::clusters::steward_cell;
 use super::host::{LabelsEditor, NotesEditor, runs};
 use super::modules_card::ModulesPanel;
 use crate::api;
 use crate::app::{Route, use_auth};
 use crate::components::{
-    Button, Confirm, ErrorState, Kind, Loading, PageHead, Panel, Pill, Refresh, RouteLink,
-    SplitButton, icons, target_items, use_drift_check, use_target_actions, use_toast,
-    use_unit_changes, use_unit_pause,
+    Button, Confirm, ErrorState, Kind, Loading, PageHead, Panel, Refresh, RouteLink, SplitButton,
+    icons, target_items, use_drift_check, use_target_actions, use_toast, use_unit_changes,
+    use_unit_pause,
 };
 use crate::hooks::{use_fetch, use_live_value, use_now};
 use crate::logic::controls::{TargetAction, TargetStanding, head_actions};
 use crate::logic::format::{commit, relative, relative_opt, timestamp};
 use crate::logic::live::{apply_fleet, apply_host_detail};
 use crate::logic::run::newest_run;
-use crate::logic::tone::Tone;
 use crate::store::use_live;
 
 #[derive(Properties, PartialEq)]
@@ -262,9 +261,8 @@ pub fn cluster_page(props: &Props) -> Html {
         .unwrap_or("cluster");
     let subtitle = html! {
         <div class="rollout-meta">
-            <Pill tone={Tone::Info} label={format!("{kind} cluster")}
-                title={if declared { "declared in buckle.yaml" } else { "created through the API" }} />
-            { cluster_state_pills(c) }
+            <Badge title={if declared { "declared in buckle.yaml" } else { "created through the API" }}>{ format!("{kind} cluster") }</Badge>
+            <StatusLine of={c.standing.clone()} />
             <span class="muted">
                 { match &status.steward {
                     Some(e) => html! { <>{ "steward " }<span class="mono">{ e.clone() }</span></> },
@@ -413,7 +411,7 @@ pub fn cluster_page(props: &Props) -> Html {
                         html! {
                             <li data-host={e.clone()} data-online={online.to_string()}>
                                 <crate::components::HostLink id={e.clone()} host={host.cloned()} {now} classes={classes!("mono")} />
-                                if current { <Pill tone={Tone::Info} label="steward" /> }
+                                if current { <Badge>{ "steward" }</Badge> }
                                 if !online { <span class="muted small">{ "offline" }</span> }
                             </li>
                         }

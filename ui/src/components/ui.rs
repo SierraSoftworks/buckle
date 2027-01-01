@@ -5,15 +5,16 @@
 //! commit message or a plan diff cannot inject markup into the page an
 //! operator is reading.
 
+use buckle_api::{State, Status};
 use yew::prelude::*;
 use yewi::attrs;
 
+use super::diff::secret_text;
 use crate::api::ApiError;
-use crate::logic::tone::Tone;
+use crate::logic::tone::{Tone, slug, state_class};
 
 impl Tone {
-    /// The yewi tone drawn for this one. Rolled back has no tone of its own
-    /// there: it is drawn neutral and coloured by its `tone-mute` class.
+    /// The yewi tone drawn for this one.
     pub fn yi(self) -> yewi::Tone {
         match self {
             Tone::Ok => yewi::Tone::Ok,
@@ -21,7 +22,7 @@ impl Tone {
             Tone::Danger => yewi::Tone::Danger,
             Tone::Active => yewi::Tone::Active,
             Tone::Info => yewi::Tone::Info,
-            Tone::Mute | Tone::Neutral => yewi::Tone::Neutral,
+            Tone::Neutral => yewi::Tone::Neutral,
         }
     }
 }
@@ -91,21 +92,49 @@ pub fn button(props: &ButtonProps) -> Html {
     }
 }
 
+/// The mark of a state: one of six, told apart by shape as well as colour,
+/// wherever a state is shown. The words beside it say it to a reader.
+pub fn state_icon(state: State) -> Html {
+    html! { <span class={classes!("state-icon", state_class(state))} aria-hidden="true" /> }
+}
+
+#[derive(Properties, PartialEq)]
+pub struct StatusLineProps {
+    pub of: Status,
+}
+
+/// How something stands: the mark and the name of its state, then what that
+/// means here, which for one that is as it should be says it all.
+#[function_component(StatusLine)]
+pub fn status_line(props: &StatusLineProps) -> Html {
+    let Status { state, message, .. } = &props.of;
+    html! {
+        <span class={classes!("standing", state_class(*state))} data-standing={slug(*state)} title={message.clone()}>
+            { state_icon(*state) }
+            <span class="standing__text">
+                if *state != State::Ok { <b>{ state.label() }</b>{ " " } }
+                { secret_text(message) }
+            </span>
+        </span>
+    }
+}
+
 #[derive(Properties, PartialEq)]
 pub struct PillProps {
-    pub tone: Tone,
+    pub state: State,
+    /// What the state is called where it is shown.
     pub label: AttrValue,
     #[prop_or_default]
     pub title: Option<AttrValue>,
 }
 
-/// A coloured state label, so a condition looks the same wherever it appears.
+/// A state in a word or two, where there is no room for a [`StatusLine`].
 #[function_component(Pill)]
 pub fn pill(props: &PillProps) -> Html {
     html! {
-        <yewi::Pill tone={props.tone.yi()} class={classes!("pill", props.tone.class())}
+        <yewi::Pill dot=false tone={Tone::from(props.state).yi()} class={classes!("pill", state_class(props.state))}
             attrs={props.title.clone().map(|t| attrs! { "title" => t }).unwrap_or_default()}>
-            { props.label.clone() }
+            { state_icon(props.state) }{ props.label.clone() }
         </yewi::Pill>
     }
 }
