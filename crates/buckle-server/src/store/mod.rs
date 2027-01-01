@@ -692,6 +692,8 @@ UPDATE hosts SET auth_method = substr(auth_method, instr(auth_method, '|') + 1) 
 UPDATE hosts SET issuer = substr(auth_method, 1, instr(auth_method, '|') - 1),
     subject = substr(auth_method, instr(auth_method, '|') + 1), auth_method = 'workload_identity'
 WHERE instr(auth_method, '|') > 0;
+-- Each session gives such a plugin a new one.
+UPDATE hosts SET token_hash = NULL WHERE auth_method = 'workload_identity';
 DELETE FROM kv WHERE key LIKE 'trust/%';
 "#,
     // What a cluster says it runs on, and why it cannot take work yet.

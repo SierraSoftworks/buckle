@@ -8,14 +8,15 @@
 //! says whom it takes ([`serves`]). A cluster that was added through the API
 //! has an issuer and subjects of its own instead (`trust`).
 //!
-//! Keys come from three places: the URL the server fetches (cached for an
-//! hour, refetched at most once a minute for an unknown `kid`), the keys
-//! pinned in the configuration, and keys learned from a plugin. A plugin may
-//! relay the key set it reads inside the cluster; the server learns it once
-//! the token has verified against a key it already trusted and the relayed
-//! set holds that same key. It then counts for tokens that name this plugin
-//! again, and no other. So a relay follows the cluster's key rotation, and
-//! could at most say who else is the plugin that sent it.
+//! Keys come from three places: those pinned in the configuration, those
+//! learned from a plugin, and the URL the server fetches (cached for an hour,
+//! refetched at most once a minute for an unknown `kid`), which is asked only
+//! where no other has the key. Where there is no URL, a plugin may relay the
+//! key set it reads inside the cluster; the server learns it once the token has
+//! verified against a key it already trusted and the relayed set holds that
+//! same key. It then counts for tokens that name this plugin again, and no
+//! other. So a relay follows the cluster's key rotation, and could at most say
+//! who else is the plugin that sent it.
 
 use crate::store::HostRecord;
 use buckle_api::{ClusterSpec, ClusterTrust};
@@ -26,7 +27,7 @@ use buckle_core::selectors::admits_workload;
 use chrono::{DateTime, Utc};
 use jsonwebtoken::jwk::{Jwk, JwkSet};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The audience an executor's token must carry.
@@ -37,6 +38,11 @@ const LEEWAY: u64 = 30;
 
 const JWKS_TTL: Duration = Duration::from_secs(3600);
 const JWKS_REFETCH_INTERVAL: Duration = Duration::from_secs(60);
+/// How long an address that did not answer is left alone.
+const JWKS_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a token counts at most before it is checked again.
+const LONGEST: chrono::Duration = chrono::Duration::hours(24);
 
 const ACCEPTED_ALGORITHMS: &[jsonwebtoken::Algorithm] = &[
     jsonwebtoken::Algorithm::RS256,
@@ -165,6 +171,27 @@ pub fn served(
         .collect()
 }
 
+/// Every target that [`serves`] is true of in one of `revisions`.
+pub fn served_in_any(
+    host: &HostRecord,
+    revisions: &[Arc<Revision>],
+    clusters: &BTreeMap<String, ClusterSpec>,
+) -> BTreeSet<String> {
+    let fleets: Vec<&FleetConfig> = match revisions {
+        [] => fleet_of(None).into_iter().collect(),
+        all => all.iter().map(|r| &r.fleet).collect(),
+    };
+    let all = fleets.into_iter().flat_map(|f| served(host, f, clusters));
+    all.collect()
+}
+
+/// The ids of the keys in a JWKS document.
+pub fn key_ids(set: &str) -> Vec<String> {
+    let keys = parse(set).map(|set| set.keys).unwrap_or_default();
+    let ids = keys.into_iter().filter_map(|k| k.common.key_id);
+    ids.collect()
+}
+
 /// What the store says of each cluster among `targets`.
 pub fn specs(targets: &[HostRecord]) -> BTreeMap<String, ClusterSpec> {
     let clusters = targets.iter().filter_map(|t| {
@@ -237,16 +264,20 @@ pub struct Verified {
     pub learn: Option<(String, String)>,
 }
 
-struct Cached {
-    keys: JwkSet,
-    at: Instant,
+/// What an address said of its signing keys.
+#[derive(Default)]
+struct Address {
+    keys: Option<JwkSet>,
+    read: Option<Instant>,
+    /// When it was last asked for a key it did not have before.
+    forced: Option<Instant>,
+    failed: Option<Instant>,
 }
 
 /// Checks workload identity tokens against their issuers' keys.
 pub struct WorkloadTrust {
     http: reqwest::Client,
-    fetched: Mutex<HashMap<String, Cached>>,
-    forced: Mutex<HashMap<String, Instant>>,
+    addresses: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Address>>>>,
 }
 
 impl Default for WorkloadTrust {
@@ -256,8 +287,7 @@ impl Default for WorkloadTrust {
                 .timeout(Duration::from_secs(10))
                 .build()
                 .unwrap_or_default(),
-            fetched: Mutex::new(HashMap::new()),
-            forced: Mutex::new(HashMap::new()),
+            addresses: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -284,10 +314,7 @@ impl WorkloadTrust {
         })?;
         let mut accepted = Vec::new();
         let mut refusals = Vec::new();
-        for issuer in issuers {
-            let Some(jwk) = self.key_for(issuer, &kid).await else {
-                continue;
-            };
+        for (issuer, jwk) in self.keys(issuers, &kid).await {
             match check(issuer, &jwk, header.alg, token) {
                 Ok((subject, until)) => accepted.push((issuer, subject, until, jwk)),
                 Err(why) => refusals.push(format!("{}: {why}", issuer.name)),
@@ -311,8 +338,13 @@ impl WorkloadTrust {
                 let (issuer, subject, until, jwk) = accepted.remove(0);
                 Ok(Verified {
                     issuer: issuer.name.clone(),
-                    learn: learnable(relayed, &kid, &jwk, issuer.learned.as_deref())
-                        .map(|keys| (learned_key(issuer, &subject), keys)),
+                    learn: learnable(
+                        relayed.filter(|_| issuer.trust.jwks_url.is_none()),
+                        &kid,
+                        &jwk,
+                        issuer.learned.as_deref(),
+                    )
+                    .map(|keys| (learned_key(issuer, &subject), keys)),
                     subject,
                     until,
                 })
@@ -328,85 +360,63 @@ impl WorkloadTrust {
         }
     }
 
-    /// The key `kid` among the issuer's pinned, learned and fetched keys.
-    async fn key_for(&self, issuer: &Issuer, kid: &str) -> Option<Jwk> {
-        let local = [issuer.trust.keys.as_deref(), issuer.learned.as_deref()];
-        for set in local.into_iter().flatten() {
-            if let Some(k) = parse(set).and_then(|s| s.find(kid).cloned()) {
-                return Some(k);
-            }
+    /// The issuers that hold the key `kid`, with it: those that pinned or
+    /// learned it, or else those whose address has it.
+    async fn keys<'a>(&self, issuers: &'a [Issuer], kid: &str) -> Vec<(&'a Issuer, Jwk)> {
+        let held = issuers.iter().filter_map(|issuer| {
+            let sets = [issuer.trust.keys.as_deref(), issuer.learned.as_deref()];
+            let mut sets = sets.into_iter().flatten().filter_map(parse);
+            Some((issuer, sets.find_map(|set| set.find(kid).cloned())?))
+        });
+        let held: Vec<_> = held.collect();
+        if !held.is_empty() {
+            return held;
         }
-        let url = issuer.trust.jwks_url.as_deref()?;
-        if let Some(k) = self
-            .fetch(url, false)
-            .await
-            .and_then(|s| s.find(kid).cloned())
-        {
-            return Some(k);
-        }
-        if self.may_refetch(url) {
-            return self
-                .fetch(url, true)
-                .await
-                .and_then(|s| s.find(kid).cloned());
-        }
-        None
+        let asked = issuers.iter().map(|issuer| async move {
+            let url = issuer.trust.jwks_url.as_deref()?;
+            Some((issuer, self.fetched(url, kid).await?))
+        });
+        let asked = futures::future::join_all(asked).await;
+        asked.into_iter().flatten().collect()
     }
 
-    async fn fetch(&self, url: &str, force: bool) -> Option<JwkSet> {
-        if !force
-            && let Ok(cache) = self.fetched.lock()
-            && let Some(c) = cache.get(url)
-            && c.at.elapsed() < JWKS_TTL
+    /// The key `kid` at `url`, which one caller asks at a time.
+    async fn fetched(&self, url: &str, kid: &str) -> Option<Jwk> {
+        let address = {
+            let mut all = self.addresses.lock().ok()?;
+            all.entry(url.to_owned()).or_default().clone()
+        };
+        let mut address = address.lock().await;
+        let within = |at: Option<Instant>, limit| at.is_some_and(|at| at.elapsed() < limit);
+        let find = |keys: &Option<JwkSet>| keys.as_ref().and_then(|set| set.find(kid).cloned());
+        let fresh = within(address.read, JWKS_TTL);
+        let had = find(&address.keys);
+        // A stale set is better than none while the cluster is unreachable.
+        if fresh && had.is_some()
+            || fresh && within(address.forced, JWKS_REFETCH_INTERVAL)
+            || within(address.failed, JWKS_RETRY_INTERVAL)
         {
-            return Some(c.keys.clone());
+            return had;
+        }
+        if fresh {
+            address.forced = Some(Instant::now());
         }
         let got = async {
-            self.http
-                .get(url)
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<JwkSet>()
-                .await
-        }
-        .await;
-        match got {
+            let answer = self.http.get(url).send().await?.error_for_status()?;
+            answer.json::<JwkSet>().await
+        };
+        match got.await {
             Ok(keys) => {
-                if let Ok(mut cache) = self.fetched.lock() {
-                    cache.insert(
-                        url.to_owned(),
-                        Cached {
-                            keys: keys.clone(),
-                            at: Instant::now(),
-                        },
-                    );
-                }
-                Some(keys)
+                address.keys = Some(keys);
+                address.read = Some(Instant::now());
+                address.failed = None;
             }
             Err(err) => {
                 tracing::warn!(%url, error = %err, "could not read a cluster's signing keys");
-                // A stale set is better than none while the cluster is unreachable.
-                self.fetched
-                    .lock()
-                    .ok()
-                    .and_then(|c| c.get(url).map(|c| c.keys.clone()))
+                address.failed = Some(Instant::now());
             }
         }
-    }
-
-    fn may_refetch(&self, url: &str) -> bool {
-        let Ok(mut forced) = self.forced.lock() else {
-            return false;
-        };
-        let now = Instant::now();
-        match forced.get(url) {
-            Some(at) if now.duration_since(*at) < JWKS_REFETCH_INTERVAL => false,
-            _ => {
-                forced.insert(url.to_owned(), now);
-                true
-            }
-        }
+        find(&address.keys)
     }
 }
 
@@ -455,7 +465,8 @@ fn check(
     }
     let until = claims.get("exp").and_then(|e| e.as_f64());
     let until = until.and_then(|e| DateTime::from_timestamp(e as i64 + LEEWAY as i64, 0));
-    Ok((subject, until.ok_or("the token's end cannot be read")?))
+    let until = until.ok_or("the token's end cannot be read")?;
+    Ok((subject, until.min(Utc::now() + LONGEST)))
 }
 
 /// Who a token names: `namespace/job` for a Nomad workload identity, else

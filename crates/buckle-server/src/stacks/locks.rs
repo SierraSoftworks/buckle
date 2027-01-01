@@ -47,6 +47,9 @@ pub struct Lock {
     /// The run is over; the store does not have all of its state yet.
     #[serde(default)]
     pub finished: bool,
+    /// The run was lost once it had begun: an operator has to unlock the unit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
 }
 
 pub(super) fn decode<T: serde::de::DeserializeOwned>(json: &str) -> Result<T> {
@@ -57,6 +60,25 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(json: &str) -> Result<T> {
             &["A newer server may have written it; upgrade this one."],
         ))
     })
+}
+
+/// What an operator's unlocking is in the audit log.
+const UNLOCK: &str = "stack.unlock";
+
+pub(super) fn encode(lock: &Lock) -> String {
+    serde_json::to_string(lock).expect("a lock serialises")
+}
+
+/// The lock at `key` if the run of `holder` still has it, to change it in the
+/// same turn.
+pub(super) fn still_held(
+    db: &crate::store::Db<'_>,
+    key: &str,
+    holder: &Holder,
+) -> buckle_core::Result<Option<Lock>> {
+    let lock = db.kv().get(key)?;
+    let lock = lock.and_then(|json| serde_json::from_str::<Lock>(&json).ok());
+    Ok(lock.filter(|lock| lock.holder == *holder && !lock.finished))
 }
 
 impl States {
@@ -76,9 +98,10 @@ impl States {
             revision: revision.to_owned(),
             resources: None,
             finished: false,
+            unsure: false,
         };
         let key = record(unit);
-        let json = serde_json::to_string(&lock).expect("a lock serialises");
+        let json = encode(&lock);
         // One closure on the store's only connection, so nothing gets
         // between the look and the write.
         let held = self
@@ -133,19 +156,42 @@ impl States {
     pub async fn held_by(&self, unit: &str, holder: &Holder) -> Result<Lock> {
         match self.locked(unit).await? {
             Some(lock) if lock.holder == *holder && !lock.finished => Ok(lock),
-            _ => Err(StateError::blocked(
-                format!("This run no longer holds the lock of {}.", shown(unit)),
-                &[
-                    "An operator unlocked the unit. Its host keeps the state it could not save; compare it with the current one before the next apply.",
-                ],
-            )),
+            _ => {
+                let unlocked = self.unlocked_from(unit, holder).await?;
+                let advice: &[&str] = match unlocked {
+                    true => &[
+                        "An operator unlocked the unit. Its host keeps the state it could not save; compare it with the current one before the next apply.",
+                    ],
+                    false => &[
+                        "The run is over, as far as the server knows, or it never had the lock. Its host keeps what it could not save.",
+                    ],
+                };
+                Err(StateError::blocked(
+                    format!("This run no longer holds the lock of {}.", shown(unit)),
+                    advice,
+                ))
+            }
         }
+    }
+
+    /// Whether an operator took the unit's lock away from `holder`.
+    async fn unlocked_from(&self, unit: &str, holder: &Holder) -> Result<bool> {
+        let (unit, holder) = (unit.to_owned(), holder.clone());
+        let entries = self
+            .store
+            .call(move |db| db.audit().for_subject(&unit, 50))
+            .await?;
+        Ok(entries.into_iter().any(|e| {
+            let of = e.detail.and_then(|mut d| Some(d.get_mut("lock")?.take()));
+            let of = of.and_then(|lock| serde_json::from_value::<Lock>(lock).ok());
+            e.action == UNLOCK && of.is_some_and(|lock| lock.holder == holder)
+        }))
     }
 
     /// Ends the run of `holder`, and remembers what it leaves. Returns whether
     /// the store has all it saved; the lock stays until it does.
     pub async fn finish(&self, unit: &str, holder: &Holder, at: DateTime<Utc>) -> Result<bool> {
-        let Some(mut lock) = self.locked(unit).await? else {
+        let Some(lock) = self.locked(unit).await? else {
             return Ok(true);
         };
         if lock.holder != *holder || lock.finished {
@@ -154,16 +200,35 @@ impl States {
         self.note(unit, &lock, at).await?;
         let saved = tokio::time::timeout(PATIENCE, self.flush(unit)).await;
         let saved = matches!(saved, Ok(Ok(())));
-        let key = record(unit);
-        lock.finished = true;
-        let json = serde_json::to_string(&lock).expect("a lock serialises");
+        let (key, holder) = (record(unit), holder.clone());
         self.store
-            .call(move |db| match saved {
-                true => db.kv().delete(&key),
-                false => db.kv().set(&key, &json),
+            .call(move |db| {
+                // An operator may have unlocked it meanwhile.
+                let Some(mut lock) = still_held(db, &key, &holder)? else {
+                    return Ok(());
+                };
+                lock.finished = true;
+                match saved {
+                    true => db.kv().delete(&key),
+                    false => db.kv().set(&key, &encode(&lock)),
+                }
             })
             .await?;
         Ok(saved)
+    }
+
+    /// The plugin of `holder` lost its run once that had begun: its lock stays
+    /// until an operator has looked at what it did.
+    pub async fn is_unsure(&self, unit: &str, holder: &Holder) -> Result<()> {
+        let (key, holder) = (record(unit), holder.clone());
+        let marked = self.store.call(move |db| {
+            let Some(mut lock) = still_held(db, &key, &holder)? else {
+                return Ok(());
+            };
+            lock.unsure = true;
+            db.kv().set(&key, &encode(&lock))
+        });
+        Ok(marked.await?)
     }
 
     /// Ends the runs of `host` that it knows nothing of: it is back, and they
@@ -178,7 +243,8 @@ impl States {
         let mut ended = Vec::new();
         for (key, json) in locks {
             let lock: Lock = decode(&json)?;
-            if lock.holder.host != host || lock.finished || runs.contains(&lock.holder.run) {
+            let over = lock.finished || lock.unsure;
+            if lock.holder.host != host || over || runs.contains(&lock.holder.run) {
                 continue;
             }
             let unit = key.trim_start_matches(PREFIX).to_owned();
@@ -204,7 +270,7 @@ impl States {
         let entry = NewAudit {
             at,
             actor: actor.to_owned(),
-            action: "stack.unlock".into(),
+            action: UNLOCK.into(),
             outcome: "ok".into(),
             subject: Some(unit.to_owned()),
             message: format!(
@@ -325,7 +391,15 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(states.held_by("dns", &gone).await.is_err());
+        let told = async |run: &Holder| {
+            let refused = states.held_by("dns", run).await.unwrap_err();
+            refused.to_string().contains("An operator unlocked")
+        };
+        assert!(told(&gone).await);
+        assert!(
+            !told(&holder("pi-1", "2")).await,
+            "nobody took it from that"
+        );
         let page = states
             .store
             .call(|db| {

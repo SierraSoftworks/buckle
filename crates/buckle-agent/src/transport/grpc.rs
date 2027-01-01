@@ -689,15 +689,16 @@ fn versions(replaces: u64, state: &[u8]) -> Vec<v3::Version> {
     parts
 }
 
-/// The server's answer about a stack: a user error when it refused, a system
-/// error when it may answer otherwise next time.
+/// The server's answer about a stack: a user error when that is final, as it is
+/// about the request itself, and a system error when the server may answer
+/// otherwise next time, as one does that does not know this host right now.
 fn stack_error(status: tonic::Status, run: &StackRun) -> buckle_core::Error {
     use tonic::Code;
     let stack = &run.stack;
     match status.code() {
         // The server says all there is to say, advice included.
         Code::FailedPrecondition => buckle_core::error::user(status.message().to_owned(), &[]),
-        Code::PermissionDenied | Code::NotFound => buckle_core::error::wrap_user(
+        Code::PermissionDenied | Code::NotFound => buckle_core::error::wrap_system(
             status,
             format!("The server does not let this host work on the stack {stack}."),
             &[
@@ -708,13 +709,18 @@ fn stack_error(status: tonic::Status, run: &StackRun) -> buckle_core::Error {
             "This agent needs Buckle 3 on the server.",
             &["Upgrade the Buckle server first."],
         ),
-        Code::Unauthenticated | Code::InvalidArgument | Code::ResourceExhausted => {
-            buckle_core::error::wrap_user(
-                status,
-                format!("The server refused a request about the stack {stack}."),
-                &["Check the server's logs for details."],
-            )
-        }
+        Code::InvalidArgument | Code::ResourceExhausted => buckle_core::error::wrap_user(
+            status,
+            format!("The server refused a request about the stack {stack}."),
+            &["Check the server's logs for details."],
+        ),
+        Code::Unauthenticated => buckle_core::error::wrap_system(
+            status,
+            format!(
+                "The server does not know this host, so it does not answer about the stack {stack}."
+            ),
+            &["Check the server's logs for details."],
+        ),
         _ => buckle_core::error::wrap_system(
             status,
             format!("The server could not answer about the stack {stack}."),

@@ -743,6 +743,16 @@ async fn a_failed_whois_is_retried_not_refused(#[case] auth: Vec<AgentAuth>) {
     );
 }
 
+/// A call that cannot be told from whom it comes may be made again; the agent
+/// keeps what it has to say.
+#[tokio::test]
+async fn a_call_is_not_refused_for_good_when_whois_fails() {
+    let auth = vec![AgentAuth::Tailscale];
+    let s = server(Registration::Auto, Some(Arc::new(FailingWhois)), auth).await;
+    let code = fetch_revision_code(s.addr, "", "abc").await;
+    assert_eq!(code, tonic::Code::Unavailable);
+}
+
 #[rstest::rstest]
 #[case::short_name("tail-1")]
 #[case::magic_dns("tail-1.tail1234.ts.net")]
@@ -2721,6 +2731,81 @@ async fn a_session_ends_with_its_token(
     }
 }
 
+/// The token a session gives out opens no other: that takes the cluster's word
+/// again.
+#[tokio::test]
+async fn a_plugin_cannot_connect_with_the_token_of_an_earlier_session() {
+    let s = workload_server(vec![AgentAuth::Token, AgentAuth::WorkloadIdentity]).await;
+    let token = executor_token("buckle-executor");
+    let (_tx, _stream, reply) = open(s.addr, workload_hello("p", &token)).await;
+    let issued = expect_welcome(reply).issued_token;
+    let (_tx, _stream, reply) = open(s.addr, hello("p", &issued, "3.0.0")).await;
+    let refused = expect_rejected(reply);
+    assert!(!refused.retry && refused.reason.contains("cluster's token"));
+}
+
+/// A plugin that a commit brings in is let in while that commit rolls out, as
+/// it may be the only one that can do so.
+#[tokio::test]
+async fn a_running_rollouts_revision_lets_its_plugins_in() {
+    let s = plugin_server().await;
+    let opens = async || {
+        let (_tx, _stream, reply) = open(s.addr, plugin_hello("p", "other", 600)).await;
+        expect_welcome(reply).status
+    };
+    assert_eq!(opens().await, "idle");
+    takes_job(&s, "r2", "other").await;
+    let rollout =
+        crate::store::rollouts::tests::rollout("now", "r2", buckle_api::RolloutState::Rolling);
+    s.store
+        .call(move |db| {
+            db.kv().set(crate::store::kv::keys::STABLE_REVISION, "r1")?;
+            db.rollouts().save(&rollout)
+        })
+        .await
+        .unwrap();
+    assert_eq!(opens().await, "active");
+}
+
+/// What a plugin says of a target counts only if it may serve it, and never
+/// for the machine of another.
+#[rstest::rstest]
+#[case::its_own("inside", true)]
+#[case::another_target("outside", false)]
+#[case::a_host("pi-1", false)]
+#[tokio::test]
+async fn a_plugin_reports_only_on_what_it_serves(#[case] target: &str, #[case] counts: bool) {
+    let s = plugin_server().await;
+    let (tx, mut stream, reply) = open(s.addr, plugin_hello("p", "buckle", 600)).await;
+    assert_eq!(expect_welcome(reply).status, "active");
+    s.store
+        .call(|db| {
+            db.hosts().create(&crate::store::NewHost {
+                id: "pi-1".into(),
+                status: HostStatus::Active,
+                token_hash: None,
+                auth_method: "token".into(),
+                at: chrono::Utc::now(),
+            })
+        })
+        .await
+        .unwrap();
+    let result = buckle_proto::v1::ApplyResult {
+        target: target.into(),
+        revision: "r1".into(),
+        plan_digest: "d".into(),
+        succeeded: true,
+        report_id: 7,
+        ..Default::default()
+    };
+    let msg = Some(agent_message::Msg::Result(result));
+    tx.send(AgentMessage { msg }).await.unwrap();
+    assert_eq!(next_ack(&mut stream).await, vec![7], "or it comes back");
+    let of = target.to_owned();
+    let runs = s.store.call(move |db| db.runs().for_host(&of, 10)).await;
+    assert_eq!(!runs.unwrap().is_empty(), counts);
+}
+
 /// A refused plugin that keeps trying is in the audit log once.
 #[tokio::test]
 async fn a_refused_plugin_is_audited_once() {
@@ -3093,6 +3178,45 @@ async fn a_stack_is_given_to_its_runner_only(
     }
 }
 
+/// A host that the current revision no longer lets in gets nothing by naming
+/// an older one, even where it still fetches that.
+#[tokio::test]
+async fn a_host_that_no_longer_serves_a_target_cannot_go_by_an_older_revision() {
+    let (s, token) = stack_host(&[], &[("role", "runner")]).await;
+    let elsewhere = STACKS.replace("== \"runner\"", "== \"server\"");
+    assert_ne!(elsewhere, STACKS);
+    build_revision_with(&s, "new", &elsewhere).await;
+    s.store
+        .call(|db| {
+            db.kv()
+                .set(crate::store::kv::keys::STABLE_REVISION, "new")?;
+            // It may fetch what a rollout would go back to.
+            let mut live = crate::store::rollouts::tests::rollout(
+                "now",
+                "new",
+                buckle_api::RolloutState::Rolling,
+            );
+            live.runtime.previous_stable = Some("abc".into());
+            db.rollouts().save(&live)?;
+            db.rollouts()
+                .save_host(&crate::store::rollouts::tests::host_row(
+                    "now", "pi-1", "new",
+                ))
+        })
+        .await
+        .unwrap();
+    let asked = FetchSecretsRequest {
+        target: "home".into(),
+        unit: "terraform/dns".into(),
+        revision: "abc".into(),
+        ..Default::default()
+    };
+    let client = client(s.addr).await;
+    let refused = client.fetch_secrets(with_token(asked, &token)).await;
+    let refused = refused.unwrap_err();
+    assert!(refused.message().contains("served_by"), "{refused}");
+}
+
 /// The token says which stack runs and what it does. The one that may change
 /// things is for the run that holds the lock alone.
 #[tokio::test]
@@ -3136,12 +3260,18 @@ async fn a_run_of_a_stack_with_an_identity_is_given_its_token() {
 }
 
 /// A state is kept for the run that has the lock, in place of the version it
-/// names. What a driver did not encrypt, the server does.
+/// names. What a driver did not encrypt, the server does, whatever it is told.
 #[rstest::rstest]
-#[case::encrypted_by_its_driver(true)]
-#[case::encrypted_by_the_server(false)]
+#[case::encrypted_by_its_driver(true, [r#"{"encrypted_data":"1"}"#, r#"{"encrypted_data":"2"}"#], true)]
+#[case::encrypted_by_the_server(false, ["one", "two"], false)]
+#[case::only_said_to_be_encrypted(true, [r#"{"serial":1}"#, r#"{"serial":2}"#], false)]
 #[tokio::test]
-async fn a_run_keeps_a_state_while_it_holds_the_lock(#[case] encrypted: bool) {
+async fn a_run_keeps_a_state_while_it_holds_the_lock(
+    #[case] encrypted: bool,
+    #[case] states: [&str; 2],
+    #[case] as_it_came: bool,
+) {
+    let [one, two] = states.map(str::as_bytes);
     let (s, token) = stack_host(&[], &[("role", "runner")]).await;
     let client = client(s.addr).await;
     let write = async |run: &str, replaces: u64, state: &[u8]| {
@@ -3150,18 +3280,18 @@ async fn a_run_keeps_a_state_while_it_holds_the_lock(#[case] encrypted: bool) {
         kept.map(|k| k.into_inner().version).map_err(|e| e.code())
     };
     let refused = Err(tonic::Code::FailedPrecondition);
-    assert_eq!(write("apply-1", 0, b"one").await, refused, "no lock");
+    assert_eq!(write("apply-1", 0, one).await, refused, "no lock");
 
     s.holds("apply-1").await;
-    assert_eq!(write("apply-2", 0, b"one").await, refused, "another's lock");
-    assert_eq!(write("apply-1", 0, b"one").await, Ok(1));
-    assert_eq!(write("apply-1", 0, b"two").await, refused, "outdated");
-    assert_eq!(write("apply-1", 0, b"one").await, Ok(1), "sent again");
-    assert_eq!(write("apply-1", 1, b"two").await, Ok(2));
+    assert_eq!(write("apply-2", 0, one).await, refused, "another's lock");
+    assert_eq!(write("apply-1", 0, one).await, Ok(1));
+    assert_eq!(write("apply-1", 0, two).await, refused, "outdated");
+    assert_eq!(write("apply-1", 0, one).await, Ok(1), "sent again");
+    assert_eq!(write("apply-1", 1, two).await, Ok(2));
     let state = newest_state(&client, "terraform/dns", &token).await;
-    assert_eq!(state.unwrap(), (2, b"two".to_vec()));
+    assert_eq!(state.unwrap(), (2, two.to_vec()));
     let (_, kept) = s.stacks.read("dns").await.unwrap().unwrap();
-    assert_eq!(kept == b"two", encrypted, "what is in the store");
+    assert_eq!(kept == two, as_it_came, "what is in the store");
 }
 
 /// An import has no Apply, so it asks for the lock itself.

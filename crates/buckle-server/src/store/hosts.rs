@@ -600,6 +600,12 @@ impl<'c> Hosts<'c> {
         Ok(())
     }
 
+    /// The plugin that has the lease of `target`.
+    pub fn leased(&self, target: &str) -> Result<Option<String>> {
+        let key = format!("{}{target}", keys::EXECUTOR_PREFIX);
+        crate::store::kv::Kv::new(self.conn).get(&key)
+    }
+
     /// Records the drivers that the plugin offers.
     pub fn set_drivers(&self, id: &str, drivers: Option<&[OfferedDriver]>) -> Result<()> {
         self.conn

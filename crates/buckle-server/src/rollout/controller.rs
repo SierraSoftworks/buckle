@@ -2174,6 +2174,15 @@ impl Controller {
                 HostPhase::Applying if !own && !self.apply_was_lost(ri, hi, c) => {
                     tracing::debug!(host = %c.host, target = %self.live[ri].hosts[hi].host, "the executor is back; waiting for the target's result");
                 }
+                HostPhase::Applying if self.apply_began(ri, hi).await => {
+                    let why = format!(
+                        "{} restarted and no longer knows of the apply that it had begun: see what that changed, then unlock the unit and retry",
+                        c.host
+                    );
+                    self.keep_locked(ri, hi, &c.host).await;
+                    self.live[ri].hosts[hi].runtime.error = Some(why.clone());
+                    self.fail_host(ri, hi, &why);
+                }
                 HostPhase::Applying => {
                     // The agent skips an Apply whose session ended before it
                     // started, so the server re-sends it (same plan digest,

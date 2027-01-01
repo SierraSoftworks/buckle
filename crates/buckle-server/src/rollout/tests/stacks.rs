@@ -425,12 +425,17 @@ async fn a_stack_somebody_else_holds_is_not_applied() {
 
 /// A runner that comes back says which runs it knows. An apply that it never
 /// got is sent again, as the run that holds the lock; one that it knows is
-/// waited for.
+/// waited for. One that it had begun and knows nothing of is never run twice:
+/// it fails, and the unit stays locked until somebody has looked.
 #[rstest]
-#[case::lost(false)]
-#[case::known(true)]
+#[case::lost(false, false)]
+#[case::known(true, false)]
+#[case::begun_and_lost(false, true)]
 #[tokio::test(start_paused = true)]
-async fn an_apply_that_its_runner_never_got_is_sent_again(#[case] known: bool) {
+async fn an_apply_that_its_runner_never_got_is_sent_again(
+    #[case] known: bool,
+    #[case] begun: bool,
+) {
     let mut h = fleet(Some("1.10.0")).await;
     h.revision_with("r1", ONE_PHASE, RUNNERS, &[DNS, TF]).await;
     h.script("pi-1", |s| s.silent_target_apply = true);
@@ -442,7 +447,30 @@ async fn an_apply_that_its_runner_never_got_is_sent_again(#[case] known: bool) {
     .await;
     h.disconnect("pi-1");
     h.script("pi-1", |s| s.silent_target_apply = false);
-    let first = applies_to(&h, "stack:dns")[0].1.run_id.clone();
+    let apply = applies_to(&h, "stack:dns")[0].1.clone();
+    let first = apply.run_id.clone();
+    if begun {
+        let at = h.clock.now();
+        let run = crate::store::RunRecord {
+            id: String::new(),
+            host: "stack:dns".into(),
+            rollout: Some(id.clone()),
+            revision: "r1".into(),
+            plan_digest: apply.plan_digest,
+            started_at: at,
+            finished_at: at,
+            outcome: crate::store::RUNNING.into(),
+            changes: 0,
+            removals: 0,
+            error: None,
+            trace_id: None,
+            outcome_json: None,
+            action: None,
+            local: None,
+        };
+        let began = h.store.call(move |db| db.runs().add(&run).map(|_| ()));
+        began.await.unwrap();
+    }
     h.attach("pi-1");
     h.handle.connected(Connected {
         host: "pi-1".into(),
@@ -458,6 +486,16 @@ async fn an_apply_that_its_runner_never_got_is_sent_again(#[case] known: bool) {
     if known {
         h.idle(60).await;
         assert_eq!(applies_to(&h, "stack:dns").len(), 1);
+        return;
+    }
+    if begun {
+        h.wait(&id, "the stack failing", |_, hs| {
+            host(hs, "stack:dns").state == HostPhase::Failed
+        })
+        .await;
+        h.idle(60).await;
+        assert_eq!(applies_to(&h, "stack:dns").len(), 1);
+        assert!(h.states.locked("dns").await.unwrap().is_some());
         return;
     }
     h.wait_state(&id, RolloutState::Completed).await;

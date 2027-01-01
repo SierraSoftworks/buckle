@@ -95,18 +95,20 @@ impl States {
     pub async fn manages(
         &self,
         unit: &str,
-        mut lock: Lock,
+        lock: Lock,
         resources: Vec<String>,
     ) -> Result<(), StateError> {
-        lock.resources = Some(resources.len() as u32);
         let (history, held) = (format!("{PREFIX}{unit}"), super::locks::record(unit));
-        let lock = serde_json::to_string(&lock).expect("a lock serialises");
         self.store
             .call(move |db| {
+                let Some(mut lock) = super::locks::still_held(db, &held, &lock.holder)? else {
+                    return Ok(());
+                };
+                lock.resources = Some(resources.len() as u32);
                 let mut kept = kept(db, &history)?;
                 kept.resources = Some(resources);
                 keep(db, &history, &kept)?;
-                db.kv().set(&held, &lock)
+                db.kv().set(&held, &super::locks::encode(&lock))
             })
             .await?;
         Ok(())

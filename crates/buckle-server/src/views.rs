@@ -43,6 +43,24 @@ pub async fn reference_revision(store: &Store, revisions: &RevisionCache) -> Opt
     revisions.load(&valid.id).await.ok()
 }
 
+/// The revisions that say who may do what now: [`reference_revision`], then
+/// those that running rollouts bring.
+pub async fn revisions_in_force(store: &Store, revisions: &RevisionCache) -> Vec<Arc<Revision>> {
+    let mut all: Vec<_> = reference_revision(store, revisions)
+        .await
+        .into_iter()
+        .collect();
+    let live = store.read(|db| db.rollouts().live_revisions()).await;
+    for id in live.unwrap_or_default() {
+        if all.iter().all(|r| r.id.0 != id)
+            && let Ok(revision) = revisions.load(&id).await
+        {
+            all.push(revision);
+        }
+    }
+    all
+}
+
 /// [`reference_revision`], with the cluster targets it declares brought in
 /// line first (see [`crate::targets::sync_declared`]), so a listing made
 /// right after reads the repository's clusters.

@@ -174,7 +174,8 @@ impl FleetService {
     }
 
     /// What `host` may work on: its unit at `revision` (empty: the stable
-    /// one), as long as the `served_by` of the unit's target selects the host.
+    /// one), as long as the `served_by` of the unit's target selects the host,
+    /// both there and in a revision that is in force.
     /// That takes the host's trust context, so nothing a plugin says about
     /// itself lets it in. Refusals are audited.
     async fn served(
@@ -208,6 +209,13 @@ impl FleetService {
             .await
             .map_err(|_| Status::not_found("no such revision"))?;
         let plugin = crate::fleet::trust_context(&record, &loaded.fleet);
+        let selects = |r: &Revision| {
+            r.fleet.fleet.runners.get(target).is_some_and(|decl| {
+                let by = decl.served_by.as_ref();
+                takes(by, Driver::Terraform, &record, &r.fleet)
+            })
+        };
+        let in_force = crate::views::revisions_in_force(&self.store, &self.revisions).await;
         let reason = match loaded.stack(stack) {
             None => format!("revision {revision} has no {unit}"),
             Some(s) if s.config.runner != target => {
@@ -216,23 +224,14 @@ impl FleetService {
                     s.config.runner
                 )
             }
-            Some(_) => match loaded.fleet.fleet.runners.get(target) {
-                Some(decl)
-                    if takes(
-                        decl.served_by.as_ref(),
-                        Driver::Terraform,
-                        &record,
-                        &loaded.fleet,
-                    ) =>
-                {
-                    return Ok(Served {
-                        stack: stack.to_owned(),
-                        revision: loaded,
-                        plugin,
-                    });
-                }
-                _ => format!("the `served_by` of the target {target} does not select {host}"),
-            },
+            Some(_) if selects(&loaded) && in_force.iter().any(|r| selects(r)) => {
+                return Ok(Served {
+                    stack: stack.to_owned(),
+                    revision: loaded,
+                    plugin,
+                });
+            }
+            Some(_) => format!("the `served_by` of the target {target} does not select {host}"),
         };
         tracing::warn!(buckle.host = %host, buckle.unit = %unit, reason, "a unit was refused");
         self.audit_entry(NewAudit {
@@ -412,7 +411,7 @@ impl FleetService {
         Ok(Response::new(v3::Kept { version }))
     }
 
-    /// `state` as the store gets it.
+    /// `state` as the store gets it: encrypted, whatever the plugin says of it.
     async fn sealed(
         &self,
         key: &str,
@@ -420,7 +419,13 @@ impl FleetService {
         encrypted: bool,
         state: Vec<u8>,
     ) -> Result<Sealed, Status> {
-        if encrypted {
+        // Only OpenTofu encrypts its own, and says so in the open.
+        #[derive(serde::Deserialize)]
+        struct Encrypted {
+            #[serde(rename = "encrypted_data")]
+            _data: serde::de::IgnoredAny,
+        }
+        if encrypted && serde_json::from_slice::<Encrypted>(&state).is_ok() {
             return Ok(Sealed::by_driver(state));
         }
         let revision = self

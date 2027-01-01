@@ -189,6 +189,56 @@ async fn keys_are_fetched_from_the_clusters_jwks_url() {
     }
 }
 
+/// A key that an issuer has here is asked of no address; else every address is
+/// asked once, all at the same time, and one that fails is left alone for a
+/// while.
+#[rstest::rstest]
+#[case::pinned(true, 0)]
+#[case::to_be_fetched(false, 1)]
+#[tokio::test]
+async fn slow_issuers_hold_nobody_up(#[case] known: bool, #[case] asked: u64) {
+    let server = wiremock::MockServer::start().await;
+    let slow = std::time::Duration::from_millis(300);
+    let wrong = wiremock::ResponseTemplate::new(503).set_delay(slow);
+    for path in ["/a", "/b", "/c"] {
+        wiremock::Mock::given(wiremock::matchers::path(path))
+            .respond_with(wrong.clone())
+            .expect(asked)
+            .mount(&server)
+            .await;
+    }
+    let mut issuers = ["a", "b", "c"].map(|name| {
+        let mut issuer = pinned(name, &[]);
+        issuer.trust.keys = None;
+        issuer.trust.jwks_url = Some(format!("{}/{name}", server.uri()));
+        issuer
+    });
+    if known {
+        issuers[2].trust.keys = Some(jwks(&[&CLUSTER]));
+    }
+    let trust = WorkloadTrust::default();
+    let token = mint(&CLUSTER, "k1", &nomad_claims("buckle"));
+    let began = Instant::now();
+    let both = tokio::join!(
+        trust.verify(&issuers, &token, None),
+        trust.verify(&issuers, &token, None)
+    );
+    assert!(began.elapsed() < slow * 2, "one after another");
+    assert_eq!((both.0.is_ok(), both.1.is_ok()), (known, known));
+}
+
+/// Where the server reads the keys at an address, no plugin brings any.
+#[tokio::test]
+async fn nothing_is_learned_of_an_issuer_with_an_address() {
+    let mut issuer = pinned("nomad", &[&CLUSTER]);
+    issuer.trust.jwks_url = Some("http://127.0.0.1:9/jwks".into());
+    let token = mint(&CLUSTER, "k1", &nomad_claims("buckle"));
+    let brought = jwks(&[&CLUSTER, &ROTATED]);
+    let trust = WorkloadTrust::default();
+    let verified = trust.verify(&[issuer], &token, Some(&brought)).await;
+    assert_eq!(verified.unwrap().learn, None);
+}
+
 #[tokio::test]
 async fn a_relayed_key_set_is_learned_only_when_it_holds_the_trusted_key() {
     let trust = WorkloadTrust::default();

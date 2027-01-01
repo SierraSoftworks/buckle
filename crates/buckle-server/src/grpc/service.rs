@@ -794,6 +794,43 @@ impl FleetService {
         verified.await.map_err(|reason| (reason, false))
     }
 
+    /// Whose the token of `hello` is, and the targets that take its plugin:
+    /// by the reference revision, or else by one that a running rollout brings
+    /// and that a target needs the plugin for.
+    async fn identified(
+        &self,
+        hello: &Hello,
+    ) -> Result<(crate::workload::Verified, Vec<String>), (String, bool)> {
+        let clusters = self.store.read(|db| db.hosts().clusters()).await;
+        let clusters = clusters.map_err(|e| (e.description().to_string(), true))?;
+        let specs = crate::workload::specs(&clusters);
+        let all = crate::views::revisions_in_force(&self.store, &self.revisions).await;
+        let all: Vec<Option<&Revision>> = match all.is_empty() {
+            true => vec![None],
+            false => all.iter().map(|r| Some(&**r)).collect(),
+        };
+        let mut best = None;
+        for revision in all {
+            let verified = self.verify_workload(hello, revision, &clusters).await;
+            let said = verified.map(|verified| {
+                let who = (verified.issuer.as_str(), verified.subject.as_str());
+                let drivers = offered(hello);
+                let plugin =
+                    crate::store::HostRecord::unknown(&hello.host_id, who, drivers, self.now());
+                let fleet = crate::workload::fleet_of(revision);
+                let served = fleet.map(|f| crate::workload::served(&plugin, f, &specs));
+                (verified, served.unwrap_or_default())
+            });
+            if said.as_ref().is_ok_and(|(_, served)| !served.is_empty()) {
+                return said;
+            }
+            if best.as_ref().is_none_or(Result::is_err) && (best.is_none() || said.is_ok()) {
+                best = Some(said);
+            }
+        }
+        best.unwrap_or_else(|| Err(("The server has no configuration yet.".into(), true)))
+    }
+
     /// A plugin that runs in a cluster, by the token it has from there. It is
     /// enrolled, as active, once a target takes it: the repository's
     /// `served_by` is the operator's approval. Each session issues a token for
@@ -810,24 +847,11 @@ impl FleetService {
                 "A plugin needs a name (host_id) of letters, digits, '.', '_' or '-'.",
             );
         }
-        let revision = crate::views::reference_revision(&self.store, &self.revisions).await;
         let id = hello.host_id.clone();
-        let found = self
-            .store
-            .read(move |db| Ok((db.hosts().clusters()?, db.hosts().target(&id)?)));
-        let (clusters, known) = found.await.map_err(failed)?;
-        let verified = self
-            .verify_workload(hello, revision.as_deref(), &clusters)
-            .await?;
+        let known = self.store.read(move |db| db.hosts().target(&id));
+        let known = known.await.map_err(failed)?;
+        let (verified, served) = self.identified(hello).await?;
         let who = (verified.issuer.as_str(), verified.subject.as_str());
-        let specs = crate::workload::specs(&clusters);
-        let served = {
-            let drivers = offered(hello);
-            let plugin =
-                crate::store::HostRecord::unknown(&hello.host_id, who, drivers, self.now());
-            let fleet = crate::workload::fleet_of(revision.as_deref());
-            fleet.map_or_else(Vec::new, |f| crate::workload::served(&plugin, f, &specs))
-        };
         let ours = known.as_ref().is_none_or(|h| match h.workload() {
             Some(before) => before == who,
             // Buckle 2 only noted which cluster it was for.
@@ -868,9 +892,7 @@ impl FleetService {
             Ok(db.hosts().get(&id)?.map(|h| h.status))
         });
         let status = status.await.map_err(failed)?.unwrap_or(HostStatus::Active);
-        if verified.learn.is_some() {
-            tracing::info!(issuer = %verified.issuer, subject = %verified.subject, "learned an issuer's signing keys from a plugin it names");
-        }
+        self.audit_learned(&hello.host_id, &verified).await;
         if new {
             self.controller.host_registered(&hello.host_id);
             self.audit(
@@ -900,6 +922,26 @@ impl FleetService {
         }))
     }
 
+    /// Notes the signing keys that a plugin brought, which count for it from
+    /// now on.
+    async fn audit_learned(&self, host: &str, verified: &crate::workload::Verified) {
+        let Some((_, keys)) = &verified.learn else {
+            return;
+        };
+        self.audit(
+            host,
+            "issuer.keys",
+            host,
+            format!(
+                "{host} brought the signing keys {} of the issuer {}; they count for {} alone",
+                crate::workload::key_ids(keys).join(", "),
+                verified.issuer,
+                verified.subject
+            ),
+        )
+        .await;
+    }
+
     /// The plugin of `host` presents a fresh token within its session. Returns
     /// until when that holds, or `None` for one that goes by no such token.
     async fn presented_again(
@@ -910,16 +952,10 @@ impl FleetService {
         if hello.workload_token.is_empty() {
             return Ok(None);
         }
-        let revision = crate::views::reference_revision(&self.store, &self.revisions).await;
         let id = host.to_owned();
-        let found = self
-            .store
-            .read(move |db| Ok((db.hosts().clusters()?, db.hosts().get(&id)?)));
-        let (clusters, record) = found.await.map_err(|e| e.description().to_string())?;
-        let verified = self
-            .verify_workload(hello, revision.as_deref(), &clusters)
-            .await
-            .map_err(|(reason, _)| reason)?;
+        let record = self.store.read(move |db| db.hosts().get(&id));
+        let record = record.await.map_err(|e| e.description().to_string())?;
+        let (verified, _) = self.identified(hello).await.map_err(|(reason, _)| reason)?;
         let who = (verified.issuer.as_str(), verified.subject.as_str());
         if record.as_ref().and_then(|r| r.workload()) != Some(who) {
             return Err("It names somebody else than the session's first token.".into());
@@ -933,6 +969,7 @@ impl FleetService {
                 .set_workload(&id, (&v.issuer, &v.subject), v.until)
         });
         stored.await.map_err(|e| e.description().to_string())?;
+        self.audit_learned(host, &verified).await;
         Ok(Some(verified.until))
     }
 
@@ -1010,18 +1047,16 @@ impl FleetService {
         plugin: &crate::store::HostRecord,
         fresh: Option<&Hello>,
     ) -> Option<Option<DateTime<Utc>>> {
-        let revision = crate::views::reference_revision(&self.store, &self.revisions).await;
         let clusters = self.store.read(|db| db.hosts().clusters()).await.ok()?;
-        let fleet = crate::workload::fleet_of(revision.as_deref())?;
         let specs = crate::workload::specs(&clusters);
-        if !crate::workload::served(plugin, fleet, &specs).is_empty() {
+        let all = crate::views::revisions_in_force(&self.store, &self.revisions).await;
+        if !crate::workload::served_in_any(plugin, &all, &specs).is_empty() {
             return None;
         }
         let Some(hello) = fresh.filter(|h| !h.workload_token.is_empty()) else {
             return Some(None);
         };
-        let verified = self.verify_workload(hello, revision.as_deref(), &clusters);
-        let verified = verified.await.ok()?;
+        let (verified, _) = self.identified(hello).await.ok()?;
         let same = plugin.workload() == Some((&verified.issuer, &verified.subject));
         same.then_some(Some(verified.until))
     }
@@ -1081,6 +1116,14 @@ impl FleetService {
             .call(move |db| db.hosts().by_token_hash(&h2))
             .await
             .map_err(|e| (e.description().to_string(), true))?;
+        // The token of a plugin in a cluster is for its session's calls: a new
+        // session takes the cluster's word again.
+        if existing.as_ref().is_some_and(|host| !host.has_machine()) {
+            return Err((
+                "A plugin that proves itself by its cluster's token needs that to connect.".into(),
+                false,
+            ));
+        }
         if let Some(host) = existing {
             if !hello.host_id.is_empty() && hello.host_id != host.id {
                 return Err((
@@ -1222,11 +1265,20 @@ impl FleetService {
     }
 
     pub(super) async fn caller<T>(&self, request: &Request<T>) -> Result<String, Status> {
-        if self.uses(AgentAuth::Tailscale)
-            && let (Some(peer), Some(whois)) = (Peer::of(request).addr, &self.whois)
-            && whois.covers(&peer)
-            && let Ok(Some(identity)) = whois.whois(&peer).await
-        {
+        let mut unknown = Status::unauthenticated("present the per-host token");
+        let identity = match (Peer::of(request).addr, &self.whois) {
+            (Some(peer), Some(whois))
+                if self.uses(AgentAuth::Tailscale) && whois.covers(&peer) =>
+            {
+                whois.whois(&peer).await.unwrap_or_else(|e| {
+                    tracing::warn!(%peer, error = %e, "the tailnet could not be asked who a caller is");
+                    unknown = Status::unavailable("the tailnet could not be asked who you are");
+                    None
+                })
+            }
+            _ => None,
+        };
+        if let Some(identity) = identity {
             let trust = &self.agents.tailscale;
             if trust.is_configured() && !trust.admits(&identity.tags, identity.user.as_deref()) {
                 return Err(Status::permission_denied(
@@ -1259,7 +1311,7 @@ impl FleetService {
             .get(buckle_proto::TOKEN_METADATA_KEY)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
-            .ok_or_else(|| Status::unauthenticated("present the per-host token"))?;
+            .ok_or_else(|| unknown.clone())?;
         let hash = auth::hash_token(&token);
         self.store
             .call(move |db| db.hosts().by_token_hash(&hash))
@@ -1267,7 +1319,10 @@ impl FleetService {
             .map_err(internal)?
             .filter(|h| h.token_until.is_none_or(|until| until > self.now()))
             .map(|h| h.id)
-            .ok_or_else(|| Status::unauthenticated("the token is not recognised"))
+            .ok_or(match unknown.code() {
+                tonic::Code::Unavailable => unknown,
+                _ => Status::unauthenticated("the token is not recognised"),
+            })
     }
 
     /// The revisions `host` may fetch content and secrets for: only an
@@ -1620,6 +1675,50 @@ impl FleetService {
         }
     }
 
+    /// Whether what `host` says of `target` (empty: of its own machine) counts:
+    /// it was given the target or a run there, or may be.
+    async fn may_speak_for(&self, host: &str, target: &str) -> buckle_core::Result<bool> {
+        if target.is_empty() {
+            return Ok(true);
+        }
+        let (h, t) = (host.to_owned(), target.to_owned());
+        let asked = self.store.read(move |db| {
+            let of = db.hosts().target(&t)?;
+            if of
+                .as_ref()
+                .is_some_and(|t| t.kind == buckle_api::TargetKind::Host)
+            {
+                return Ok((Some(false), None, Vec::new()));
+            }
+            let steward = of.and_then(|t| t.steward);
+            let given = steward.as_deref() == Some(h.as_str())
+                || db.rollouts().speaks_for(&h, &t)?
+                || db.hosts().leased(&t)?.as_deref() == Some(h.as_str());
+            let clusters = db.hosts().clusters()?;
+            Ok((given.then_some(true), db.hosts().get(&h)?, clusters))
+        });
+        let (given, record, clusters) = asked.await?;
+        if let Some(given) = given {
+            return Ok(given);
+        }
+        if let (Some(stack), Some(states)) = (buckle_core::stacks::of_target(target), &self.stacks)
+            && let Ok(Some(lock)) = states.locked(stack).await
+            && lock.holder.host == host
+        {
+            return Ok(true);
+        }
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        let specs = crate::workload::specs(&clusters);
+        let all = crate::views::revisions_in_force(&self.store, &self.revisions).await;
+        Ok(all.iter().any(|revision| {
+            let unit = buckle_core::stacks::of_target(target).and_then(|s| revision.stack(s));
+            let on = unit.map_or(target, |unit| &unit.config.runner);
+            crate::workload::serves(&record, on, &revision.fleet, |id| specs.get(id).cloned())
+        }))
+    }
+
     async fn route(&self, host: &str, msg: agent_message::Msg) {
         // A steward's answer to a node operation goes to the call waiting
         // for it and nowhere else: it may carry a join token.
@@ -1652,14 +1751,6 @@ impl FleetService {
             }
             other => other,
         };
-        match &msg {
-            agent_message::Msg::Plan(buckle_proto::v1::PlanResult { target, run_id, .. })
-            | agent_message::Msg::Result(buckle_proto::v1::ApplyResult {
-                target, run_id, ..
-            }) if !run_id.is_empty() => self.run_over(host, target, run_id).await,
-            _ => {}
-        }
-        let now = self.now();
         // A report naming a cluster target is about that target, not the
         // executor that sent it: its facts, plan, run, health and drift are
         // stored under the cluster's row. Report ids stay the agent's.
@@ -1674,6 +1765,43 @@ impl FleetService {
             agent_message::Msg::TargetStatus(s) => s.target.clone(),
             _ => String::new(),
         };
+        // Agent ids survive a restart of the plugin, so a report nobody takes
+        // is acknowledged, or it would come back for good.
+        let durable_id = match &msg {
+            agent_message::Msg::Result(r) if r.report_id != 0 => Some(r.report_id),
+            agent_message::Msg::Rollback(lr) if lr.report_id != 0 => Some(lr.report_id),
+            agent_message::Msg::Action(a) if a.report_id != 0 => Some(a.report_id),
+            _ => None,
+        };
+        match self.may_speak_for(host, &target).await {
+            Ok(true) => {}
+            Ok(false) => {
+                if self
+                    .guard
+                    .disagrees(&format!("speaks {host}"), target.clone())
+                {
+                    tracing::warn!(buckle.host = %host, %target, "a plugin reported on a target that it does not serve; the report is dropped");
+                }
+                if let Some(id) = durable_id {
+                    self.ack(host, vec![id]);
+                }
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(buckle.host = %host, %target, %error, "a report could not be taken: whether the plugin serves its target is not known");
+                return;
+            }
+        }
+        match &msg {
+            agent_message::Msg::Plan(buckle_proto::v1::PlanResult { run_id, .. })
+            | agent_message::Msg::Result(buckle_proto::v1::ApplyResult { run_id, .. })
+                if !run_id.is_empty() =>
+            {
+                self.run_over(host, &target, run_id).await
+            }
+            _ => {}
+        }
+        let now = self.now();
         let subject: &str = if target.is_empty() { host } else { &target };
         // What a cluster's steward reports from its watch (facts, idle
         // health, drift, reachability) counts only from the steward: a lane
@@ -1689,10 +1817,7 @@ impl FleetService {
             let t = target.clone();
             let steward = self
                 .store
-                .call(move |db| {
-                    db.kv()
-                        .get(&format!("{}{t}", crate::store::kv::keys::EXECUTOR_PREFIX))
-                })
+                .call(move |db| db.hosts().leased(&t))
                 .await
                 .ok()
                 .flatten();
@@ -1708,12 +1833,6 @@ impl FleetService {
         // agent keeps until acknowledged; it re-sends them after every
         // Welcome, so only their first arrival has effects. `first` is
         // `Ok(true)` for every first arrival (and every other message).
-        let durable_id = match &msg {
-            agent_message::Msg::Result(r) if r.report_id != 0 => Some(r.report_id),
-            agent_message::Msg::Rollback(lr) if lr.report_id != 0 => Some(lr.report_id),
-            agent_message::Msg::Action(a) if a.report_id != 0 => Some(a.report_id),
-            _ => None,
-        };
         let stored: buckle_core::Result<bool> = match &msg {
             agent_message::Msg::Facts(f) => {
                 let facts: serde_json::Value =

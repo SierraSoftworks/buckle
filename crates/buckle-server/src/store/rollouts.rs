@@ -546,6 +546,23 @@ impl<'c> Rollouts<'c> {
 }
 
 impl Rollouts<'_> {
+    /// The revisions that live rollouts bring, oldest rollout first.
+    pub fn live_revisions(&self) -> Result<Vec<String>> {
+        let sql = "SELECT revision FROM rollouts WHERE live = 1 ORDER BY started_at, rowid";
+        let mut stmt = self.conn.prepare_cached(sql).map_err(db_error)?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(db_error)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+    }
+
+    /// Whether a live rollout has `host` speak for `target`.
+    pub fn speaks_for(&self, host: &str, target: &str) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM rollouts r JOIN rollout_hosts h ON h.rollout = r.id
+             WHERE r.live = 1 AND h.host = ?2 AND json_valid(h.detail) AND json_extract(h.detail, '$.executor') = ?1)";
+        self.conn
+            .query_row(sql, params![host, target], |r| r.get(0))
+            .map_err(db_error)
+    }
+
     /// The revisions live rollouts ask `host` to fetch, for itself or for a
     /// cluster or a stack that it serves: what each moves its rows to (the
     /// stable revision in the stragglers stage), and the previous stable

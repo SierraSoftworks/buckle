@@ -189,10 +189,12 @@ session, so a scheduler that renews the file in time keeps it connected. An enro
 belongs to one issuer and subject: after renaming the job or service account, forget the old one on
 the Hosts page or choose another `host_id`.
 
-A server that cannot reach the cluster pins the issuer's `keys`. The agent relays the key set it
+A server that cannot reach the cluster pins the issuer's `keys`, without a `jwks`. The agent relays the key set it
 reads inside the cluster (`workload_identity.jwks_url`), and the server keeps it once the token has
 verified against a key it already trusted and the relayed set holds that same key. So it follows key
-rotation, for that one agent only, and a changed declaration starts from its own `keys` again.
+rotation, for that one agent only, and a changed declaration starts from its own `keys` again. Each
+set it brings is audited as `issuer.keys`, with the ids of its keys. A token counts for 24 hours at
+most.
 
 **Add a cluster** on the Hosts page (or `GET /api/v1/targets/{id}/executor`) renders a Nomad
 executor: a `buckle-executor` job running `ghcr.io/sierrasoftworks/buckle` with a `buckle`
@@ -204,6 +206,11 @@ Kubernetes cluster it renders a `buckle-system` namespace with a `buckle-executo
 Deployment (the agent config in a ConfigMap, a projected token with audience `buckle`), a
 ClusterRoleBinding to `cluster-admin`, and the `kubectl apply` commands; the server reads the
 ServiceAccount keys from the API server's `/openid/v1/jwks`.
+
+**For a `terraform` target**, give an executor a `state_dir` that outlives its container, and never
+run two at once (`strategy: Recreate`, no canary): it keeps there what it has yet to hand over. One
+that comes back without it fails the apply it had begun, and the unit stays locked until an operator
+[unlocks it](../units/terraform.md#unlocking-by-hand).
 
 #### Tailscale provisioning
 
@@ -470,7 +477,7 @@ An executor on a cluster node finds the API server and its CA in the node's kube
 
 ### stacks
 
-Where the state of the fleet's [stacks](../units/terraform.md#state) is kept. Without `stacks.state`
+Where the state of the fleet's [stacks](../units/terraform.md#unlocking-by-hand) is kept. Without `stacks.state`
 the server runs none: a state cannot be made again, so where it goes is never a guess.
 
 | Key | Default | Description |

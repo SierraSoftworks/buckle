@@ -5051,7 +5051,7 @@ async fn what_keeps_a_cluster_from_taking_work(
     #[case] out: &[&str],
     #[case] expected: Option<&str>,
 ) {
-    let mut h = Harness::new().await;
+    let h = Harness::new().await;
     h.revision_with("r1", ONE_PHASE_ALL, NOMAD_CLUSTER, FLAT)
         .await;
     h.start("r1").await;

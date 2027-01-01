@@ -756,6 +756,47 @@ impl Controller {
         self.fail_host(ri, hi, &why);
     }
 
+    /// Whether the Apply of row `hi` did something, on a target whose units
+    /// have a state: running it once more could make everything twice.
+    pub(super) async fn apply_began(&self, ri: usize, hi: usize) -> bool {
+        let h = &self.live[ri].hosts[hi];
+        let (true, Some(digest), Some(sent)) = (
+            h.runtime.kind == TargetKind::Stack,
+            h.plan_digest.clone(),
+            h.runtime.apply_started_at,
+        ) else {
+            return false;
+        };
+        let target = h.host.clone();
+        let run = self.store.read(move |db| {
+            let run = db.runs().unresolved(&target, &digest)?;
+            // The store keeps milliseconds.
+            let sent = sent - chrono::Duration::milliseconds(1);
+            Ok(run.filter(|run| run.started_at >= sent))
+        });
+        // What cannot be known may have happened.
+        run.await.map_or(true, |run| run.is_some())
+    }
+
+    /// Leaves the lock of row `hi`'s run on `host` to an operator.
+    pub(super) async fn keep_locked(&self, ri: usize, hi: usize, host: &str) {
+        let h = &self.live[ri].hosts[hi];
+        let (Some(states), Some(unit), Some(run)) = (
+            &self.states,
+            of_target(&h.host),
+            h.runtime.apply_run.clone(),
+        ) else {
+            return;
+        };
+        let holder = crate::stacks::Holder {
+            host: host.to_owned(),
+            run,
+        };
+        if let Err(error) = states.is_unsure(unit, &holder).await {
+            tracing::error!(buckle.unit = %unit, %error, "the lock of a run that was lost could not be kept");
+        }
+    }
+
     /// The plugin of `c` is back: ends the runs it holds locks for and knows
     /// nothing of, unless their Apply is sent to it again.
     pub(super) async fn end_lost_runs(&mut self, c: &Connected) {
