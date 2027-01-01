@@ -32,8 +32,10 @@ pub use world::{World, describe, phase, rollout_host};
 
 use std::time::Duration;
 
-/// How long a single wait may take before the test fails.
-pub const WAIT: Duration = Duration::from_secs(20);
+/// How long a single wait may take before the test fails. OpenTofu works for
+/// seconds on the key of an encrypted state in each of its runs, so a rollout
+/// of a stack takes a while on a busy machine.
+pub const WAIT: Duration = Duration::from_secs(60);
 
 /// Links the standard library's registrations, installs the TLS provider and
 /// the log capture. Idempotent.
