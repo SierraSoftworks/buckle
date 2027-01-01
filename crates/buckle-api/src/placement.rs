@@ -62,6 +62,42 @@ pub struct UnitList {
     pub counts: Vec<StateCount>,
 }
 
+/// A unit by itself (`GET /units/{driver}/{name}`). Where it is, and how it
+/// stands there, is `GET /placements?unit=`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UnitDetail {
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Whether the repository still has it.
+    pub declared: bool,
+    /// The most pressing of its placements'.
+    pub standing: Status,
+    pub targets: u32,
+    /// Its placements by state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counts: Vec<StateCount>,
+    /// What has to be done before it, as `needs` says it, outputs that it
+    /// reads included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
+    /// The units that need it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needed_by: Vec<String>,
+    /// The targets that need it for every unit on them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needed_by_targets: Vec<String>,
+    /// The kinds of what it declares, in order, each once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manages: Vec<String>,
+    /// What becomes of it where it is removed, where its driver gives a choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<String>,
+    /// What an operator can have it do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<crate::ActionInfo>,
+}
+
 /// What changed since a page last asked (`GET /changes?since=`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Changes {

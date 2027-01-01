@@ -208,6 +208,8 @@ impl<'c> Placements<'c> {
                 Status::new(State::Off, "Paused")
             } else if let Some(rank) = row_state {
                 Status::new(state_of(rank), row_message.unwrap_or_default())
+            } else if path.starts_with("terraform/") && self.cut_off(unit)? {
+                Status::new(State::NeedsYou, buckle_api::status::CUT_OFF)
             } else if let Some(checks) = failing.get_mut(unit) {
                 checks.sort_unstable();
                 Status::new(State::Failed, format!("{} failing", checks.join(", ")))
@@ -235,6 +237,14 @@ impl<'c> Placements<'c> {
                 .map_err(db_error)?;
         }
         Ok(())
+    }
+
+    /// Whether the unit's last apply was lost once it had begun, so that
+    /// somebody has to unlock it.
+    fn cut_off(&self, unit: &str) -> Result<bool> {
+        let lock = super::Kv::new(self.conn).get(&crate::stacks::record(unit))?;
+        let lock = lock.and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok());
+        Ok(lock.is_some_and(|lock| lock["unsure"] == true))
     }
 
     /// Works out how those stand that an upgrade found.
@@ -399,7 +409,7 @@ impl<'c> Placements<'c> {
         let mut query = self
             .conn
             .prepare_cached(&format!(
-                "SELECT target, unit, state, message, revision, rollout, applied_at FROM placements {rest}"
+                "SELECT COALESCE((SELECT {RUNS_ON} FROM hosts WHERE host_id = target AND kind = 'stack'), target), unit, state, message, revision, rollout, applied_at FROM placements {rest}"
             ))
             .map_err(db_error)?;
         let rows = query
@@ -425,6 +435,10 @@ impl<'c> Placements<'c> {
         .collect()
     }
 }
+
+/// The target that a Terraform unit is on, by its row in `hosts`: the unit has
+/// a row of its own there, which its placement goes by.
+const RUNS_ON: &str = "json_extract(stack, '$.runner')";
 
 /// What a list of placements is narrowed to.
 #[derive(Debug, Clone, Default)]
@@ -453,7 +467,12 @@ impl PlacementQuery {
             sql += &format!(" AND {}", clause.replace('?', &format!("?{}", args.len())));
         };
         if let Some(target) = &self.target {
-            and("target = ?", target.clone());
+            and(
+                &format!(
+                    "(target = ? OR target IN (SELECT host_id FROM hosts WHERE kind = 'stack' AND {RUNS_ON} = ?))"
+                ),
+                target.clone(),
+            );
         }
         if let Some(unit) = &self.unit {
             and("unit = ?", unit.clone());
@@ -462,7 +481,12 @@ impl PlacementQuery {
             and("unit >= ? || '/' AND unit < ? || '0'", driver.clone());
         }
         if let Some(text) = &self.text {
-            and("(instr(unit, ?) OR instr(target, ?))", text.to_lowercase());
+            and(
+                &format!(
+                    "(instr(unit, ?) OR instr(target, ?) OR target IN (SELECT host_id FROM hosts WHERE kind = 'stack' AND instr({RUNS_ON}, ?)))"
+                ),
+                text.to_lowercase(),
+            );
         }
         (sql, args)
     }

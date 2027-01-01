@@ -115,6 +115,10 @@ pub struct StackLock {
     /// on without anyone knowing, so the lock stays.
     #[serde(default)]
     pub online: bool,
+    /// The host lost the run after it had begun: nothing ends it but an
+    /// operator who has looked at what it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
 }
 
 /// A stack's row in a rollout.
@@ -142,6 +146,11 @@ pub struct StackRunner {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applying: Vec<String>,
     pub hosts: Vec<RunnerHost>,
+    /// Its units by state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counts: Vec<crate::StateCount>,
+    #[serde(default)]
+    pub standing: crate::Status,
 }
 
 /// A host a runner selects.

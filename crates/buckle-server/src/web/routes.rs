@@ -84,6 +84,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/changes", web::get().to(changes))
             .route("/units", web::get().to(units))
             .route("/units/paused", web::get().to(paused_units))
+            .route("/units/{driver}/{name}", web::get().to(unit))
             .route("/units/{verb}", web::post().to(units_action))
             .route("/actions/runs", web::get().to(action_runs))
             .route("/stacks", web::get().to(stacks))
@@ -564,6 +565,22 @@ async fn units(
     q: web::Query<super::placements::ListQuery>,
 ) -> ApiResult {
     super::placements::units(&state, q.into_inner()).await
+}
+
+/// `GET /units/{driver}/{name}`: one unit, by what the repository says of it.
+async fn unit(state: Data, _: Authenticated, path: web::Path<(String, String)>) -> ApiResult {
+    let (driver, name) = path.into_inner();
+    let missing = || ApiError::not_found(format!("No unit '{driver}/{name}'."));
+    let id = buckle_core::model::UnitId {
+        driver: driver.parse().map_err(|_| missing())?,
+        id: name.clone(),
+    };
+    let revision = crate::views::reference_revision_synced(&state.store, &state.revisions).await;
+    let found = state
+        .store
+        .read(move |db| crate::views::units::detail(db, revision.as_deref(), &id))
+        .await?;
+    Ok(HttpResponse::Ok().json(found.ok_or_else(missing)?))
 }
 
 /// `GET /changes?since=`: what changed since an open page last asked.

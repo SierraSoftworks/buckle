@@ -69,6 +69,11 @@ struct Cursor;
 
 impl Cursor {
     fn write(state: State, unit: &str, target: &str) -> String {
+        // The list goes by the row that a Terraform unit has of its own.
+        let own = unit
+            .strip_prefix("terraform/")
+            .map(buckle_core::stacks::target);
+        let target = own.as_deref().unwrap_or(target);
         format!("{}~{unit}~{target}", state as u8)
     }
 

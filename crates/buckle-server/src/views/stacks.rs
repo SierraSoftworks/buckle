@@ -9,7 +9,7 @@ use buckle_api::Stands as _;
 use buckle_api::{
     Connection, HostRolloutState, RunnerHost, StackDetail, StackList, StackLock, StackOutputView,
     StackReader, StackReaderKind, StackRollout, StackRunner, StackState, StackStateRef,
-    StackSummary,
+    StackSummary, State, StateCount,
 };
 use buckle_core::engine::Revision;
 use buckle_core::model::{Driver, Need};
@@ -61,33 +61,41 @@ pub fn list(db: &Db<'_>, revision: Option<&Revision>) -> buckle_core::Result<Sta
     let runners = revision
         .into_iter()
         .flat_map(|r| r.fleet.fleet.runners.iter().map(move |(n, d)| (r, n, d)))
-        .map(|(revision, name, declared)| StackRunner {
-            name: name.clone(),
-            description: declared.description.clone(),
-            selector: declared
-                .served_by
-                .as_ref()
-                .map_or_else(String::new, |f| f.raw().to_owned()),
-            parallel: declared.parallel,
-            applying: stacks
-                .iter()
-                .filter(|s| s.info.runner == *name)
-                .filter(|s| {
-                    let entry = s.rollout.as_ref().map(|r| r.entry.state);
-                    entry == Some(HostRolloutState::Applying)
-                })
-                .map(|s| s.name.clone())
-                .collect(),
-            hosts: runner_hosts(declared.served_by.as_ref(), &revision.fleet, &hosts)
-                .map(|(host, facts)| RunnerHost {
-                    id: host.id.clone(),
-                    opentofu: facts
-                        .pointer("/opentofu/version")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned),
-                    problem: lacks(host, facts),
-                })
-                .collect(),
+        .map(|(revision, name, declared)| {
+            let on_it = || stacks.iter().filter(|s| s.info.runner == *name);
+            let counts = State::ALL.into_iter().map(|state| StateCount {
+                state,
+                count: on_it().filter(|s| s.standing.state == state).count() as u32,
+            });
+            StackRunner {
+                standing: Default::default(),
+                counts: counts.filter(|c| c.count > 0).collect(),
+                name: name.clone(),
+                description: declared.description.clone(),
+                selector: declared
+                    .served_by
+                    .as_ref()
+                    .map_or_else(String::new, |f| f.raw().to_owned()),
+                parallel: declared.parallel,
+                applying: on_it()
+                    .filter(|s| {
+                        let entry = s.rollout.as_ref().map(|r| r.entry.state);
+                        entry == Some(HostRolloutState::Applying)
+                    })
+                    .map(|s| s.name.clone())
+                    .collect(),
+                hosts: runner_hosts(declared.served_by.as_ref(), &revision.fleet, &hosts)
+                    .map(|(host, facts)| RunnerHost {
+                        id: host.id.clone(),
+                        opentofu: facts
+                            .pointer("/opentofu/version")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                        problem: lacks(host, facts),
+                    })
+                    .collect(),
+            }
+            .stand()
         })
         .collect();
     Ok(StackList { stacks, runners })
@@ -178,6 +186,7 @@ fn summary(
             operation: l.operation,
             since: l.since,
             finished: l.finished,
+            unsure: l.unsure,
         }),
         host: row.steward,
         waiting,

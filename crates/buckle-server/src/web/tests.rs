@@ -4147,6 +4147,7 @@ async fn stacks_are_listed_with_their_runners_and_what_reads_them() {
     let runner = &list.runners[0];
     assert_eq!((runner.name.as_str(), runner.parallel), ("home", 2));
     assert_eq!(runner.hosts[0].problem.as_deref(), Some("is offline"));
+    assert_eq!(runner.standing.message, "pi is offline");
     // The fleet has them as targets too, apart from its hosts.
     let fleet: buckle_api::Fleet = test::call_and_read_body_json(&app, get("/api/v1/fleet")).await;
     let ids = |of: &[buckle_api::HostSummary]| of.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
@@ -4190,6 +4191,118 @@ async fn stacks_are_listed_with_their_runners_and_what_reads_them() {
     assert_eq!(detail.states[0].revision, "r1");
     let missing = test::call_service(&app, get("/api/v1/stacks/nope")).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[actix_web::test]
+async fn one_unit_says_what_it_is_and_who_needs_it() {
+    let e = env_with_stacks().await;
+    let dir = e.state.revisions.dir("r2");
+    for (unit, yaml, file) in [
+        ("terraform/dns", "", "main.tf"),
+        ("terraform/site", "needs: [terraform/dns]\n", "main.tf"),
+        ("host/base", "spec: { tasks: [] }\n", ""),
+        (
+            "nomad/web",
+            "needs: [terraform/dns]\nspec: { resources: [web.nomad.hcl] }\n",
+            "web.nomad.hcl",
+        ),
+    ] {
+        std::fs::create_dir_all(dir.join(unit)).unwrap();
+        std::fs::write(dir.join(unit).join("unit.yaml"), yaml).unwrap();
+        if !file.is_empty() {
+            let text = if file == "main.tf" {
+                ""
+            } else {
+                "job \"web\" {}"
+            };
+            std::fs::write(dir.join(unit).join(file), text).unwrap();
+        }
+    }
+    revision(
+        &e,
+        "r2",
+        "version: 3\nfleet:\n  targets:\n    home: { driver: terraform, served_by: 'plugin.host == \"pi\"' }\n    lab: { driver: nomad, served_by: 'plugin.host == \"pi\"', needs: [host/base] }\n",
+    )
+    .await;
+    e.state.revisions.load("r2").await.unwrap();
+    let app = test::init_service(app(e.state.clone())).await;
+    let ask = async |unit: &str| {
+        let uri = format!("/api/v1/units/{unit}");
+        test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await
+    };
+    for (unit, needs, needed_by) in [
+        ("terraform/dns", vec![], vec!["nomad/web", "terraform/site"]),
+        ("nomad/web", vec!["terraform/dns"], vec![]),
+        ("host/base", vec![], vec![]),
+    ] {
+        let detail: buckle_api::UnitDetail = test::read_body_json(ask(unit).await).await;
+        assert!(detail.declared, "{unit}");
+        assert_eq!(detail.needs, needs, "{unit}");
+        assert_eq!(detail.needed_by, needed_by, "{unit}");
+        let targets: &[&str] = if unit == "host/base" { &["lab"] } else { &[] };
+        assert_eq!(detail.needed_by_targets, targets, "{unit}");
+    }
+    for unknown in ["terraform/web", "kubernetes/web", "host/nope", "unifi/web"] {
+        assert_eq!(ask(unknown).await.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+/// A Terraform unit is listed on the target it runs on, and one whose apply
+/// was lost half way asks for somebody until it is unlocked.
+#[actix_web::test]
+async fn a_cut_off_apply_shows_wherever_the_unit_does() {
+    let e = env_with_stacks().await;
+    e.store
+        .call(|db| {
+            let stack = buckle_api::StackInfo {
+                runner: "home".into(),
+                ..Default::default()
+            };
+            db.hosts()
+                .put_stack("stack:dns", &stack, &Default::default(), chrono::Utc::now())?;
+            db.placements().put(&crate::store::PlacementRecord {
+                target: "stack:dns".into(),
+                unit: "terraform/dns".into(),
+                inputs: "digest".into(),
+                revision: "r1".into(),
+                rollout: None,
+                at: None,
+            })
+        })
+        .await
+        .unwrap();
+    let app = test::init_service(app(e.state.clone())).await;
+    let stands = async || {
+        let get = |uri: &str| test::TestRequest::get().uri(uri).to_request();
+        let page: buckle_api::PlacementList =
+            test::call_and_read_body_json(&app, get("/api/v1/placements?target=home")).await;
+        let list: buckle_api::StackList =
+            test::call_and_read_body_json(&app, get("/api/v1/stacks")).await;
+        let [placed] = page.items.as_slice() else {
+            panic!("{page:?}")
+        };
+        assert_eq!(placed.target, "home");
+        (
+            placed.standing.message.clone(),
+            list.stacks[0].standing.message.clone(),
+        )
+    };
+    let cut = buckle_api::status::CUT_OFF;
+    assert_ne!(stands().await.0, cut);
+    let states = e.state.stacks.clone().unwrap();
+    let holder = crate::stacks::Holder {
+        host: "pi".into(),
+        run: "2".into(),
+    };
+    states.is_unsure("dns", &holder).await.unwrap();
+    assert_eq!(stands().await, (cut.to_owned(), cut.to_owned()));
+    let now = chrono::Utc::now();
+    states
+        .force_unlock("dns", "ben", "looked", now)
+        .await
+        .unwrap();
+    let after = stands().await;
+    assert!(after.0 != cut && after.1 != cut, "{after:?}");
 }
 
 #[actix_web::test]

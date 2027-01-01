@@ -10,7 +10,7 @@ use crate::attention::OFFLINE_ATTENTION;
 use crate::{
     Connection, HealthSummary, HostRolloutState, HostStatus, HostSummary, ModuleState, PhaseState,
     RolloutHost, RolloutNodeState, RolloutPhase, RolloutState, RolloutSummary, RolloutWaitKind,
-    RunReport, RunState, StackSummary, StepState, TargetKind, UpgradeState,
+    RunReport, RunState, StackRunner, StackSummary, StepState, TargetKind, UpgradeState,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -552,6 +552,53 @@ impl Stands for HostSummary {
     }
 }
 
+/// What a unit says whose apply was lost after it had begun.
+pub const CUT_OFF: &str = "Its last apply was cut off: see what it changed, then unlock it";
+
+impl Stands for StackRunner {
+    fn standing_mut(&mut self) -> &mut Status {
+        &mut self.standing
+    }
+
+    fn status(&self) -> Status {
+        let of = |state| {
+            let mut counts = self.counts.iter();
+            counts.find(|c| c.state == state).map_or(0, |c| c.count)
+        };
+        let units: u32 = self.counts.iter().map(|c| c.count).sum();
+        if self.hosts.iter().all(|h| h.problem.is_some()) {
+            return Status::new(
+                State::NeedsYou,
+                match self.hosts.as_slice() {
+                    [] => "No agent may serve it".to_owned(),
+                    [one] => format!("{} {}", one.id, one.problem.as_deref().unwrap_or_default()),
+                    _ => "None of its agents can run its units".to_owned(),
+                },
+            );
+        }
+        let all = count(units, "unit", "units");
+        match () {
+            _ if of(State::Failed) > 0 => Status::new(
+                State::Failed,
+                format!("{} of {all} failed", of(State::Failed)),
+            ),
+            _ if of(State::NeedsYou) > 0 => Status::new(
+                State::NeedsYou,
+                match of(State::NeedsYou) {
+                    1 => "1 unit needs you".to_owned(),
+                    n => format!("{n} units need you"),
+                },
+            ),
+            _ if !self.applying.is_empty() => Status::new(
+                State::Working,
+                format!("Applying {}", self.applying.join(", ")),
+            ),
+            _ if units == 0 => Status::new(State::Ok, "Ready, and has no units"),
+            _ => Status::new(State::Ok, format!("{all} on it")),
+        }
+    }
+}
+
 impl Stands for StackSummary {
     fn standing_mut(&mut self) -> &mut Status {
         &mut self.standing
@@ -559,6 +606,9 @@ impl Stands for StackSummary {
 
     fn status(&self) -> Status {
         use HostRolloutState as S;
+        if self.lock.as_ref().is_some_and(|l| l.unsure) {
+            return Status::new(State::NeedsYou, CUT_OFF);
+        }
         if let Some(lock) = self.lock.as_ref().filter(|l| !l.online && !l.finished) {
             let doing = match lock.operation.as_str() {
                 "import" => "importing its state",
