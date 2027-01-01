@@ -4241,6 +4241,19 @@ async fn one_unit_says_what_it_is_and_who_needs_it() {
     for unknown in ["terraform/web", "kubernetes/web", "host/nope", "unifi/web"] {
         assert_eq!(ask(unknown).await.status(), StatusCode::NOT_FOUND);
     }
+
+    // What no rollout has brought yet is told from the newest revision.
+    e.store
+        .call(|db| db.kv().set(crate::store::kv::keys::STABLE_REVISION, "r2"))
+        .await
+        .unwrap();
+    let fresh = e.state.revisions.dir("r3").join("host/fresh");
+    std::fs::create_dir_all(&fresh).unwrap();
+    std::fs::write(fresh.join("unit.yaml"), "description: New\n").unwrap();
+    revision(&e, "r3", "version: 3\n").await;
+    let detail: buckle_api::UnitDetail = test::read_body_json(ask("host/fresh").await).await;
+    assert!(detail.declared);
+    assert_eq!(detail.description, "New");
 }
 
 /// A Terraform unit is listed on the target it runs on, and one whose apply

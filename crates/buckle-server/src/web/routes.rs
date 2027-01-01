@@ -576,14 +576,19 @@ async fn unit(state: Data, _: Authenticated, path: web::Path<(String, String)>) 
         id: name.clone(),
     };
     let revision = crate::views::reference_revision_synced(&state.store, &state.revisions).await;
-    // One that a rollout is only bringing is in that one's revision alone.
+    // One that no rollout has brought yet is in the revision of the one under
+    // way, or else in the newest.
     let revision = match revision.filter(|revision| revision.has(&id)) {
         Some(revision) => Some(revision),
         None => {
             let active = state.store.read(|db| db.rollouts().active()).await?;
-            match active {
+            let bringing = match active {
                 Some(rollout) => state.revisions.load(&rollout.revision).await.ok(),
                 None => None,
+            };
+            match bringing.filter(|revision| revision.has(&id)) {
+                Some(revision) => Some(revision),
+                None => crate::views::newest_revision(&state.store, &state.revisions).await,
             }
         }
     };

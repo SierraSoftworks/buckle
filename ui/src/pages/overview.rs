@@ -25,7 +25,7 @@ use crate::hooks::{
 };
 use crate::logic::format::{commit, count, relative, timestamp};
 use crate::logic::live::{apply_overview, overview_behind, rollout_refetch_at};
-use crate::logic::moves::{apply_moves, overview_reloads};
+use crate::logic::moves::{apply_moves, target_gone};
 use crate::logic::pause::{changes_units, listed, review_due, review_text};
 use crate::logic::pipeline::layout;
 use crate::logic::tone::{rollout_finished, slug};
@@ -46,7 +46,7 @@ pub fn overview() -> Html {
     for changes in use_live().moves.since(page.moved.0) {
         overview.iter_mut().for_each(|o| apply_moves(o, changes));
     }
-    use_changes_that(&page, overview_reloads);
+    use_changes_that(&page, target_gone);
     use_rollout_changes(&page);
 
     let rollout = overview.as_ref().and_then(|o| o.rollout.as_ref());

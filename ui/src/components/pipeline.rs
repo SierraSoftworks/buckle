@@ -24,16 +24,17 @@ use super::icons;
 use super::link::RouteLink;
 use super::meter::{Meter, stage_segments};
 use super::split_button::MenuItem;
-use super::stack_actions::use_stack_changes;
+use super::stack_actions::use_stack_events;
 use super::ui::{Pill, state_icon};
 use super::unit_card::unit_card;
 use crate::api;
 use crate::app::Route;
-use crate::hooks::{Fetch, use_fetch, use_live_value};
+use crate::hooks::{Fetch, use_changes_that, use_fetch, use_live_value};
 use crate::logic::areas::Runs;
 use crate::logic::format::config_duration;
 use crate::logic::format::count;
 use crate::logic::live::apply_fleet;
+use crate::logic::moves::target_gone;
 use crate::logic::pipeline::{Gate, GateKind, GateState, OUTSIDE_STAGE, Stage, fleet_map, layout};
 use crate::logic::run::doing;
 use crate::logic::tone::{
@@ -47,7 +48,8 @@ use crate::logic::units;
 #[hook]
 pub fn use_fleet() -> (Fetch<Fleet>, Option<Rc<Fleet>>) {
     let fetch = use_fetch((), |_| api::fleet());
-    use_stack_changes(&fetch);
+    use_stack_events(&fetch);
+    use_changes_that(&fetch, target_gone);
     let fleet = use_live_value(&fetch, apply_fleet).map(Rc::new);
     (fetch, fleet)
 }

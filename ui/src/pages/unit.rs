@@ -455,8 +455,11 @@ fn loaded(props: &PlacementProps, d: &HostDetail, opened: bool) -> Html {
         d.summary.id.clone(),
         name_of(&props.placement.unit).to_owned(),
     );
-    let here = reachable(&d.summary, &props.hosts);
-    let can_act = props.admin && d.summary.status == HostStatus::Active && here;
+    // The list follows the events; the detail is as old as its last change.
+    let now = props.hosts.iter().find(|h| h.id == id);
+    let now = now.unwrap_or(&d.summary);
+    let here = reachable(now, &props.hosts);
+    let can_act = props.admin && now.status == HostStatus::Active && here;
     let on_action = can_act.then(|| {
         let id = id.clone();
         props.on_action.reform(move |a| (id.clone(), a))

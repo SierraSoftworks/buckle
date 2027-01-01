@@ -23,11 +23,11 @@ use crate::components::{
     Refresh, RouteLink, RunAction, Segmented, SplitButton, icons, use_host_approval,
     use_stack_changes, use_toast,
 };
-use crate::hooks::{More, use_changes, use_fetch, use_live_value, use_now};
+use crate::hooks::{More, use_changes, use_changes_that, use_fetch, use_live_value, use_now};
 use crate::logic::fleet::{agents_behind, expected_version, same_version};
 use crate::logic::format::{commit, count, relative, relative_opt, timestamp};
 use crate::logic::live::apply_fleet;
-use crate::logic::moves::Shows;
+use crate::logic::moves::{Shows, target_gone};
 use crate::logic::tone::slug;
 use crate::pages::target::of_terraform;
 
@@ -167,6 +167,7 @@ pub fn targets() -> Html {
         .unwrap_or_default();
     let plugins_shown = query.view == "plugins";
     let fleet = use_fetch((), |_| api::fleet());
+    use_changes_that(&fleet, target_gone);
     let live = use_live_value(&fleet, apply_fleet);
     let stacks = use_fetch((), |_| api::stacks());
     use_stack_changes(&stacks);
@@ -268,7 +269,9 @@ pub fn targets() -> Html {
         .unwrap_or_default();
     let all = live.as_ref().map(|f| targets_of(f, runners));
     let body = match (&all, &fleet.error) {
-        _ if plugins_shown => html! { <Panel><Plugins q={query.q.clone()} /></Panel> },
+        _ if plugins_shown => {
+            html! { <Panel><Plugins q={query.q.clone()} clusters={live.iter().flat_map(|f| &f.clusters).map(|c| c.id.clone()).collect::<Vec<_>>()} /></Panel> }
+        }
         (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={fleet.reload.clone()} /> },
         (None, None) => html! { <Loading label="Loading targets…" /> },
         (Some(all), _) if all.is_empty() => html! {
@@ -559,6 +562,8 @@ fn agent_note(h: &HostSummary, expected: Option<&str>) -> Option<Html> {
 #[derive(Properties, PartialEq)]
 struct PluginsProps {
     q: String,
+    /// The clusters, by name: what else a plugin serves is for Terraform.
+    clusters: Vec<String>,
 }
 
 #[function_component(Plugins)]
@@ -596,17 +601,21 @@ fn plugins(props: &PluginsProps) -> Html {
                         <th scope="col">{ "Identity" }</th>
                         <th scope="col">{ "Last seen" }</th>
                     </tr></thead>
-                    <tbody>{ for rows.into_iter().map(|p| plugin_row(p, now)) }</tbody>
+                    <tbody>{ for rows.into_iter().map(|p| plugin_row(p, &props.clusters, now)) }</tbody>
                 </yewi::SimpleTable>
             }
         }
     }
 }
 
-fn plugin_row(p: &Plugin, now: DateTime<Utc>) -> Html {
+fn plugin_row(p: &Plugin, clusters: &[String], now: DateTime<Utc>) -> Html {
     // What its machine is called, then what else it works on.
-    let own = p.machine.then(|| p.name.clone());
-    let serves: Vec<String> = own.into_iter().chain(p.serves.iter().cloned()).collect();
+    let own = p.machine.then(|| (&p.name, Vec::new()));
+    let others = p.serves.iter().map(|t| match clusters.contains(t) {
+        true => (t, Vec::new()),
+        false => (t, of_terraform()),
+    });
+    let serves: Vec<_> = own.into_iter().chain(others).collect();
     html! {
         <tr key={p.name.clone()} data-plugin={p.name.clone()} data-state={slug(p.status.state)}>
             <td>
@@ -625,8 +634,8 @@ fn plugin_row(p: &Plugin, now: DateTime<Utc>) -> Html {
                     <span class="muted">{ "nothing" }</span>
                     <span class="cell-sub">{ "a target selects it with " }<code class="mono small">{ format!("served_by: {}", p.selector) }</code></span>
                 } else {
-                    <span class="chips">{ for serves.iter().map(|t| html! {
-                        <RouteLink to={Route::target(t)} classes="mono">{ t.clone() }</RouteLink>
+                    <span class="chips">{ for serves.into_iter().map(|(t, query)| html! {
+                        <RouteLink to={Route::target(t)} {query} classes="mono">{ t.clone() }</RouteLink>
                     }) }</span>
                 }
             </td>

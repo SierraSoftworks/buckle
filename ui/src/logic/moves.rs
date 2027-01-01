@@ -4,9 +4,9 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use buckle_api::{Changes, Gone, LiveEvent, Overview, TargetKind};
+use buckle_api::{Changes, Gone, LiveEvent, Overview, RolloutSummary, TargetKind};
 
-use super::units::stack_target;
+use super::tone::rollout_finished;
 
 /// What a page shows, to tell whether a change is its to fetch again for.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,11 +31,21 @@ impl Shows {
         match self {
             Shows::Everything => true,
             Shows::Target(id) => id == target,
-            // A unit's own record, where it has one.
-            Shows::Unit(path) => path
-                .strip_prefix("terraform/")
-                .is_some_and(|name| target == stack_target(name)),
+            Shows::Unit(_) => false,
         }
+    }
+
+    /// Whether a placement that is no more was among what it shows. That of
+    /// a Terraform unit no longer says which target it was on.
+    fn lost(&self, target: &str, unit: &str) -> bool {
+        self.placement(target, unit)
+            || (matches!(self, Shows::Target(_)) && unit.starts_with("terraform/"))
+    }
+
+    /// What the repository says of a unit changes as a rollout ends, when
+    /// its revision becomes the one that the fleet is on.
+    fn rollout(&self, rollout: &RolloutSummary) -> bool {
+        matches!(self, Shows::Unit(_)) && rollout_finished(rollout.state)
     }
 
     /// Whether what it shows is among `changes`.
@@ -46,8 +56,9 @@ impl Shows {
                 .iter()
                 .any(|p| self.placement(&p.target, &p.unit))
             || changes.targets.iter().any(|t| self.target(&t.id))
+            || changes.rollouts.iter().any(|r| self.rollout(r))
             || changes.gone.iter().any(|gone| match gone {
-                Gone::Placement { target, unit } => self.placement(target, unit),
+                Gone::Placement { target, unit } => self.lost(target, unit),
                 Gone::Target { id } => self.target(id),
                 Gone::Rollout { .. } => false,
             })
@@ -93,6 +104,28 @@ impl Moves {
     }
 }
 
+/// Whether an answer says that anything changed at all.
+pub fn is_news(c: &Changes) -> bool {
+    c.reset
+        || !(c.placements.is_empty()
+            && c.targets.is_empty()
+            && c.rollouts.is_empty()
+            && c.gone.is_empty())
+}
+
+/// Whether a list of targets that follows the events has to load again: none
+/// says that one is gone.
+pub fn target_gone(changes: &Changes) -> bool {
+    let gone = |g: &Gone| matches!(g, Gone::Target { .. });
+    changes.reset || changes.gone.iter().any(gone)
+}
+
+/// Whether a host or cluster changed or is gone: its agent may be what serves
+/// a Terraform target. The units there have events of their own.
+pub fn serving_moved(changes: &Changes) -> bool {
+    target_gone(changes) || changes.targets.iter().any(|t| t.kind != TargetKind::Stack)
+}
+
 /// Whether the server should be asked what changed, once `event` arrived.
 pub fn moves(event: &LiveEvent) -> bool {
     match event {
@@ -101,22 +134,14 @@ pub fn moves(event: &LiveEvent) -> bool {
         | LiveEvent::RolloutChanged { .. }
         | LiveEvent::RolloutHostChanged { .. } => true,
         LiveEvent::RunProgress { progress } => progress.module_state.is_some(),
+        LiveEvent::Audit { entry } if entry.action.ends_with(".remove") => true,
         _ => super::pause::changes_units(event),
     }
 }
 
-/// Whether the Overview has to load again for `changes`: the rest it takes
-/// as it comes, or from the events.
-pub fn overview_reloads(changes: &Changes) -> bool {
-    changes.reset
-        || changes
-            .gone
-            .iter()
-            .any(|g| matches!(g, Gone::Target { .. }))
-}
-
 /// Brings the Overview's totals and Terraform units up to date. Its hosts,
-/// clusters and rollout follow the events.
+/// clusters and rollout follow the events, and it loads again once a target
+/// is gone.
 pub fn apply_moves(overview: &mut Overview, changes: &Changes) {
     if let Some(counts) = &changes.unit_counts {
         overview.units = counts.clone();
@@ -169,6 +194,32 @@ mod tests {
             assert!(shows.any_of(&reset), "{shows:?}");
             assert!(!shows.any_of(&Changes::default()), "{shows:?}");
         }
+    }
+
+    #[test]
+    fn a_terraform_unit_that_is_gone_concerns_any_target() {
+        let gone = on("stack:dns", "terraform/dns");
+        for (shows, concerned) in [
+            (Shows::Target("home".into()), true),
+            (Shows::Unit("terraform/dns".into()), true),
+            (Shows::Unit("terraform/web".into()), false),
+        ] {
+            assert_eq!(shows.any_of(&gone), concerned, "{shows:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_that_is_gone_concerns_the_lists_and_what_it_served() {
+        let gone = Changes {
+            gone: vec![Gone::Target { id: "pi-1".into() }],
+            ..Default::default()
+        };
+        assert!(is_news(&gone));
+        assert!(target_gone(&gone));
+        assert!(serving_moved(&gone));
+        let unit = on("home", "nomad/web");
+        assert!(!target_gone(&unit) && !serving_moved(&unit));
+        assert!(!is_news(&Changes::default()));
     }
 
     #[test]

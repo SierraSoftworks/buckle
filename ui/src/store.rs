@@ -17,7 +17,7 @@ use crate::api::{
     sse::{self, Signal},
 };
 use crate::logic::live::{EventLog, Frame};
-use crate::logic::moves::{Moves, moves};
+use crate::logic::moves::{Moves, is_news, moves};
 
 /// The connection, as the app bar shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +137,9 @@ async fn follow_changes(heard: Rc<Cell<bool>>, dispatcher: UseReducerDispatcher<
                 }
                 Ok(c) => {
                     since.clone_from(&c.next);
-                    dispatcher.dispatch(Action::Moved(Box::new(c)));
+                    if is_news(&c) {
+                        dispatcher.dispatch(Action::Moved(Box::new(c)));
+                    }
                     wait = SETTLE_MS;
                 }
                 Err(_) => {

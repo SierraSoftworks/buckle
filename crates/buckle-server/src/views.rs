@@ -37,6 +37,11 @@ pub async fn reference_revision(store: &Store, revisions: &RevisionCache) -> Opt
     if let Some(r) = stable_revision(store, revisions).await {
         return Some(r);
     }
+    newest_revision(store, revisions).await
+}
+
+/// The newest valid revision, whether or not a rollout has finished with it.
+pub async fn newest_revision(store: &Store, revisions: &RevisionCache) -> Option<Arc<Revision>> {
     let list = store.read(|db| db.revisions().list(20, 0)).await.ok()?;
     let valid = list
         .into_iter()

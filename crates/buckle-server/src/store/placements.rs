@@ -249,7 +249,7 @@ impl<'c> Placements<'c> {
         for (path, applied, known, state, message, row_state, row_message) in rows {
             let unit = name_of(&path);
             let now = if paused.contains_key(unit) {
-                Status::new(State::Off, "Paused")
+                Status::new(State::Off, "Suspended")
             } else if let Some(rank) = row_state {
                 Status::new(state_of(rank), row_message.unwrap_or_default())
             } else if path.starts_with("terraform/") && self.cut_off(unit)? {
@@ -466,13 +466,13 @@ impl<'c> Placements<'c> {
     }
 
     /// How many of a unit's resources changed outside Buckle, on all of its
-    /// targets.
+    /// targets but those where it is suspended: nothing repairs it there.
     pub fn drifted(&self, unit: &str) -> Result<u32> {
         self.conn
             .prepare_cached(
-                "SELECT COUNT(*) FROM placements JOIN host_drift ON host_id = target AND module = ?2 WHERE unit = ?1",
+                "SELECT COUNT(*) FROM placements JOIN host_drift ON host_id = target AND module = ?2 WHERE unit = ?1 AND state != ?3",
             )
-            .and_then(|mut q| q.query_row([unit, name_of(unit)], |r| r.get(0)))
+            .and_then(|mut q| q.query_row(params![unit, name_of(unit), State::Off as i64], |r| r.get(0)))
             .map_err(db_error)
     }
 
@@ -684,6 +684,31 @@ mod tests {
         let (state, message) = standing(&store).await;
         assert_eq!(state, State::NeedsYou);
         assert!(message.contains("1 resource"), "{message}");
+
+        // Suspended, its drift is nobody's to repair.
+        let suspended = buckle_api::PausedUnit {
+            target: "home".into(),
+            unit: "web".into(),
+            note: String::new(),
+            by: "ada".into(),
+            at: Utc::now(),
+            review_at: None,
+        };
+        let drifted = store
+            .call(move |db| {
+                let before = db.placements().drifted("nomad/web")?;
+                db.paused().set(&suspended)?;
+                db.placements().restate("home", Some("web"))?;
+                let stood = db.placements().state("home", "nomad/web")?;
+                assert_eq!(stood.unwrap().standing.state, State::Off);
+                let while_off = db.placements().drifted("nomad/web")?;
+                db.paused().remove("home", "web")?;
+                db.placements().restate("home", Some("web"))?;
+                Ok((before, while_off))
+            })
+            .await
+            .unwrap();
+        assert_eq!(drifted, (1, 0));
 
         let reading = |status: &str| HealthEventRecord {
             module: "web".into(),

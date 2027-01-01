@@ -678,7 +678,10 @@ pub async fn spawn(
 
 struct Live {
     record: RolloutRecord,
+    /// Its rows. One never leaves, nor changes what it is of.
     hosts: Vec<RolloutHostRecord>,
+    /// Where each row is, by its target and then its workload.
+    places: HashMap<String, HashMap<String, usize>>,
     approvals: Vec<ApprovalRecord>,
     revision: Arc<Revision>,
     span: Span,
@@ -714,9 +717,16 @@ impl Live {
     /// The row of `host` with `workload` (empty: the host's own, or the
     /// whole cluster's).
     fn find_row(&self, host: &str, workload: &str) -> Option<usize> {
-        self.hosts
-            .iter()
-            .position(|h| h.host == host && h.workload == workload)
+        self.places.get(host)?.get(workload).copied()
+    }
+
+    /// Adds rows after those it has.
+    fn add_rows(&mut self, rows: impl IntoIterator<Item = RolloutHostRecord>) {
+        for row in rows {
+            let of = self.places.entry(row.host.clone()).or_default();
+            of.entry(row.workload.clone()).or_insert(self.hosts.len());
+            self.hosts.push(row);
+        }
     }
 
     /// The row a report from `host` is about: the host's own, or, when the
@@ -765,7 +775,7 @@ impl Live {
                 hi
             }
             None => {
-                self.hosts.push(row);
+                self.add_rows([row]);
                 self.hosts.len() - 1
             }
         };
@@ -1528,9 +1538,10 @@ impl Controller {
                 &record.revision,
                 record.runtime.traceparent.as_deref(),
             );
-            live.push(Live {
+            let mut loaded = Live {
                 record,
-                hosts,
+                hosts: Vec::new(),
+                places: HashMap::new(),
                 approvals,
                 revision,
                 span,
@@ -1540,7 +1551,9 @@ impl Controller {
                 dirty_hosts,
                 told: None,
                 fresh: false,
-            });
+            };
+            loaded.add_rows(hosts);
+            live.push(loaded);
         }
         if !unloadable.is_empty() {
             let stable = stable.clone();
@@ -3865,6 +3878,7 @@ impl Controller {
         self.live.push(Live {
             record,
             hosts: Vec::new(),
+            places: HashMap::new(),
             approvals: Vec::new(),
             revision,
             span,
@@ -5346,7 +5360,7 @@ impl Controller {
             row.runtime.repair = repair.is_some();
         }
         let live = &mut self.live[ri];
-        live.hosts.extend(rows);
+        live.add_rows(rows);
         live.record.runtime.untargeted = untargeted;
         live.dirty = true;
         live.dirty_hosts = (0..live.hosts.len()).collect();

@@ -205,7 +205,6 @@ async fn what_was_removed_is_forgotten() {
     assert_eq!(placements(&h, CLUSTER).await, [at("nomad/postgres", "r1")]);
 }
 
-/// How each unit stands on `target`, by what its current record says.
 /// The units that the lists have, each with what it says.
 async fn listed(h: &Harness) -> BTreeMap<String, String> {
     let all = crate::store::PlacementQuery {

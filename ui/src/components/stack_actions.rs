@@ -13,14 +13,23 @@ use super::ui::Copyable;
 use super::{Button, Confirm, Kind, MenuItem, SplitButton, use_drift_check, use_toast};
 use crate::api;
 use crate::app::Route;
-use crate::hooks::Fetch;
+use crate::hooks::{Fetch, use_changes_that};
+use crate::logic::moves::serving_moved;
 use crate::logic::stacks::{StackAction, actions, changes_stacks};
 use crate::logic::units::stack_target;
 use crate::store::use_live;
 
-/// Fetches again when a stack changed since `fetch` was answered.
+/// Fetches again when a stack changed since `fetch` was answered, or a target
+/// whose agent may be the one that serves it.
 #[hook]
 pub fn use_stack_changes<T: 'static>(fetch: &Fetch<T>) {
+    use_stack_events(fetch);
+    use_changes_that(fetch, serving_moved);
+}
+
+/// Fetches again when a stack changed since `fetch` was answered.
+#[hook]
+pub fn use_stack_events<T: 'static>(fetch: &Fetch<T>) {
     let live = use_live();
     let at = fetch.data.as_ref().map(|d| d.0);
     // The newest such event: one that arrives during a fetch makes for

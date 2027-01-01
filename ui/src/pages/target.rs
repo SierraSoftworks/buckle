@@ -17,10 +17,10 @@ use crate::components::{
     Empty, ErrorState, HostLink, Loading, PageHead, Panel, Refresh, RouteLink, StackButton,
     use_stack_actions, use_stack_changes,
 };
-use crate::hooks::{Fetch, use_changes, use_fetch, use_live_value, use_now};
+use crate::hooks::{Fetch, use_changes, use_changes_that, use_fetch, use_live_value, use_now};
 use crate::logic::format::{commit, count, relative, relative_opt, timestamp};
 use crate::logic::live::apply_fleet;
-use crate::logic::moves::Shows;
+use crate::logic::moves::{Shows, target_gone};
 use crate::logic::stacks::StackAction;
 use crate::logic::tone::slug;
 
@@ -90,6 +90,7 @@ fn terraform(props: &Props) -> Html {
     let data = use_fetch((), |_| api::stacks());
     use_stack_changes(&data);
     let fleet = use_fetch((), |_| api::fleet());
+    use_changes_that(&fleet, target_gone);
     let fleet = use_live_value(&fleet, apply_fleet);
     let actions = use_stack_actions(data.reload.clone());
     let on_ask = auth.is_admin().then(|| actions.on_ask.clone());
