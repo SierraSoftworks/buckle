@@ -560,7 +560,16 @@ impl FleetService {
             return Err(Status::permission_denied(reason));
         }
         let trusted = crate::fleet::trust_context(&record, &loaded.fleet);
-        if !trusted.matches(&decl.allow) {
+        // An older commit that the host is still on grants nothing by itself.
+        let in_force = crate::views::revisions_in_force(&self.store, &self.revisions).await;
+        let allows = |r: &std::sync::Arc<Revision>| {
+            let decl = r.fleet.fleet.identities.get(&name);
+            decl.is_some_and(|decl| {
+                decl.audience(&name) == audience
+                    && crate::fleet::trust_context(&record, &r.fleet).matches(&decl.allow)
+            })
+        };
+        if !trusted.matches(&decl.allow) || !in_force.iter().any(allows) {
             let reason = format!("{host} is not one of those the identity {name} allows");
             self.audit_entry(denied(reason.clone())).await;
             return Err(Status::permission_denied(reason));
@@ -1353,7 +1362,6 @@ impl FleetService {
         Ok(revisions)
     }
 
-    /// Checks that `host` may fetch `revision` and that it is valid.
     /// `revision`, or the one that the fleet has settled on.
     pub(super) async fn or_stable(&self, revision: String) -> Result<String, Status> {
         if !revision.is_empty() {
@@ -1366,6 +1374,20 @@ impl FleetService {
             .ok_or_else(|| Status::failed_precondition("the fleet has no stable revision"))
     }
 
+    /// Whether `host` was ever asked to bring `target` to `revision`.
+    async fn was_given(&self, host: &str, target: &str, revision: &str) -> bool {
+        let given = self.entitled(host).await;
+        if given.is_ok_and(|given| given.contains(revision)) {
+            return true;
+        }
+        let (target, revision) = (target.to_owned(), revision.to_owned());
+        let rows = self
+            .store
+            .read(move |db| db.rollouts().brought(&target, &revision));
+        rows.await.unwrap_or(false)
+    }
+
+    /// Checks that `host` may fetch `revision` and that it is valid.
     pub(super) async fn entitled_to(&self, host: &str, revision: &str) -> Result<(), Status> {
         if !self.entitled(host).await?.contains(revision) {
             return Err(Status::permission_denied(
@@ -1459,8 +1481,9 @@ impl FleetService {
     /// crash in between leaves the pending copy, replayed at start-up, and
     /// the agent re-sends the unacknowledged report.
     async fn durable(&self, host: &str, id: u64, first: bool, msg: agent_message::Msg) {
+        let run = crate::rollout::reported_run(&msg);
         let forward = first || {
-            let key = crate::rollout::pending_report_key(host, id);
+            let key = crate::rollout::pending_report_key(host, id, &run);
             self.store
                 .call(move |db| db.kv().get(&key))
                 .await
@@ -1783,6 +1806,16 @@ impl FleetService {
             agent_message::Msg::Action(a) if a.report_id != 0 => Some(a.report_id),
             _ => None,
         };
+        let mut msg = msg;
+        if let agent_message::Msg::Result(r) = &mut msg
+            && !r.target.is_empty()
+            && !r.applied_revision.is_empty()
+            && !self.was_given(host, &r.target, &r.applied_revision).await
+        {
+            tracing::warn!(buckle.host = %host, target = %r.target, revision = %r.applied_revision, "a plugin says that a target is on a revision that it was never given; that is not recorded");
+            r.applied_revision.clear();
+        }
+        let about = crate::rollout::reported_run(&msg);
         match self.may_speak_for(host, &target).await {
             Ok(true) => {}
             Ok(false) => {
@@ -1959,7 +1992,7 @@ impl FleetService {
                 };
                 let pending = durable_id.map(|id| {
                     (
-                        crate::rollout::pending_report_key(host, id),
+                        crate::rollout::pending_report_key(host, id, &about),
                         crate::rollout::encode_pending_report(host, id, &msg),
                     )
                 });
@@ -2052,11 +2085,11 @@ impl FleetService {
                         .then(|| r.applied_revision.clone());
                 let pending = durable_id.map(|id| {
                     (
-                        crate::rollout::pending_report_key(host, id),
+                        crate::rollout::pending_report_key(host, id, &about),
                         crate::rollout::encode_pending_report(host, id, &msg),
                     )
                 });
-                let reported = r.run_id.clone();
+                let about = about.clone();
                 let stored = self
                     .store
                     .transaction(move |db| {
@@ -2064,7 +2097,7 @@ impl FleetService {
                             && !db.reports().first_arrival(
                                 &agent,
                                 id,
-                                &reported,
+                                &about,
                                 "apply_result",
                                 now,
                             )?
@@ -2226,16 +2259,16 @@ impl FleetService {
                 };
                 let pending = durable_id.map(|id| {
                     (
-                        crate::rollout::pending_report_key(host, id),
+                        crate::rollout::pending_report_key(host, id, &about),
                         crate::rollout::encode_pending_report(host, id, &msg),
                     )
                 });
-                let undone = lr.at.map(|at| at.to_string()).unwrap_or_default();
+                let about = about.clone();
                 let first = self
                     .store
                     .transaction(move |db| {
                         if let Some(id) = durable_id
-                            && !db.reports().first_arrival(&h, id, &undone, kind, now)?
+                            && !db.reports().first_arrival(&h, id, &about, kind, now)?
                         {
                             return Ok(false);
                         }
@@ -2733,6 +2766,24 @@ impl FleetService {
             true => self.sessions.attach_outdated(&host),
             false => self.sessions.attach(&host),
         };
+        let sessions = &self.guard.sessions;
+        if sessions.contested(&host, std::time::Instant::now()) {
+            let message = format!(
+                "Two plugins seem to run as {host}: each ends the other's session. Stop one, or give it a name of its own."
+            );
+            tracing::warn!(buckle.host = %host, peer = ?peer, "{message}");
+            self.audit_entry(NewAudit {
+                at: now,
+                actor: host.clone(),
+                action: "plugin.contested".into(),
+                outcome: "failed".into(),
+                subject: Some(host.clone()),
+                message,
+                detail: peer.map(|peer| serde_json::json!({ "peer": peer.to_string() })),
+                trace_id: None,
+            })
+            .await;
+        }
         let ending = self.guard.sessions.register(&host, session_id);
         let welcome = self.welcome(&host, &authed, session_id, protocol).await;
         // Queued behind the Welcome: a re-sent Upgrade reaches the new session.
@@ -3158,15 +3209,29 @@ impl Backend for FleetService {
             return Err(Status::not_found(reason));
         };
         // One that is known by a token has to be named for the target.
-        let named = record.has_machine()
-            || crate::workload::serves(&record, &req.target, &loaded.fleet, |id| {
-                clusters.get(id).cloned()
-            });
-        let refused = match named {
+        let named = |fleet: &buckle_core::model::FleetConfig| {
+            let specs = |id: &str| clusters.get(id).cloned();
+            record.has_machine() || crate::workload::serves(&record, &req.target, fleet, specs)
+        };
+        let mut granted = match named(&loaded.fleet) {
             false => Err(format!("its `served_by` does not name {host}")),
             true => trust.authorise(&ctx, &trusted, purpose),
         };
-        if let Err(reason) = refused {
+        // An older commit that the cluster is still on grants nothing by itself.
+        let in_force = crate::views::revisions_in_force(&self.store, &self.revisions).await;
+        let grants = |r: &std::sync::Arc<Revision>| {
+            let now = crate::fleet::cluster_trust(&r.fleet, stored.as_ref(), &req.target);
+            let ctx = crate::fleet::record_context(&record, &facts, &r.fleet);
+            let trusted = crate::fleet::trust_context(&record, &r.fleet);
+            named(&r.fleet)
+                && now.is_some_and(|now| {
+                    now.cluster == trust.cluster && now.authorise(&ctx, &trusted, purpose).is_ok()
+                })
+        };
+        if granted.is_ok() && !in_force.iter().any(grants) {
+            granted = Err(format!("only the older revision {revision} lets {host}"));
+        }
+        if let Err(reason) = granted {
             self.audit_entry(denied(reason.clone())).await;
             return Err(Status::permission_denied(reason));
         }

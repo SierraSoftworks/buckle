@@ -259,7 +259,15 @@ pub fn cluster_status(
         }
     }
     let steward = host.steward.clone().or(executor);
+    let speaks = steward
+        .as_deref()
+        .map(|id| db.hosts().get(id))
+        .transpose()?;
+    let outdated = speaks
+        .flatten()
+        .is_some_and(|h| h.connection == buckle_api::Connection::Outdated);
     Ok(Some(ClusterStatus {
+        steward_outdated: outdated,
         executor: steward.clone(),
         steward,
         reachable: host.reachable,

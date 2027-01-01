@@ -256,7 +256,7 @@ impl Shared {
             None => buckle_core::error::system(
                 what,
                 &[
-                    "What it did is in the stack's state, as far as OpenTofu had saved it. Plan the stack again to see what is left.",
+                    "Look before you try again: what OpenTofu made in its last moments may be missing from the stack's state, and another apply would make that a second time. Import it or remove it first.",
                 ],
             ),
         };

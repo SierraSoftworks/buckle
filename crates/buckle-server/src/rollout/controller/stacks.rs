@@ -760,22 +760,16 @@ impl Controller {
     /// have a state: running it once more could make everything twice.
     pub(super) async fn apply_began(&self, ri: usize, hi: usize) -> bool {
         let h = &self.live[ri].hosts[hi];
-        let (true, Some(digest), Some(sent)) = (
-            h.runtime.kind == TargetKind::Stack,
-            h.plan_digest.clone(),
-            h.runtime.apply_started_at,
-        ) else {
+        let (Some(states), Some(unit)) = (&self.states, of_target(&h.host)) else {
             return false;
         };
-        let target = h.host.clone();
-        let run = self.store.read(move |db| {
-            let run = db.runs().unresolved(&target, &digest)?;
-            // The store keeps milliseconds.
-            let sent = sent - chrono::Duration::milliseconds(1);
-            Ok(run.filter(|run| run.started_at >= sent))
-        });
-        // What cannot be known may have happened.
-        run.await.map_or(true, |run| run.is_some())
+        match states.locked(unit).await {
+            Ok(Some(lock)) if h.runtime.apply_run.as_ref() == Some(&lock.holder.run) => {
+                states.began(unit, &lock).await
+            }
+            Ok(_) => false,
+            Err(_) => true,
+        }
     }
 
     /// Leaves the lock of row `hi`'s run on `host` to an operator.
@@ -805,7 +799,9 @@ impl Controller {
             return;
         };
         let mut runs = known.clone();
-        let rows = self.live.iter().flat_map(|l| &l.hosts);
+        let live = self.live.iter();
+        let live = live.filter(|l| l.record.is_active() || l.record.runtime.stragglers_open);
+        let rows = live.flat_map(|l| &l.hosts);
         runs.extend(
             rows.filter(|h| h.state == HostPhase::Applying)
                 .filter_map(|h| h.runtime.apply_run.clone()),
@@ -813,7 +809,7 @@ impl Controller {
         match states.finish_lost(&c.host, &runs, self.now()).await {
             Ok(ended) => {
                 for unit in ended {
-                    tracing::info!(buckle.host = %c.host, buckle.unit = %unit, "a run its host knows nothing of any more is over; its lock went back");
+                    tracing::info!(buckle.host = %c.host, buckle.unit = %unit, "its host knows nothing of this run any more");
                     self.events.stack_changed(&unit);
                 }
             }

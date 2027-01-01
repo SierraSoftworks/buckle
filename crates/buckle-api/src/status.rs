@@ -374,7 +374,7 @@ impl Stands for RolloutSummary {
         };
         let message = match self.state {
             S::Detected => "Queued behind another rollout".into(),
-            S::Planning => "Planning".into(),
+            S::Planning => self.waits_for.clone().unwrap_or("Planning".into()),
             S::AwaitingApproval => at("Waits for approval", " of"),
             S::Rolling => at("Rolling out", ""),
             S::Baking => format!("{}, watching its checks", at("Applied", "")),
@@ -489,6 +489,15 @@ impl Stands for HostSummary {
                     format!("Upgrade this agent: it runs {version} and gets no work until then"),
                 )
             });
+        }
+        if let Some(steward) = cluster
+            .filter(|c| c.steward_outdated)
+            .and_then(|c| c.steward.as_deref())
+        {
+            return Status::new(
+                State::NeedsYou,
+                format!("Upgrade {steward}, the agent that serves it"),
+            );
         }
         if let Some(c) = cluster.filter(|c| c.reachable == Some(false)) {
             let why = first_said([c.reachable_error.as_deref()]);
@@ -761,6 +770,11 @@ mod tests {
         json!({"kind": "cluster", "health": "unknown", "cluster_status": {"workloads": 3}}),
         State::NeedsYou, "No agent can run its workloads"
     )]
+    #[case::steward_too_old(
+        json!({"kind": "cluster", "cluster_status":
+            {"workloads": 3, "steward": "s1", "executor": "s1", "steward_outdated": true}}),
+        State::NeedsYou, "Upgrade s1, the agent that serves it"
+    )]
     #[case::unreachable(
         json!({"kind": "cluster", "cluster_status": {"reachable": false}}),
         State::Failed, "Cannot be reached"
@@ -838,6 +852,10 @@ mod tests {
     #[case::aborted(
         json!({"state": "aborted", "end_reason": "aborted by alice"}),
         State::Off, "aborted by alice", None
+    )]
+    #[case::its_cluster_is_not_ready(
+        json!({"state": "planning", "waits_for": "lab is not ready: no leader"}),
+        State::Working, "lab is not ready: no leader", None
     )]
     #[case::nothing_to_roll(json!({"hosts_total": 0, "hosts_done": 0}), State::Working, "Rolling out canary", None)]
     fn a_rollout_says_where_it_is(

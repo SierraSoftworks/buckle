@@ -7,7 +7,7 @@ use crate::web::auth::RateLimiter;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
@@ -55,12 +55,33 @@ impl Ending {
 #[derive(Debug, Default)]
 pub struct LiveSessions {
     inner: Mutex<HashMap<String, (u64, Ending)>>,
+    /// When a live session of each host was last taken over, and how often in
+    /// a row that was soon after the one before.
+    takeovers: Mutex<HashMap<String, (Instant, u32)>>,
 }
+
+/// How many take-overs in a row, each within a minute of the last, mean that
+/// two plugins share a name. One that reconnects does it once or twice.
+const CONTESTED: u32 = 4;
 
 impl LiveSessions {
     /// An empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Notes that a session for `host` is about to register. Returns whether
+    /// it has just become clear that two plugins fight over the name.
+    pub fn contested(&self, host: &str, now: Instant) -> bool {
+        if !self.is_live(host) {
+            return false;
+        }
+        let mut takeovers = lock(&self.takeovers);
+        takeovers.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(60));
+        let (at, times) = takeovers.entry(host.to_owned()).or_insert((now, 0));
+        *at = now;
+        *times = times.saturating_add(1);
+        *times == CONTESTED
     }
 
     /// Registers `session` as the live one for `host` and returns what ends
@@ -240,6 +261,22 @@ mod tests {
         assert!(a.is_ended());
         assert!(!b.is_ended());
         assert!(!live.close("a"), "already closed");
+    }
+
+    #[test]
+    fn two_plugins_of_one_name_are_told_from_one_that_reconnects() {
+        let live = LiveSessions::new();
+        let start = Instant::now();
+        let times = |host: &str, every: u64| -> usize {
+            let sessions = (1..10).map(|n| {
+                let contested = live.contested(host, start + Duration::from_secs(n * every));
+                live.register(host, n);
+                contested
+            });
+            sessions.filter(|contested| *contested).count()
+        };
+        assert_eq!(times("shared", 5), 1, "said once");
+        assert_eq!(times("restarts", 90), 0);
     }
 
     #[test]

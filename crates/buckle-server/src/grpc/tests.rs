@@ -1466,7 +1466,7 @@ async fn a_local_apply_is_recorded_with_who_ran_it_and_is_no_rollout_s_run() {
         ),
         ("succeeded", 2, Some("root"), None)
     );
-    let key = crate::rollout::pending_report_key("pi-1", 21);
+    let key = crate::rollout::pending_report_key("pi-1", 21, "local-1");
     let (open, latest, pending, audit) = s
         .store
         .call(move |db| {
@@ -1709,7 +1709,7 @@ async fn a_resent_report_still_pending_reaches_the_controller_again() {
     // controller reacted: the arrival is recorded and the copy is pending.
     let msg = agent_message::Msg::Result(result.clone());
     let (key, value) = (
-        crate::rollout::pending_report_key("pi-1", 9),
+        crate::rollout::pending_report_key("pi-1", 9, ""),
         crate::rollout::encode_pending_report("pi-1", 9, &msg),
     );
     let now = chrono::Utc::now();
@@ -2266,6 +2266,54 @@ async fn an_agent_cannot_report_its_way_to_an_executor_identity(
         got.map(|_| tonic::Code::Ok).unwrap_or_else(|e| e.code()),
         expected
     );
+}
+
+/// What a commit takes away is gone, also for a plugin whose cluster is still
+/// on the commit before it.
+#[rstest::rstest]
+#[case::still_granted("plugin.labels.role == \"server\"", true)]
+#[case::taken_away("plugin.labels.role == \"none\"", false)]
+#[tokio::test]
+async fn an_older_commit_grants_no_identity_that_the_current_one_does_not(
+    #[case] now: &str,
+    #[case] granted: bool,
+) {
+    let (s, token) = identity_host(&[("role", "server")]).await;
+    let changed = CLUSTERS.replace("plugin.labels.role == \"server\"", now);
+    build_revision_with(&s, "def", &changed).await;
+    s.store
+        .call(|db| {
+            db.kv()
+                .set(crate::store::kv::keys::STABLE_REVISION, "def")?;
+            db.hosts().set_steward("home-nomad", Some("pi-1"))?;
+            db.hosts().set_applied_revision("home-nomad", "abc")
+        })
+        .await
+        .unwrap();
+    for asked in [
+        buckle_proto::v1::IssueIdentityRequest {
+            target: "home-nomad".into(),
+            purpose: buckle_proto::v1::IdentityPurpose::Deploy as i32,
+            revision: "abc".into(),
+            ..Default::default()
+        },
+        buckle_proto::v1::IssueIdentityRequest {
+            audience: "vault".into(),
+            revision: "abc".into(),
+            ..Default::default()
+        },
+    ] {
+        let got = client(s.addr)
+            .await
+            .issue_identity(with_token(asked, &token))
+            .await;
+        let code = got.map(|_| tonic::Code::Ok).unwrap_or_else(|e| e.code());
+        let expected = match granted {
+            true => tonic::Code::Ok,
+            false => tonic::Code::PermissionDenied,
+        };
+        assert_eq!(code, expected);
+    }
 }
 
 #[rstest::rstest]

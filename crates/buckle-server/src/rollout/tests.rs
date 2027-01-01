@@ -3941,8 +3941,11 @@ async fn rollback_leaves_skipped_hosts_and_ignores_forward_results() {
 
 /// A rollback the agent cannot even plan fails the host (needs attention)
 /// instead of leaving it rolling back for ever.
+#[rstest::rstest]
+#[case::it_could_not_plan(false, "cannot fetch r1")]
+#[case::it_refused_without_a_word(true, "")]
 #[tokio::test(start_paused = true)]
-async fn a_rollback_that_cannot_be_planned_fails_the_host() {
+async fn a_rollback_that_is_not_done_fails_the_host(#[case] refused: bool, #[case] error: &str) {
     let h = on_stable_r1("").await;
     h.script("w1", |s| {
         s.apply_fail = Some(vec![]);
@@ -3960,11 +3963,21 @@ async fn a_rollback_that_cannot_be_planned_fails_the_host() {
         host(hs, "w1").state == HostPhase::RollingBack
     })
     .await;
+    let asked = h.sent(|x, m| x == "w1" && matches!(m, SMsg::Rollback(_)));
+    let Some((_, _, SMsg::Rollback(asked))) = asked.last() else {
+        panic!("no rollback was sent")
+    };
+    let (run_id, digest) = match refused {
+        true => (asked.run_id.clone(), "another".into()),
+        false => Default::default(),
+    };
     h.handle.agent_message(
         "w1",
         AMsg::Plan(PlanResult {
             revision: "r1".into(),
-            error: "cannot fetch r1".into(),
+            error: error.into(),
+            run_id,
+            digest,
             ..Default::default()
         }),
     );
@@ -4333,7 +4346,7 @@ async fn a_durable_report_stored_before_a_crash_is_replayed_on_start_up() {
     });
     // What the gRPC layer commits before handing the report over.
     let (key, value) = (
-        super::pending_report_key("a", 42),
+        super::pending_report_key("a", 42, ""),
         super::encode_pending_report("a", 42, &result),
     );
     h.store
@@ -4379,7 +4392,7 @@ async fn a_durable_report_is_confirmed_only_after_its_reaction_is_saved() {
         ..Default::default()
     });
     let (key, value) = (
-        super::pending_report_key("a", 7),
+        super::pending_report_key("a", 7, ""),
         super::encode_pending_report("a", 7, &result),
     );
     h.store
@@ -4414,6 +4427,40 @@ async fn a_durable_report_is_confirmed_only_after_its_reaction_is_saved() {
         .filter(|a| a == "rollout.host.failed")
         .count();
     assert_eq!(failed, 1);
+}
+
+/// A result counts for the Apply that it names, whatever its number, its plan
+/// or its revision; one of another run does not.
+#[rstest::rstest]
+#[case::of_this_run(true)]
+#[case::of_another(false)]
+#[tokio::test(start_paused = true)]
+async fn a_result_ends_the_apply_that_it_names(#[case] this: bool) {
+    let mut h = Harness::new().await;
+    let id = one_host(
+        &mut h,
+        ONE_PHASE,
+        |s| s.silent_apply = true,
+        |a| a.state == HostPhase::Applying,
+    )
+    .await;
+    let run = h.wait_apply(&id, "a").await.run_id;
+    let result = |run: &str| {
+        AMsg::Result(ApplyResult {
+            run_id: run.into(),
+            report_id: 1,
+            succeeded: true,
+            ..Default::default()
+        })
+    };
+    // The plugin counted from one before it restarted, too.
+    let before = h.handle.durable_report("a", 1, result("an earlier run"));
+    assert_eq!(before.await, Ok(true));
+    let named = if this { &run } else { "a later run" };
+    let saved = h.handle.durable_report("a", 1, result(named));
+    assert_eq!(saved.await, Ok(true));
+    let (_, rows) = h.snapshot(&id).await;
+    assert_eq!(host(&rows, "a").state != HostPhase::Applying, this);
 }
 
 // ---------------------------------------------------------------------------
@@ -5012,12 +5059,17 @@ async fn a_cluster_lists_its_machines_and_has_to_be_ready(#[case] gets_ready: bo
 }
 
 /// A cluster with no machine yet waits for one, which joins the phase that
-/// waits when it enrols.
+/// waits when it enrols, also where nobody else can speak for the cluster.
+#[rstest::rstest]
+#[case::served_from_elsewhere("out")]
+#[case::served_by_that_machine("n1")]
 #[tokio::test(start_paused = true)]
-async fn the_first_machine_of_a_new_cluster_joins_the_phase_that_waits_for_it() {
+async fn the_first_machine_of_a_new_cluster_joins_the_phase_that_waits_for_it(
+    #[case] steward: &str,
+) {
     let mut h = Harness::new().await;
-    let targets =
-        NOMAD_CLUSTER.replace("plugin.labels.tier == \"nomad\"", "plugin.host == \"out\"");
+    let by = format!("plugin.host == \"{steward}\"");
+    let targets = NOMAD_CLUSTER.replace("plugin.labels.tier == \"nomad\"", &by);
     assert_ne!(targets, NOMAD_CLUSTER);
     h.revision_with("r1", ONE_PHASE_ALL, &targets, LAYERED)
         .await;
@@ -5026,15 +5078,24 @@ async fn the_first_machine_of_a_new_cluster_joins_the_phase_that_waits_for_it() 
     h.script("out", |s| s.waiting = Some(why.into()));
     h.connect("out", None);
     let id = h.start("r1").await;
+    if steward == "n1" {
+        h.idle(5).await;
+        h.enrol("n1", "nomad").await;
+        h.script("n1", |s| s.waiting = Some(why.into()));
+        h.handle.host_registered("n1");
+        h.connect("n1", None);
+    }
     h.wait(&id, "the cluster waits", |_, hs| {
         let waiting = host(hs, CLUSTER).runtime.waiting.as_ref();
         waiting.is_some_and(|w| w.reason.contains(why))
     })
     .await;
 
-    h.enrol("n1", "nomad").await;
-    h.handle.host_registered("n1");
-    h.connect("n1", None);
+    if steward != "n1" {
+        h.enrol("n1", "nomad").await;
+        h.handle.host_registered("n1");
+        h.connect("n1", None);
+    }
     h.wait(&id, "the machine joins", |_, hs| {
         hs.iter().any(|x| x.host == "n1" && x.phase == "all")
     })
@@ -5042,6 +5103,71 @@ async fn the_first_machine_of_a_new_cluster_joins_the_phase_that_waits_for_it() 
     says(&h, None, &["n1"]).await;
     let (_, hosts) = h.wait_state(&id, RolloutState::Completed).await;
     assert!(hosts.iter().all(|x| x.state == HostPhase::Healthy));
+}
+
+/// A cluster that cannot take work, or that nobody can reach, holds back the
+/// phases that go by it. Once it is back, Resume goes on, whenever that was.
+#[rstest::rstest]
+#[case::not_ready(false, false)]
+#[case::ready_before_resume(false, true)]
+#[case::no_agent(true, false)]
+#[case::agent_back_before_resume(true, true)]
+#[tokio::test(start_paused = true)]
+async fn a_canary_cluster_that_is_down_holds_back_the_next_phase(
+    #[case] away: bool,
+    #[case] back_first: bool,
+) {
+    let mut h = Harness::new().await;
+    let phases = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.id == \"home-nomad\"' }\n    - { name: prod, select: 'true' }\n";
+    let targets =
+        NOMAD_CLUSTER.replace("plugin.labels.tier == \"nomad\"", "plugin.host == \"out\"");
+    h.revision_with("r1", phases, &targets, FLAT).await;
+    h.enrol("out", "other").await;
+    h.enrol("n1", "nomad").await;
+    h.connect("out", None);
+    h.connect("n1", None);
+    let first = h.start("r1").await;
+    h.wait_state(&first, RolloutState::Completed).await;
+
+    let why = "No Nomad node can take work";
+    match away {
+        true => h.disconnect("out"),
+        false => says(&h, Some(why), &["n1"]).await,
+    }
+    let changed: Vec<_> = FLAT
+        .iter()
+        .map(|(path, text)| (*path, text.replace("{}", "{ x = 1 }")))
+        .chain([("host/new/unit.yaml", "vars: { x: 1 }\n".to_owned())])
+        .collect();
+    let changed: Vec<_> = changed.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    h.revision_with("r2", phases, &targets, &changed).await;
+    let id = h.start("r2").await;
+    let (r, rows) = h.wait_state(&id, RolloutState::Paused).await;
+    let said = r.runtime.pause.unwrap().reason;
+    assert!(said.contains(if away { "agent" } else { why }), "{said}");
+    assert!(!host(&rows, "n1").runtime.applied, "prod waits for canary");
+
+    let resume = Command::Resume {
+        rollout: id.clone(),
+        note: String::new(),
+    };
+    if !back_first {
+        h.command(resume.clone()).await.unwrap();
+        h.idle(30).await;
+    }
+    match away {
+        true => {
+            h.connect("out", Some("r1"));
+        }
+        false => says(&h, None, &["n1"]).await,
+    }
+    h.idle(30).await;
+    if back_first {
+        h.command(resume).await.unwrap();
+    }
+    let (_, rows) = h.wait_state(&id, RolloutState::Completed).await;
+    let up = |x: &RolloutHostRecord| x.state == HostPhase::Healthy && x.phase != STRAGGLERS;
+    assert!(rows.iter().all(up), "{rows:#?}");
 }
 
 /// A cluster that does not answer, or whose last machine the rollout itself

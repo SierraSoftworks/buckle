@@ -32,9 +32,7 @@ impl<'c> AgentReports<'c> {
         let n = self
             .conn
             .execute(
-                "INSERT INTO agent_reports (host, report_id, kind, at, run) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (host, report_id) DO UPDATE SET kind = excluded.kind, at = excluded.at, run = excluded.run
-                 WHERE run != excluded.run",
+                "INSERT OR IGNORE INTO agent_reports (host, report_id, kind, at, run) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![host, report_id as i64, kind, ts(at), run],
             )
             .map_err(db_error)?;

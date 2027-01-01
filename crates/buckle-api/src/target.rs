@@ -277,6 +277,9 @@ pub struct ClusterStatus {
     /// speak for the cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steward: Option<String>,
+    /// The steward's version is too old for this server to give it work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steward_outdated: bool,
     /// Whether the cluster's API answers its steward, as last reported;
     /// `None` until a steward reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]

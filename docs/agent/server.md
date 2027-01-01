@@ -183,6 +183,9 @@ name such an agent, by `plugin.issuer` and `plugin.subject`; one written for hos
   `GET /api/v1/plugins` lists it with the selector that would let it serve; it starts once a
   commit has that.
 - **Refused**, it is audited as `plugin.refused`, a few times an hour at most.
+- **Revoked** by a commit that takes it out of `served_by`, or its key out of the issuer's `keys`.
+  Deleting the service account or job is not enough: a token it already has counts until it ends.
+- **Two of one name** end each other's sessions, which is audited as `plugin.contested`.
 
 Its session ends with the token. The agent presents a renewed one from `token_file` within the
 session, so a scheduler that renews the file in time keeps it connected. An enrolled `host_id`

@@ -699,7 +699,17 @@ DELETE FROM kv WHERE key LIKE 'trust/%';
     // What a cluster says it runs on, and why it cannot take work yet. And the
     // run that a report is about.
     r#"
-ALTER TABLE agent_reports ADD COLUMN run TEXT NOT NULL DEFAULT '';
+ALTER TABLE agent_reports RENAME TO agent_reports_2;
+CREATE TABLE agent_reports (
+    host TEXT NOT NULL,
+    report_id INTEGER NOT NULL,
+    run TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (host, report_id, run)
+) WITHOUT ROWID;
+INSERT INTO agent_reports (host, report_id, run, kind, at) SELECT host, report_id, '', kind, at FROM agent_reports_2;
+DROP TABLE agent_reports_2;
 ALTER TABLE hosts ADD COLUMN waiting TEXT;
 ALTER TABLE hosts ADD COLUMN machines TEXT;
 DROP TRIGGER hosts_changed;

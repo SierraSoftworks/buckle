@@ -589,6 +589,20 @@ impl Rollouts<'_> {
         Ok(revisions.filter(|id| !id.is_empty()).collect())
     }
 
+    /// Whether some rollout was to bring `target` to `revision`, or back to it.
+    pub fn brought(&self, target: &str, revision: &str) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM rollout_hosts h JOIN rollouts r ON r.id = h.rollout
+                 WHERE h.host = ?1 AND (r.revision = ?2
+                    OR (json_valid(r.detail) AND json_extract(r.detail, '$.previous_stable') = ?2)
+                    OR (json_valid(h.detail) AND json_extract(h.detail, '$.revision') = ?2)))",
+                params![target, revision],
+                |r| r.get(0),
+            )
+            .map_err(db_error)
+    }
+
     /// The most recent healthy row for a host (what it last converged to).
     pub fn latest_healthy_for_host(&self, host: &str) -> Result<Option<RolloutHostRecord>> {
         self.conn

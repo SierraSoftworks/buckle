@@ -590,8 +590,23 @@ fn stopped() -> buckle_core::Error {
 
 /// The kv key under which the gRPC layer keeps a durable report until the
 /// controller has persisted its reaction to it.
-pub fn pending_report_key(host: &str, report_id: u64) -> String {
-    format!("{}{host}/{report_id}", keys::PENDING_REPORT_PREFIX)
+pub fn pending_report_key(host: &str, report_id: u64, run: &str) -> String {
+    let prefix = keys::PENDING_REPORT_PREFIX;
+    match run.is_empty() {
+        true => format!("{prefix}{host}/{report_id}"),
+        false => format!("{prefix}{host}/{report_id}/{run}"),
+    }
+}
+
+/// What tells the durable report `msg` from another of the same number, which
+/// a plugin may give again after a restart.
+pub fn reported_run(msg: &agent_message::Msg) -> String {
+    match msg {
+        agent_message::Msg::Result(r) => r.run_id.clone(),
+        agent_message::Msg::Action(a) => a.action_id.clone(),
+        agent_message::Msg::Rollback(r) => r.at.map(|at| at.to_string()).unwrap_or_default(),
+        _ => String::new(),
+    }
 }
 
 /// The kv value of a pending durable report: the agent message, encoded.
@@ -894,6 +909,10 @@ pub(super) fn not_ready(
     t.waiting.clone()
 }
 
+fn not_ready_yet(cluster: &str, why: &str) -> String {
+    format!("{cluster} is not ready: {why}")
+}
+
 /// Counts a target that starts against the `parallel` of everything it
 /// runs.
 fn take_places(usage: &mut HashMap<String, Usage>, runs: &[String]) {
@@ -1099,7 +1118,7 @@ struct Controller {
     /// Consecutive failed checkpoints (for the retry backoff).
     flush_failures: u32,
     /// Durable reports already reacted to by this process, by (host, id).
-    consumed: HashSet<(String, u64)>,
+    consumed: HashSet<(String, u64, String)>,
     /// Pending-report keys to delete with the next checkpoint.
     pending_clear: Vec<String>,
     /// Waiting for the next successful checkpoint to ack their reports.
@@ -2024,8 +2043,8 @@ impl Controller {
                 msg,
                 done,
             } => {
-                let key = (host.clone(), report_id);
-                if self.consumed.insert(key) {
+                let run = reported_run(&msg);
+                if self.consumed.insert((host.clone(), report_id, run.clone())) {
                     match msg {
                         agent_message::Msg::Result(r) => self.on_apply_result(&host, r),
                         agent_message::Msg::Rollback(r) => self.on_local_rollback(&host, r),
@@ -2052,7 +2071,7 @@ impl Controller {
                 // Removed with the checkpoint that holds the reaction (again,
                 // harmlessly, for a report already consumed).
                 self.pending_clear
-                    .push(pending_report_key(&host, report_id));
+                    .push(pending_report_key(&host, report_id, &run));
                 if let Some(done) = done {
                     self.ack_waiters.push(done);
                 }
@@ -2327,15 +2346,21 @@ impl Controller {
                 continue;
             };
             let h = &self.live[ri].hosts[hi];
-            // The agent could not plan the rollback (it reports a failed
-            // plan for the previous stable revision): the rollback failed.
+            let of_apply =
+                !plan.run_id.is_empty() && h.runtime.apply_run.as_ref() == Some(&plan.run_id);
+            // A plan instead of a result: the rollback could not be planned,
+            // or was refused. Either way it failed.
             if h.state == HostPhase::RollingBack
-                && !plan.error.is_empty()
-                && self.live[ri].record.runtime.previous_stable.as_deref()
-                    == Some(plan.revision.as_str())
+                && (of_apply
+                    || !plan.error.is_empty()
+                        && self.live[ri].record.runtime.previous_stable.as_deref()
+                            == Some(plan.revision.as_str()))
             {
-                self.live[ri].hosts[hi].runtime.error =
-                    Some(format!("rollback failed: planning failed: {}", plan.error));
+                let why = match plan.error.is_empty() {
+                    true => "it was refused, without a reason",
+                    false => &plan.error,
+                };
+                self.live[ri].hosts[hi].runtime.error = Some(format!("rollback failed: {why}"));
                 self.set_host_state(
                     ri,
                     hi,
@@ -2359,9 +2384,7 @@ impl Controller {
             // applied. With a digest it is what the target plans now: the row
             // returns to planned with it (re-approval where required).
             // Without one, the target could not be planned.
-            let refused = !plan.run_id.is_empty()
-                && h.runtime.apply_run.as_ref() == Some(&plan.run_id)
-                && matches!(h.state, HostPhase::Applying | HostPhase::Baseline);
+            let refused = of_apply && matches!(h.state, HostPhase::Applying | HostPhase::Baseline);
             let stale = refused && !plan.digest.is_empty();
             let mut stale_error = None;
             if stale {
@@ -2383,16 +2406,19 @@ impl Controller {
                 h.runtime.applied = false;
                 h.runtime.request_id = None;
                 h.runtime.apply_started_at = None;
-                let message = format!(
-                    "stale plan: the approved plan was {approved} but the host now plans {}",
-                    plan.digest
-                );
+                let message = match plan.error.is_empty() {
+                    true => format!(
+                        "stale plan: the approved plan was {approved} but the target now plans {}",
+                        plan.digest
+                    ),
+                    false => plan.error.clone(),
+                };
                 if refusals >= MAX_STALE_REFUSALS {
                     // Re-planning again would only race the host once more:
                     // it waits for an operator to force apply, retry or skip.
                     let error = format!(
-                        "{message}; the plan changed on {refusals} apply attempts \
-                         and is not deterministic: force apply, retry or skip the host"
+                        "{message}; the plan was refused on {refusals} apply attempts \
+                         and may not be deterministic: force apply, retry or skip the host"
                     );
                     h.plan_digest = Some(plan.digest.clone());
                     h.set_plan(&plan.plan_json);
@@ -2518,6 +2544,19 @@ impl Controller {
         }
     }
 
+    /// Whether `result` is how the Apply of row `hi` ended. It names the run;
+    /// where it does not, it has to be of the revision and the plan.
+    fn ends_apply(&self, ri: usize, hi: usize, result: &ApplyResult) -> bool {
+        let h = &self.live[ri].hosts[hi];
+        if !result.run_id.is_empty() {
+            return h.runtime.apply_run.as_ref() == Some(&result.run_id);
+        }
+        result.revision == h.runtime.revision
+            && (result.plan_digest.is_empty()
+                || h.runtime.force_plan
+                || h.plan_digest.as_ref() == Some(&result.plan_digest))
+    }
+
     fn on_apply_result(&mut self, host: &str, result: ApplyResult) {
         let target = result.target.clone();
         // The cluster's applied revision moved: its steward's watch follows.
@@ -2537,19 +2576,13 @@ impl Controller {
                 continue;
             };
             let state = self.live[ri].hosts[hi].state;
-            let target = self.live[ri].hosts[hi].runtime.revision.clone();
             let prev = self.live[ri].record.runtime.previous_stable.clone();
             match state {
-                HostPhase::Applying
-                    if result.revision == target
-                        && (result.plan_digest.is_empty()
-                            || self.live[ri].hosts[hi].runtime.force_plan
-                            || self.live[ri].hosts[hi].plan_digest.as_deref()
-                                == Some(result.plan_digest.as_str())) =>
-                {
+                HostPhase::Applying if self.ends_apply(ri, hi, &result) => {
                     self.live[ri].hosts[hi].result =
                         serde_json::to_value(ResultView::from(&result)).ok();
-                    if !result.plan_digest.is_empty() {
+                    // One that failed may not have come to a plan.
+                    if result.succeeded && !result.plan_digest.is_empty() {
                         self.live[ri].hosts[hi].plan_digest = Some(result.plan_digest.clone());
                     }
                     self.live[ri].hosts[hi].runtime.force_plan = false;
@@ -2590,6 +2623,7 @@ impl Controller {
                         self.live[ri].hosts[hi].runtime.server_boot = Some(self.boot.clone());
                     }
                     if result.succeeded {
+                        self.live[ri].hosts[hi].runtime.error = None;
                         self.stack_applied(ri, hi);
                         let changed = self.result_changes(ri, hi, &result);
                         self.live[ri].hosts[hi].runtime.bake =
@@ -4186,9 +4220,10 @@ impl Controller {
                         self.live[ri].dirty = true;
                     }
                 }
+                let now = self.now();
                 for h in &mut self.live[ri].hosts {
                     // Its cluster gets its time again.
-                    h.runtime.unready_since = None;
+                    h.runtime.unready_since = h.runtime.unready_since.map(|_| now);
                 }
                 self.command_audit(
                     actor,
@@ -4198,6 +4233,8 @@ impl Controller {
                     serde_json::json!({"note": note}),
                 );
                 self.unpause(ri, actor);
+                // Nothing joins while the rollout is paused.
+                self.admit_late_targets(ri, None).await;
                 Ok(rollout)
             }
             Command::Rollback { rollout, note } => {
@@ -7313,7 +7350,17 @@ impl Controller {
     async fn open_rows(&mut self, ri: usize, p: usize) -> bool {
         let mut changed = false;
         let mut opened: Vec<usize> = Vec::new();
+        let joined = self.joinable(ri);
         let unready = self.await_clusters(ri, p).await;
+        let waits_for = unready
+            .iter()
+            .next()
+            .map(|(id, why)| not_ready_yet(id, why));
+        let live = &mut self.live[ri];
+        if live.record.runtime.waits_for != waits_for {
+            live.record.runtime.waits_for = waits_for;
+            live.dirty = true;
+        }
         // A row that will miss the phase holds what waits for it in turn:
         // repeat until nothing moves.
         loop {
@@ -7375,6 +7422,10 @@ impl Controller {
             if !moved {
                 break;
             }
+        }
+        if self.joinable(ri) < joined {
+            // What is missing may have connected before anyone knew.
+            self.admit_late_targets(ri, None).await;
         }
         if opened.is_empty() {
             return changed;
@@ -7476,10 +7527,14 @@ impl Controller {
             }
             Ok(unready)
         });
-        let unready = unready.await.unwrap_or_default();
+        let mut unready = unready.await.unwrap_or_default();
         let now = self.now();
         for hi in rows {
             let h = &mut self.live[ri].hosts[hi];
+            if h.runtime.unready_since.is_some() && !self.executors.contains_key(&h.host) {
+                let why = "no up-to-date agent that may serve it is connected".to_owned();
+                unready.entry(h.host.clone()).or_insert(why);
+            }
             if unready.contains_key(&h.host) && !h.runtime.has_needs() {
                 h.runtime.unready_since = Some(now);
                 self.touch_host(ri, hi);
@@ -7501,7 +7556,7 @@ impl Controller {
             h.runtime.unready_since = None;
             return Gate::Open;
         };
-        let why = format!("{} is not ready: {why}", h.host);
+        let why = not_ready_yet(&h.host, why);
         let since = *h.runtime.unready_since.get_or_insert(now);
         let patience = chrono::Duration::from_std(self.options.disconnect_timeout);
         match now - since > patience.unwrap_or_default() {
@@ -9168,11 +9223,23 @@ impl Controller {
                     self.fail_host(ri, hi, &why);
                 }
             }
+            HostPhase::PlanPending | HostPhase::Planned
+                if !is_stack && self.decides_what_follows(ri, hi) =>
+            {
+                // It had its time to come back.
+                let patience = chrono::Duration::from_std(self.options.disconnect_timeout);
+                let patience = patience.unwrap_or_default() + chrono::Duration::seconds(1);
+                let since = self.now() - patience;
+                let runtime = &mut self.live[ri].hosts[hi].runtime;
+                runtime.unready_since = Some(since);
+                runtime.opened = false;
+                self.touch_host(ri, hi);
+            }
             _ => {
-                // Still to plan or apply when the grace ran out: it misses
-                // its phase like an offline host and converges in the
-                // stragglers stage, where it waits for an executor without
-                // end.
+                // Still to plan or apply when the grace ran out, and nothing
+                // comes after it: it misses its phase like an offline host
+                // and converges in the stragglers stage, where it waits for
+                // an executor without end.
                 let in_stragglers =
                     self.live[ri].hosts[hi].runtime.phase_index == self.live[ri].stragglers_index();
                 if !in_stragglers
@@ -9188,6 +9255,20 @@ impl Controller {
                 }
             }
         }
+    }
+
+    /// Whether row `hi` brings something to a cluster that phases after its own
+    /// go by.
+    fn decides_what_follows(&self, ri: usize, hi: usize) -> bool {
+        let live = &self.live[ri];
+        let phases = &live.record.runtime.phases;
+        let row = &live.hosts[hi].runtime;
+        let Some(own) = row.phase_index.filter(|_| !row.removal) else {
+            return false;
+        };
+        !phases[own].virtual_stage
+            && (own + 1..phases.len())
+                .any(|p| !phases[p].virtual_stage && !live.phase_hosts(p).is_empty())
     }
 
     // ------------------------------------------------------------ late admission

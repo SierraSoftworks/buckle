@@ -230,6 +230,9 @@ pub struct RolloutRuntime {
     /// While rolling back: the phase index being rolled back.
     #[serde(default)]
     pub rollback_phase: Option<usize>,
+    /// The cluster that the current phase waits for, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<String>,
     /// Why the rollout ended, when it did not complete.
     #[serde(default)]
     pub end_reason: Option<String>,

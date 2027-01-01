@@ -47,6 +47,9 @@ pub struct Lock {
     /// The run is over; the store does not have all of its state yet.
     #[serde(default)]
     pub finished: bool,
+    /// The run has saved a state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub begun: bool,
     /// The run was lost once it had begun: an operator has to unlock the unit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsure: bool,
@@ -98,6 +101,7 @@ impl States {
             revision: revision.to_owned(),
             resources: None,
             finished: false,
+            begun: false,
             unsure: false,
         };
         let key = record(unit);
@@ -217,22 +221,49 @@ impl States {
         Ok(saved)
     }
 
+    /// The run of `holder` is about to save a state.
+    pub async fn begins(&self, unit: &str, holder: &Holder) -> Result<()> {
+        self.mark(unit, holder, |lock| lock.begun = true).await
+    }
+
     /// The plugin of `holder` lost its run once that had begun: its lock stays
     /// until an operator has looked at what it did.
     pub async fn is_unsure(&self, unit: &str, holder: &Holder) -> Result<()> {
+        self.mark(unit, holder, |lock| lock.unsure = true).await
+    }
+
+    async fn mark(&self, unit: &str, holder: &Holder, mark: fn(&mut Lock)) -> Result<()> {
         let (key, holder) = (record(unit), holder.clone());
         let marked = self.store.call(move |db| {
             let Some(mut lock) = still_held(db, &key, &holder)? else {
                 return Ok(());
             };
-            lock.unsure = true;
+            mark(&mut lock);
             db.kv().set(&key, &encode(&lock))
         });
         Ok(marked.await?)
     }
 
+    /// Whether the run that holds `lock` did something, as far as the server
+    /// has heard.
+    pub async fn began(&self, unit: &str, lock: &Lock) -> bool {
+        if lock.begun {
+            return true;
+        }
+        let target = buckle_core::stacks::target(unit);
+        // The store keeps milliseconds.
+        let since = lock.since - chrono::Duration::milliseconds(1);
+        let run = self
+            .store
+            .read(move |db| db.runs().latest_for_host(&target));
+        // What cannot be known may have happened.
+        run.await
+            .map_or(true, |run| run.is_some_and(|run| run.started_at >= since))
+    }
+
     /// Ends the runs of `host` that it knows nothing of: it is back, and they
-    /// are not among its `runs`. Returns the units they held.
+    /// are not among its `runs`. One that had begun to apply leaves its unit
+    /// locked. Returns the units whose locks changed.
     pub async fn finish_lost(
         &self,
         host: &str,
@@ -248,7 +279,32 @@ impl States {
                 continue;
             }
             let unit = key.trim_start_matches(PREFIX).to_owned();
-            self.finish(&unit, &lock.holder, at).await?;
+            let kept = lock.operation == "apply" && self.began(&unit, &lock).await;
+            let then = match kept {
+                true => {
+                    self.is_unsure(&unit, &lock.holder).await?;
+                    "it had begun, so the unit stays locked until somebody has looked"
+                }
+                false => {
+                    self.finish(&unit, &lock.holder, at).await?;
+                    "it had not begun, so its lock went back"
+                }
+            };
+            let entry = NewAudit {
+                at,
+                actor: host.to_owned(),
+                action: "stack.run.lost".into(),
+                outcome: if kept { "failed" } else { "ok" }.into(),
+                subject: Some(unit.clone()),
+                message: format!(
+                    "{host} no longer knows of its {} of {}: {then}",
+                    lock.operation,
+                    shown(&unit)
+                ),
+                detail: Some(serde_json::json!({ "lock": lock })),
+                trace_id: None,
+            };
+            self.store.call(move |db| db.audit().add(&entry)).await?;
             ended.push(unit);
         }
         Ok(ended)
@@ -362,22 +418,32 @@ mod tests {
         lock(&f.states, "dns", &next).await.unwrap();
     }
 
-    /// A plugin that is back says what it still works on.
+    /// A plugin that is back says what it still works on. What it had begun
+    /// and lost is for somebody to look at.
     #[tokio::test]
-    async fn the_runs_a_plugin_lost_give_their_locks_back() {
+    async fn the_runs_a_plugin_lost_give_their_locks_back_unless_they_had_begun() {
         let states = Fixture::new().await.states;
         for (unit, host, run) in [
+            ("begun", "pi-1", "0"),
             ("lost", "pi-1", "1"),
             ("running", "pi-1", "2"),
             ("elsewhere", "pi-2", "3"),
         ] {
             lock(&states, unit, &holder(host, run)).await.unwrap();
         }
+        states.begins("begun", &holder("pi-1", "0")).await.unwrap();
         let runs = ["2".to_owned()].into();
         let ended = states.finish_lost("pi-1", &runs, Utc::now()).await.unwrap();
-        assert_eq!(ended, ["lost"]);
-        for (unit, held) in [("lost", false), ("running", true), ("elsewhere", true)] {
-            assert_eq!(states.locked(unit).await.unwrap().is_some(), held, "{unit}");
+        assert_eq!(ended, ["begun", "lost"]);
+        for (unit, held) in [
+            ("begun", true),
+            ("lost", false),
+            ("running", true),
+            ("elsewhere", true),
+        ] {
+            let lock = states.locked(unit).await.unwrap();
+            assert_eq!(lock.is_some(), held, "{unit}");
+            assert_eq!(lock.is_some_and(|l| l.unsure), unit == "begun", "{unit}");
         }
     }
 

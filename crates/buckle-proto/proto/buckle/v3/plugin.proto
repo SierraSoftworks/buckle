@@ -275,8 +275,10 @@ message TargetMachine {
   bool available = 2;
 }
 
+// What the server makes of a step is in `detail`; it shows the others as they
+// are.
 message Step {
-  // The Act it belongs to.
+  // The Act it belongs to. A step of an Apply names its revision and digest.
   string run = 1;
   string revision = 2;
   string plan_digest = 3;
@@ -312,6 +314,7 @@ message Finished {
   Scope scope = 2;
   // The Apply or Act it answers.
   string run = 3;
+  // This and the digest as in the Apply.
   string revision = 4;
   string plan_digest = 5;
   bool succeeded = 6;
@@ -329,7 +332,8 @@ message Finished {
   Reboot reboot = 15;
   Origin origin = 16;
 
-  // None means Applied.
+  // None means that the target is on `revision` now, if it succeeded. What
+  // answers an Act needs `acted`.
   oneof what {
     Applied applied = 17;
     Acted acted = 18;
@@ -579,7 +583,8 @@ message Node {
 // Beside the session
 
 message Ref {
-  // None means the one the fleet has settled on.
+  // None means the one the fleet has settled on. Until it has, which is before
+  // the first rollout is done, name the one in hand.
   string revision = 1;
   oneof what {
     Files files = 2;

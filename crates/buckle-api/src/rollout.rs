@@ -357,6 +357,10 @@ pub struct RolloutSummary {
     pub current_phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    /// What keeps its current phase from starting, while nothing else of it
+    /// runs: a cluster that cannot take work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<String>,
     /// Why a finished rollout ended (`superseded by …`, `aborted by …`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_reason: Option<String>,

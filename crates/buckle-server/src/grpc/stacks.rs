@@ -410,6 +410,8 @@ impl FleetService {
                 let version = whole(version, &mut parts).await?;
                 let sealed = self.sealed(&key, &lock, version.encrypted, version.data);
                 let sealed = sealed.await?;
+                let begins = states.begins(&key, &lock.holder);
+                begins.await.map_err(refused)?;
                 let kept = states.write(&key, version.replaces, sealed).await;
                 kept.map_err(refused)?.serial
             }
