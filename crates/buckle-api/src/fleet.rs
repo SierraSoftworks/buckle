@@ -128,6 +128,9 @@ pub struct HostSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_status: Option<crate::ClusterStatus>,
     pub status: HostStatus,
+    /// How it stands, in one state and a sentence ([`crate::Status`]).
+    #[serde(default)]
+    pub standing: crate::Status,
     pub connection: Connection,
     /// Seed labels reported by the agent.
     pub agent_labels: BTreeMap<String, String>,

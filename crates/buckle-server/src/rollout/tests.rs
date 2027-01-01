@@ -3688,8 +3688,10 @@ async fn rollback_leaves_skipped_hosts_and_ignores_forward_results() {
         }),
     );
     h.idle(5).await;
-    let (_, hosts) = h.snapshot(&id).await;
+    let (r, hosts) = h.snapshot(&id).await;
     assert_eq!(host(&hosts, "b").state, HostPhase::RollingBack);
+    let standing = super::view::host(&r, host(&hosts, "b"), &[]).standing;
+    assert_eq!(standing.message, "Rolling back", "which `applying` hides");
     h.handle.agent_message(
         "b",
         AMsg::Result(ApplyResult {

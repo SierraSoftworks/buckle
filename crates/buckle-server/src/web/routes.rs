@@ -6,6 +6,7 @@ use crate::rollout::Command;
 use crate::store::{AuditFilter, NewAudit, kv::keys};
 use actix_web::http::StatusCode;
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, web};
+use buckle_api::Stands as _;
 use buckle_api::{
     ActionRequest, ApproveRequest, ClusterInfo, ContinueRequest, CreateTarget, CsrfToken, Fleet,
     FleetCounts, HealthResultDto, HealthSummary, HostDetail, HostPatch, HostPreview, HostStatus,
@@ -519,7 +520,7 @@ async fn summaries_of(
         .into_iter()
         .map(|mut s| {
             s.upgrade = state.upgrades.get(&s.id);
-            s
+            s.stand()
         })
         .collect())
 }
@@ -802,7 +803,7 @@ async fn summary_or_404(state: &AppState, id: &str) -> Result<buckle_api::HostSu
         .await
         .ok_or_else(|| ApiError::not_found(format!("No target '{id}'.")))?;
     summary.upgrade = state.upgrades.get(id);
-    Ok(summary)
+    Ok(summary.stand())
 }
 
 /// The audit noun for a target: `host.*` actions for hosts, `target.*` for

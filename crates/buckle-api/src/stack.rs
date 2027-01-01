@@ -55,6 +55,9 @@ pub struct StackSummary {
     /// Whether the repository still has it. One it no longer has is listed
     /// until a rollout has destroyed it or let go of it.
     pub declared: bool,
+    /// How it stands, in one state and a sentence ([`crate::Status`]).
+    #[serde(default)]
+    pub standing: crate::Status,
     pub health: HealthSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_at: Option<DateTime<Utc>>,

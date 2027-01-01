@@ -10,6 +10,7 @@ pub use report::{
 
 use crate::source::cache::RevisionCache;
 use crate::store::{HostRecord, Store, kv::keys};
+use buckle_api::Stands as _;
 use buckle_api::{
     ClusterStatus, Deploying, DiffKind, HandlerView, HostSummary, ModuleNote, ModuleView, PlanView,
     RehomeView, RemovalView, StepOutcome, StepView, WorkloadView,
@@ -101,6 +102,7 @@ pub fn host_summary(
         kind: host.kind,
         cluster: host.cluster.clone(),
         status: host.status,
+        standing: Default::default(),
         connection: host.connection,
         agent_labels: host.agent_labels.clone(),
         labels: host.labels.clone(),
@@ -472,7 +474,7 @@ pub async fn load_summary(
             let facts = db.hosts().facts_or_null(&id)?;
             let mut summary = host_summary(&h, &facts, rev.as_deref());
             summary.cluster_status = cluster_status(db, &h, &facts, rev.as_deref())?;
-            Ok(Some(summary))
+            Ok(Some(summary.stand()))
         })
         .await
         .ok()

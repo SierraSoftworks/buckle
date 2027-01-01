@@ -811,6 +811,10 @@ async fn cluster_targets_are_declared_or_created_and_listed_beside_hosts() {
     )
     .await;
     assert_eq!(hosts.len(), 1, "the host list stays hosts only");
+    for target in hosts.iter().chain([declared]) {
+        let message = &target.standing.message;
+        assert!(!message.is_empty(), "{} says how it stands", target.id);
+    }
 
     // A declared Nomad cluster has an executor job; a host has none.
     let executor = |id: &str| {

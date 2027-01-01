@@ -574,6 +574,7 @@ pub fn run_report(
         plan_digest: run.plan_digest.clone(),
         rollout_id: run.rollout.clone(),
         state: run_state(run, !events.is_empty()),
+        standing: Default::default(),
         started_at: (!events.is_empty() || !run.is_running()).then_some(run.started_at),
         finished_at: (!run.is_running()).then_some(run.finished_at),
         updated_at: run.finished_at,
