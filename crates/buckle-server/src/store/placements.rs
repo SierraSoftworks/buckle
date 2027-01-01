@@ -679,6 +679,7 @@ mod tests {
                         r#"
 INSERT INTO hosts (host_id, status, first_seen, kind, cluster, applied_revision) VALUES
     ('home', 'active', '2026-01-01T00:00:00Z', 'cluster', '{"kind":"nomad"}', 'r2'),
+    ('lab', 'active', '2026-01-01T00:00:00Z', 'cluster', '{"kind":"nomad"}', NULL),
     ('pi-1', 'active', '2026-01-01T00:00:00Z', 'host', NULL, 'r2'),
     ('stack:dns', 'active', '2026-01-01T00:00:00Z', 'stack', NULL, 'r2');
 INSERT INTO rollouts (id, revision, state, policy, started_at, triggered_by, detail) VALUES
@@ -690,6 +691,7 @@ INSERT INTO rollout_hosts (rollout, host, workload, phase, state, created_at, up
     ('nil', 'home', 'old', 'q', 'healthy', '2025-12-31T00:00:00Z', '2025-12-31T00:00:00Z', '{"phase_index":1,"plan_changes":2}'),
     ('one', 'home', 'web', 'p', 'healthy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{}'),
     ('one', 'home', 'old', 'p', 'healthy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{}'),
+    ('one', 'lab', 'web', 'p', 'healthy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{}'),
     ('two', 'home', 'web', 'p', 'failed', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', '{}'),
     ('two', 'home', 'new', 'p', 'failed', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', '{}'),
     ('two', 'home', 'held', 'p', 'planned', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', '{"applied_at":"2026-01-02T00:00:00Z"}'),
@@ -718,14 +720,16 @@ INSERT INTO kv (key, value) VALUES
             .unwrap();
         let found: Vec<_> = found
             .iter()
-            .map(|p| (p.target.as_str(), p.unit.as_str(), p.inputs.as_str()))
+            .map(|p| (p.target.as_str(), p.unit.as_str(), p.revision.as_str()))
             .collect();
         assert_eq!(
             found,
             [
-                ("home", "nomad/held", ""),
-                ("home", "nomad/web", ""),
-                ("stack:dns", "terraform/dns", "abc")
+                ("home", "nomad/held", "r2"),
+                ("home", "nomad/web", "r2"),
+                // It never converged on anything as a whole.
+                ("lab", "nomad/web", "r1"),
+                ("stack:dns", "terraform/dns", "r2")
             ]
         );
         assert_eq!(left, None);
@@ -749,6 +753,10 @@ INSERT INTO kv (key, value) VALUES
         assert_eq!(
             strings("SELECT json_extract(detail, '$.repair') FROM rollouts ORDER BY id").await,
             ["", "", "{}"]
+        );
+        assert_eq!(
+            strings("SELECT inputs FROM placements WHERE inputs != ''").await,
+            ["abc"]
         );
         // What changed nothing is a number, and the rest is history.
         assert_eq!(
