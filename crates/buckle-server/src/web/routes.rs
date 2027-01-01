@@ -1039,6 +1039,16 @@ async fn cluster_view(
     let Ok((Some(record), executors)) = state
         .store
         .read(move |db| {
+            // An executor inside a cluster goes by that cluster's own spec,
+            // also for a part of it.
+            let stored = match &parent {
+                Some(cluster) => db
+                    .hosts()
+                    .target(cluster)?
+                    .and_then(|c| c.cluster)
+                    .map(|c| c.spec),
+                None => stored,
+            };
             let mut able = Vec::new();
             for h in db.hosts().list()? {
                 if h.status != HostStatus::Active {

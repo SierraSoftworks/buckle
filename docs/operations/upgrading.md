@@ -47,8 +47,8 @@ The repository moves by hand, in one commit.
 3. **Search** the repository for the old folder names in what Buckle does not read: CI, Renovate's
    file patterns, the README.
 4. **Change nothing else** in that commit, comments inside deployed files included, and **remove no
-   unit**: the server cannot read the old commit to tell what was there, so a removed unit would
-   stay where it runs.
+   unit**: a `nomad`, `kubernetes` or `terraform` unit would stay where it runs, since the server
+   cannot read the old commit to tell that it was there, and a host would undo its own at once.
 5. **Check** the plan of its first rollout, waiting for approval: no changes. What Buckle stamps on
    jobs and objects, and what it remembers of each unit, keeps its name, so only a `terraform` unit
    is planned again, to an empty plan. `buckle plan --config .` on a host shows less: it lacks the
@@ -58,8 +58,11 @@ The repository moves by hand, in one commit.
 
 - **Clusters added on the Hosts page** keep their selectors as they were typed. Write those anew
   (`target.*` and `plugin.*`): until then they match nothing, and the server's log names them.
-- **Keys learned from an executor** are learned again. An issuer that gives `keys` has to hold the
-  cluster's current ones before the server is upgraded.
+- **Keys learned from an executor** are learned again. Where an issuer gives `keys`, put the
+  cluster's current ones in the moved repository, and for a cluster added on the Hosts page in its
+  `trust` before the upgrade.
+- **An executor inside a cluster** is refused between the upgrade and the merge, since who may serve
+  the cluster is written in the repository. It connects by itself once that is read.
 
 ## The server
 

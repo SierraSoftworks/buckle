@@ -2360,6 +2360,32 @@ async fn an_in_cluster_executor_enrols_with_its_workload_identity() {
     assert!(!again.issued_token.is_empty() && again.issued_token != first.issued_token);
 }
 
+/// An executor inside one cluster is given nothing for another, whoever
+/// that one is open to.
+#[rstest::rstest]
+#[case::open_to_hosts("plugin.host != \"edge\"")]
+#[case::open_to_everyone("true")]
+#[tokio::test]
+async fn an_in_cluster_executor_gets_no_identity_for_another_cluster(#[case] served_by: &str) {
+    let s = workload_server(vec![AgentAuth::WorkloadIdentity]).await;
+    let token = executor_token("buckle-executor");
+    let (_tx, _stream, reply) = open(s.addr, workload_hello("home-nomad-executor", &token)).await;
+    let own = expect_welcome(reply).issued_token;
+    let fleet = format!(
+        "version: 3\nfleet:\n  targets:\n    other: {{ driver: nomad, served_by: '{served_by}', spec: {{ identity: buckle_jwt }} }}\n"
+    );
+    build_revision_with(&s, "abc", &fleet).await;
+    s.store
+        .call(|db| db.kv().set(crate::store::kv::keys::STABLE_REVISION, "abc"))
+        .await
+        .unwrap();
+    let got = issue(&s, &own, "other", buckle_proto::v1::IdentityPurpose::Deploy).await;
+    assert_eq!(
+        got.expect_err("refused").code(),
+        tonic::Code::PermissionDenied
+    );
+}
+
 #[rstest::rstest]
 #[case::not_accepted(vec![AgentAuth::Token], "buckle-executor", "home-nomad-executor", "add `workload_identity`")]
 #[case::another_job(vec![AgentAuth::WorkloadIdentity], "paste", "home-nomad-executor", "trusted subjects")]

@@ -148,7 +148,8 @@ pub fn load_dir(root: &Path, id: RevisionId) -> crate::Result<Revision> {
                     .find(|f| dir.join(f).is_file());
                 problems.push(match misnamed {
                     Some(file) => format!("{path}/{file} has to be called {UNIT_FILE}"),
-                    None => format!("{path}/ has no {UNIT_FILE}; what the units of a driver share goes in {driver}/{SHARED}/"),
+                    None if driver == Driver::Terraform => format!("{path}/ has no {UNIT_FILE}; modules that several units use go in {driver}/{SHARED}/"),
+                    None => format!("{path}/ has no {UNIT_FILE}"),
                 });
                 continue;
             }
@@ -408,7 +409,8 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::no_unit_file(&[("host/half/notes.md", "")], &["host/half/ has no unit.yaml", "host/_shared/"])]
+    #[case::no_unit_file(&[("host/half/notes.md", "")], &["host/half/ has no unit.yaml"])]
+    #[case::a_module_beside_the_units(&[("terraform/half/main.tf", "")], &["terraform/half/ has no unit.yaml", "terraform/_shared/"])]
     #[case::another_name(&[("host/half/unit.yml", "")], &["host/half/unit.yml has to be called unit.yaml"])]
     #[case::no_folder(&[("host/half.yaml", "")], &["host/half/unit.yaml"])]
     #[case::a_key_written_twice(&[("host/a/unit.yaml", "vars:\n  x: 1\n  x: 2\n")], &["host/a/unit.yaml", "twice", "\"x\""])]

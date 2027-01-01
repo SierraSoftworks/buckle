@@ -5,11 +5,19 @@
 //! itself verified, so nothing an agent reports can talk it into one. A
 //! selector that reads anything else is an error, since it would be null.
 
+use std::sync::LazyLock;
+
 use super::validate::ValidationReport;
 use crate::model::FleetConfig;
 use crate::selectors::{
-    Labels, PluginIdentity, SelectorUse, admits_workload, literals, references, selector_problems,
+    Labels, PluginIdentity, SelectorUse, admits_anyone, admits_workload, literals, references,
+    selector_problems,
 };
+
+static NOT_A_JOB: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\bplugin\.(issuer|subject)\s*==\s*null\b")
+        .expect("static regex compiles")
+});
 
 /// The agent of an enrolled host, as `fleet`'s trust selectors see it:
 /// `tags` are its verified tags (`None` when the server did not authenticate
@@ -95,7 +103,8 @@ pub(super) fn validate_trust(report: &mut ValidationReport, fleet: &FleetConfig)
         match served_by {
             Some(filter) => {
                 let location = format!("buckle.yaml fleet.targets.{name}.served_by");
-                let reads = references(filter.raw());
+                // `plugin.issuer == null` only keeps jobs out.
+                let reads = references(&NOT_A_JOB.replace_all(filter.raw(), "true"));
                 let reads = |key: &str| reads.iter().any(|k| k == key);
                 let issuers = &fleet.fleet.issuers;
                 if reads("plugin.issuer") || reads("plugin.subject") {
@@ -105,11 +114,12 @@ pub(super) fn validate_trust(report: &mut ValidationReport, fleet: &FleetConfig)
                             &location,
                             "names a job or service account, and only enrolled hosts can serve a terraform target; select them with `plugin.host`, `plugin.tags` or `plugin.labels`",
                         );
-                    } else if !literals(filter.raw()).iter().any(|subject| {
-                        issuers
-                            .keys()
-                            .any(|issuer| admits_workload(filter, issuer, subject))
-                    }) && !filter.raw().to_ascii_lowercase().contains(" matches ")
+                    } else if issuers.keys().any(|issuer| admits_anyone(filter, issuer))
+                        || !literals(filter.raw()).iter().any(|subject| {
+                            issuers
+                                .keys()
+                                .any(|issuer| admits_workload(filter, issuer, subject))
+                        }) && !filter.raw().to_ascii_lowercase().contains(" matches ")
                     {
                         report.error(
                             None,
@@ -242,6 +252,21 @@ fleet:
     #[case::served_by_an_issuer_nobody_declares(
         "{ driver: nomad, served_by: 'plugin.issuer == \"k3s\" && plugin.subject == \"default/buckle\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }",
         1,
+        0
+    )]
+    #[case::served_by_whatever_has_a_slash(
+        "{ driver: nomad, served_by: 'plugin.issuer == \"nomad\" && plugin.subject contains \"/\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }",
+        1,
+        0
+    )]
+    #[case::served_by_any_match(
+        "{ driver: nomad, served_by: 'plugin.issuer == \"nomad\" && plugin.subject matches \".*\"' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }",
+        1,
+        0
+    )]
+    #[case::served_by_hosts_and_no_job(
+        "{ driver: nomad, served_by: 'plugin.host != \"edge\" && plugin.issuer == null' }\n  issuers: { nomad: { jwks: 'http://nomad:4646/jwks' } }",
+        0,
         0
     )]
     #[case::terraform_served_by_a_job(

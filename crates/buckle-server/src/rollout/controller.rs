@@ -1207,21 +1207,26 @@ fn run_span(id: &str, revision: &str, traceparent: Option<&str>) -> Span {
 
 /// The row of this server's own placement, now healthy, when `record` is the
 /// rollout that upgraded the server from 2.x: everything else in it had
-/// finished, and that row was being applied when the new server started.
-/// No newer server can read its revision, so none could plan it again to
-/// confirm.
+/// finished or waits for a target that is not there (the server's own row
+/// starts only then), and that row was being applied when the new server
+/// started. No newer server can read its revision, so none could plan it
+/// again to confirm, or the rest of it later.
 fn upgraded_by(
     record: &RolloutRecord,
     hosts: &mut [RolloutHostRecord],
     own: Option<&OwnPlacement>,
     now: DateTime<Utc>,
-) -> Option<RolloutHostRecord> {
+) -> Option<Vec<RolloutHostRecord>> {
     let own = own?;
     let is_own = |h: &RolloutHostRecord| h.host == own.target && h.workload == own.workload;
     let done = |h: &RolloutHostRecord| {
         matches!(
             h.state,
-            HostPhase::Healthy | HostPhase::Skipped | HostPhase::Missed
+            HostPhase::Healthy
+                | HostPhase::Skipped
+                | HostPhase::Missed
+                | HostPhase::PlanPending
+                | HostPhase::Planned
         )
     };
     if record.is_terminal() || !hosts.iter().all(|h| is_own(h) || done(h)) {
@@ -1233,7 +1238,15 @@ fn upgraded_by(
     row.state = HostPhase::Healthy;
     row.runtime.applied = true;
     row.updated_at = now;
-    Some(row.clone())
+    let mut settled = vec![row.clone()];
+    for row in hosts {
+        if matches!(row.state, HostPhase::PlanPending | HostPhase::Planned) {
+            row.state = HostPhase::Missed;
+            row.updated_at = now;
+            settled.push(row.clone());
+        }
+    }
+    Some(settled)
 }
 
 impl Controller {
@@ -1304,7 +1317,7 @@ impl Controller {
         replay.sort_by_key(|(_, id, _)| *id);
         let now = deps.clock.now();
         let mut live = Vec::new();
-        let mut unloadable: Vec<(RolloutRecord, Option<RolloutHostRecord>, NewAudit)> = Vec::new();
+        let mut unloadable: Vec<(RolloutRecord, Vec<RolloutHostRecord>, NewAudit)> = Vec::new();
         let mut stable = stable;
         for (mut record, mut hosts, approvals) in records {
             let revision = match deps.revisions.load(&record.revision).await {
@@ -1374,7 +1387,7 @@ impl Controller {
                         detail: Some(serde_json::json!({"from": from, "to": to})),
                         trace_id: record.runtime.trace_id.clone(),
                     };
-                    unloadable.push((record, own, audit));
+                    unloadable.push((record, own.unwrap_or_default(), audit));
                     continue;
                 }
             };
@@ -1421,7 +1434,7 @@ impl Controller {
                 .transaction(move |db| {
                     for (r, own, a) in &unloadable {
                         db.rollouts().save(r)?;
-                        if let Some(h) = own {
+                        for h in own {
                             db.rollouts().save_host(h)?;
                         }
                         db.audit().add(a)?;
@@ -6253,14 +6266,17 @@ impl Controller {
             .await
             .ok()
             .flatten();
-        if let Some(applied) = applied
-            && let Ok(was) = self.revisions.load(&applied).await
-        {
-            for own in gone.iter().filter_map(|name| declared(&was, name)?) {
-                approval = approval.stricter(own);
-            }
+        let Some(applied) = applied else {
+            return approval;
+        };
+        match self.revisions.load(&applied).await {
+            Ok(was) => gone
+                .iter()
+                .filter_map(|name| declared(&was, name)?)
+                .fold(approval, ApprovalPolicy::stricter),
+            // What they asked for cannot be read any more: ask.
+            Err(_) => ApprovalPolicy::Required,
         }
-        approval
     }
 
     /// The modules a successful run changed, from its outcome; from older

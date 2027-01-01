@@ -65,7 +65,12 @@ impl std::fmt::Display for TargetKind {
 pub const VERIFIED_TAGS_FACT: &str = "tailscale.tags";
 
 static QUOTED: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r#""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'"#).expect("static regex compiles")
+    // A raw string first (`r"…"`, `r#"…"#`, `r##"…"##`), whose text has no
+    // escapes; its `r` is no word of the selector.
+    regex::Regex::new(
+        r###"(?s)\br##"(?P<raw2>.*?)"##|\br#"(?P<raw1>.*?)"#|\br"(?P<raw0>[^"]*)"|"(?P<double>(?:[^"\\]|\\.)*)"|'(?P<single>(?:[^'\\]|\\.)*)'"###,
+    )
+    .expect("static regex compiles")
 });
 static KEY_REF: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"\b[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_/:-]+)+")
@@ -119,8 +124,9 @@ fn bare_words(raw: &str) -> Vec<String> {
 /// The text literals of a selector, without their quotes.
 pub(crate) fn literals(raw: &str) -> Vec<String> {
     QUOTED
-        .find_iter(raw)
-        .map(|m| m.as_str()[1..m.len() - 1].to_owned())
+        .captures_iter(raw)
+        .filter_map(|c| c.iter().skip(1).flatten().next())
+        .map(|m| m.as_str().to_owned())
         .collect()
 }
 
@@ -129,16 +135,30 @@ pub(crate) fn literals(raw: &str) -> Vec<String> {
 /// subject, or the same subject of any issuer, was not written for this one
 /// (`plugin.host != "edge"`) and lets it in by accident.
 pub fn admits_workload(served_by: &crate::Filter, issuer: &str, subject: &str) -> bool {
-    const NOBODY: &str = "\u{0}";
-    let takes = |issuer: &str, subject: &str| {
-        PluginIdentity {
-            issuer: Some(issuer.to_owned()),
-            subject: Some(subject.to_owned()),
-            ..Default::default()
-        }
-        .matches(served_by)
+    takes(served_by, issuer, subject)
+        && !admits_anyone(served_by, issuer)
+        && !takes(served_by, NOBODY, subject)
+}
+
+/// Whether `served_by` takes subjects of `issuer` that nobody can have named
+/// in it, of each form that there is.
+pub(crate) fn admits_anyone(served_by: &crate::Filter, issuer: &str) -> bool {
+    [NOBODY, "\u{0}/\u{0}", "system:serviceaccount:\u{0}:\u{0}"]
+        .iter()
+        .any(|subject| takes(served_by, issuer, subject))
+}
+
+/// A name that no issuer, job or account has.
+const NOBODY: &str = "\u{0}";
+
+/// What `filter` itself says of `subject` of `issuer`.
+fn takes(filter: &crate::Filter, issuer: &str, subject: &str) -> bool {
+    let plugin = PluginIdentity {
+        issuer: Some(issuer.to_owned()),
+        subject: Some(subject.to_owned()),
+        ..Default::default()
     };
-    takes(issuer, subject) && !takes(issuer, NOBODY) && !takes(NOBODY, subject)
+    filter.matches(&plugin).unwrap_or(false)
 }
 
 /// What a selector decides, and so what it may read.
@@ -749,9 +769,15 @@ pub struct PluginIdentity {
 
 impl PluginIdentity {
     /// Whether `filter` lets this plugin in. One that cannot be evaluated
-    /// does not.
+    /// does not. A plugin known by its token alone has to be meant
+    /// ([`admits_workload`]), unless `filter` is for everyone (`true`).
     pub fn matches(&self, filter: &crate::Filter) -> bool {
-        filter.matches(self).unwrap_or(false)
+        match (&self.issuer, &self.subject) {
+            (Some(issuer), Some(subject)) if !references(filter.raw()).is_empty() => {
+                admits_workload(filter, issuer, subject)
+            }
+            _ => filter.matches(self).unwrap_or(false),
+        }
     }
 }
 
@@ -903,6 +929,10 @@ mod tests {
         "!(target.groups contains \"x\") && target.id in [\"a b\"] && target.facts.n > 1.5 && true",
         None
     )]
+    #[case::raw_strings(
+        r##"target.id matches r"^pi-\d+$" || target.id == r#"a "b" c"#"##,
+        None
+    )]
     #[case::trust_only("plugin.host == \"a\"", Some("only `served_by`"))]
     fn a_selector_says_which_of_its_names_are_wrong(
         #[case] raw: &str,
@@ -936,6 +966,30 @@ mod tests {
             None => assert_eq!(found, Vec::<String>::new()),
             Some(text) => assert!(found[0].contains(text), "{found:?}"),
         }
+    }
+
+    /// A plugin known by its token alone is let in where it is named, not
+    /// where a selector about hosts happens to hold for it.
+    #[rstest]
+    #[case::named("plugin.issuer == \"k3s\" && plugin.subject == \"ns/job\"", true)]
+    #[case::beside_a_host(
+        "plugin.host == \"a\" || (plugin.issuer == \"k3s\" && plugin.subject == \"ns/job\")",
+        true
+    )]
+    #[case::a_namespace("plugin.issuer == \"k3s\" && plugin.subject like \"ns/*\"", true)]
+    #[case::for_everyone("true", true)]
+    #[case::not_a_host("plugin.host != \"edge\"", false)]
+    #[case::the_whole_issuer("plugin.issuer == \"k3s\"", false)]
+    #[case::any_issuer("plugin.subject == \"ns/job\"", false)]
+    #[case::any_subject("plugin.issuer == \"k3s\" && plugin.subject like \"*/*\"", false)]
+    fn a_job_is_let_in_only_by_name(#[case] filter: &str, #[case] admitted: bool) {
+        let job = PluginIdentity {
+            issuer: Some("k3s".into()),
+            subject: Some("ns/job".into()),
+            ..Default::default()
+        };
+        let filter = crate::Filter::new(filter).unwrap();
+        assert_eq!(job.matches(&filter), admitted);
     }
 
     #[test]

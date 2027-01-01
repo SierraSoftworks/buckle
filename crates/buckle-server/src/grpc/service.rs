@@ -2553,7 +2553,16 @@ impl Fleet for FleetService {
             self.audit_entry(denied(reason.clone())).await;
             return Err(Status::not_found(reason));
         };
-        if let Err(reason) = trust.authorise(&ctx, &trusted, purpose) {
+        // One inside a cluster speaks for that cluster and its parts only.
+        let elsewhere = record
+            .executor_of()
+            .filter(|own| *own != trust.target && *own != trust.cluster)
+            .map(|own| format!("{host} is the executor inside {own}"));
+        let refused = match elsewhere {
+            Some(reason) => Err(reason),
+            None => trust.authorise(&ctx, &trusted, purpose),
+        };
+        if let Err(reason) = refused {
             self.audit_entry(denied(reason.clone())).await;
             return Err(Status::permission_denied(reason));
         }

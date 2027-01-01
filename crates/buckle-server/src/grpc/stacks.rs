@@ -148,7 +148,11 @@ impl FleetService {
             Some(stack) => {
                 let runner = &stack.config.runner;
                 match loaded.fleet.fleet.runners.get(runner) {
-                    Some(decl) if decl.served_by.as_ref().is_some_and(|f| trusted.matches(f)) => {
+                    // Only an enrolled host runs stacks, as when one is chosen.
+                    Some(decl)
+                        if record.executor_of().is_none()
+                            && decl.served_by.as_ref().is_some_and(|f| trusted.matches(f)) =>
+                    {
                         return Ok((loaded, trusted));
                     }
                     _ => format!("the `served_by` of the target {runner} does not select the host"),

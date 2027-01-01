@@ -1262,13 +1262,22 @@ async fn a_units_approval_holds_beside_the_phases(
 }
 
 /// Removing a unit is a change to it too: the `approval` it had when it was
-/// last applied holds for that.
+/// last applied holds for that, and when that revision is not there to say,
+/// someone decides.
+#[rstest::rstest]
+#[case::it_asked("approval: required\n", false, true)]
+#[case::it_did_not("", false, false)]
+#[case::nobody_can_tell("", true, true)]
 #[tokio::test(start_paused = true)]
-async fn removing_a_unit_waits_for_the_approval_it_asked_for() {
+async fn removing_a_unit_waits_for_the_approval_it_asked_for(
+    #[case] unit: &str,
+    #[case] lost: bool,
+    #[case] asks: bool,
+) {
     let mut h = Harness::new().await;
     let phases = "  phases:\n    - { name: all, select: 'true' }\n";
     let other = ("host/other/unit.yaml", "");
-    let web = ("host/web/unit.yaml", "approval: required\n");
+    let web = ("host/web/unit.yaml", unit);
     h.revision_with("r1", phases, "", &[web, other]).await;
     h.revision_with("r2", phases, "", &[other]).await;
     h.enrol("a", "web").await;
@@ -1277,10 +1286,18 @@ async fn removing_a_unit_waits_for_the_approval_it_asked_for() {
         .call(|db| db.hosts().set_applied_revision("a", "r1"))
         .await
         .unwrap();
+    if lost {
+        std::fs::remove_dir_all(h.revisions.dir("r1")).unwrap();
+        h.restart_with_fresh_cache().await;
+    }
     h.connect("a", Some("r1"));
     let id = h.start("r2").await;
-    h.wait_state(&id, RolloutState::AwaitingApproval).await;
-    assert!(h.applies().is_empty());
+    if asks {
+        h.wait_state(&id, RolloutState::AwaitingApproval).await;
+        assert!(h.applies().is_empty());
+    } else {
+        h.wait_state(&id, RolloutState::Completed).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -7573,6 +7590,8 @@ enum Restarted {
 #[tokio::test(start_paused = true)]
 async fn the_upgrade_from_2x_ends_its_own_rollout(#[case] others: bool) {
     let mut h = self_hosted().await;
+    // A host that is switched off for the whole upgrade.
+    h.enrol("printer", "web").await;
     let silent = if others { "postgres" } else { "app" };
     h.script("n1", |s| s.silent_workload = Some(silent.into()));
     h.connect("n1", None);
@@ -7594,6 +7613,7 @@ async fn the_upgrade_from_2x_ends_its_own_rollout(#[case] others: bool) {
     } else {
         assert_eq!((r.state, reason.as_str()), (RolloutState::Completed, ""));
         assert_eq!(placement(&rows, CLUSTER, "app").state, HostPhase::Healthy);
+        assert_eq!(host(&rows, "printer").state, HostPhase::Missed);
         let stable = h
             .store
             .call(|db| db.kv().get(crate::store::kv::keys::STABLE_REVISION))

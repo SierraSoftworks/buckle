@@ -245,7 +245,7 @@ impl Controller {
             Some((hosts, limit)) => (
                 targets
                     .iter()
-                    .filter(|(h, _)| h.kind == TargetKind::Host)
+                    .filter(|(h, _)| h.kind == TargetKind::Host && h.executor_of().is_none())
                     .filter(|(h, _)| {
                         crate::fleet::trust_context(h, &revision.fleet).matches(&hosts)
                     })
