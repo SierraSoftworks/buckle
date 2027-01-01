@@ -81,7 +81,7 @@ pub(super) fn refusal(root: &Path, fleet: &str) -> Option<crate::Error> {
             out.trim_end()
         ),
         &[
-            "Move it in one commit, as https://buckle.sierrasoftworks.com/guides/upgrading describes, and run `buckle validate` again.",
+            "Move it in one commit, as https://buckle.sierrasoftworks.com/operations/upgrading.html#from-2-x-to-3-0 describes, and run `buckle validate` again.",
         ],
     ))
 }

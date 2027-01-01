@@ -397,7 +397,7 @@ fn parse<S: for<'de> Deserialize<'de> + Default>(
 ) -> crate::Result<Unit<S>> {
     let empty = serde_yaml::from_str(yaml).is_ok_and(|v: serde_yaml::Value| v.is_null());
     serde_yaml::from_str(if empty { "{}" } else { yaml }).map_err(|e| {
-        let text = e.to_string();
+        let text = brief(&e.to_string());
         let moved = text.split_once("unknown field `").and_then(|(_, rest)| {
             let key = rest.split('`').next()?;
             Some(format!("`{key}`: {}", moved_key(key)?))
@@ -407,6 +407,15 @@ fn parse<S: for<'de> Deserialize<'de> + Default>(
             None => refuse(unit, &text),
         }
     })
+}
+
+/// `text` without the advice an error inside it (a selector's) brings along.
+pub(crate) fn brief(text: &str) -> String {
+    let Some((why, advice)) = text.split_once(" (User error)\n") else {
+        return text.to_owned();
+    };
+    let place = advice.rfind(" at line ").map_or("", |i| &advice[i..]);
+    format!("{}{place}", why.trim_end_matches('.'))
 }
 
 fn refuse(unit: &UnitId, why: &str) -> crate::Error {

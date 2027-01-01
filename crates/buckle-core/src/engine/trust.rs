@@ -7,7 +7,7 @@
 
 use super::validate::ValidationReport;
 use crate::model::FleetConfig;
-use crate::selectors::{Labels, PluginIdentity, SelectorUse, selector_problems};
+use crate::selectors::{Labels, PluginIdentity, SelectorUse, references, selector_problems};
 
 /// The agent of an enrolled host, as `fleet`'s trust selectors see it:
 /// `tags` are its verified tags (`None` when the server did not authenticate
@@ -91,11 +91,19 @@ pub(super) fn validate_trust(report: &mut ValidationReport, fleet: &FleetConfig)
         .chain(runners.map(|(name, r)| (name, &r.served_by)));
     for (name, served_by) in served {
         match served_by {
-            Some(filter) => selector(
-                report,
-                format!("buckle.yaml fleet.targets.{name}.served_by"),
-                filter.raw(),
-            ),
+            Some(filter) => {
+                let location = format!("buckle.yaml fleet.targets.{name}.served_by");
+                let reads = references(filter.raw());
+                let reads = |key: &str| reads.iter().any(|k| k == key);
+                if reads("plugin.issuer") && !reads("plugin.subject") {
+                    report.error(
+                        None,
+                        &location,
+                        "takes every job or service account of an issuer, so whatever runs there could serve this target; read `plugin.subject` too, as in `plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"`",
+                    );
+                }
+                selector(report, location, filter.raw());
+            }
             None => report.error(
                 None,
                 format!("buckle.yaml fleet.targets.{name}"),
@@ -186,6 +194,16 @@ fleet:
     #[case::served_by_an_agents_label(
         "{ driver: nomad, served_by: 'plugin.labels.role == \"steward\"' }",
         1,
+        0
+    )]
+    #[case::served_by_a_whole_issuer(
+        "{ driver: nomad, served_by: 'plugin.issuer == \"nomad\"' }",
+        1,
+        0
+    )]
+    #[case::served_by_one_job(
+        "{ driver: nomad, served_by: 'plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"' }",
+        0,
         0
     )]
     #[case::audience_of_a_cluster(

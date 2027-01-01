@@ -301,10 +301,6 @@ fn summary(d: &StackDetail, host: Option<buckle_api::HostSummary>, now: DateTime
     if !s.info.description.is_empty() {
         rows.insert(0, ("Stack", html! { { s.info.description.clone() } }));
     }
-    if !s.info.tags.is_empty() {
-        let tags = html! { <>{ for s.info.tags.iter().map(|t| html! { <Badge>{ t.clone() }</Badge> }) }</> };
-        rows.push(("Tags", tags));
-    }
     facts_list(rows)
 }
 

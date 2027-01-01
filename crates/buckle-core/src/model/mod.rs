@@ -85,8 +85,12 @@ pub const CONFIG_VERSION: u32 = 3;
 
 impl FleetConfig {
     pub fn parse(yaml: &str) -> crate::Result<Self> {
-        use crate::error::HumanizableResult;
-        let raw: RawFleetConfig = serde_yaml::from_str(yaml).to_human_error()?;
+        let raw: RawFleetConfig = serde_yaml::from_str(yaml).map_err(|e| {
+            crate::error::user(
+                format!("buckle.yaml is not valid: {}.", unit::brief(&e.to_string())),
+                &["Fix the file and run `buckle validate` again."],
+            )
+        })?;
         if raw.version != CONFIG_VERSION {
             return Err(crate::error::user(
                 format!(
@@ -94,7 +98,7 @@ impl FleetConfig {
                     raw.version
                 ),
                 &[
-                    "Move the repository to the new layout and set `version: 3` in buckle.yaml: see https://buckle.sierrasoftworks.com/guides/upgrading.",
+                    "Move the repository to the new layout and set `version: 3` in buckle.yaml: see https://buckle.sierrasoftworks.com/operations/upgrading.html#from-2-x-to-3-0.",
                 ],
             ));
         }
