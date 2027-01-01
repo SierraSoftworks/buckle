@@ -709,7 +709,7 @@ impl crate::health::HealthCheck for FilterCheck {
 
 crate::register_health!(FilterCheck);
 
-/// Mounts `host.facts.test.counter.value` from the fake file `/facts/counter`.
+/// Mounts `target.facts.test.counter.value` from the fake file `/facts/counter`.
 struct CounterFacts;
 
 #[async_trait]
@@ -727,7 +727,7 @@ impl crate::facts::FactProvider for CounterFacts {
 
 crate::register_facts!(CounterFacts);
 
-/// Mounts `host.facts.test.imds.provider` from `/facts/imds`; fails while that
+/// Mounts `target.facts.test.imds.provider` from `/facts/imds`; fails while that
 /// file says `fail` (an IMDS endpoint timing out).
 struct ImdsFacts;
 

@@ -35,7 +35,7 @@ host stands and why, and click it to open the host.
 
 <Screenshot name="overview-fleet" alt="The fleet map: one block per host, grouped by rollout stage" />
 
-**Suspended** follows while any module or workload is [suspended](./hosts.md#suspending-a-module-or-a-workload):
+**Suspended** follows while any unit is [suspended](./hosts.md#suspending-a-unit):
 what, where, why and since when, with those due a review first.
 
 The bell at the top right of every page counts what needs attention: registrations waiting for

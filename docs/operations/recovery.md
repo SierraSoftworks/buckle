@@ -41,7 +41,7 @@ can be fixed without releasing the rest. It never proceeds under an operator's p
 
 With `on_failure: pause` (the default), a phase that exceeds `max_failures` pauses the rollout.
 So does one where nothing can start any more because what remains
-[needs](./rollouts.md#order-inside-a-phase) a failed target, or runs a module or workload that
+[needs](./rollouts.md#order-inside-a-phase) a failed target, or runs a unit or workload that
 failed more often than its own `max_failures` allows; the pause names the target and the failure.
 Fix the cause, then **Retry** from the split button: every failed host is re-planned, and the
 rollout carries on in the same phase once its failures are cleared.
@@ -65,7 +65,7 @@ Rolling back is applying: resources the new revision added are removed, and chan
 packages go back to the stable revision's. A task that cannot be undone (a package upgrade with a
 schema migration, a deleted file) goes back only as far as its kind can, and the plan says so.
 With `on_failure: rollback` the server rolls back by itself instead of pausing. Terraform
-[stacks](../modules/stacks.md#when-something-goes-wrong) are left as they are.
+[stacks](../units/terraform.md#when-something-goes-wrong) are left as they are.
 
 ## Undoing a finished revision
 
@@ -88,7 +88,7 @@ An agent whose apply cuts it off from the server (it was connected before the ap
 session for `local_rollback.after`, default 5 minutes, and its required checks are failing)
 re-applies the cached stable revision on its own and reports the rollback when it reconnects. A
 server outage alone never triggers it, and while the server is reachable the agent never decides
-alone. See [The fleet](../modules/fleet.md#rollout) to tune or disable it.
+alone. See [The fleet](../units/fleet.md#rollout) to tune or disable it.
 
 ## On the host
 
@@ -96,6 +96,6 @@ When the UI is not enough, the host's own view:
 
 ```sh
 buckle status                      # the last apply, every step and error
-buckle health                      # run the applied modules' checks now
+buckle health                      # run the applied units' checks now
 journalctl -u buckle-agent -e      # the agent's log
 ```

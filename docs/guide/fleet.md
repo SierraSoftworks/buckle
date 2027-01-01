@@ -24,7 +24,7 @@ for a minimal one) and add a rollout policy to `buckle.yaml`:
 rollout:
   phases:
     - name: canary
-      select: 'host.labels.canary == true'
+      select: 'target.labels.canary == true'
       approval: required      # a person approves the plan before these hosts change
       bake: 10m
     - name: fleet
@@ -33,7 +33,7 @@ rollout:
 ```
 
 Without `phases`, one implicit phase covers every host, one at a time. The full policy is described
-in [The fleet](../modules/fleet.md#rollout).
+in [The fleet](../units/fleet.md#rollout).
 
 Run `buckle validate` in CI on every pull request: the server rejects a revision whose files do not
 parse, but `validate` also checks task kinds, handler references and, given `--facts` files, dry

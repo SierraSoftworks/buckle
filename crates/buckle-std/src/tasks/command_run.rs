@@ -34,7 +34,7 @@ use tracing::instrument;
 ///     remove: ["rm", "-f", "/var/lib/app/initialised"]   # cleanup when the task leaves the config
 ///     capture: redacted                      # redacted (default) | always | never
 ///     identity:                              # a cluster credential in the environment
-///       cluster: home-nomad                  # a fleet.clusters target
+///       cluster: home-nomad                  # an entry of fleet.targets
 ///       purpose: drain                       # read | deploy | drain (default)
 ///       env: NOMAD_TOKEN                     # the variable it is passed in (default)
 /// ```
@@ -147,7 +147,7 @@ pub struct Spec {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
-    /// The cluster target, as `fleet.clusters` names it.
+    /// The cluster target, as `fleet.targets` names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<String>,
     /// Instead of `cluster`: an entry of `fleet.identities`, whose token is

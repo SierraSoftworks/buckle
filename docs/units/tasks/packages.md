@@ -1,6 +1,6 @@
 # Packages
 
-The `apt.*` tasks manage Debian and Ubuntu packages. They share the `apt` lock, so two modules
+The `apt.*` tasks manage Debian and Ubuntu packages. They share the `apt` lock, so two units
 installing packages take turns while their other tasks run in parallel. Without `apt-get` (a
 minimal container, another distribution) they plan as blocked rather than failing.
 
@@ -12,7 +12,7 @@ Add a repository as a deb822 `.sources` file, with its signing key.
 - apt.repository:
     name: hashicorp
     uri: https://apt.releases.hashicorp.com
-    suites: ['{{ host.facts.os.codename }}']
+    suites: ['{{ target.facts.os.codename }}']
     components: [main]
     signed_by: { url: https://apt.releases.hashicorp.com/gpg }       # an ASCII-armoured key
   tags: [network]
@@ -21,10 +21,10 @@ Add a repository as a deb822 `.sources` file, with its signing key.
 ```yaml
 - apt.repository:
     name: tailscale
-    uri: 'https://pkgs.tailscale.com/stable/{{ host.facts.os.id }}'
-    suites: ['{{ host.facts.os.codename }}']
+    uri: 'https://pkgs.tailscale.com/stable/{{ target.facts.os.id }}'
+    suites: ['{{ target.facts.os.codename }}']
     signed_by:
-      keyring_url: 'https://pkgs.tailscale.com/stable/{{ host.facts.os.id }}/{{ host.facts.os.codename }}.noarmor.gpg'
+      keyring_url: 'https://pkgs.tailscale.com/stable/{{ target.facts.os.id }}/{{ target.facts.os.codename }}.noarmor.gpg'
 ```
 
 ```yaml
@@ -62,7 +62,7 @@ Install, pin, upgrade or remove packages.
 ```yaml
 - apt.package:
     names: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin]
-  removal: leave          # keep Docker installed even if this module stops applying
+  removal: keep          # keep Docker installed even if this unit stops applying
 ```
 
 ```yaml
@@ -88,20 +88,21 @@ Refresh the package index when it is older than `max_age`.
 
 <KindReference registry="tasks" kind="apt.update" />
 
-Put it first in a baseline module; `apt.repository` already updates after adding a repository.
+Put it first in a baseline unit; `apt.repository` already updates after adding a repository.
 
 ## apt.upgrade
 
-Upgrade every upgradable package. Meant for [`actions:`](../README.md#actions), where an operator
+Upgrade every upgradable package. Meant for [`actions:`](../host.md#actions), where an operator
 runs it on demand or across the fleet; as a task it would upgrade on every apply.
 
 ```yaml
-actions:
-  upgrade:
-    apt.upgrade: { autoremove: true }
-    notify: [reboot-if-required]
-handlers:
-  reboot-if-required: { system.reboot: { only_if: "test -f /run/reboot-required" } }
+spec:
+  actions:
+    upgrade:
+      apt.upgrade: { autoremove: true }
+      notify: [reboot-if-required]
+  handlers:
+    reboot-if-required: { system.reboot: { only_if: "test -f /run/reboot-required" } }
 ```
 
 <KindReference registry="tasks" kind="apt.upgrade" />

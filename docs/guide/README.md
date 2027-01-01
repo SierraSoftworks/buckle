@@ -20,7 +20,7 @@ approvals and a view of the whole fleet (see [Server and agents](./fleet.md)).
 ### Configuration repository
 
 A directory (usually a Git repository) holding `buckle.yaml`, the fleet definition, and a
-`modules/` directory with one sub-directory per module.
+folder per driver with one sub-folder per unit.
 
 <FileTree>
 
@@ -28,32 +28,35 @@ A directory (usually a Git repository) holding `buckle.yaml`, the fleet definiti
     - buckle.yaml
     - vars/
         - defaults.yaml
-    - modules/
+    - host/
         - nomad/
-            - module.yaml
-            - files/
-                - nomad.hcl.j2
+            - unit.yaml
+            - nomad.hcl.j2
+    - nomad/
+        - grafana/
+            - unit.yaml
+            - grafana.nomad.hcl
 
 </FileTree>
 
 Hosts are never listed by name. They describe themselves with **labels** (set when the agent is
 installed, or by an operator in the UI) and **facts** (discovered by the agent: OS, architecture,
 cloud provider, Tailscale identity and more). `buckle.yaml` derives **groups** from those, and every
-module decides which hosts it applies to with a `when` expression. See [The fleet](../modules/fleet.md).
+unit decides which hosts it applies to with a `when` expression. See [The fleet](../units/fleet.md).
 
-### Modules and tasks
+### Units and tasks
 
-A [module](../modules/README.md) is one concern (Docker, SSH hardening, a firewall) made of an
+A [unit](../units/README.md) is one concern (Docker, SSH hardening, a firewall) made of an
 ordered list of **tasks**, the **handlers** they notify, and the **health checks** that prove it
-works. Each task is one of thirty typed [task kinds](../modules/tasks/README.md), such as
+works. Each task is one of thirty typed [task kinds](../units/tasks/README.md), such as
 `apt.package`, `file.template` or `systemd.unit`.
 
 ### Plan, then apply
 
 Every run starts with a plan: a read-only pass that compares each task with the host and records a
 diff. Applying runs only the steps that changed, fires the handlers they notified, then runs the
-module's health checks. Anything Buckle applied earlier that is no longer in the configuration is
-**removed**, unless the task says `removal: leave`.
+unit's health checks. Anything Buckle applied earlier that is no longer in the configuration is
+**removed**, unless the task says `removal: keep`.
 
 ### Revisions and rollouts
 
@@ -67,4 +70,4 @@ the one a rollback returns to. See [Rolling out changes](../operations/rollouts.
 
 - [Install Buckle](./installation.md).
 - Configure [a standalone host](./standalone.md), or [a fleet with a server](./fleet.md).
-- Browse the [task reference](../modules/tasks/README.md).
+- Browse the [task reference](../units/tasks/README.md).

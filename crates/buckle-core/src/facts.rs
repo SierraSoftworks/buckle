@@ -1,5 +1,5 @@
 //! Fact providers describe the host. Each provider owns a subtree of the facts
-//! document mounted at `host.facts.<NAME>`. A failing provider never aborts a
+//! document mounted at `target.facts.<NAME>`. A failing provider never aborts a
 //! run: it keeps its last good value, is marked stale, and is retried on the
 //! next collection. A provider that has never produced a value is
 //! *unavailable*; selectors that read its facts are uncertain, and the planner
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 #[async_trait]
 pub trait FactProvider: Send + Sync + 'static {
-    /// Mount point under `host.facts`, e.g. `os`, `tailscale`, `cloud.oci` (dots nest).
+    /// Mount point under `target.facts`, e.g. `os`, `tailscale`, `cloud.oci` (dots nest).
     const NAME: &'static str;
     const TTL: Duration = Duration::from_secs(300);
     const PLATFORMS: Platforms = Platforms::ALL;
@@ -140,7 +140,7 @@ impl Facts {
             .map(String::as_str)
     }
 
-    /// Whether the dotted fact path `path` (below `host.facts.`) lies under
+    /// Whether the dotted fact path `path` (below `target.facts.`) lies under
     /// an unavailable provider, compared case-insensitively.
     pub fn is_unavailable_path(&self, path: &str) -> bool {
         let path = path.to_ascii_lowercase();
@@ -320,7 +320,7 @@ mod tests {
     use crate::testing::{CxBuilder, FakeSystem};
     use std::path::Path;
 
-    /// Mounts `host.facts.test.flaky_facts` from `/facts/flaky`; fails while
+    /// Mounts `target.facts.test.flaky_facts` from `/facts/flaky`; fails while
     /// that file says `fail`.
     struct FlakyFacts;
 

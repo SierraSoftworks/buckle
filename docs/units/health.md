@@ -1,8 +1,8 @@
 # Health checks
 
-A module's `health` checks answer one question: *did my change break the thing I changed?* They
-are deliberately shallow (is the unit up, does the API answer) and they gate rollouts: a required
-check that keeps failing after a host applies pauses the rollout and rolls the module back.
+A unit's `health` checks answer one question: *did my change break the thing I changed?* They
+are deliberately shallow (is the service up, does the API answer) and they gate rollouts: a required
+check that keeps failing after a host applies pauses the rollout and rolls the unit back.
 
 ```yaml
 health:
@@ -20,7 +20,7 @@ Each check is one kind key plus:
 
 | Key | Default | Description |
 |---|---|---|
-| `name` | the kind | Unique within the module; how the check appears in the UI and in waivers (`module/name`). |
+| `name` | the kind | Unique within the unit; how the check appears in the UI and in waivers (`unit/name`). |
 | `interval` | `30s` | How often the check repeats while a host bakes. |
 | `timeout` | `10s` | A check that takes longer fails. |
 | `required` | `true` | `false` makes the check informational: it reports but never fails a run. |
@@ -34,13 +34,13 @@ scrubbed of secret values before they leave the host.
 | Moment | Why |
 |---|---|
 | **Baseline**, before a host's wave | A host that is already unhealthy is held for an operator instead of being blamed for the change (`rollout.health.baseline`). |
-| **After apply** | Each module's checks run as soon as it and its handlers finish, so a failure is attributed to the module that caused it. |
-| **Bake** | The checks repeat every `interval` for the `bake` of the modules the run changed (one reading when none sets one). A run that changed nothing does not bake. The phase's `bake` then holds the next phase that long after the phase's last apply. |
+| **After apply** | Each unit's checks run as soon as it and its handlers finish, so a failure is attributed to the unit that caused it. |
+| **Bake** | The checks repeat every `interval` for the `bake` of the units the run changed (one reading when none sets one). A run that changed nothing does not bake. The phase's `bake` then holds the next phase that long after the phase's last apply. |
 | **Before the next phase** | Every host this rollout already updated is checked again; a regression pauses the rollout before the next phase starts. |
 | **Each drift pass** | Every 15 minutes by default, giving the Overview a current reading between rollouts. |
 
 Only what the rollout touches gates it. A target whose plan changes nothing skips its baseline and
-the pre-phase gate, and a cluster is checked only on the workloads its plan changes, so a workload
+the pre-phase gate, and a cluster is checked only on the units its plan changes, so one
 already failing that the rollout leaves alone does not hold it.
 
 A failing required check only counts once it has failed continuously for `rollout.settle`
@@ -82,7 +82,7 @@ Check that a port accepts connections.
 
 ## systemd
 
-Check that a unit is active (or inactive), and with `min_uptime` that it has stayed up, which
+Check that a systemd unit is active (or inactive), and with `min_uptime` that it has stayed up, which
 catches a service stuck in a restart loop.
 
 ```yaml
@@ -118,15 +118,15 @@ fact makes a comparison false, so the check fails.
 
 ```yaml
 - name: disk-space
-  filter: { expr: 'host.facts.hardware.disk.root.free_percent > 10' }
+  filter: { expr: 'target.facts.hardware.disk.root.free_percent > 10' }
 - name: eligible
-  filter: { expr: 'host.facts.nomad.eligibility == "eligible"' }
+  filter: { expr: 'target.facts.nomad.eligibility == "eligible"' }
 ```
 
 <KindReference registry="health" kind="filter" />
 
-It reads the facts the agent already has. Declare `facts.provides` on the module so the provider
-is refreshed after the module applies (otherwise facts refresh on their own schedule).
+It reads the facts the agent already has. Declare `facts.provides` on the unit so the provider
+is refreshed after the unit applies (otherwise facts refresh on their own schedule).
 
 ## file
 

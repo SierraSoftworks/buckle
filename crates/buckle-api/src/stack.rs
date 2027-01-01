@@ -1,5 +1,5 @@
 //! Terraform stacks: targets with no host or cluster of their own. A runner
-//! (a host `fleet.runners` selects) plans and applies one, and the server
+//! (a host its target's `served_by` selects) plans and applies one, and the server
 //! keeps its state.
 
 use crate::{DriftItem, HealthSummary, RolloutHost};

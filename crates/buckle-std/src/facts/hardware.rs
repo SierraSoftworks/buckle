@@ -21,7 +21,7 @@ use std::time::Duration;
 /// every disk is also exposed as `disk.<name>.{mount, fstype, total_mb,
 /// free_mb, free_percent}` where `<name>` is `root` for `/` and the mount path
 /// with separators turned into `_` otherwise (`/var/lib/data` is
-/// `var_lib_data`): `host.facts.hardware.disk.root.free_percent < 10`.
+/// `var_lib_data`): `target.facts.hardware.disk.root.free_percent < 10`.
 /// `free_percent` is available space over (used + available), as `df` reports.
 /// Refreshed every five minutes.
 pub struct HardwareFacts;

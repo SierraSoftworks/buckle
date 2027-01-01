@@ -2,7 +2,7 @@
 
 Secret values never appear in a plan, a log, a trace or the UI. They are declared by reference in
 `buckle.yaml`, resolved by the server (or a standalone agent), delivered only to the hosts whose
-modules use them, and shown everywhere else as `«secret:NAME@fingerprint»`.
+units use them, and shown everywhere else as `«secret:NAME@fingerprint»`.
 
 ## Declaring secrets
 
@@ -20,14 +20,14 @@ secrets:
 | `{ env: NAME }` | An environment variable of the resolving process. |
 | `{ exec: [PROGRAM, ARGS…] }` | A command's standard output. Only for programs the server (`secrets.providers.exec.allow`) or a standalone agent (`--allow-secret-exec`) explicitly allows; meant for local development. |
 
-A declaration may add `hosts`, a [trust selector](./fleet.md#trust) capping who may receive the
-secret: a host it does not select is never sent the value, even when a module it runs references
-it (`secrets.NAME.present` is false there, and a task that renders it fails naming the secret). For a cluster's workloads the cap is checked against
-the executor applying them.
+A declaration may add `allow`, a [trust selector](./fleet.md#trust) capping who may receive the
+secret: a host it does not select is never sent the value, even when a unit it runs references
+it (`secrets.NAME.present` is false there, and a task that renders it fails naming the secret). For a unit
+on a cluster the cap is checked against the steward that applies it.
 
 ```yaml
 secrets:
-  EDGE_API_KEY: { env: EDGE_API_KEY, hosts: 'host.labels.zone == "public"' }
+  EDGE_API_KEY: { env: EDGE_API_KEY, allow: 'plugin.labels.zone == "public"' }
 ```
 
 The server restricts what each provider may read; see
@@ -54,14 +54,16 @@ secret anywhere else, including in a `vars` value, is an error at plan time, so 
 through a variable into a field that is shown.
 
 ```yaml
-# modules/tailscale/module.yaml
-- command.run:
-    # The shell expands $TS_AUTHKEY: the key is only ever in the process environment,
-    # never on a command line, in the plan or in the logs.
-    run: 'tailscale up --auth-key="$TS_AUTHKEY" --hostname={{ host.id }}'
-    unless: "tailscale ip -4 >/dev/null 2>&1"
-    env:
-      TS_AUTHKEY: '{{ secrets.TAILSCALE_AUTHKEY }}'
+# host/tailscale/unit.yaml
+spec:
+  tasks:
+    - command.run:
+        # The shell expands $TS_AUTHKEY: the key is only ever in the process environment,
+        # never on a command line, in the plan or in the logs.
+        run: 'tailscale up --auth-key="$TS_AUTHKEY" --hostname={{ target.id }}'
+        unless: "tailscale ip -4 >/dev/null 2>&1"
+        env:
+          TS_AUTHKEY: '{{ secrets.TAILSCALE_AUTHKEY }}'
 ```
 
 ## What you see instead
@@ -82,8 +84,8 @@ step while it runs, unless it sets `capture: always`.
 
 ## Delivery
 
-The server works out which modules each host selects, collects the secrets those modules (and the
-vars overlays that match the host) reference, and sends only those (less any whose `hosts` cap excludes the host), with the revision, over the
+The server works out which units each host selects, collects the secrets those units (and the
+vars overlays that match the host) reference, and sends only those (less any whose `allow` excludes the host), with the revision, over the
 agent's connection. A pending (unapproved) host receives none. Agents cache the stable revision's
 secrets in their state directory (mode 0600) so they can roll back without the server.
 

@@ -29,7 +29,7 @@ Download a single file, verified against a checksum before anything is written.
 
 ## archive.extract
 
-Unpack a `.tar`, `.tar.gz` or `.zip` from a URL, a path on the host, or the module's `files/`.
+Unpack a `.tar`, `.tar.gz` or `.zip` from a URL, a path on the host, or the unit's folder.
 
 ```yaml
 # One task owns the CNI plugin directory. `creates` (relative to dest) keeps plans from
@@ -47,7 +47,7 @@ Unpack a `.tar`, `.tar.gz` or `.zip` from a URL, a path on the host, or the modu
 
 ```yaml
 - archive.extract:
-    src: dashboards.tar.gz            # from the module's files/
+    src: dashboards.tar.gz            # beside unit.yaml
     dest: /var/lib/grafana/dashboards
     strip_components: 1
     include: ["*.json"]

@@ -90,7 +90,7 @@ impl LoadedStack {
                 "The {what} of the stack '{}' could not be rendered.",
                 self.config.name
             ),
-            &["Check the value in the stack's stack.yaml, or in its runner's `env`."],
+            &["Check the value in the stack's unit.yaml, or in its target's `env`."],
         )
     }
 
@@ -277,7 +277,7 @@ mod tests {
     use serde_json::json;
 
     /// The stack `site`, whose `x` is declared as `declaration` and set to
-    /// `value` in `stack.yaml`.
+    /// `value` in `unit.yaml`.
     fn inputs(declaration: &str, value: &str) -> crate::Result<StackInputs> {
         let repo = tempfile::tempdir().unwrap();
         let files = [

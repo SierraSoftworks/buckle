@@ -188,7 +188,7 @@ pub struct Step {
     pub always_runs: bool,
     #[serde(default)]
     pub removal: RemovalPolicy,
-    /// The host values (`host.facts.net.fqdn`) the task's templates emitted
+    /// The host values (`target.facts.net.fqdn`) the task's templates emitted
     /// through expressions, so the fleet view marks only those as fact
     /// placeholders; `None` when the task's renders were not traced. Not
     /// part of the plan's digests.
@@ -360,7 +360,7 @@ pub struct Deferred {
 /// A module whose selection or plan could not be determined on this host: its
 /// `when` could not be evaluated or reads facts a provider failed to collect,
 /// its vars or fields could not be rendered, its directory has no
-/// `module.yaml`, or it needs such a module. An indeterminate module is never
+/// `unit.yaml`, or it needs such a module. An indeterminate module is never
 /// applied and its recorded resources are never treated as orphans, so an
 /// uncertain selection cannot remove anything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -2781,7 +2781,7 @@ impl Shared {
     ///
     /// The server scopes a Welcome's or Assign's bundle with the facts it has
     /// for the host; on a first session, or when facts are stale there, a
-    /// module gated on `host.facts.*` may be left out of the bundle while the
+    /// module gated on `target.facts.*` may be left out of the bundle while the
     /// agent, which has the real facts, selects it. The agent knows exactly
     /// which secrets its selection needs, so it asks for the gap (one call,
     /// only when something is missing) rather than failing the plan with an

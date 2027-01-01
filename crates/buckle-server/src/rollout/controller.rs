@@ -999,7 +999,7 @@ struct Controller {
     /// disconnect timeout the lease moves.
     steward_away: BTreeMap<String, DateTime<Utc>>,
     /// Each cluster target's spec as last loaded (its `executors` and
-    /// `nodes` selectors), for the executor pick and the stage layout.
+    /// `hosts` selectors), for the executor pick and the stage layout.
     clusters: HashMap<String, buckle_api::ClusterSpec>,
     /// Each stack as last loaded, by target id.
     stacks: HashMap<String, KnownStack>,
@@ -2149,6 +2149,8 @@ impl Controller {
                 self.on_confirmation(ri, hi, &plan);
                 continue;
             }
+            let unit_approval = self.unit_approval(ri, hi, &plan);
+            let h = &self.live[ri].hosts[hi];
             // The agent refused an Apply because its fresh plan differs from
             // the approved digest: the fresh plan comes back as a PlanResult
             // whose error starts with "stale plan". The host returns to
@@ -2208,6 +2210,7 @@ impl Controller {
                 h.runtime.plan_removals = Some(plan.removals);
                 h.runtime.destructive = plan.destructive;
                 h.runtime.deferred_modules = plan.deferred_modules.clone();
+                h.runtime.unit_approval = unit_approval;
                 self.touch_host(ri, hi);
                 if !forced && !from.is_empty() && from != plan.digest {
                     let key = self.row_key(ri, hi);
@@ -2277,6 +2280,7 @@ impl Controller {
                 h.runtime.plan_removals = Some(plan.removals);
                 h.runtime.destructive = plan.destructive;
                 h.runtime.deferred_modules = plan.deferred_modules.clone();
+                h.runtime.unit_approval = unit_approval;
                 // A new plan: what failed before no longer describes it.
                 h.runtime.failed_checks.clear();
                 h.runtime.failed_module = None;
@@ -6133,6 +6137,29 @@ impl Controller {
         })
     }
 
+    /// The strictest `approval` among the units that `plan` changes. An
+    /// action has none: whoever runs it has asked for it.
+    fn unit_approval(&self, ri: usize, hi: usize, plan: &PlanResult) -> ApprovalPolicy {
+        let live = &self.live[ri];
+        if live.record.runtime.action.is_some() {
+            return ApprovalPolicy::Auto;
+        }
+        let kind = live.hosts[hi].runtime.kind;
+        serde_json::from_slice(&plan.plan_json)
+            .map(|plan| bake::planned(&plan))
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|name| match kind {
+                TargetKind::Host => live.revision.module(name)?.config.approval,
+                TargetKind::Cluster | TargetKind::Workload => {
+                    live.revision.workload(name)?.config.approval
+                }
+                // Its row carries its own.
+                TargetKind::Stack => None,
+            })
+            .fold(ApprovalPolicy::Auto, ApprovalPolicy::stricter)
+    }
+
     /// The modules a successful run changed, from its outcome; from older
     /// agents' results, nothing when it counted no changes, else what the
     /// plan expected.
@@ -9717,7 +9744,7 @@ impl Controller {
             return Err(CommandError::conflict(
                 format!("'{host}' cannot speak for '{target}' now."),
                 &[
-                    "The host must be connected and active, run an agent with a lane per target, and match the cluster's `executors` selector.",
+                    "The host must be connected and active, run an agent with a lane per target, and match the cluster's `served_by` selector.",
                 ],
             ));
         }

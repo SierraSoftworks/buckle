@@ -230,7 +230,7 @@ pub struct HostDetail {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workloads: Vec<crate::WorkloadView>,
     /// For a cluster: the host agents able to speak for it (run its
-    /// workloads and operations), active hosts its `executors` selector
+    /// workloads and operations), active hosts its `served_by` selector
     /// matches or its in-cluster executors, sorted. Empty for a host.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub executors: Vec<String>,

@@ -9,14 +9,14 @@ use serde::{Deserialize, Serialize};
 
 /// Evaluates a filt-rs expression against the host's facts, labels and vars.
 ///
-/// The expression sees the same context as a unit `when:`: `host.id`,
-/// `host.labels.*`, `host.groups`, `host.facts.*` and `vars.*`. It passes when
+/// The expression sees the same context as a unit `when:`: `target.id`,
+/// `target.labels.*`, `target.groups`, `target.facts.*` and `vars.*`. It passes when
 /// the expression is true and fails when it is false. Use it for conditions
-/// such as `host.facts.hardware.disk.root.free_percent > 10`; facts cannot be
+/// such as `target.facts.hardware.disk.root.free_percent > 10`; facts cannot be
 /// indexed, so providers expose flat keys for exactly this. A fact that is
 /// missing (its provider returned `null`, or failed without ever producing a
 /// value) makes comparisons false, so the check fails; guard with
-/// `host.facts.x != null && ...` if absence should pass. A provider that fails
+/// `target.facts.x != null && ...` if absence should pass. A provider that fails
 /// after an earlier success keeps its last good value.
 ///
 /// The check reads the facts already in the context, it does not collect
@@ -31,7 +31,7 @@ pub struct FilterCheck;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
-    /// The filt-rs expression, e.g. `host.facts.hardware.disk.root.free_percent > 10`.
+    /// The filt-rs expression, e.g. `target.facts.hardware.disk.root.free_percent > 10`.
     pub expr: String,
 }
 

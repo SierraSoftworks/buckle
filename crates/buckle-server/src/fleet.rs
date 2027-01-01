@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 /// Converts string labels into selector values: `true`/`false` become
 /// booleans and canonical numbers become numbers, as they would in YAML, so
-/// `host.labels.canary == true` works for a label set to `"true"`. The same
+/// `target.labels.canary == true` works for a label set to `"true"`. The same
 /// helper types the agent's labels, so both sides select alike.
 pub fn labels_to_core(labels: &BTreeMap<String, String>) -> Labels {
     buckle_core::selectors::typed_labels(labels)

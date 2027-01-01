@@ -13,7 +13,7 @@ you set it.
 ```
 
 ```yaml
-# A unit whose file this module writes: reload systemd before enabling it.
+# A systemd unit whose file this unit writes: reload systemd before enabling it.
 - file.template:
     src: rustic-backup.timer.j2
     dest: /etc/systemd/system/rustic-backup.timer
@@ -69,11 +69,12 @@ itself is not restarted, so notify a handler.
 
 ## systemd.restart
 
-A handler that restarts a unit. In one module, a restart also covers a reload of the same unit.
+A handler that restarts a unit. In one unit, a restart also covers a reload of the same unit.
 
 ```yaml
-handlers:
-  restart: { systemd.restart: { name: nomad } }
+spec:
+  handlers:
+    restart: { systemd.restart: { name: nomad } }
 ```
 
 <KindReference registry="tasks" kind="systemd.restart" />
@@ -84,19 +85,21 @@ A handler that reloads a unit's configuration, restarting it if it cannot reload
 services where a restart drops connections, such as `ssh`.
 
 ```yaml
-handlers:
-  reload-sshd: { systemd.reload: { name: ssh } }
+spec:
+  handlers:
+    reload-sshd: { systemd.reload: { name: ssh } }
 ```
 
 <KindReference registry="tasks" kind="systemd.reload" />
 
 ## systemd.daemon_reload
 
-A handler that runs `systemctl daemon-reload`, always before the module's restarts and reloads.
+A handler that runs `systemctl daemon-reload`, always before the unit's restarts and reloads.
 
 ```yaml
-handlers:
-  daemon-reload: { systemd.daemon_reload: {} }
+spec:
+  handlers:
+    daemon-reload: { systemd.daemon_reload: {} }
 ```
 
 <KindReference registry="tasks" kind="systemd.daemon_reload" />

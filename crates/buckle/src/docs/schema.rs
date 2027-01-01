@@ -299,7 +299,7 @@ fn text(v: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A value as a reader would write it in `module.yaml`.
+/// A value as a reader would write it in `unit.yaml`.
 fn compact(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),

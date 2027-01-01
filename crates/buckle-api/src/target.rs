@@ -120,7 +120,7 @@ impl ClusterScope {
     }
 }
 
-/// What makes a target a cluster: the same fields as a `fleet.clusters`
+/// What makes a target a cluster: the same fields as a `fleet.targets`
 /// entry in `buckle.yaml`, so a declared cluster and one created through
 /// `POST /api/v1/targets` are described alike. Selectors are selector text
 /// over `host.*`.
@@ -315,7 +315,7 @@ pub struct WorkloadView {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
-    /// `needs` as written (`postgresql`, `module:nomad`).
+    /// `needs` as written (`nomad/postgresql`, `host/nomad`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
     /// The kinds of its resources, in order (`job`, `volume`, `secret`).

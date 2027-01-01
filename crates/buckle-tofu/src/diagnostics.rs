@@ -98,7 +98,7 @@ impl Diagnostic {
     pub fn error(&self, redactor: &Redactor) -> buckle_core::Error {
         let clean = |text: &str| redactor.redact(text).into_inner();
         let advice = &[
-            "Fix the stack's .tf files or its stack.yaml, or retry if the provider's API was at fault.",
+            "Fix the stack's .tf files or its unit.yaml, or retry if the provider's API was at fault.",
         ];
         if self.detail.is_empty() {
             buckle_core::error::user(clean(&self.headline()), advice)

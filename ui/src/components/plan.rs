@@ -238,7 +238,7 @@ pub fn body(plan: &PlanView) -> Html {
     </> }
 }
 
-pub const DEFERRED_NOTE: &str = "Deferred units marked above were planned ahead of the units they wait on, with facts those have yet to produce shown as «fact:…». If a deferred module's real plan does anything else, the agent leaves it alone and the host asks for approval again.";
+pub const DEFERRED_NOTE: &str = "Deferred units marked above were planned ahead of the units they wait on, with facts those have yet to produce shown as «fact:…». If a deferred unit's real plan does anything else, the agent leaves it alone and the host asks for approval again.";
 
 /// The badge on a deferred module previewed ahead of its providers.
 const DEFERRED_BADGE: &str = "Planned ahead of the units it waits on; applied only if its real plan keeps these resources and actions.";

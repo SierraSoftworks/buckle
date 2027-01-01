@@ -81,12 +81,11 @@ pub enum StackApproval {
 impl StackApproval {
     /// The policy that holds in a phase whose own is `phase`: the stricter.
     pub fn in_phase(self, phase: ApprovalPolicy) -> ApprovalPolicy {
-        match (self, phase) {
-            (StackApproval::Required, _) | (_, ApprovalPolicy::Required) => {
-                ApprovalPolicy::Required
-            }
-            _ => ApprovalPolicy::IfDestructive,
-        }
+        let own = match self {
+            StackApproval::IfDestructive => ApprovalPolicy::IfDestructive,
+            StackApproval::Required => ApprovalPolicy::Required,
+        };
+        own.stricter(phase)
     }
 }
 

@@ -6,17 +6,17 @@ Set a kernel parameter live and persist it. The plan reads the live value from `
 needs no `sysctl` binary.
 
 ```yaml
-name: sysctl
-tasks:
-  - sysctl.param: { name: net.ipv4.ip_forward, value: 1 }
-  - sysctl.param: { name: net.ipv6.conf.all.forwarding, value: 1 }
-  - sysctl.param: { name: net.core.rmem_max, value: 7500000 }        # UDP buffers for QUIC and WireGuard
-  - sysctl.param: { name: fs.inotify.max_user_watches, value: 524288 }
+spec:
+  tasks:
+    - sysctl.param: { name: net.ipv4.ip_forward, value: 1 }
+    - sysctl.param: { name: net.ipv6.conf.all.forwarding, value: 1 }
+    - sysctl.param: { name: net.core.rmem_max, value: 7500000 }        # UDP buffers for QUIC and WireGuard
+    - sysctl.param: { name: fs.inotify.max_user_watches, value: 524288 }
 ```
 
 <KindReference registry="tasks" kind="sysctl.param" />
 
-Every parameter of a module is written to one file, `/etc/sysctl.d/90-buckle-<module>.conf`.
+Every parameter of a unit is written to one file, `/etc/sysctl.d/90-buckle-<unit>.conf`.
 Removal deletes the line (and the file once only comments are left) but cannot know the value to
 restore live, so the setting returns to the kernel default at the next boot.
 
@@ -43,7 +43,7 @@ One resource owns the swap file, its `/etc/fstab` line and whether it is on.
 ## hostname.set
 
 ```yaml
-- hostname.set: { name: '{{ host.id }}' }
+- hostname.set: { name: '{{ target.id }}' }
 ```
 
 <KindReference registry="tasks" kind="hostname.set" />
@@ -73,11 +73,12 @@ dependencies, prefer a systemd timer (a `file.template` unit plus `systemd.unit`
 Reboot the host once the run has finished: usually a handler that boot-time changes notify.
 
 ```yaml
-tasks:
-  - file.line: { path: /boot/firmware/config.txt, line: dtoverlay=rpi-poe-plus }
-    notify: [reboot]
-handlers:
-  reboot: { system.reboot: { delay: 5s, timeout: 10m } }
+spec:
+  tasks:
+    - file.line: { path: /boot/firmware/config.txt, line: dtoverlay=rpi-poe-plus }
+      notify: [reboot]
+  handlers:
+    reboot: { system.reboot: { delay: 5s, timeout: 10m } }
 ```
 
 ```yaml
@@ -86,7 +87,7 @@ handlers:
 
 <KindReference registry="tasks" kind="system.reboot" />
 
-- **After the run, once.** The run finishes every module, handler and removal, then reports with
+- **After the run, once.** The run finishes every unit, handler and removal, then reports with
   the reboot pending; the agent reboots after the server acknowledges it (or a 60s grace when
   offline), plus `delay`. Health checks the run had not reached yet run in the bake instead.
 - **In a rollout.** The host shows as **rebooting**; it bakes once its agent reconnects from a new

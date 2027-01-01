@@ -299,7 +299,7 @@ impl std::fmt::Display for DrainPolicy {
 
 /// One entry of a cluster's `pools`: a pool's name, or a name with the
 /// `when` choosing its hosts. `when` is a trust selector (it reads only
-/// `host.id`, verified tags and reserved labels); without one the entry
+/// `target.id`, verified tags and reserved labels); without one the entry
 /// matches every node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "PoolRepr", into = "PoolRepr")]

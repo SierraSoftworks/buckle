@@ -50,7 +50,7 @@ pub(super) fn endpoint(spec: &TargetSpec) -> buckle_core::Result<Endpoint> {
                 (None, None) => {
                     return Err(buckle_core::error::user(
                         "The cluster declares no `api`, and this executor has no kubeconfig to find it in.",
-                        &["Set the cluster's `api` (https://host:6443) in fleet.clusters."],
+                        &["Set the cluster's `api` (https://host:6443) under its `spec` in fleet.targets."],
                     ));
                 }
             }
@@ -610,7 +610,7 @@ fn kube_removal(removal: WorkloadRemoval) -> buckle_kube::Removal {
     }
 }
 
-/// `workload.yaml`'s resources as Kubernetes objects: manifests read (`.j2`
+/// `unit.yaml`'s resources as Kubernetes objects: manifests read (`.j2`
 /// rendered with the workload's vars) and split into documents, secrets
 /// rendered (with secret values, kept sensitive).
 async fn compile(

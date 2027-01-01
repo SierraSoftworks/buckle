@@ -375,8 +375,8 @@ struct TerraformSpec {
     timeouts: StackTimeouts,
 }
 
-/// What becomes of a key that 2.x wrote in `module.yaml`, `workload.yaml` or
-/// `stack.yaml` and a `unit.yaml` does not take where it stands.
+/// What becomes of a key that 2.x wrote in `unit.yaml`, `unit.yaml` or
+/// `unit.yaml` and a `unit.yaml` does not take where it stands.
 pub(crate) fn moved_key(key: &str) -> Option<&'static str> {
     Some(match key {
         "name" => "remove it, since the folder names the unit",

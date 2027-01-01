@@ -16,7 +16,7 @@ use tracing::instrument;
 ///
 /// ```yaml
 /// - hostname.set:
-///     name: "{{ host.id }}"
+///     name: "{{ target.id }}"
 /// ```
 ///
 /// The plan compares the running (kernel) hostname and `/etc/hostname` (when

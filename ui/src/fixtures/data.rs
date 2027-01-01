@@ -1227,7 +1227,7 @@ fn plan_doc(host: &str, digest: &str, grey: bool, nomad: bool) -> PlanView {
     if nomad {
         modules.push(ModuleView {
             module: "nomad".into(),
-            needs: vec!["host/tailscale".into(), "host/docker".into()],
+            needs: vec!["tailscale".into(), "docker".into()],
             steps: vec![
                 step(
                     "nomad",
@@ -1476,7 +1476,7 @@ fn workload_plan(cluster: &str) -> PlanView {
             },
             ModuleView {
                 module: "atuin".into(),
-                needs: vec!["nomad/postgresql".into()],
+                needs: vec!["postgresql".into()],
                 steps: vec![
                     step(
                         "atuin",

@@ -558,6 +558,17 @@ pub enum ApprovalPolicy {
     IfDestructive,
 }
 
+impl ApprovalPolicy {
+    /// The policy that holds where both apply.
+    pub fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Required, _) | (_, Self::Required) => Self::Required,
+            (Self::IfDestructive, _) | (_, Self::IfDestructive) => Self::IfDestructive,
+            (Self::Auto, Self::Auto) => Self::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhasePolicy {

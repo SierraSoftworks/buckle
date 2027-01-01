@@ -1,7 +1,7 @@
 # Rolling out changes
 
 A commit on the watched branch becomes a **revision**, and a valid revision becomes a **rollout**
-that moves through the phases in `buckle.yaml` ([The fleet](../modules/fleet.md#rollout)).
+that moves through the phases in `buckle.yaml` ([The fleet](../units/fleet.md#rollout)).
 
 ```text
 commit ─▶ revision ─▶ plans ─▶ phase 1 ─gate─▶ phase 2 ─gate─▶ … ─▶ stragglers ─▶ stable
@@ -12,7 +12,7 @@ commit ─▶ revision ─▶ plans ─▶ phase 1 ─gate─▶ phase 2 ─gate
 
 The server sees it within `source.git.poll`, or at once with a webhook to
 `/api/v1/webhooks/source`. **Rollouts** lists every commit it has seen, each with how its rollout is going. A commit whose files do not
-parse, or whose modules, phases, secret references or templates do not check out, is **rejected**
+parse, or whose units, phases, secret references or templates do not check out, is **rejected**
 with the errors, and nothing rolls out.
 
 Operators' [actions](#action-rollouts) stand between the commits, shaped like them, by when they
@@ -43,7 +43,7 @@ a new rollout of the revision the fleet is already on, to correct drift or redo 
 
 Every targeted agent sends a plan, then each phase applies in waves of `parallel` hosts. The
 pipeline shows each phase as a stage of blocks: its hosts first, then its Terraform
-[stacks](../modules/stacks.md), then each cluster's workloads, under a heading. A block shows its
+[stacks](../units/terraform.md), then each cluster's workloads, under a heading. A block shows its
 state alone, whatever it stands for, also when its plan changes nothing or it is a stack with
 nothing new to plan (the stage counts those). One waiting for an earlier step, a need or its
 cluster's steward is hollow and says what it waits for on hover. An approval gate sits before each
@@ -59,7 +59,7 @@ A host's way through a phase:
 | plan pending, planned | The agent has not yet sent its plan, or has. |
 | held | Unhealthy before its wave, with `health.baseline: hold`: waits for an operator to force or skip it. |
 | applying | Applying its plan now. |
-| rebooting | Applied, and rebooting for a [`system.reboot`](../modules/tasks/system.md#system-reboot); fails if not back within its `timeout`. |
+| rebooting | Applied, and rebooting for a [`system.reboot`](../units/tasks/system.md#system-reboot); fails if not back within its `timeout`. |
 | baking | Applied (and back from any reboot); its health checks repeat for its bake (see below). |
 | healthy | Passed its bake. |
 | failed | The apply failed, or a required check failed for longer than `settle`. |
@@ -71,17 +71,17 @@ A phase that exceeds `max_failures` stops according to `rollout.on_failure`; see
 
 ### Placements
 
-A cluster is rolled out one **placement** at a time: each workload the revision selects on it is a
-row of its own (`cluster/workload`), planned, applied and baked on its own through the cluster's
-executor, and placed in the first phase whose selector matches its workload's `labels`
-(`workload.labels.*`, `workload.name`, `workload.tags`) and its cluster (`cluster.*`). A phase
+A cluster is rolled out one **placement** at a time: each unit the revision selects on it, a
+workload, is a row of its own (`cluster/workload`), planned, applied and baked on its own through
+the cluster's steward, and placed in the first phase whose selector matches the unit (`unit.*`) and
+its cluster (`target.*`). A phase
 selecting `'true'` takes the placements no earlier phase named. A workload the cluster's applied
 revision ran that the new revision no longer selects there is a **removal** placement: it removes
 what the workload owned, after the placements that needed it (by the applied revision's `needs`),
 in the latest of their phases. The cluster is on the revision once every placement is
 (`rollout.target.converged`).
 
-While a connected host that could execute for a cluster runs an agent that predates placements,
+While a connected host that could serve a cluster runs an agent that predates placements,
 the cluster is rolled as one row, as before: one plan covering every workload, one apply.
 
 The placement that runs the Buckle server itself is the exception to its labels: it joins the last
@@ -97,47 +97,46 @@ rules) and the targets nothing holds back fill the slots the waiting ones leave.
 
 | A `needs` entry | Waits for |
 |---|---|
-| a module the host runs | nothing in the rollout: the agent orders the host's own modules |
-| a module the host does not run | that module on every host that runs it |
-| `group:NAME` | every member of that fleet [group](../modules/fleet.md#groups), hosts and clusters, fleet-wide. A member never waits for its own group. |
-| `workload:NAME` (on a module) | that workload's placement on the cluster the host is a node of, else on every cluster that runs it |
-| `workload:NAME:CLUSTER` | that one placement |
-| `module:NAME` (on a workload) | that module on the cluster's nodes |
-| `stack:NAME`, or an output of one | that Terraform [stack](../modules/stacks.md#rolling-out), and any `needs` of its own |
-| another workload (on a workload) | its placement on the same cluster; `workload:NAME:CLUSTER` and `group:NAME` reach other clusters |
+| a `host` unit the host runs | nothing in the rollout: the agent orders the host's own units |
+| a `host` unit the host does not run | that unit on every host that runs it |
+| `group:NAME` | every member of that fleet [group](../units/fleet.md#groups), fleet-wide. A member never waits for its own group. |
+| `nomad/NAME` or `kubernetes/NAME` (on a `host` unit) | its placement on the cluster the host is a machine of, else on every cluster that runs it |
+| `nomad/NAME` or `kubernetes/NAME` (on another such unit) | its placement on the same cluster, else on every cluster that runs it |
+| `nomad/NAME@CLUSTER` | that one placement |
+| `host/NAME` (on a unit of a cluster or a `terraform` target) | that unit on the target's own machines, else on every host that runs it |
+| `terraform/NAME`, or an output of one | that [stack](../units/terraform.md#rolling-out) |
 
-A host waits **whole**: all of its modules apply in one run once every need of every module is
+A host waits **whole**: all of its units apply in one run once every need of every unit is
 met. Only a host that a cycle runs through is **split** (two hosts that each serve the other, a
-node whose modules sit on both sides of a workload). Its first run applies every module whose
+node whose units sit on both sides of a cluster's). Its first run applies every unit whose
 needs are met, the rest follow in later runs, and it shows as pending with what it waits for in
-between. A cycle no split resolves (two modules that need each other across hosts) refuses the
+between. A cycle no split resolves (two units that need each other across hosts) refuses the
 rollout, naming the cycle.
 
-**Limits.** `parallel` on a [module](../modules/README.md#module-yaml) or
-[workload](../modules/workloads.md) caps how many targets that run it change at once across the
+**Limits.** `parallel` on a [unit](../units/README.md#unit-yaml) caps how many targets that run it change at once across the
 whole rollout, as a count or a percentage of them, on top of the phase's `parallel`:
 
 ```yaml
-# modules/ceph/module.yaml
+# host/ceph/unit.yaml
 parallel: 1            # one Ceph host at a time, whatever the phase allows
-# modules/k3s-agent/module.yaml
-needs: [base, 'group:k3s-server']
+# host/k3s-agent/unit.yaml
+needs: [host/base, 'group:k3s-server']
 parallel: 50%
 ```
 
-Targets under no limit take the slots a limited module cannot use. Where several could start, the
+Targets under no limit take the slots a limited unit cannot use. Where several could start, the
 one with the longest chain of dependents goes first, then the one whose limit has the longest
 queue. A target whose plan changes nothing counts against no limit.
 
-While a limit is in use, has targets queued or has a failure charged to it, the module or workload
+While a limit is in use, has targets queued or has a failure charged to it, the unit
 says so under **Changes** on the rollout page: how many of its places are in flight, how many a
 failed target holds and how many targets queue behind it. `GET /api/v1/rollouts/{id}` carries the same as `limits`.
 
 **Failures.** A failed target keeps its place in its limits, blocks what needs it, and by default
-stops further targets that run the module or workload that failed (`max_failures: 0`). Raise
-`max_failures` on the module or workload (a count or a percentage of its targets) to let that many
+stops further targets that run the unit or workload that failed (`max_failures: 0`). Raise
+`max_failures` on the unit or workload (a count or a percentage of its targets) to let that many
 fail and the rest carry on; their dependents then miss the phase rather than block. The failure
-is charged to the module whose task or check failed, or to what the plan changed when that cannot
+is charged to the unit whose task or check failed, or to what the plan changed when that cannot
 be told. The phase's own `max_failures` counts every failure as before. When nothing is running
 and what remains waits on a failure, the rollout pauses naming it: retry or skip the failed
 target, then resume. Under `on_failure: continue` the blocked targets miss the phase instead.
@@ -148,7 +147,7 @@ when what it needs is already running (a placement applied and healthy, a host c
 otherwise misses its phase and converges in the stragglers stage. Under
 `rollout.dependencies.across_phases: refuse` the revision is rejected instead, and a target whose
 need turns out not to be running fails. A needed host that is **offline** holds its dependents the
-same way, unless the need names several hosts (a group, a module on other hosts) and at least one
+same way, unless the need names several hosts (a group, a unit on other hosts) and at least one
 of them made it: redundancy is assumed.
 
 Every target is planned when the rollout starts, as a **preview** where it has to wait (later
@@ -156,37 +155,37 @@ phases, anything with a need outside its own host), and planned again when it st
 depends on what came before. The fresh plan is what applies: one matching what the phase's
 approval covered goes ahead, one that changed is marked *changed since preview* (audit
 `rollout.target.plan_drifted`) and needs approval again under `approval: required` (or
-`if_destructive` when destructive); auto phases apply it. A cluster with no free executor at the
+`if_destructive` when destructive); auto phases apply it. A cluster with no free steward at the
 start, or whose preview fails (something it needs provides what the plan reads), stays unplanned
 until it starts. A split host's later runs are planned when they start. A cluster with no
-connected host matching its `executors` selector reads *No agent can run it yet*; it misses its phase
+connected host matching its `served_by` selector reads *No agent can run it yet*; it misses its phase
 after the disconnect grace, like an offline host, and converges in the stragglers stage once one
 appears.
 
-Agents older than the release that added `group:` needs cannot plan a revision whose modules use
-them, or need a module their host does not run; such a host fails with a note to upgrade its
+Agents older than the release that added `group:` needs cannot plan a revision whose units use
+them, or need a unit their host does not run; such a host fails with a note to upgrade its
 agent. Upgrade the fleet's agents one revision before the first such `needs`.
 
 ## 3. Review and approve
 
 A phase with `approval: required` (or `if_destructive`, when a plan removes or deletes something)
-waits at its gate. The rollout's **Changes** section lists the modules, workloads and stacks it changes, each
+waits at its gate. The rollout's **Changes** section lists the units, workloads and stacks it changes, each
 with how far it is and what it waits on. Open one to see:
 
 - **What changes**: each resource it changes, with its diff, and what the plan warns of. A failure
   comes first, with what it stops and a **Retry**. Where a template put a host value that differs per
-  host, it reads as a placeholder such as `«fact:host.id»`; hover it for the hosts' values. A stack
+  host, it reads as a placeholder such as `«fact:target.id»`; hover it for the hosts' values. A stack
   lists the resources it creates, updates, replaces and deletes, by address.
 - **Progress**: how far each target is through those changes, and its health. Open one to see
   where each resource stands.
 - **In the pipeline**: its targets stand out from the rest.
 
-<Screenshot name="rollout-changes" alt="The Changes section: the modules and workloads that change with their progress, and beside them the open one with its failure and diffs" />
+<Screenshot name="rollout-changes" alt="The Changes section: the units that change with their progress, and beside them the open one with its failure and diffs" />
 
 Hover a block in the pipeline for one target: why it stands where it does, how far it is through what
 it changes, and its actions. Click it to open its timeline and run report under **Changes**.
 
-<Screenshot name="rollout-card" alt="A failed host's card beside its stage in the pipeline: the error, what to fix, its modules and its actions" />
+<Screenshot name="rollout-card" alt="A failed host's card beside its stage in the pipeline: the error, what to fix, its units and its actions" />
 
 Secrets never appear in a plan: a rotated secret shows as a token such as
 `«secret:nomad_server@3f9a»`, and a template that uses it as the lines it changes.
@@ -220,26 +219,26 @@ Two independent bakes follow an apply:
   target passes the health gate.
 
 ```yaml
-# modules/nomad/module.yaml
+# host/nomad/unit.yaml
 bake: 15m   # a run that changed nomad bakes for 15m
 ```
 
 | The run changed | The target bakes for |
 |---|---|
 | nothing | no time: it is healthy as soon as its result arrives |
-| modules (or a workload) without their own `bake` | one health reading after the apply |
-| a module with a `bake` | the longest such `bake` (the row names the module) |
+| units (or a workload) without their own `bake` | one health reading after the apply |
+| a unit with a `bake` | the longest such `bake` (the row names the unit) |
 
 A failing required check is followed through `settle` either way. So a phase whose targets all come
 out unchanged moves on at once, low-risk changes move through a phase as fast as `parallel`
-allows, and risky modules hold their slots as long as they need while the phase's window soaks the
+allows, and risky units hold their slots as long as they need while the phase's window soaks the
 whole phase. **Expedite all…** in the menu of a baking target ends its phase's window as well as the
 phase's bakes.
 
 ### Draining nodes
 
-On a node of a cluster with [`maintenance`](../modules/fleet.md#node-maintenance), a run that
-disrupts the node (it reboots the host, or changes a module marked `disrupts: node`) goes like
+On a node of a cluster with [`maintenance`](../units/fleet.md#node-maintenance), a run that
+disrupts the node (it reboots the host, or changes a unit marked `disrupts: node`) goes like
 this:
 
 1. **Baseline**: the host's checks are read first, as for any host. A host held at baseline is
@@ -269,11 +268,11 @@ where the node is: `draining`, `drained`, `undraining`, `undrained`, `left_drain
   while the host drained, hand the node back at once; a paused host drains again when it resumes.
 - **One at a time**: the drain is part of the host's run, so it holds the host's `parallel` slot
   from the drain to the undrain, and a phase with `parallel: 1` never has two nodes out at once.
-  `bake` and `settle` work as for any host, while the node is still out; a module's `bake` (or a
+  `bake` and `settle` work as for any host, while the node is still out; a unit's `bake` (or a
   phase's) is no longer needed to keep the next node from going down while this one's work moves
   back, so keep it to what the checks need.
 - **Action rollouts**: an action that reboots (its task is a `system.reboot`, or it notifies a
-  reboot handler) or belongs to a module marked `disrupts: node` drains the node around it the same
+  reboot handler) or belongs to a unit marked `disrupts: node` drains the node around it the same
   way, and so does a schedule rolling it out.
 
 When the last phase completes, the revision is **promoted** to stable: it is what new hosts get and
@@ -298,25 +297,25 @@ available from a paused rollout.
 
 ## Action rollouts
 
-**Run action…** on the Hosts page runs one module's [action](../modules/README.md#actions)
+**Run action…** on the Hosts page runs one unit's [action](../units/host.md#actions)
 across the fleet as a rollout: pick the action, and optionally narrow its hosts with a selector
-(`host.labels.role == "web"`). A workload's actions roll out from the Workloads pages instead: a
+(`target.labels.role == "web"`). A workload's actions roll out from the Workloads pages instead: a
 row's menu on the Workloads list, or the head of the workload's page, runs one across every
 cluster running it (each placement row keeps its own, which runs on that cluster at once). The
 rollout follows the stable revision's phases as a revision's
 would, with the same approvals, waves of `parallel`, baseline and bake checks, failure budgets,
-pause and abort, and reboots. The action's module or workload keeps its `parallel`, `max_failures`
+pause and abort, and reboots. The action's unit or workload keeps its `parallel`, `max_failures`
 and `needs` too ([Order inside a phase](#order-inside-a-phase)): each target runs the action once,
-after what its module needs on other targets, so a nightly reboot under `parallel: 1` takes one
+after what its unit needs on other targets, so a nightly reboot under `parallel: 1` takes one
 Ceph host at a time. Needs that form a cycle are dropped for an action rollout (audit
 `rollout.needs.cycle`) rather than refusing it.
 
 - **Targets**: every active target whose applied revision offers the action and that the selector
   matches, frozen when the rollout starts. Each runs the action from the revision it runs.
 - **Workloads**: a workload's action moves each cluster as that workload's placement, one row per
-  cluster, phased by its `workload.*` and the cluster's `cluster.*` as a revision's placement
+  cluster, phased by `unit.*` and the cluster's `target.*` as a revision's placement
   would be. Through the API (`POST /api/v1/rollouts` with `workload: true`) the selector sees the
-  placement too: `workload.labels.tier == "web"` picks the clusters running such a workload.
+  placement too: `unit.labels.tier == "web"` picks the clusters running such a workload.
 - **Approval**: every target has the same plan (the action), so one approval covers a phase. An
   `if_destructive` phase asks for one when the action is declared with `confirm: true`.
 - **Ending**: the rollout completes without promoting anything, and has no stragglers stage. It
@@ -338,17 +337,17 @@ file's name is the schedule's.
 description: Upgrade the home hosts' packages early every Sunday.
 cron: "0 4 * * SUN"          # five fields, six with seconds, or @daily, @weekly, ...
 timezone: Europe/London       # IANA zone; UTC when absent
-module: packages              # or `workload: grafana` for a workload's action
+unit: host/packages           # or `nomad/grafana`, for one of a workload's actions
 action: upgrade-reboot
-select: 'host.groups contains "home"'   # optional, as Run action…'s selector
+select: 'target.groups contains "home"'   # optional, as Run action…'s selector
 approval: auto                # phases (default) | auto
 window: 2h                    # how late it may start; 1h when absent
 note: Weekly package upgrades # audit note, required for a `confirm: true` action
 ```
 
 - **Revision**: the stable revision's schedules run, so a new or changed one takes effect once
-  its commit has rolled out. Validation checks the expression, the zone, and that the module or
-  workload declares the action.
+  its commit has rolled out. Validation checks the expression, the zone, and that the unit
+  declares the action.
 - **Approval**: `phases` waits wherever a phase asks for approval, as an operator's rollout
   would; `auto` lets every phase go ahead unattended (the commit declaring it is the sign-off).
 - **Busy fleet**: an occurrence that finds a rollout under way waits for it, for up to `window`,

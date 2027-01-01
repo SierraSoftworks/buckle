@@ -5,22 +5,22 @@ lock. Removing a user or group is flagged as needing care in every plan, and onl
 accounts Buckle created.
 
 ```yaml
-name: users
-needs: [packages]                 # sudo and its group come from the packages module
-tasks:
-  - user.group: { name: admin }
-  - user.account:
-      name: alice
-      groups: [admin, sudo]
-      shell: /bin/bash
-      comment: Alice Example
-      password: '{{ secrets.ALICE_PASSWORD_HASH }}'
-  - ssh.authorized_key: { user: alice, key: '{{ vars.users_alice_key }}' }
-  - file.template:
-      src: sudoers-admin.j2
-      dest: /etc/sudoers.d/90-admin
-      mode: "0440"
-      validate: ["visudo", "-cf", "{path}"]
+needs: [host/packages]                 # sudo and its group come from the packages unit
+spec:
+  tasks:
+    - user.group: { name: admin }
+    - user.account:
+        name: alice
+        groups: [admin, sudo]
+        shell: /bin/bash
+        comment: Alice Example
+        password: '{{ secrets.ALICE_PASSWORD_HASH }}'
+    - ssh.authorized_key: { user: alice, key: '{{ vars.users_alice_key }}' }
+    - file.template:
+        src: sudoers-admin.j2
+        dest: /etc/sudoers.d/90-admin
+        mode: "0440"
+        validate: ["visudo", "-cf", "{path}"]
 ```
 
 ## user.group
@@ -43,9 +43,9 @@ tasks:
 ```
 
 ```yaml
-# A service account that outlives this module.
+# A service account that outlives this unit.
 - user.account: { name: ops, uid: 2000, shell: /bin/bash, comment: CI deploys }
-  removal: leave
+  removal: keep
 ```
 
 ```yaml

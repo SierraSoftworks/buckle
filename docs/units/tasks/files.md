@@ -7,7 +7,7 @@ than lost.
 
 ## file.copy
 
-Copy a file from the module's `files/` directory.
+Copy a file from the unit's folder.
 
 ```yaml
 - file.copy:
@@ -29,8 +29,8 @@ Copy a file from the module's `files/` directory.
 
 ## file.template
 
-Render a `.j2` [template](../expressions.md#templates) from the module's `files/` and write it.
-Templates can read `host`, `vars` and `secrets`; a new file whose render used a secret and has no
+Render a `.j2` [template](../expressions.md#templates) from the unit's folder and write it.
+Templates can read `target`, `unit`, `vars` and `secrets`; a new file whose render used a secret and has no
 `mode` is created `0600`.
 
 ```yaml
@@ -48,7 +48,7 @@ Templates can read `host`, `vars` and `secrets`; a new file whose render used a 
     src: conf.d/server.hcl.j2
     dest: /etc/nomad.d/conf.d/server.hcl
     mode: "0640"
-  when: 'host.groups contains "nomad-servers"'
+  when: 'target.groups contains "nomad-servers"'
   notify: [restart]
 ```
 
@@ -66,13 +66,13 @@ Templates can read `host`, `vars` and `secrets`; a new file whose render used a 
 
 ## file.tree
 
-Copy a directory of files from the module's `files/`, as one resource with a diff per file. Files
-Buckle wrote are its own: one dropped from the module is deleted on the next apply (or left, and
+Copy a directory of files from the unit's folder, as one resource with a diff per file. Files
+Buckle wrote are its own: one dropped from the unit is deleted on the next apply (or left, and
 reported, if it was edited by hand since), and directories it created go once they are empty.
 
 ```yaml
 - file.tree:
-    src: compose                 # files/compose/** → /opt/compose/**
+    src: compose                 # compose/** → /opt/compose/**
     dest: /opt/compose
     mode: "0640"
     dir_mode: "0750"
@@ -190,29 +190,29 @@ Own settings and lines in one `[section]` of an INI-style file, such as a Raspbe
 `config.txt`, `php.ini` or a `.conf` with sections. Everything else in the file is left as it is.
 
 ```yaml
-name: raspberry-pi
-tasks:
-  - file.ini:
-      path: /boot/firmware/config.txt
-      section: all
-      settings:                            # one value per key, replaced in place
-        enable_uart: 1
-        dtparam=poe_fan_temp0: 50000       # a key may hold `=` itself
-      lines:                               # repeatable keys, kept as written
-        - dtoverlay=rpi-poe-plus
-        - dtoverlay=pps-gpio,gpiopin=18
-      absent: [dtoverlay=vc4-kms-v3d]      # also matches dtoverlay=vc4-kms-v3d,cma-512
-    when: 'host.facts.hardware.raspberry_pi.version != null'
-    notify: [reboot]
-  - file.ini:
-      path: /boot/firmware/config.txt
-      section: pi5
-      settings: { pciex1_gen: 3 }
-    when: 'host.facts.hardware.raspberry_pi.version != null'
-    notify: [reboot]
+spec:
+  tasks:
+    - file.ini:
+        path: /boot/firmware/config.txt
+        section: all
+        settings:                            # one value per key, replaced in place
+          enable_uart: 1
+          dtparam=poe_fan_temp0: 50000       # a key may hold `=` itself
+        lines:                               # repeatable keys, kept as written
+          - dtoverlay=rpi-poe-plus
+          - dtoverlay=pps-gpio,gpiopin=18
+        absent: [dtoverlay=vc4-kms-v3d]      # also matches dtoverlay=vc4-kms-v3d,cma-512
+      when: 'target.facts.hardware.raspberry_pi.version != null'
+      notify: [reboot]
+    - file.ini:
+        path: /boot/firmware/config.txt
+        section: pi5
+        settings: { pciex1_gen: 3 }
+      when: 'target.facts.hardware.raspberry_pi.version != null'
+      notify: [reboot]
 
-handlers:
-  reboot: { system.reboot: {} }
+  handlers:
+    reboot: { system.reboot: {} }
 ```
 
 ```yaml
@@ -246,7 +246,7 @@ the quoted value of an assignment such as `GRUB_CMDLINE_LINUX` in `/etc/default/
     path: /boot/firmware/cmdline.txt
     present: [cgroup_enable=cpuset, cgroup_enable=memory, cgroup_memory=1]
     absent: [console=serial0]              # also matches console=serial0,115200
-  when: 'host.facts.hardware.raspberry_pi.version != null'
+  when: 'target.facts.hardware.raspberry_pi.version != null'
   notify: [reboot]
 ```
 

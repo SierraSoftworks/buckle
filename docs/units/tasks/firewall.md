@@ -6,30 +6,30 @@ firewall, is **blocked** unless a rule on the host, or a `ufw.rule` earlier in t
 SSH (the ports in `sshd_config`) or a management interface such as `tailscale0` reachable.
 `allow_lockout: true` overrides the guard when you mean it.
 
-A complete firewall module, in the order that keeps a fresh host reachable:
+A complete firewall unit, in the order that keeps a fresh host reachable:
 
 ```yaml
-name: firewall
-when: 'host.facts.os.family == "debian"'
-needs: [tailscale]          # tailscale0 must exist before a rule names it
-tasks:
-  - apt.package: { name: ufw }
+when: 'target.facts.os.family == "debian"'
+needs: [host/tailscale]          # tailscale0 must exist before a rule names it
+spec:
+  tasks:
+    - apt.package: { name: ufw }
 
-  - ufw.default: { direction: incoming, policy: deny }
-  - ufw.default: { direction: outgoing, policy: allow }
+    - ufw.default: { direction: incoming, policy: deny }
+    - ufw.default: { direction: outgoing, policy: allow }
 
-  # Everything that keeps this host reachable comes first...
-  - ufw.rule: { rule: allow, interface: tailscale0, comment: tailnet }
-  - ufw.rule: { rule: allow, to_port: 41641, proto: udp, comment: tailscale direct connections }
-  - ufw.rule:
-      rule: limit
-      to_port: 22
-      proto: tcp
-      from_ip: '{{ vars.firewall_lan_cidr }}'
-      comment: ssh from the LAN, rate limited
+    # Everything that keeps this host reachable comes first...
+    - ufw.rule: { rule: allow, interface: tailscale0, comment: tailnet }
+    - ufw.rule: { rule: allow, to_port: 41641, proto: udp, comment: tailscale direct connections }
+    - ufw.rule:
+        rule: limit
+        to_port: 22
+        proto: tcp
+        from_ip: '{{ vars.firewall_lan_cidr }}'
+        comment: ssh from the LAN, rate limited
 
-  # ...and switching the firewall on is the last task.
-  - ufw.state: { enabled: true, logging: low }
+    # ...and switching the firewall on is the last task.
+    - ufw.state: { enabled: true, logging: low }
 ```
 
 ## ufw.default

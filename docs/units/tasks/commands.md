@@ -24,13 +24,13 @@ either way. The `apt.*`, `systemd.*` and `ufw.*` tasks show their commands' outp
 ```yaml
 # Join the tailnet once. The key only ever exists in the process environment.
 - command.run:
-    run: 'tailscale up --auth-key="$TS_AUTHKEY" --hostname={{ host.id }} --advertise-tags=tag:server'
+    run: 'tailscale up --auth-key="$TS_AUTHKEY" --hostname={{ target.id }} --advertise-tags=tag:server'
     unless: "tailscale ip -4 >/dev/null 2>&1"
     env:
       TS_AUTHKEY: '{{ secrets.TAILSCALE_AUTHKEY }}'
     timeout: 2m
   id: tailscale-up
-  removal: leave
+  removal: keep
   retry: { limit: 3, delay: 10s }
 ```
 
@@ -41,7 +41,7 @@ either way. The `apt.*`, `systemd.*` and `ufw.*` tasks show their commands' outp
     only_if: "mountpoint -q /mnt/backup"
     creates: /mnt/backup/rustic/config
     timeout: 2m
-  removal: leave      # a backup repository is never deleted by a configuration change
+  removal: keep      # a backup repository is never deleted by a configuration change
 ```
 
 ```yaml
@@ -50,7 +50,7 @@ either way. The `apt.*`, `systemd.*` and `ufw.*` tasks show their commands' outp
     unless: >-
       nomad node status -self -json | grep -Eq '"SchedulingEligibility": *"eligible"'
   when: 'vars.nomad_eligible == true'
-  removal: leave
+  removal: keep
 ```
 
 ```yaml
@@ -97,12 +97,12 @@ either way. The `apt.*`, `systemd.*` and `ufw.*` tasks show their commands' outp
 target, which reaches the command and its probes (not `remove`) in `env`. It is handled like a
 secret: never planned, logged or stored, and output is not captured unless `capture: always`.
 
-- **Grant**: `read` and `deploy` go to the cluster's `executors`, `drain` (the default, kept for
-  fleets that still bind it) to its `nodes`; the cluster needs `identity: buckle_jwt` and the
+- **Grant**: `read` and `deploy` go to the hosts that the cluster's `served_by` selects, `drain` (the default, kept for
+  fleets that still bind it) to its `hosts`; the cluster needs `identity: buckle_jwt` and the
   trust setup in [the server docs](../../agent/server.md). To drain or undrain a node, use
   [`cluster.node`](#cluster-node), which needs no credential on the host.
 - **Exchange**: Nomad logs in through the `buckle` auth method at `api`, else `NOMAD_ADDR`, else
-  `http://127.0.0.1:4646`; Kubernetes (`kind: kubernetes`) takes the JWT as a bearer token.
+  `http://127.0.0.1:4646`; Kubernetes takes the JWT as a bearer token.
 - **Audience**: `identity: { audience: NAME }` instead names a
   [`fleet.identities`](../fleet.md#identities) entry; the JWT itself reaches the command, as
   `BUCKLE_IDENTITY` unless `env` names another variable, with no exchange.
@@ -121,19 +121,19 @@ validate` warns when one is missing); one with a `remove` command must have one.
 
 An operation on this host's own node of a cluster, done by the cluster's
 [steward](../fleet.md#stewards). The host holds no cluster credential: it asks the server, the
-server checks that it matches the cluster's `nodes`, and the steward acts on the node named like
+server checks that it is one of the cluster's `hosts`, and the steward acts on the node named like
 the host.
 
 ```yaml
 # Hand the node back after a reboot. Its state is read on every plan, so a drift pass
 # corrects a node it finds out of scheduling; `retry` waits for a client that is still starting.
 - cluster.node: { cluster: home-nomad, op: undrain }
-  when: '!(host.labels.maintenance == true)'
+  when: '!(target.labels.maintenance == true)'
   retry: { limit: 6, delay: 10s }
 
 # Take the node out for maintenance.
 - cluster.node: { cluster: home-nomad, op: drain, deadline: 10m }
-  when: 'host.labels.maintenance == true'
+  when: 'target.labels.maintenance == true'
 
 # A token to join with, for the pool the server picks; skipped once the node has joined.
 - cluster.node:
@@ -151,7 +151,7 @@ the host.
 
 <KindReference registry="tasks" kind="cluster.node" />
 
-- **Who may ask**: a host matching the cluster's `nodes`, for its own node only. Never for a
+- **Who may ask**: one of the cluster's `hosts`, for its own node only. Never for a
   scoped target.
 - **Which node**: the one named like the host (Nomad's `name`, the Kubernetes node name), by a
   name the server verified: the host's id, or on a tailnet its MagicDNS name

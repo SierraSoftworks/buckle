@@ -1,6 +1,6 @@
 //! Nomad task `action` blocks, found in a workload's job specs when its
 //! revision loads: each becomes one of the workload's implicit actions,
-//! named after its block, with nothing written in `workload.yaml`.
+//! named after its block, with nothing written in `unit.yaml`.
 //!
 //! The spec is read as written (HCL2 variables and expressions are left
 //! unevaluated); a spec that does not parse, such as a `.j2` template whose

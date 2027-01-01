@@ -7,57 +7,55 @@ machine or a handful of hosts that each pull their own copy of the configuration
 
 ## 1. Write a configuration
 
-Create a directory with a `buckle.yaml` and one module:
+Create a directory with a `buckle.yaml` and one unit:
 
 <FileTree>
 
 - /srv/buckle-config/
     - buckle.yaml
-    - modules/
+    - host/
         - motd/
-            - module.yaml
-            - files/
-                - motd.j2
+            - unit.yaml
+            - motd.j2
 
 </FileTree>
 
 ```yaml
 # buckle.yaml
-version: 2
+version: 3
 
 fleet:
   groups:
-    workers: 'host.labels.role == "worker"'
+    workers: 'target.labels.role == "worker"'
 ```
 
 ```yaml
-# modules/motd/module.yaml
-name: motd
+# host/motd/unit.yaml
 description: A login banner that names the host and its role.
-when: 'host.groups contains "workers"'
+when: 'target.groups contains "workers"'
 
 vars:
   motd_owner: platform team
 
-tasks:
-  - file.template:
-      src: motd.j2
-      dest: /etc/motd
-      mode: "0644"
-
 health:
   - name: banner
     file: { path: /etc/motd, contains: "Managed by Buckle" }
+spec:
+  tasks:
+    - file.template:
+        src: motd.j2
+        dest: /etc/motd
+        mode: "0644"
 ```
 
 ```jinja
-{# modules/motd/files/motd.j2 #}
-{{ host.id }} ({{ host.labels.role }}) on {{ host.facts.os.pretty_name }}
+{# host/motd/motd.j2 #}
+{{ target.id }} ({{ target.labels.role }}) on {{ target.facts.os.pretty_name }}
 Managed by Buckle for the {{ vars.motd_owner }}.
 ```
 
-The directory name of a module must match its `name`. Module templates live in its `files/`
-directory and end in `.j2`. See [Modules](../modules/README.md) for everything a module can contain.
+A unit is named by its folder (`host/motd`), its files sit beside `unit.yaml`, and templates end in
+`.j2`. See [Units](../units/README.md) for everything a unit can contain.
 
 ## 2. Validate and plan
 
@@ -67,7 +65,7 @@ buckle plan --config /srv/buckle-config --labels role=worker
 ```
 
 `validate` checks the repository without touching the host: unknown fields, task kinds, selectors,
-templates and the module dependency graph. `plan` collects this host's facts and prints what applying
+templates and the unit dependency graph. `plan` collects this host's facts and prints what applying
 would change, without changing anything. It exits `0` when nothing would change and `2` when
 something would, which makes it a useful drift check in CI or cron.
 
@@ -83,7 +81,7 @@ sudo buckle apply --config /srv/buckle-config --labels role=worker
 ```
 
 Apply prints the plan, runs the steps that change something, fires their handlers, and then runs
-each module's health checks (giving a module that changed something up to two minutes for a failing
+each unit's health checks (giving a unit that changed something up to two minutes for a failing
 check to recover). Buckle records what it applied in its state directory
 (`/var/lib/buckle` by default), which is how it can later clean up a task you delete from the
 configuration. `buckle status` shows the last run, and `buckle health` re-runs the checks.
@@ -115,7 +113,7 @@ The agent then:
 
 - applies the directory once a change has settled for two seconds;
 - re-plans every 15 minutes, and corrects anything that drifted (`drift.correct`);
-- runs the health checks of the modules it applied alongside each drift pass.
+- runs the health checks of the units it applied alongside each drift pass.
 
 Keeping the directory current is up to you: a `git pull` from cron, a synced folder, or a deploy
 step. See [The agent](../agent/agent.md) for every `agent.yaml` setting.
@@ -130,9 +128,9 @@ development, allow it explicitly when starting the agent:
 buckle agent --config /etc/buckle/agent.yaml --allow-secret-exec op
 ```
 
-See [Secrets](../modules/secrets.md).
+See [Secrets](../units/secrets.md).
 
 ## Where next
 
 - [Add a server](./fleet.md) to roll changes out across many hosts with approvals and health gates.
-- Learn what a [module](../modules/README.md) can do, and browse the [tasks](../modules/tasks/README.md).
+- Learn what a [unit](../units/README.md) can do, and browse the [tasks](../units/tasks/README.md).

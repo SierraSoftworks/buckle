@@ -129,7 +129,7 @@ impl Source for EmptySource {
 /// the identity itself for the `fleet.identities` entry `target` names.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CredentialRequest {
-    /// The cluster target, as `fleet.clusters` names it; for the purpose
+    /// The cluster target, as `fleet.targets` names it; for the purpose
     /// `audience`, the name of a `fleet.identities` entry.
     pub target: String,
     /// `read`, `deploy`, `drain` or `audience`.
@@ -175,7 +175,7 @@ impl std::fmt::Display for NodeOp {
     }
 }
 
-/// A node operation on `target` (a cluster, as `fleet.clusters` names it).
+/// A node operation on `target` (a cluster, as `fleet.targets` names it).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NodeRequest {
     pub target: String,

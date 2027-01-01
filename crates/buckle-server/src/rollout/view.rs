@@ -48,7 +48,7 @@ pub fn needs_approval(
         },
         Some(stack) if stack.first || host.runtime.removal => ApprovalPolicy::Required,
         Some(stack) => stack.approval.in_phase(phase.approval),
-        None => phase.approval,
+        None => phase.approval.stricter(host.runtime.unit_approval),
     };
     let required = match policy {
         ApprovalPolicy::Auto => false,

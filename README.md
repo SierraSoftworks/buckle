@@ -3,24 +3,24 @@
 **Lightweight fleet configuration with phased, health-gated rollouts.**
 
 Buckle configures a fleet of servers from a Git repository of declarative
-modules. One static binary does everything: it plans and applies locally, runs
+units. One static binary does everything: it plans and applies locally, runs
 as a persistent agent on every host, and runs as the server that watches Git and
 orchestrates rollouts across the fleet with a web UI.
 
 - **Lightweight.** One binary (agent, server and web UI), no interpreter, no
   SSH. Bootstrapping a host is `buckle up --server …`.
-- **Fast.** Modules run as a dependency graph in parallel; plan is a pure read
+- **Fast.** Units run as a dependency graph in parallel; plan is a pure read
   phase (it cannot write to the host) and apply touches only what changed.
 - **Safe to converge.** Thirty typed, idempotent task kinds with plans and diffs;
   everything Buckle applied is cleaned up when it leaves the config (opt out with
-  `removal: leave`); a module whose selection cannot be decided is left alone
+  `removal: keep`); a unit whose selection cannot be decided is left alone
   rather than removed; tools missing on a minimal image make a step *blocked*,
   not an error.
 - **Observable.** One OpenTelemetry trace per rollout spanning the server and
-  every agent, with spans per module, task and health check, and gauges for
+  every agent, with spans per unit, task and health check, and gauges for
   rollout hosts and connected agents.
 - **Operable at scale.** Phased rollouts with approval gates, baseline and bake
-  health checks, failure budgets, automatic pause, module-scoped rollback
+  health checks, failure budgets, automatic pause, unit-scoped rollback
   (also on the agent, if a change cuts it off from the server), drift detection
   and correction so hosts converge instead of accumulating debris.
 
@@ -29,8 +29,9 @@ run the agent and the platform-neutral tasks (files, commands, downloads,
 archives, GitHub releases); `buckle up` installs a service on systemd,
 launchd and the Windows Service Control Manager.
 
-> Buckle 2.0 replaces the 1.x bootstrapper. The configuration format changed
-> completely; `buckle migrate` converts a 1.x package directory.
+> Buckle 3.0 reads a new repository layout, and only that one. `buckle validate`
+> lists what a 2.x repository has to change; see
+> [Upgrading](https://buckle.sierrasoftworks.com/operations/upgrading.html#from-2-x-to-3-0).
 
 ## Installation
 
@@ -50,32 +51,40 @@ buckle.yaml                 fleet: groups, var overlays, secret references, roll
 vars/
   defaults.yaml
   home.yaml
-modules/
+host/                       one folder per driver, one folder per unit
   nomad/
-    module.yaml             when, needs, vars, tasks, handlers, health, removal
-    files/                  static files and Jinja templates (*.j2)
+    unit.yaml               when, needs, vars, health, and the driver's own keys under spec
+    nomad.hcl.j2            static files and Jinja templates (*.j2), beside it
+nomad/
+  grafana/
+    unit.yaml
+    grafana.nomad.hcl
+terraform/
+  dns/
+    unit.yaml
+    main.tf
 ```
 
 ```yaml
-# modules/nomad/module.yaml
-name: nomad
-when: 'host.groups contains "nomad" && host.facts.os.family == "debian"'
-needs: [tailscale, docker]
-tasks:
-  - apt.repository:
-      name: hashicorp
-      uri: https://apt.releases.hashicorp.com
-      suites: ['{{ host.facts.os.codename }}']
-      components: [main]
-      signed_by: { url: https://apt.releases.hashicorp.com/gpg }
-  - apt.package: { name: nomad }
-  - file.template: { src: nomad.hcl.j2, dest: /etc/nomad.d/nomad.hcl, mode: "0640" }
-    notify: [nomad]
-  - systemd.unit: { name: nomad, enabled: true, active: true }
-handlers:
-  nomad: { systemd.restart: { name: nomad } }
+# host/nomad/unit.yaml
+when: 'target.groups contains "nomad" && target.facts.os.family == "debian"'
+needs: [host/tailscale, host/docker]
 health:
   - http: { url: 'http://127.0.0.1:4646/v1/agent/health' }
+spec:
+  tasks:
+    - apt.repository:
+        name: hashicorp
+        uri: https://apt.releases.hashicorp.com
+        suites: ['{{ target.facts.os.codename }}']
+        components: [main]
+        signed_by: { url: https://apt.releases.hashicorp.com/gpg }
+    - apt.package: { name: nomad }
+    - file.template: { src: nomad.hcl.j2, dest: /etc/nomad.d/nomad.hcl, mode: "0640" }
+      notify: [nomad]
+    - systemd.unit: { name: nomad, enabled: true, active: true }
+  handlers:
+    nomad: { systemd.restart: { name: nomad } }
 ```
 
 Conditions (`when`, groups, rollout phases, ACLs) are
@@ -89,10 +98,9 @@ fields) is Jinja via [minijinja](https://github.com/mitsuhiko/minijinja).
 buckle validate --config ./config --facts fixtures/facts/debian-arm64.json --labels role=worker   # check the repo; dry-plan a host from a facts file
 buckle plan  --config ./config --labels role=worker,site=home   # show what would change (exit 0: nothing, 2: changes)
 buckle apply --config ./config --labels role=worker,site=home --yes   # apply it; --yes confirms package, user and group removals
-buckle health --config ./config                                 # run the modules' health checks
+buckle health --config ./config                                 # run the units' health checks
 buckle facts                                                    # print what Buckle knows about this host
 buckle catalog                                                  # every task kind, fact provider and health check, with fields (--json for schemas)
-buckle migrate ./buckle-v1-config ./buckle-v2-config            # convert a Buckle 1.x package directory
 ```
 
 Label values are typed like YAML scalars: `canary=true` is a boolean, `rack=3` a
@@ -128,9 +136,9 @@ Rollouts are described in `buckle.yaml`:
 ```yaml
 rollout:
   phases:
-    - { name: canary, select: 'host.labels.canary == true', parallel: 1, approval: required, bake: 15m }
-    - { name: home,   select: 'host.groups contains "home"',   parallel: 1 }
-    - { name: cloud,  select: 'host.groups contains "cloud"',  parallel: 50%, max_failures: 0 }
+    - { name: canary, select: 'target.labels.canary == true', parallel: 1, approval: required, bake: 15m }
+    - { name: home,   select: 'target.groups contains "home"',   parallel: 1 }
+    - { name: cloud,  select: 'target.groups contains "cloud"',  parallel: 50%, max_failures: 0 }
   on_failure: pause
 ```
 
@@ -144,7 +152,7 @@ Hosts that miss their phase converge afterwards in a virtual stragglers stage.
 
 Secret values never appear in plans, logs, telemetry or the UI. Values are
 resolved by the server from files or environment variables (Nomad `template`
-stanzas work well) and delivered only to the hosts whose modules use them,
+stanzas work well) and delivered only to the hosts whose units use them,
 sealed in a `Secret` type that only file and process-env sinks can open, and
 shown everywhere else as `«secret:name@fingerprint»`. Diffs of files that contain
 secrets compare fingerprints, not values, and command output and health reasons

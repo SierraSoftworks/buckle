@@ -6,7 +6,7 @@
 //! `Unknown { reason }` when the check itself could not run (a missing tool,
 //! an unsupported platform, an invalid expression). Whether a failure stops a
 //! rollout (`required`), how often a check repeats (`interval`) and its
-//! `timeout` belong to the declaration in `module.yaml`, not to the check.
+//! `timeout` belong to the declaration in `unit.yaml`, not to the check.
 
 pub mod command;
 pub mod file;

@@ -79,7 +79,7 @@ pub fn check_spec(
         }
     }
     if spec.cluster.is_none() && spec.executors.is_none() && spec.trust.is_none() {
-        return Err("Nothing may plan or apply there: give `executors`, a selector over `plugin.*`, or the `trust` of an executor inside the cluster.".to_owned());
+        return Err("Nothing may plan or apply there: give `served_by`, a selector over `plugin.*`, or the `trust` of an executor inside the cluster.".to_owned());
     }
     let identity = ClusterIdentity::parse(&spec.identity)
         .map_err(|e| format!("`identity` is not valid: {e}"))?;

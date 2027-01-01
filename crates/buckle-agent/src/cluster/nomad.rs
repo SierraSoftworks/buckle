@@ -1055,12 +1055,12 @@ async fn implicit_namespaces(
 fn implicit_namespace(ns: &str) -> EntitySpec {
     EntitySpec::new(
         EntityKind::Namespace,
-        "workload.yaml namespace",
+        "unit.yaml spec.namespace",
         format!("name = {}\n", serde_json::Value::String(ns.to_owned())),
     )
 }
 
-/// `workload.yaml`'s Nomad keys with its files read, its `.j2` files and
+/// `unit.yaml`'s Nomad keys with its files read, its `.j2` files and
 /// vars rendered and its variable items rendered (with secret values, kept
 /// sensitive).
 async fn compile(

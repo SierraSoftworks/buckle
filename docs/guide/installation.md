@@ -10,9 +10,9 @@ Buckle is one static binary. The same file is the planner, the agent, the server
 | Other Linux | Everything except the `apt.*` tasks. |
 | macOS, Windows | The agent and the platform-neutral tasks: files, commands, downloads, archives and GitHub releases. |
 
-Each task kind lists the platforms it supports in the [task reference](../modules/tasks/README.md).
-Planning a task on a platform it does not support is a plan error for its module, so guard such
-modules with a `when` on `host.facts.os.family`.
+Each task kind lists the platforms it supports in the [task reference](../units/tasks/README.md).
+Planning a task on a platform it does not support is a plan error for its unit, so guard such
+units with a `when` on `target.facts.os.family`.
 
 ## One-line installer
 

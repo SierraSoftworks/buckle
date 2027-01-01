@@ -480,10 +480,10 @@ impl Transport for GrpcTransport {
             .map_err(|status| {
                 let advice: &[&str] = match status.code() {
                     tonic::Code::PermissionDenied | tonic::Code::NotFound if audience => &[
-                        "Check the entry under `fleet.identities` in buckle.yaml and its `allow` selector, which reads only `plugin.host`, verified tags and reserved labels.",
+                        "Check the entry under `fleet.identities` in buckle.yaml and its `allow` selector, which reads only what the server vouches for: `plugin.host`, `plugin.tags`, reserved `plugin.labels`, and `plugin.issuer` and `plugin.subject`.",
                     ],
                     tonic::Code::PermissionDenied | tonic::Code::NotFound => &[
-                        "Check the target's `hosts`, `served_by` and `spec.identity` in buckle.yaml. `served_by` reads only `plugin.host`, verified tags and reserved labels.",
+                        "Check the target's `hosts`, `served_by` and `spec.identity` in buckle.yaml. `served_by` reads only what the server vouches for: `plugin.host`, `plugin.tags`, reserved `plugin.labels`, and `plugin.issuer` and `plugin.subject`.",
                     ],
                     tonic::Code::InvalidArgument if audience => {
                         &["Upgrade the Buckle server; it predates `fleet.identities`."]
@@ -645,7 +645,7 @@ fn stack_error(status: tonic::Status, run: &StackRun) -> buckle_core::Error {
             status,
             format!("The server does not let this host work on the stack {stack}."),
             &[
-                "Check which target the unit's `when` selects and that target's `served_by` in buckle.yaml, which reads only `plugin.host`, verified tags and reserved labels.",
+                "Check which target the unit's `when` selects and that target's `served_by` in buckle.yaml, which reads only what the server vouches for: `plugin.host`, `plugin.tags`, reserved `plugin.labels`, and `plugin.issuer` and `plugin.subject`.",
             ],
         ),
         Code::Unimplemented => buckle_core::error::user(

@@ -161,7 +161,7 @@ struct Harness {
 
 const KEY: [u8; 32] = [9; 32];
 
-/// `buckle.yaml` with the tier groups, `clusters` (a `fleet.clusters` block,
+/// `buckle.yaml` with the tier groups, `clusters` (a `fleet.targets` block,
 /// or empty) and the `rollout` section.
 fn fleet_yaml_with(rollout: &str, clusters: &str) -> String {
     format!(
@@ -1215,6 +1215,47 @@ async fn if_destructive_gates_only_destructive_plans() {
     .await
     .unwrap();
     h.wait_state(&id, RolloutState::Completed).await;
+}
+
+/// A unit's `approval` holds where a plan changes that unit, and the
+/// stricter of it and the phase's wins.
+#[rstest::rstest]
+#[case::required_in_an_auto_phase("required", "auto", &["web"], true)]
+#[case::only_where_the_plan_changes_it("required", "auto", &["other"], false)]
+#[case::only_when_destructive("if_destructive", "auto", &["web"], false)]
+#[case::never_looser_than_the_phase("auto", "required", &["web"], true)]
+#[tokio::test(start_paused = true)]
+async fn a_units_approval_holds_beside_the_phases(
+    #[case] unit: &str,
+    #[case] phase: &str,
+    #[case] changes: &[&str],
+    #[case] asks: bool,
+) {
+    let mut h = Harness::new().await;
+    let phases = format!("  phases:\n    - {{ name: all, select: 'true', approval: {phase} }}\n");
+    h.revision_with(
+        "r1",
+        &phases,
+        "",
+        &[
+            ("host/web/unit.yaml", &format!("approval: {unit}\n")),
+            ("host/other/unit.yaml", ""),
+        ],
+    )
+    .await;
+    h.enrol("a", "web").await;
+    h.script("a", |s| {
+        s.host_changes = Some(changes.iter().map(|c| c.to_string()).collect());
+    });
+    h.connect("a", None);
+    let id = h.start("r1").await;
+    let want = if asks {
+        RolloutState::AwaitingApproval
+    } else {
+        RolloutState::Completed
+    };
+    h.wait_state(&id, want).await;
+    assert_eq!(h.applies().is_empty(), asks);
 }
 
 #[tokio::test(start_paused = true)]

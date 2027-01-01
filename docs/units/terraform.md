@@ -1,62 +1,60 @@
-# Stacks
+# Terraform
 
-A stack is one Terraform root module with one state, in its own directory under `stacks/`. Buckle
-plans and applies it with [OpenTofu](https://opentofu.org) on a host the fleet trusts for it (its
-[runner](./fleet.md#runners)), beside the modules and workloads that depend on what it creates.
+A `terraform` unit is one Terraform root module with one state. Buckle plans and applies it with
+[OpenTofu](https://opentofu.org) on a host that serves its [target](./fleet.md#terraform-spec),
+beside the units that depend on what it creates. The UI calls these units **stacks**.
 
 <FileTree>
 
-- stacks/
+- terraform/
     - grey-site/
-        - stack.yaml
+        - unit.yaml
         - main.tf
         - .terraform.lock.hcl
-- terraform/
-    - record/
-        - main.tf
+    - _shared/
+        - record/
+            - main.tf
 
 </FileTree>
 
-The directory name must equal the stack's `name`: lower-case letters, digits, `-` and `_`. The
-`.tf` files stay an ordinary root module, so editors and `tofu fmt` keep working. Modules that
-several stacks share live in `terraform/` and are used by path
-(`source = "../../terraform/record"`).
-
-::: warning Before the first stack
-Agents older than the version that added `fleet.runners` cannot read a `buckle.yaml` that declares
-it, so upgrade them all first. The server needs somewhere to keep the [state](../agent/server.md#stacks).
-:::
-
-## stack.yaml
+The folder's name is made of lower-case letters, digits, `-` and `_`. The `.tf` files stay an
+ordinary root module, so editors and `tofu fmt` keep working. Modules that several units share live
+in `terraform/_shared/` and are used by path (`source = "../_shared/record"`).
 
 ```yaml
-name: grey-site
+# terraform/grey-site/unit.yaml
 description: DNS for grey.sierrasoftworks.com
-runner: home                      # an entry of fleet.runners
-labels: { tier: infra }           # stack.labels.* in phase selectors and groups
-needs: ['workload:grey']
-vars:                             # the root module's input variables
-  zone_id: '{{ stacks.dns.outputs.zone_ids["sierrasoftworks.com"] }}'
-env:                              # provider credentials
-  CLOUDFLARE_API_TOKEN: '{{ secrets.CLOUDFLARE_DNS_TOKEN }}'
+labels: { tier: infra }
+when: 'target.id == "cloudflare"'     # needed once the fleet has several terraform targets
+needs: [nomad/grey]
+vars:                                 # the root module's input variables
+  zone_id: "{{ units['terraform/dns'].outputs.zone_ids['sierrasoftworks.com'] }}"
 approval: if_destructive
 health:
   - http: { url: 'https://grey.sierrasoftworks.com' }
+spec:
+  env:                                # provider credentials
+    CLOUDFLARE_API_TOKEN: '{{ secrets.CLOUDFLARE_DNS_TOKEN }}'
 ```
 
-| Key | Meaning |
+The [shared keys](./README.md#unit-yaml) work as for any unit, with these differences:
+
+| Key | For a `terraform` unit |
 |---|---|
-| `runner` | **Required.** The [runner](./fleet.md#runners) that plans and applies the stack. |
-| `labels`, `tags` | Read as `stack.labels.*` and `stack.tags` where a rollout phase or a group selects stacks, beside `stack.name`, `stack.runner` and `stack.groups`. A label is a string, number or boolean. |
-| `needs` | What must apply first: another stack (a bare name or `stack:NAME`), `workload:NAME`, `module:NAME` or `group:NAME`. A stack whose [output](#outputs) is read is needed without being listed. Cycles are rejected. |
-| `vars` | The root module's input variables, which may be [templates](./expressions.md#templates) over `stacks`, `secrets`, the fleet's `vars` and `stack`, but not one another. A list or a mapping needs a `type` in the `.tf` files, and one set to `~` keeps its default. Each must be declared by a `variable` block, and each variable without a default must be set here or in a `.tfvars` file. |
-| `env` | Environment of the OpenTofu process, over the runner's. The names Buckle sets itself (`TF_HTTP_*`, `TF_CLI_*`, `TF_DATA_DIR`, `TF_ENCRYPTION`, `TF_WORKSPACE`) and `TF_VAR_*` are rejected. |
+| `when` | Has to select exactly one target, as a root module has one state. |
+| `vars` | The root module's input variables, which may be [templates](./expressions.md#templates) over `units`, `secrets`, the fleet's `vars` and `unit`, but not one another. A list or a mapping needs a `type` in the `.tf` files, and one set to `~` keeps its default. Each must be declared by a `variable` block, and each variable without a default must be set here or in a `.tfvars` file. |
+| `approval` | `if_destructive` (the default) asks when the plan deletes or replaces something, `required` whenever it changes anything. `auto` is refused, since Terraform cannot undo a delete. |
+| `health`, `bake` | [Checks](./health.md) that the host makes once the unit has applied, and how long a rollout watches them after a change. |
+| `drift.every` | How often the unit is compared with what exists (default `24h`). Drift is reported, never corrected. |
+| `removal` | `keep` (the default) leaves the resources alone and archives the state, `purge` destroys them once an operator approves. |
+
+## spec
+
+| Key | Description |
+|---|---|
+| `env` | Environment of the OpenTofu process, over the target's. The names Buckle sets itself (`TF_HTTP_*`, `TF_CLI_*`, `TF_DATA_DIR`, `TF_ENCRYPTION`, `TF_WORKSPACE`) and `TF_VAR_*` are rejected. |
 | `identity.audience` | Has the server sign a token for each run, which `env` reads as `{{ identity.token }}`: see [signing in to a cloud](#signing-in-to-a-cloud). |
-| `approval` | `if_destructive` (default) asks when the plan deletes or replaces something, `required` whenever it changes anything. The stricter of this and the phase's own `approval` holds, so a delete asks even in an `auto` phase. |
-| `health`, `bake` | [Checks](./health.md) the runner makes once the stack has applied, and how long a rollout watches them after a change. |
 | `timeouts` | How long OpenTofu may take: `plan` (default `15m`) and `apply` (default `1h`). |
-| `watch.drift` | How often the stack is compared with what exists (default `24h`). Drift is reported, never corrected. |
-| `removal` | What happens when the stack leaves the repository: `keep` (default) leaves its resources alone and archives the state, `destroy` destroys them once an operator approves. |
 
 `buckle validate` also reads the `.tf` files. It rejects a `backend` or `cloud` block (Buckle keeps
 the state), a `.tfstate` file, a file that does not parse and a shared module that is not in the
@@ -64,22 +62,21 @@ repository, and warns when `.terraform.lock.hcl` is missing.
 
 ## Outputs
 
-`stacks.NAME.outputs.KEY` reads what a stack published when it last applied, in any template of a
-module, a workload or another stack:
+`units['terraform/NAME'].outputs.KEY` reads what a stack published when it last applied, in any
+template of any unit:
 
 ```yaml
 vars:
-  zone_id: '{{ stacks.dns.outputs.zone_id }}'
-  origin:  "{{ stacks['grey-site'].outputs.origin }}"    # a name with a hyphen is quoted
+  zone_id: "{{ units['terraform/dns'].outputs.zone_id }}"
 ```
 
-- **Reading is needing**: the reader waits for the stack as if it listed `stack:NAME` in `needs`.
+- **Reading is needing**: the reader waits for the stack as if it listed `terraform/NAME` in `needs`.
   So that Buckle can tell which stack that is, an output is always named in full: no loop over
-  `stacks`, no name taken from a variable, and none in the fleet's [`vars`](./fleet.md#vars),
+  `units`, no name taken from a variable, and none in the fleet's [`vars`](./fleet.md#vars),
   which have no single reader.
 - **Sensitive outputs are secrets**: one declared `sensitive = true` may be used only where
   [`secrets`](./secrets.md) may, and shows as a fingerprint in plans. It goes to every host whose
-  modules read it: unlike a declared secret, it has no `hosts` to narrow that.
+  units read it: unlike a declared secret, it has no `allow` to narrow that.
 
 ## Signing in to a cloud
 
@@ -87,13 +84,14 @@ A cloud that trusts Buckle's tokens needs no stored credential. The server signs
 once it is told [where to publish its keys](../agent/server.md#stacks):
 
 ```yaml
-identity: { audience: 'api://AzureADTokenExchange' }
-env:
-  ARM_USE_OIDC: "true"
-  ARM_OIDC_TOKEN: '{{ identity.token }}'
-  ARM_CLIENT_ID: 00000000-0000-0000-0000-000000000000
-  ARM_TENANT_ID: 00000000-0000-0000-0000-000000000000
-  ARM_SUBSCRIPTION_ID: 00000000-0000-0000-0000-000000000000
+spec:
+  identity: { audience: 'api://AzureADTokenExchange' }
+  env:
+    ARM_USE_OIDC: "true"
+    ARM_OIDC_TOKEN: '{{ identity.token }}'
+    ARM_CLIENT_ID: 00000000-0000-0000-0000-000000000000
+    ARM_TENANT_ID: 00000000-0000-0000-0000-000000000000
+    ARM_SUBSCRIPTION_ID: 00000000-0000-0000-0000-000000000000
 ```
 
 - **Subject**: `stack:NAME:plan` for a plan or a drift check, and `stack:NAME:apply` for an apply.
@@ -104,27 +102,23 @@ env:
 - **A secret**: it is scrubbed from what a run shows, and only the stack's own `env` may read it.
   Each one is audited (`stack.identity`).
 
-::: warning Upgrade the agents first
-Agents older than the version that added `identity` refuse a repository with a stack that
-declares it.
-:::
-
 ## Rolling out
 
 A stack is a target of its own in a [rollout](../operations/rollouts.md), named `stack:NAME`. It
-joins the first phase that selects it (`stack.*`; `'true'` selects every stack too), and is planned
+joins the first phase that selects it (`target.driver == "terraform"`, `unit.*` or `'true'`), and is planned
 once what it needs has applied. Three things set it apart from a host.
 
 ### When it is planned
 
-Only when something it is given has changed since it last applied: its files, `terraform/`, its
-runner's `env`, the fleet's `vars`, or an output it reads. A new value of a declared secret does not
+Only when something it is given has changed since it last applied: its files, the shared
+ones it uses, its target's `env`, the fleet's `vars`, or an output it reads. A new value of a declared secret does not
 count. A stack that is not planned shows as done in its phase. A
 [re-apply](../operations/rollouts.md#re-apply-the-stable-revision) plans every stack.
 
-A host its runner selects does the work: one that is connected and has OpenTofu. Until there is
+A host that the target's `served_by` selects does the work, its *runner*: one that is connected and
+has OpenTofu. Until there is
 one, the stack says what each host lacks, and misses its phase as an offline host does. The host
-applies nothing of its own meanwhile, and stacks on one runner go up to its `parallel` at a time.
+applies nothing of its own meanwhile, and stacks on one target go up to its `parallel` at a time.
 
 ### What asks for approval
 
@@ -151,20 +145,20 @@ anything in it differs. The rest of the phase does not wait: only what needs the
 ### Removing one
 
 Once a rollout without the stack completes, its state is archived and its resources stay
-(`removal: keep`). With `removal: destroy` the rollout ends with a plan that destroys them, after
+(`removal: keep`). With `removal: purge` the rollout ends with a plan that destroys them, after
 every other target has moved off what the stack provided. Set it, and let it apply, before the
 commit that removes the directory: the last revision the stack applied is what counts. A stack that
 comes back starts with no state.
 
 ### Drift
 
-Every `watch.drift` the runner plans the stack as it was last applied. A difference is shown on the
+Every `drift.every` the runner plans the stack as it was last applied. A difference is shown on the
 stack and nothing is corrected; a re-apply does that, once its plan is approved.
 
 ## In the UI
 
 **Stacks** lists each stack with its [state](../operations/README.md#the-overview) and why: changes
-to approve, who holds its lock, drift, or in sync. Below them are the runners, with what keeps a host from running stacks.
+to approve, who holds its lock, drift, or in sync. Below them are the `terraform` targets, with what keeps a host from running stacks.
 
 <Screenshot name="stacks-list" alt="The Stacks page: each stack with its status, resources and last apply, and the runners below" />
 
@@ -179,7 +173,7 @@ A stack's state is kept by the server, in the [bucket or directory](../agent/ser
 server.yaml names. A runner fetches it for one run at a time and hands back every change.
 
 - **Encrypted on the runner**, with the secret
-  [`fleet.stacks.state_key`](./fleet.md#runners) names, before it leaves the host. The server
+  [`fleet.state.key`](./fleet.md#terraform-spec) names, before it leaves the host. The server
   refuses a state that is not.
 - **One writer**: the server holds a lock for the whole run. A runner that loses its connection
   keeps what OpenTofu wrote on its own disk and hands it over when it returns, and the stack stays
@@ -203,7 +197,7 @@ A runner that is gone for good never hands its lock back. An admin can take it a
 <CliCommand command="stack state push" />
 
 Gives a stack that already exists elsewhere its state, so Buckle carries on with the same
-resources. Run it as root on a host the stack's runner selects, once the stack is in the applied
+resources. Run it as root on a host that serves the stack's target, once the stack is in the applied
 revision:
 
 ```sh

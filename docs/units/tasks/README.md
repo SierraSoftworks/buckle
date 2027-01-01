@@ -4,26 +4,27 @@ A task is one typed, idempotent operation: it plans by comparing what it wants w
 has, applies only when they differ, and knows how to undo itself when it leaves the configuration.
 
 ```yaml
-tasks:
-  - apt.package: { name: nomad, version: '1.9.3-*' }   # the kind, and its fields
-    notify: [restart]                                  # reserved keys beside it
+spec:
+  tasks:
+    - apt.package: { name: nomad, version: '1.9.3-*' }   # the kind, and its fields
+      notify: [restart]                                  # reserved keys beside it
 ```
 
 Every task accepts the reserved keys `id`, `name`, `when`, `notify`, `tags`, `removal` and
-`retry` beside its own fields (see [Modules](../README.md#tasks)). Every spec rejects unknown
+`retry` beside its own fields (see [Hosts](../host.md#tasks)). Every spec rejects unknown
 fields, so a misspelt field is an error naming the task and the field.
 
 The field tables on these pages are generated from the task kinds' own schemas, and each kind's
 badges say which platforms it runs on, which lock it holds (tasks sharing a lock never run at the
-same time, even in different modules), and what happens on removal.
+same time, even in different units), and what happens on removal.
 
 ## Files
 
 | Kind | Use it to |
 |---|---|
-| [`file.copy`](./files.md#file-copy) | Copy a file from the module's `files/`. |
+| [`file.copy`](./files.md#file-copy) | Copy a file from the unit's folder. |
 | [`file.template`](./files.md#file-template) | Render a `.j2` template (secret-aware). |
-| [`file.tree`](./files.md#file-tree) | Copy a directory of files (optionally templated) from the module. |
+| [`file.tree`](./files.md#file-tree) | Copy a directory of files (optionally templated) from the unit. |
 | [`file.directory`](./files.md#file-directory) | Create a directory with an owner and mode. |
 | [`file.symlink`](./files.md#file-symlink) | Point a symlink at a target. |
 | [`file.line`](./files.md#file-line) | Ensure one line in a file someone else owns. |
@@ -37,7 +38,7 @@ same time, even in different modules), and what happens on removal.
 | Kind | Use it to |
 |---|---|
 | [`file.download`](./downloads.md#file-download) | Download a URL, verifying its checksum. |
-| [`archive.extract`](./downloads.md#archive-extract) | Unpack a tar or zip from a URL, the host or the module. |
+| [`archive.extract`](./downloads.md#archive-extract) | Unpack a tar or zip from a URL, the host or the unit. |
 | [`github.release`](./downloads.md#github-release) | Install a binary from a GitHub release, by version and architecture. |
 | [`docker.image`](./downloads.md#docker-image) | Pull a container image. |
 | [`git.repository`](./downloads.md#git-repository) | Clone a git repository and keep it at a branch, tag or commit. |
@@ -55,8 +56,8 @@ same time, even in different modules), and what happens on removal.
 
 | Kind | Use it to |
 |---|---|
-| [`systemd.unit`](./services.md#systemd-unit) | Enable, start, mask a unit. |
-| [`systemd.dropin`](./services.md#systemd-dropin) | Override part of a unit. |
+| [`systemd.unit`](./services.md#systemd-unit) | Enable, start or mask a systemd unit. |
+| [`systemd.dropin`](./services.md#systemd-dropin) | Override part of a systemd unit. |
 | [`systemd.restart`](./services.md#systemd-restart), [`systemd.reload`](./services.md#systemd-reload), [`systemd.daemon_reload`](./services.md#systemd-daemon-reload) | Handlers. |
 
 ## Firewall

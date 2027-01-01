@@ -15,7 +15,7 @@ use std::time::Duration;
 /// `$BUCKLE_STATE_DIR`, default `/var/lib/buckle`) is run with a ten second
 /// timeout and its standard output parsed as JSON. The result is mounted at
 /// `script.<file name>`, so `facts.d/rack` printing `{"id": 7}` is
-/// `host.facts.script.rack.id`. A script that fails, times out or prints
+/// `target.facts.script.rack.id`. A script that fails, times out or prints
 /// something that is not JSON contributes `null` under its name and a warning;
 /// it never stops the other scripts or the run. Non-executable files are
 /// ignored. Refreshed every five minutes.

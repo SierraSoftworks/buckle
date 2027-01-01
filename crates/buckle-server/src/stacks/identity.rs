@@ -207,7 +207,7 @@ impl StackIssuer {
             .ok_or_else(|| {
                 buckle_core::error::user(
                     format!("The `timeouts` of the stack '{}' are too long.", grant.stack),
-                    &["Its run is given a token that lives as long: shorten them in its stack.yaml."],
+                    &["Its run is given a token that lives as long: shorten them in its unit.yaml."],
                 )
             })?;
         let id = uuid::Uuid::new_v4().to_string();

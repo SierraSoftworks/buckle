@@ -66,7 +66,7 @@ pub struct TargetSpec {
     /// The cluster's API; `None`: the executor's local default.
     pub api: Option<String>,
     pub identity: ClusterIdentity,
-    /// Effective labels, for `cluster.labels.*`.
+    /// Effective labels, for `target.labels.*`.
     pub labels: IndexMap<String, String>,
     /// Keys plan fingerprints (the same for every executor of the target).
     pub fingerprints: Arc<InstallKey>,

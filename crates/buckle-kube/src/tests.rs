@@ -71,7 +71,7 @@ fn grafana(image: &str) -> Workload {
         "grafana",
         vec![
             Primitive::Manifest(crate::primitives::ManifestSpec::new(
-                "workload.yaml namespace",
+                "unit.yaml spec.namespace",
                 json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "monitoring"}}),
             )),
             manifest(deployment(image)),

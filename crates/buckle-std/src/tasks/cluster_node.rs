@@ -23,7 +23,7 @@ use std::time::Duration;
 /// ```yaml
 /// - cluster.node: { cluster: nomad, op: undrain }   # eligible again after a reboot
 /// - cluster.node: { cluster: nomad, op: drain, deadline: 10m }
-///   when: 'host.labels.maintenance == true'
+///   when: 'target.labels.maintenance == true'
 /// - cluster.node:
 ///     cluster: nomad
 ///     op: join                                      # a token for the pool the server picks
@@ -50,7 +50,7 @@ pub struct ClusterNode;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
-    /// The cluster this host is a node of, as `fleet.clusters` names it
+    /// The cluster this host is a node of, as `fleet.targets` names it
     /// (never a scoped target).
     pub cluster: String,
     pub op: Op,
