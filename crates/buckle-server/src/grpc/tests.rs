@@ -13,10 +13,12 @@ use crate::store::{NewHost, Store};
 use async_trait::async_trait;
 use buckle_api::HostStatus;
 use buckle_core::secrets::InstallKey;
+use buckle_proto::bridge::{Client, Said, ServerStream};
 use buckle_proto::v1::fleet_client::FleetClient;
 use buckle_proto::v1::{
     AgentMessage, Facts, FetchRevisionRequest, Hello, ServerMessage, agent_message, server_message,
 };
+use futures::StreamExt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -245,26 +247,80 @@ fn hello(host: &str, token: &str, version: &str) -> AgentMessage {
     }
 }
 
+async fn channel(addr: SocketAddr) -> tonic::transport::Channel {
+    tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap()
+}
+
+async fn client(addr: SocketAddr) -> Client {
+    Client::new(channel(addr).await)
+}
+
+/// What the server says in a session, read as it comes, as an agent does.
+struct Inbound(tokio::sync::mpsc::UnboundedReceiver<Result<ServerMessage, tonic::Status>>);
+
+impl Inbound {
+    fn read(mut stream: ServerStream) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let next = tokio::select! {
+                    next = stream.next() => next,
+                    _ = tx.closed() => None,
+                };
+                let Some(next) = next else { break };
+                let _ = tx.send(next);
+            }
+        });
+        Self(rx)
+    }
+
+    async fn message(&mut self) -> Result<Option<ServerMessage>, tonic::Status> {
+        self.0.recv().await.transpose()
+    }
+}
+
+/// A session of `client` that begins with `first`, and the server's answer.
+async fn open_with(
+    client: &Client,
+    first: AgentMessage,
+) -> (
+    tokio::sync::mpsc::Sender<AgentMessage>,
+    Inbound,
+    server_message::Msg,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    tx.send(first).await.unwrap();
+    let request = tonic::Request::new(Box::pin(ReceiverStream::new(rx)) as Said);
+    let mut stream = Inbound::read(match client.session(request).await {
+        Ok(response) => response.into_inner(),
+        Err(status) if status.code() == tonic::Code::Unavailable => {
+            let later = buckle_proto::v1::Rejected {
+                reason: status.message().to_owned(),
+                retry: true,
+            };
+            Box::pin(futures::stream::iter([Ok(ServerMessage {
+                msg: Some(server_message::Msg::Rejected(later)),
+            })]))
+        }
+        Err(status) => panic!("{status:?}"),
+    });
+    let reply = stream.message().await.unwrap().unwrap().msg.unwrap();
+    (tx, stream, reply)
+}
+
 async fn open(
     addr: SocketAddr,
     first: AgentMessage,
 ) -> (
     tokio::sync::mpsc::Sender<AgentMessage>,
-    tonic::Streaming<ServerMessage>,
+    Inbound,
     server_message::Msg,
 ) {
-    let mut client = FleetClient::connect(format!("http://{addr}"))
-        .await
-        .unwrap();
-    let (tx, rx) = tokio::sync::mpsc::channel(16);
-    tx.send(first).await.unwrap();
-    let mut stream = client
-        .session(ReceiverStream::new(rx))
-        .await
-        .unwrap()
-        .into_inner();
-    let reply = stream.message().await.unwrap().unwrap().msg.unwrap();
-    (tx, stream, reply)
+    open_with(&client(addr).await, first).await
 }
 
 fn expect_welcome(m: server_message::Msg) -> buckle_proto::v1::Welcome {
@@ -513,7 +569,7 @@ async fn bootstrap_guesses_are_throttled_per_address() {
 }
 
 #[tokio::test]
-async fn a_stream_that_never_says_hello_is_closed() {
+async fn a_stream_that_never_registers_is_closed() {
     let s = server_with(
         Registration::Auto,
         None,
@@ -524,20 +580,16 @@ async fn a_stream_that_never_says_hello_is_closed() {
         },
     )
     .await;
-    let mut client = FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap();
-    let (_tx, rx) = tokio::sync::mpsc::channel::<AgentMessage>(1);
-    let mut stream = tokio::time::timeout(
+    let (_tx, rx) = tokio::sync::mpsc::channel::<buckle_proto::v3::FromPlugin>(1);
+    let mut plugins = buckle_proto::v3::plugins_client::PluginsClient::new(channel(s.addr).await);
+    let refused = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        client.session(ReceiverStream::new(rx)),
+        plugins.connect(ReceiverStream::new(rx)),
     )
     .await
-    .expect("the server answers without a Hello")
-    .unwrap()
-    .into_inner();
-    let reply = stream.message().await.unwrap().unwrap().msg.unwrap();
-    assert!(expect_rejected(reply).reason.contains("Hello"));
+    .expect("the server answers without a Register")
+    .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
 }
 
 #[tokio::test]
@@ -554,9 +606,7 @@ async fn closing_a_host_ends_its_live_session() {
 }
 
 async fn fetch_revision_code(addr: SocketAddr, token: &str, revision: &str) -> tonic::Code {
-    let mut client = FleetClient::connect(format!("http://{addr}"))
-        .await
-        .unwrap();
+    let client = client(addr).await;
     let mut request = tonic::Request::new(FetchRevisionRequest {
         revision: revision.into(),
     });
@@ -564,7 +614,7 @@ async fn fetch_revision_code(addr: SocketAddr, token: &str, revision: &str) -> t
         .metadata_mut()
         .insert(buckle_proto::TOKEN_METADATA_KEY, token.parse().unwrap());
     match client.fetch_revision(request).await {
-        Ok(mut s) => match s.get_mut().message().await {
+        Ok(mut s) => match s.get_mut().next().await.transpose() {
             Ok(_) => tonic::Code::Ok,
             Err(e) => e.code(),
         },
@@ -797,9 +847,7 @@ async fn revisions_stream_in_chunks_with_total_and_digest() {
         .await
         .unwrap();
 
-    let mut client = FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap();
+    let client = client(s.addr).await;
     let mut request = tonic::Request::new(FetchRevisionRequest {
         revision: "abc".into(),
     });
@@ -810,7 +858,7 @@ async fn revisions_stream_in_chunks_with_total_and_digest() {
     let mut bytes = Vec::new();
     let mut first_total = None;
     let mut last_digest = String::new();
-    while let Some(chunk) = stream.message().await.unwrap() {
+    while let Some(chunk) = stream.next().await.transpose().unwrap() {
         first_total.get_or_insert(chunk.total);
         last_digest = chunk.digest.clone();
         bytes.extend_from_slice(&chunk.data);
@@ -820,16 +868,17 @@ async fn revisions_stream_in_chunks_with_total_and_digest() {
     assert_eq!(buckle_core::Digest::of(&bytes).to_string(), last_digest);
 
     let anonymous = client
-        .fetch_revision(FetchRevisionRequest {
+        .fetch_revision(tonic::Request::new(FetchRevisionRequest {
             revision: "abc".into(),
-        })
+        }))
         .await
-        .unwrap_err();
+        .err()
+        .unwrap();
     assert_eq!(anonymous.code(), tonic::Code::Unauthenticated);
 }
 
 /// The next Ack on `stream`, skipping other messages.
-async fn next_ack(stream: &mut tonic::Streaming<ServerMessage>) -> Vec<u64> {
+async fn next_ack(stream: &mut Inbound) -> Vec<u64> {
     loop {
         let m = tokio::time::timeout(std::time::Duration::from_secs(10), stream.message())
             .await
@@ -1111,13 +1160,7 @@ async fn a_unit_behind_the_watched_revision_has_not_drifted() {
         })
         .await
         .unwrap();
-    let mut again = hello("pi-1", &token, "2.0.0");
-    if let Some(agent_message::Msg::Hello(h)) = &mut again.msg {
-        h.capabilities = ["targets", "workloads", "scopes"]
-            .map(String::from)
-            .to_vec();
-    }
-    let (tx, _stream, reply) = open(s.addr, again).await;
+    let (tx, _stream, reply) = open(s.addr, hello("pi-1", &token, "2.0.0")).await;
     expect_welcome(reply);
 
     let changed = |unit: &str| ModulePlan {
@@ -1682,7 +1725,7 @@ async fn wait_upgrade(
     panic!("{what}: {:?}", s.upgrades.get("pi-1"));
 }
 
-async fn next_upgrade(stream: &mut tonic::Streaming<ServerMessage>) -> buckle_proto::v1::Upgrade {
+async fn next_upgrade(stream: &mut Inbound) -> buckle_proto::v1::Upgrade {
     loop {
         match stream.message().await.unwrap().unwrap().msg {
             Some(server_message::Msg::Upgrade(u)) => return u,
@@ -1690,6 +1733,61 @@ async fn next_upgrade(stream: &mut tonic::Streaming<ServerMessage>) -> buckle_pr
             None => panic!("the stream ended"),
         }
     }
+}
+
+/// An agent of Buckle 2 speaks the protocol of Buckle 2. It is there to be
+/// upgraded: it is told nothing else, and what it says of the host is not
+/// taken for what Buckle 3 would find.
+#[tokio::test]
+async fn an_agent_of_buckle_2_can_only_be_upgraded() {
+    let (s, token) = identity_host(&[("role", "server"), ("nomad", "true")]).await;
+    let connection = || async {
+        s.store
+            .call(|db| db.hosts().get("pi-1"))
+            .await
+            .unwrap()
+            .unwrap()
+            .connection
+    };
+    let mut old = FleetClient::new(channel(s.addr).await);
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    tx.send(hello("pi-1", &token, "2.24.1")).await.unwrap();
+    let stream = old.session(ReceiverStream::new(rx)).await.unwrap();
+    let mut stream = Inbound::read(Box::pin(stream.into_inner()));
+    let welcome = expect_welcome(stream.message().await.unwrap().unwrap().msg.unwrap());
+    assert_eq!(
+        (welcome.stable_revision.as_str(), welcome.secrets),
+        ("", None)
+    );
+    assert_eq!(connection().await, buckle_api::Connection::Outdated);
+
+    tx.send(AgentMessage {
+        msg: Some(agent_message::Msg::Facts(Facts {
+            json: br#"{"os": {"name": "from-2"}}"#.to_vec(),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    s.upgrades
+        .request("pi-1", Some("2.24.1"), None, "ben", chrono::Utc::now())
+        .unwrap();
+    let first = stream.message().await.unwrap().unwrap().msg.unwrap();
+    assert!(
+        matches!(first, server_message::Msg::Upgrade(_)),
+        "{first:?}"
+    );
+    let facts = s
+        .store
+        .call(|db| db.hosts().facts_or_null("pi-1"))
+        .await
+        .unwrap();
+    assert!(!facts.to_string().contains("from-2"), "{facts}");
+    drop((tx, stream));
+
+    let (_tx, _stream, reply) = open(s.addr, hello("pi-1", &token, "3.0.0")).await;
+    assert_eq!(expect_welcome(reply).stable_revision, "abc");
+    assert_eq!(connection().await, buckle_api::Connection::Online);
 }
 
 #[tokio::test]
@@ -1843,9 +1941,7 @@ async fn issue(
     target: &str,
     purpose: buckle_proto::v1::IdentityPurpose,
 ) -> Result<buckle_proto::v1::IssuedIdentity, tonic::Status> {
-    let mut client = FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap();
+    let client = client(s.addr).await;
     let mut request = tonic::Request::new(buckle_proto::v1::IssueIdentityRequest {
         target: target.into(),
         purpose: purpose as i32,
@@ -1882,17 +1978,14 @@ async fn node_operation(
     cluster: &str,
     op: buckle_proto::v1::NodeOp,
 ) -> tonic::Code {
-    let mut client = FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap();
-    let mut request = tonic::Request::new(buckle_proto::v1::NodeOperationRequest {
+    let client = client(s.addr).await;
+    let (_tx, _stream, reply) = open_with(&client, hello("pi-1", token, "2.0.0")).await;
+    expect_welcome(reply);
+    let request = buckle_proto::v1::NodeOperationRequest {
         cluster: cluster.into(),
         op: op as i32,
         ..Default::default()
-    });
-    request
-        .metadata_mut()
-        .insert(buckle_proto::TOKEN_METADATA_KEY, token.parse().unwrap());
+    };
     match client.node_operation(request).await {
         Ok(_) => tonic::Code::Ok,
         Err(status) => status.code(),
@@ -1969,42 +2062,26 @@ async fn a_node_operation_is_answered_by_the_clusters_steward(
         false => identity_host(&labels).await,
     };
     // Reconnecting with the stable revision in place makes it the steward.
-    let mut again = hello(host, &token, "2.0.0");
-    if let Some(agent_message::Msg::Hello(h)) = &mut again.msg {
-        h.capabilities = ["targets", "workloads", "scopes", "node_ops"]
-            .map(String::from)
-            .to_vec();
-    }
-    let (tx, mut stream, reply) = open(s.addr, again).await;
+    let client = client(s.addr).await;
+    let (tx, mut stream, reply) = open_with(&client, hello(host, &token, "2.0.0")).await;
     expect_welcome(reply);
 
-    let asking = {
-        let (addr, token) = (s.addr, token.clone());
-        tokio::spawn(async move {
-            let mut client = FleetClient::connect(format!("http://{addr}"))
-                .await
-                .unwrap();
-            // The lease follows the Welcome; ask until the steward is known.
-            loop {
-                let mut request = tonic::Request::new(buckle_proto::v1::NodeOperationRequest {
-                    cluster: "home-nomad".into(),
-                    op: buckle_proto::v1::NodeOp::Undrain as i32,
-                    ..Default::default()
-                });
-                if !token.is_empty() {
-                    request
-                        .metadata_mut()
-                        .insert(buckle_proto::TOKEN_METADATA_KEY, token.parse().unwrap());
+    let asking = tokio::spawn(async move {
+        // The lease follows the Welcome; ask until the steward is known.
+        loop {
+            let request = buckle_proto::v1::NodeOperationRequest {
+                cluster: "home-nomad".into(),
+                op: buckle_proto::v1::NodeOp::Undrain as i32,
+                ..Default::default()
+            };
+            match client.node_operation(request).await {
+                Err(status) if status.code() == tonic::Code::Unavailable => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await
                 }
-                match client.node_operation(request).await {
-                    Err(status) if status.code() == tonic::Code::Unavailable => {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await
-                    }
-                    other => return other.map(|r| r.into_inner()),
-                }
+                other => return other,
             }
-        })
-    };
+        }
+    });
     let asked = loop {
         let next = tokio::time::timeout(std::time::Duration::from_secs(10), stream.message())
             .await
@@ -2208,15 +2285,15 @@ async fn verified_tags_select_executors_and_travel_in_the_token() {
         .unwrap();
     assert_eq!(record.verified_tags, Some(vec!["tag:buckle".to_owned()]));
 
-    let mut client = FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap();
+    let client = client(s.addr).await;
     let issued = client
-        .issue_identity(buckle_proto::v1::IssueIdentityRequest {
-            target: "tagged-nomad".into(),
-            purpose: buckle_proto::v1::IdentityPurpose::Deploy as i32,
-            ..Default::default()
-        })
+        .issue_identity(tonic::Request::new(
+            buckle_proto::v1::IssueIdentityRequest {
+                target: "tagged-nomad".into(),
+                purpose: buckle_proto::v1::IdentityPurpose::Deploy as i32,
+                ..Default::default()
+            },
+        ))
         .await
         .expect("the verified tag makes it an executor")
         .into_inner();
@@ -2253,9 +2330,7 @@ async fn issue_for_audience(
     token: &str,
     audience: &str,
 ) -> Result<buckle_proto::v1::IssuedIdentity, tonic::Status> {
-    let mut client = FleetClient::connect(format!("http://{}", s.addr))
-        .await
-        .unwrap();
+    let client = client(s.addr).await;
     let mut request = tonic::Request::new(buckle_proto::v1::IssueIdentityRequest {
         audience: audience.into(),
         ..Default::default()
@@ -2369,7 +2444,6 @@ fn workload_hello(host: &str, token: &str) -> AgentMessage {
             host_id: host.into(),
             agent_version: "2.0.0".into(),
             workload_token: token.into(),
-            capabilities: vec!["targets".into()],
             ..Default::default()
         })),
     }
@@ -2687,16 +2761,15 @@ async fn an_untrusted_peer_cannot_forward_an_address(#[case] trusted: &[&str]) {
     let addr = tcp_proxy(s.addr, true).await;
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     tx.send(hello("tail-1", "", "2.0.0")).await.unwrap();
-    let welcomed = match FleetClient::connect(format!("http://{addr}")).await {
-        Ok(mut client) => match client.session(ReceiverStream::new(rx)).await {
-            Ok(r) => matches!(
-                r.into_inner().message().await,
-                Ok(Some(ServerMessage {
-                    msg: Some(server_message::Msg::Welcome(_))
-                }))
-            ),
-            Err(_) => false,
-        },
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap();
+    let request = tonic::Request::new(Box::pin(ReceiverStream::new(rx)) as Said);
+    let welcomed = match Client::new(endpoint.connect_lazy()).session(request).await {
+        Ok(r) => matches!(
+            r.into_inner().next().await,
+            Some(Ok(ServerMessage {
+                msg: Some(server_message::Msg::Welcome(_))
+            }))
+        ),
         Err(_) => false,
     };
     assert!(!welcomed, "the header is not read from an untrusted peer");

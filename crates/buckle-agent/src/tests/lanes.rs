@@ -109,7 +109,7 @@ async fn apply_cluster(
             target: target.into(),
             workload: String::new(),
             revision: revision.into(),
-            select: String::new(),
+            units: Vec::new(),
         }))
         .await;
     let planned = session.expect(plan_result).await;
@@ -519,7 +519,7 @@ async fn start_placement(session: &mut ServerSession, digest: &str, workload: &s
             target: NOMAD.into(),
             workload: workload.into(),
             revision: "rev1".into(),
-            select: String::new(),
+            units: Vec::new(),
         }))
         .await;
     let planned = session
@@ -586,7 +586,7 @@ async fn placements_apply_side_by_side() {
     target: NOMAD.into(),
     workload: "web".into(),
     revision: "rev1".into(),
-    select: String::new(),
+    units: Vec::new(),
 }))]
 #[tokio::test(start_paused = true)]
 async fn a_placement_bake_does_not_hold_its_siblings(#[case] sibling: SMsg) {
@@ -650,7 +650,6 @@ async fn a_steward_answers_node_operations() {
     })
     .await;
     let mut session = h.sessions.accept().await;
-    assert!(session.hello.capabilities.iter().any(|c| c == "node_ops"));
     session.send(welcome(None, None)).await;
     let ask = |op_id: &str, node: &str| {
         SMsg::NodeOperation(pb::RunNodeOperation {

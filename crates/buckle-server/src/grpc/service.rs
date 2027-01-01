@@ -13,6 +13,7 @@ use crate::source::cache::RevisionCache;
 use crate::store::{HealthEventRecord, NewAudit, NewHost, RunRecord, Store};
 use buckle_api::Stands as _;
 use buckle_api::{Connection as LinkState, HealthSummary, HostStatus, LiveEvent, RevisionStatus};
+use buckle_proto::bridge::{AgentStream, Backend, Bridge, ServerStream};
 use buckle_proto::v1::fleet_server::{Fleet, FleetServer};
 use buckle_proto::v1::{
     Ack, AgentMessage, Chunk, CloseStackRequest, ClosedStack, FetchRevisionRequest,
@@ -20,6 +21,7 @@ use buckle_proto::v1::{
     OpenedStack, Rejected, SecretBundle, ServerMessage, StackRun, StackStateKept, StackStatePart,
     Welcome, agent_message, server_message,
 };
+use buckle_proto::v3::plugins_server::PluginsServer;
 use futures::{Stream, StreamExt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -31,7 +33,6 @@ use tonic::{Request, Response, Status, Streaming};
 
 const CHUNK: usize = 1024 * 1024;
 
-type ServerStream = Pin<Box<dyn Stream<Item = Result<ServerMessage, Status>> + Send>>;
 pub(super) type ChunkStream = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
 
 /// Shared state of the gRPC front.
@@ -106,7 +107,13 @@ pub async fn serve(
     builder
         // An ApplyResult carries the whole outcome (every module and step) and
         // is the authoritative record of a run: never refuse one for its size.
-        .add_service(FleetServer::new(service).max_decoding_message_size(MAX_AGENT_MESSAGE_BYTES))
+        .add_service(
+            PluginsServer::new(Bridge(service.clone()))
+                .max_decoding_message_size(MAX_AGENT_MESSAGE_BYTES),
+        )
+        .add_service(
+            FleetServer::new(Agents2(service)).max_decoding_message_size(MAX_AGENT_MESSAGE_BYTES),
+        )
         .serve_with_incoming_shutdown(incoming, cancel.cancelled_owned())
         .await
         .map_err(|e| {
@@ -1060,7 +1067,13 @@ impl FleetService {
         Ok(())
     }
 
-    async fn welcome(&self, host: &str, authed: &Authenticated, session_id: u64) -> Welcome {
+    async fn welcome(
+        &self,
+        host: &str,
+        authed: &Authenticated,
+        session_id: u64,
+        protocol: Protocol,
+    ) -> Welcome {
         let h = host.to_owned();
         let record = self
             .store
@@ -1072,6 +1085,18 @@ impl FleetService {
             })
             .await;
         let (record, facts, paused_modules) = match record {
+            // Nothing that an agent of Buckle 2 could work with.
+            Ok((Some(r), ..)) if protocol == Protocol::V1 => {
+                return Welcome {
+                    server_version: self.server_version.clone(),
+                    session_id: session_id.to_string(),
+                    status: status_str(authed.status).into(),
+                    issued_token: authed.issued_token.clone().unwrap_or_default(),
+                    labels: r.labels.into_iter().collect(),
+                    local_runs: Some(buckle_proto::v1::LocalRuns { apply_off: true }),
+                    ..Default::default()
+                };
+            }
             Ok((Some(r), f, p)) => (r, f, p),
             _ => {
                 return Welcome {
@@ -2134,44 +2159,78 @@ pub(super) fn chunks(bytes: &[u8], digest: String) -> ChunkStream {
     Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)))
 }
 
+/// Which protocol an agent speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    /// That of Buckle 2.
+    V1,
+    /// The plugin protocol.
+    V3,
+}
+
+/// Whether the server wants to hear `message` from an agent that gets no work:
+/// that it is there, and how what it did before ended.
+fn still_counts(message: &agent_message::Msg) -> bool {
+    use agent_message::Msg;
+    matches!(
+        message,
+        Msg::Heartbeat(_) | Msg::Upgrade(_) | Msg::Result(_) | Msg::Rollback(_) | Msg::Action(_)
+    )
+}
+
+/// Serves agents of Buckle 2, which can only be upgraded.
+struct Agents2(FleetService);
+
 #[tonic::async_trait]
-impl Fleet for FleetService {
+impl Fleet for Agents2 {
     type SessionStream = ServerStream;
-    type FetchRevisionStream = ChunkStream;
     type ReadStackStateStream = ChunkStream;
 
     async fn open_stack(
         &self,
         request: Request<OpenStackRequest>,
     ) -> Result<Response<OpenedStack>, Status> {
-        self.open_stack_run(request).await
+        self.0.open_stack_run(request).await
     }
 
     async fn read_stack_state(
         &self,
         request: Request<StackRun>,
     ) -> Result<Response<Self::ReadStackStateStream>, Status> {
-        self.read_state(request).await
+        self.0.read_state(request).await
     }
 
     async fn write_stack_state(
         &self,
         request: Request<Streaming<StackStatePart>>,
     ) -> Result<Response<StackStateKept>, Status> {
-        self.write_state(request).await
+        self.0.write_state(request).await
     }
 
     async fn close_stack(
         &self,
         request: Request<CloseStackRequest>,
     ) -> Result<Response<ClosedStack>, Status> {
-        self.close_stack_run(request).await
+        self.0.close_stack_run(request).await
     }
 
     async fn session(
         &self,
         request: Request<Streaming<AgentMessage>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
+        let request = request.map(|messages| Box::pin(messages) as AgentStream);
+        self.0.open_session(request, Protocol::V1).await
+    }
+}
+
+impl FleetService {
+    /// Opens a session, which starts with Hello. An agent of `Protocol::V1`
+    /// is only there to be upgraded.
+    async fn open_session(
+        &self,
+        request: Request<AgentStream>,
+        protocol: Protocol,
+    ) -> Result<Response<ServerStream>, Status> {
         let conn = Peer::of(&request);
         let peer = conn.addr;
         let metadata_token = request
@@ -2180,8 +2239,8 @@ impl Fleet for FleetService {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         let mut inbound = request.into_inner();
-        let first = match tokio::time::timeout(self.guard.hello_timeout, inbound.message()).await {
-            Ok(m) => m?,
+        let first = match tokio::time::timeout(self.guard.hello_timeout, inbound.next()).await {
+            Ok(m) => m.transpose()?,
             Err(_) => {
                 tracing::debug!(peer = ?peer, "a session sent no Hello in time");
                 return Ok(Response::new(rejected(
@@ -2242,6 +2301,9 @@ impl Fleet for FleetService {
                         Some(hello2.last_plan_digest.as_str()),
                         now,
                     )?;
+                    if protocol == Protocol::V1 {
+                        db.hosts().set_connection(&h, LinkState::Outdated, now)?;
+                    }
                     // A run the new session does not say is still running
                     // (or reporting) will get no more events or result; nor
                     // will an action (the agent re-sends a finished one's
@@ -2269,27 +2331,34 @@ impl Fleet for FleetService {
             });
         }
         self.audit_label_claims(&host).await;
-        let (session_id, rx) = self.sessions.attach(&host);
+        let outdated = protocol == Protocol::V1;
+        let (session_id, rx) = match outdated {
+            true => self.sessions.attach_outdated(&host),
+            false => self.sessions.attach(&host),
+        };
         let closed = self.guard.sessions.register(&host, session_id);
-        let welcome = self.welcome(&host, &authed, session_id).await;
+        let welcome = self.welcome(&host, &authed, session_id, protocol).await;
         // Queued behind the Welcome: a re-sent Upgrade reaches the new session.
         if let Some(settled) = self.upgrades.connected(&host, &hello.agent_version) {
             self.settled(&host, settled).await;
         }
         tracing::info!(buckle.host = %host, session = session_id, status = %welcome.status, version = %hello.agent_version, proxy = ?proxy, "agent connected");
-        self.controller.connected(Connected {
-            host: host.clone(),
-            applied_revision: (!hello.applied_revision.is_empty())
-                .then(|| hello.applied_revision.clone()),
-            known_revision: known,
-            last_plan_digest: (!hello.last_plan_digest.is_empty())
-                .then(|| hello.last_plan_digest.clone()),
-            unreported_apply_revisions: hello.unreported_apply_revisions.clone(),
-            new_session: true,
-            capabilities: hello.capabilities.clone(),
-            boot_id: (!hello.boot_id.is_empty()).then(|| hello.boot_id.clone()),
-            dns_name: self.tailnet_name_at(&conn, &host).await,
-        });
+        if outdated {
+            tracing::warn!(buckle.host = %host, version = %hello.agent_version, "this agent predates Buckle 3: it gets no work until it is upgraded");
+        } else {
+            self.controller.connected(Connected {
+                host: host.clone(),
+                applied_revision: (!hello.applied_revision.is_empty())
+                    .then(|| hello.applied_revision.clone()),
+                known_revision: known,
+                last_plan_digest: (!hello.last_plan_digest.is_empty())
+                    .then(|| hello.last_plan_digest.clone()),
+                unreported_apply_revisions: hello.unreported_apply_revisions.clone(),
+                new_session: true,
+                boot_id: (!hello.boot_id.is_empty()).then(|| hello.boot_id.clone()),
+                dns_name: self.tailnet_name_at(&conn, &host).await,
+            });
+        }
         self.publish_host(&host).await;
 
         let svc = self.clone();
@@ -2302,13 +2371,17 @@ impl Fleet for FleetService {
                         tracing::info!(buckle.host = %reader_host, session = session_id, "session closed by the server");
                         break;
                     }
-                    m = inbound.message() => m,
+                    m = inbound.next() => m,
                 };
                 match next {
-                    Ok(Some(AgentMessage { msg: Some(m) })) => svc.route(&reader_host, m).await,
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(e) => {
+                    Some(Ok(AgentMessage { msg: Some(m) })) => {
+                        if !outdated || still_counts(&m) {
+                            svc.route(&reader_host, m).await;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    None => break,
+                    Some(Err(e)) => {
                         tracing::debug!(buckle.host = %reader_host, error = %e, "session stream ended with an error");
                         break;
                     }
@@ -2322,7 +2395,9 @@ impl Fleet for FleetService {
                     .store
                     .call(move |db| db.hosts().set_connection(&h, LinkState::Offline, now))
                     .await;
-                svc.controller.disconnected(&reader_host);
+                if !outdated {
+                    svc.controller.disconnected(&reader_host);
+                }
                 svc.publish_host(&reader_host).await;
                 tracing::info!(buckle.host = %reader_host, session = session_id, "agent disconnected");
             }
@@ -2336,11 +2411,25 @@ impl Fleet for FleetService {
             .take_until(closed.cancelled_owned());
         Ok(Response::new(Box::pin(stream)))
     }
+}
 
-    async fn fetch_revision(
+#[tonic::async_trait]
+impl Backend for FleetService {
+    fn patience(&self) -> std::time::Duration {
+        self.guard.hello_timeout
+    }
+
+    async fn session(
+        &self,
+        request: Request<AgentStream>,
+    ) -> Result<Response<ServerStream>, Status> {
+        self.open_session(request, Protocol::V3).await
+    }
+
+    async fn revision(
         &self,
         request: Request<FetchRevisionRequest>,
-    ) -> Result<Response<Self::FetchRevisionStream>, Status> {
+    ) -> Result<Response<ChunkStream>, Status> {
         let host = self.caller(&request).await?;
         let id = request.into_inner().revision;
         self.entitled_to(&host, &id).await?;
@@ -2361,7 +2450,7 @@ impl Fleet for FleetService {
         ))
     }
 
-    async fn fetch_secrets(
+    async fn secrets(
         &self,
         request: Request<FetchSecretsRequest>,
     ) -> Result<Response<SecretBundle>, Status> {
@@ -2400,7 +2489,7 @@ impl Fleet for FleetService {
         Ok(Response::new(bundle))
     }
 
-    async fn node_operation(
+    async fn node(
         &self,
         request: Request<buckle_proto::v1::NodeOperationRequest>,
     ) -> Result<Response<buckle_proto::v1::NodeOperationResult>, Status> {
@@ -2566,7 +2655,7 @@ impl Fleet for FleetService {
         outcome.map(Response::new)
     }
 
-    async fn issue_identity(
+    async fn identity(
         &self,
         request: Request<IssueIdentityRequest>,
     ) -> Result<Response<IssuedIdentity>, Status> {

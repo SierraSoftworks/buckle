@@ -99,7 +99,6 @@ fn policy_refusal(policy: ApplyPolicy) -> Option<ErrorReport> {
             )
             .with_advice([
                 "Check that the agent has reached its server: `buckle status`.",
-                "Upgrade the Buckle server: older servers cannot record an apply made on the host.",
             ]),
         ),
     }

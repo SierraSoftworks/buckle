@@ -543,12 +543,7 @@ impl Controller {
         if self.excluded.contains(&host.id) {
             return Some("is not active".to_owned());
         }
-        crate::targets::runner_lacks(
-            host,
-            facts,
-            self.connected(&host.id),
-            self.has_capability(&host.id, STACKS_CAPABILITY),
-        )
+        crate::targets::runner_lacks(host, facts, self.connected(&host.id))
     }
 
     /// Whether an apply of stack `target` is under way.
@@ -760,7 +755,7 @@ impl Controller {
             session,
             msg(server_message::Msg::Lease(pb::Lease {
                 target: target.to_owned(),
-                cluster: None,
+                cluster: Some(runner_target(record)),
                 applied_revision: applied,
                 watch: Some(pb::Watch {
                     health: Some(seconds(HEALTH_SECONDS)),

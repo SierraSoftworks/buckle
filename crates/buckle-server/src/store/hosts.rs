@@ -259,10 +259,10 @@ impl RawHost {
             applied_revision: self.applied_revision,
             settled_revision: self.settled_revision,
             last_plan_digest: self.last_plan_digest,
-            connection: if self.connection == "online" {
-                LinkState::Online
-            } else {
-                LinkState::Offline
+            connection: match self.connection.as_str() {
+                "online" => LinkState::Online,
+                "outdated" => LinkState::Outdated,
+                _ => LinkState::Offline,
             },
             auth_method: self.auth_method,
             first_seen: parse_ts(&self.first_seen)?,
@@ -471,6 +471,7 @@ impl<'c> Hosts<'c> {
     pub fn set_connection(&self, id: &str, state: LinkState, at: DateTime<Utc>) -> Result<()> {
         let s = match state {
             LinkState::Online => "online",
+            LinkState::Outdated => "outdated",
             LinkState::Offline => "offline",
         };
         self.conn

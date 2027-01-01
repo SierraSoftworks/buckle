@@ -1,4 +1,4 @@
-//! The gRPC transport: a tonic client for the `Fleet` service.
+//! The gRPC transport: the agent as a plugin of the server.
 //!
 //! * TLS follows `agent.yaml`'s `tls` section: a pinned `ca_fingerprint`
 //!   (exactly that certificate, see [`super::tls`]), a `ca_file` bundle, or
@@ -6,10 +6,11 @@
 //! * Every call carries `x-buckle-token` (the per-host token from the state
 //!   directory, else the bootstrap token) and, when the current span is
 //!   traced, `traceparent`.
-//! * `Session` sends [`Hello`] first; server messages become
-//!   [`Instruction`]s and [`Report`]s become `AgentMessage`s.
-//! * `FetchRevision` chunks are assembled and verified against the digest the
-//!   server sends on the last chunk (and the Assign's tree digest, if any).
+//! * A session sends [`Hello`] first; server messages become
+//!   [`Instruction`]s and [`Report`]s become `AgentMessage`s, which
+//!   [`buckle_proto::bridge`] carries over the plugin protocol.
+//! * The files of a revision arrive in chunks, which are assembled and
+//!   verified against the digest on the last one (and the Assign's, if any).
 
 use super::convert::{hello_to_proto, instruction_from_proto, report_to_proto};
 use super::{Hello, Instruction, Report, RevisionSource, Session, Transport, WireSecret};
@@ -19,6 +20,7 @@ use crate::stacks::{Left, StackOperation, StackRun};
 use crate::store::Store;
 use async_trait::async_trait;
 use buckle_core::plan::RevisionId;
+use buckle_proto::bridge::{Client, Said};
 use buckle_proto::v1 as pb;
 use buckle_proto::v1::fleet_client::FleetClient;
 use futures::StreamExt;
@@ -82,6 +84,9 @@ fn status_error(status: tonic::Status, what: &str) -> buckle_core::Error {
         ],
         tonic::Code::Unavailable => {
             &["The server is unreachable; the agent keeps retrying with backoff."]
+        }
+        tonic::Code::Unimplemented => {
+            &["Upgrade the Buckle server first: this agent needs Buckle 3."]
         }
         _ => &["Check the server's logs for details."],
     };
@@ -173,6 +178,7 @@ pub fn endpoint(config: &AgentConfig) -> buckle_core::Result<Endpoint> {
 #[derive(Clone)]
 pub struct GrpcTransport {
     channel: Channel,
+    client: Client,
     store: Store,
     bootstrap_token: Option<String>,
 }
@@ -191,6 +197,7 @@ impl GrpcTransport {
     /// A transport over an existing channel (tests use in-memory channels).
     pub fn from_channel(channel: Channel, store: Store, bootstrap_token: Option<String>) -> Self {
         Self {
+            client: Client::new(channel.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES),
             channel,
             store,
             bootstrap_token,
@@ -223,12 +230,14 @@ impl GrpcTransport {
         request
     }
 
-    fn client(&self) -> FleetClient<Channel> {
-        FleetClient::new(self.channel.clone()).max_decoding_message_size(64 * 1024 * 1024)
+    fn stacks(&self) -> FleetClient<Channel> {
+        FleetClient::new(self.channel.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES)
     }
 }
 
-/// Assembles a `FetchRevision` stream and verifies it.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Assembles the files of a revision and verifies them.
 pub async fn collect_chunks<S>(
     mut chunks: S,
     revision: &RevisionId,
@@ -289,7 +298,7 @@ where
                 "The server sent revision {} without a digest, so it cannot be verified.",
                 revision.short()
             ),
-            &["Upgrade the server; every FetchRevision stream ends with the payload digest."],
+            &["Check the server's logs."],
         )
     })?;
     verify_digest(&data, &digest)?;
@@ -307,18 +316,21 @@ where
     Ok(data)
 }
 
+fn said(hello: &Hello, reports: mpsc::Receiver<Report>) -> Said {
+    let first = pb::AgentMessage {
+        msg: Some(pb::agent_message::Msg::Hello(hello_to_proto(hello))),
+    };
+    let reports = ReceiverStream::new(reports).map(|report| report_to_proto(&report));
+    Box::pin(futures::stream::iter([first]).chain(reports))
+}
+
 #[async_trait]
 impl Transport for GrpcTransport {
     async fn connect(&self, hello: Hello) -> buckle_core::Result<Session> {
         let (report_tx, report_rx) = mpsc::channel::<Report>(256);
-        let first = pb::AgentMessage {
-            msg: Some(pb::agent_message::Msg::Hello(hello_to_proto(&hello))),
-        };
-        let outbound = futures::stream::once(async move { first })
-            .chain(ReceiverStream::new(report_rx).map(|report| report_to_proto(&report)));
-        let request = self.request(outbound, hello.token.as_deref());
+        let request = self.request(said(&hello, report_rx), hello.token.as_deref());
         let response = self
-            .client()
+            .client
             .session(request)
             .await
             .map_err(|s| status_error(s, "open a session"))?;
@@ -326,19 +338,19 @@ impl Transport for GrpcTransport {
         let (instruction_tx, instruction_rx) = mpsc::channel::<Instruction>(64);
         tokio::spawn(async move {
             loop {
-                match inbound.message().await {
-                    Ok(Some(message)) => {
+                match inbound.next().await {
+                    Some(Ok(message)) => {
                         if let Some(instruction) = instruction_from_proto(message)
                             && instruction_tx.send(instruction).await.is_err()
                         {
                             break;
                         }
                     }
-                    Ok(None) => {
+                    None => {
                         tracing::info!("the server closed the session");
                         break;
                     }
-                    Err(status) => {
+                    Some(Err(status)) => {
                         tracing::warn!(code = ?status.code(), message = %status.message(), "the session stream failed");
                         break;
                     }
@@ -364,7 +376,7 @@ impl Transport for GrpcTransport {
             token.as_deref(),
         );
         let stream = self
-            .client()
+            .client
             .fetch_revision(request)
             .await
             .map_err(|s| status_error(s, "send the revision"))?
@@ -387,7 +399,7 @@ impl Transport for GrpcTransport {
             token.as_deref(),
         );
         let bundle = self
-            .client()
+            .client
             .fetch_secrets(request)
             .await
             .map_err(|s| status_error(s, "send secrets"))?
@@ -400,7 +412,6 @@ impl Transport for GrpcTransport {
         request: &buckle_core::task::NodeRequest,
         revision: Option<&RevisionId>,
     ) -> buckle_core::Result<buckle_core::task::NodeReply> {
-        let token = self.token();
         let message = pb::NodeOperationRequest {
             cluster: request.target.clone(),
             op: super::convert::node_op_to_proto(request.op) as i32,
@@ -408,8 +419,8 @@ impl Transport for GrpcTransport {
             deadline: request.deadline.and_then(|d| d.try_into().ok()),
         };
         let reply = self
-            .client()
-            .node_operation(self.request(message, token.as_deref()))
+            .client
+            .node_operation(message)
             .await
             .map_err(|status| {
                 let advice: &[&str] = match status.code() {
@@ -418,11 +429,7 @@ impl Transport for GrpcTransport {
                     ],
                     tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => &[
                         "The cluster's steward must be connected and reach the cluster; the task is retried on the next run.",
-                        "A steward whose agent predates node operations needs an upgrade.",
                     ],
-                    tonic::Code::Unimplemented => {
-                        &["Upgrade the Buckle server; it predates node operations."]
-                    }
                     _ => &["Check the server's and the steward's logs for details."],
                 };
                 buckle_core::error::wrap_user(
@@ -433,8 +440,7 @@ impl Transport for GrpcTransport {
                     ),
                     advice,
                 )
-            })?
-            .into_inner();
+            })?;
         Ok(super::convert::node_reply_from_proto(reply))
     }
 
@@ -474,7 +480,7 @@ impl Transport for GrpcTransport {
             rollout_id: request.rollout.clone().unwrap_or_default(),
         };
         let issued = self
-            .client()
+            .client
             .issue_identity(self.request(message, token.as_deref()))
             .await
             .map_err(|status| {
@@ -485,12 +491,6 @@ impl Transport for GrpcTransport {
                     tonic::Code::PermissionDenied | tonic::Code::NotFound => &[
                         "Check the target's `hosts`, `served_by` and `spec.identity` in buckle.yaml. `served_by` reads only what the server vouches for: `plugin.host`, `plugin.tags`, reserved `plugin.labels`, and `plugin.issuer` and `plugin.subject`.",
                     ],
-                    tonic::Code::InvalidArgument if audience => {
-                        &["Upgrade the Buckle server; it predates `fleet.identities`."]
-                    }
-                    tonic::Code::Unimplemented => {
-                        &["Upgrade the Buckle server; it predates cluster identities."]
-                    }
                     _ => &["Check the server's logs for details."],
                 };
                 buckle_core::error::wrap_user(
@@ -534,7 +534,7 @@ impl Transport for GrpcTransport {
             user: user.to_owned(),
         };
         let opened = self
-            .client()
+            .stacks()
             .open_stack(self.request(message, token.as_deref()))
             .await
             .map_err(|s| stack_error(s, run))?
@@ -545,7 +545,7 @@ impl Transport for GrpcTransport {
     async fn read_stack_state(&self, run: &StackRun) -> buckle_core::Result<Option<Vec<u8>>> {
         let token = self.token();
         let mut parts = self
-            .client()
+            .stacks()
             .read_stack_state(self.request(stack_run(run), token.as_deref()))
             .await
             .map_err(|s| stack_error(s, run))?
@@ -594,7 +594,7 @@ impl Transport for GrpcTransport {
             last.digest = digest;
         }
         let kept = self
-            .client()
+            .stacks()
             .write_stack_state(self.request(futures::stream::iter(parts), token.as_deref()))
             .await
             .map_err(|s| stack_error(s, run))?
@@ -613,7 +613,7 @@ impl Transport for GrpcTransport {
                 .map(|addresses| pb::StackResources { addresses }),
         };
         let closed = self
-            .client()
+            .stacks()
             .close_stack(self.request(message, token.as_deref()))
             .await
             .map_err(|s| stack_error(s, run))?

@@ -20,6 +20,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &["proto/buckle/v1/fleet.proto", "proto/buckle/v1/local.proto"],
             &["proto"],
         )?;
+    tonic_prost_build::configure()
+        // Its own `connect` would hide the one that opens a session.
+        .build_transport(false)
+        // As above (src/v3.rs).
+        .skip_debug([
+            ".buckle.v3.Secret",
+            ".buckle.v3.Target",
+            ".buckle.v3.Register",
+            ".buckle.v3.Welcome",
+            ".buckle.v3.Node",
+            ".buckle.v3.Token",
+        ])
+        .compile_protos(&["proto/buckle/v3/plugin.proto"], &["proto"])?;
+    println!("cargo:rerun-if-changed=proto/buckle/v3/plugin.proto");
     println!("cargo:rerun-if-changed=proto/buckle/v1/fleet.proto");
     println!("cargo:rerun-if-changed=proto/buckle/v1/local.proto");
     Ok(())

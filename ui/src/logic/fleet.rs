@@ -88,7 +88,7 @@ pub fn same_version(a: &str, b: &str) -> bool {
 /// The agents behind `target`, split by whether "Upgrade all" can reach them.
 #[derive(Debug, Default, PartialEq)]
 pub struct Behind<'a> {
-    /// Online and not already upgrading to `target`: asked to upgrade.
+    /// Connected and not already upgrading to `target`: asked to upgrade.
     pub upgradable: Vec<&'a HostSummary>,
     /// Offline: skipped until they reconnect.
     pub offline: Vec<&'a HostSummary>,
@@ -111,7 +111,7 @@ pub fn agents_behind<'a>(hosts: &'a [HostSummary], target: &str) -> Behind<'a> {
             continue;
         }
         match h.connection {
-            Connection::Online => out.upgradable.push(h),
+            Connection::Online | Connection::Outdated => out.upgradable.push(h),
             Connection::Offline => out.offline.push(h),
         }
     }

@@ -473,6 +473,23 @@ impl Stands for HostSummary {
                 },
             );
         }
+        let upgrade = self.upgrade.as_ref().map(|u| match u.state {
+            UpgradeState::Failed => {
+                Status::new(State::Failed, format!("Upgrade to {} failed", u.version))
+            }
+            UpgradeState::Requested => {
+                Status::new(State::Working, format!("Upgrading to {}", u.version))
+            }
+        });
+        if self.connection == Connection::Outdated {
+            return upgrade.unwrap_or_else(|| {
+                let version = self.agent_version.as_deref().unwrap_or("an older version");
+                Status::new(
+                    State::NeedsYou,
+                    format!("Upgrade this agent: it runs {version} and gets no work until then"),
+                )
+            });
+        }
         if let Some(c) = cluster.filter(|c| c.reachable == Some(false)) {
             let why = first_said([c.reachable_error.as_deref()]);
             return Status::new(State::Failed, why.unwrap_or("Cannot be reached"));
@@ -490,15 +507,8 @@ impl Stands for HostSummary {
         if self.health == HealthSummary::Held {
             return Status::new(State::NeedsYou, "Health held");
         }
-        if let Some(u) = &self.upgrade {
-            return match u.state {
-                UpgradeState::Failed => {
-                    Status::new(State::Failed, format!("Upgrade to {} failed", u.version))
-                }
-                UpgradeState::Requested => {
-                    Status::new(State::Working, format!("Upgrading to {}", u.version))
-                }
-            };
+        if let Some(upgrade) = upgrade {
+            return upgrade;
         }
         if self.drifted {
             return Status::new(State::NeedsYou, "Differs from the configuration");

@@ -906,8 +906,8 @@ impl RebootWait {
     }
 }
 
-/// One `rollout_hosts` row: a host, a whole cluster (an executor that
-/// predates placements), or one workload placement of a cluster.
+/// One `rollout_hosts` row: a host, a stack, or one workload placement of a
+/// cluster.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RolloutHostRecord {
     pub rollout: String,

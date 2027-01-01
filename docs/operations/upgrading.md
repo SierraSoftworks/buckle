@@ -33,7 +33,8 @@ The repository moves by hand, in one commit.
 1. **Hold other merges**, Renovate's included, from the upgrade until the moved repository is in.
    Finish the removals you have under way first.
 2. **Upgrade the server**, then **the agents**, then **merge the moved repository**, in one sitting.
-   Nothing rolls out in between, and what runs keeps running, but an upgraded agent cannot read the
+   A 2.x agent still connects, but only to be upgraded: its host needs you until it is. A 3.0 agent
+   works with a 3.0 server alone. Nothing rolls out in between, and what runs keeps running, but an upgraded agent cannot read the
    old commit, so drift and health go unchecked until the new one is merged. A server that runs on
    its own fleet closes the rollout that upgraded it.
 3. **See the first plan before it applies**: `approval: required` on the first phase of that commit.

@@ -991,6 +991,7 @@ async fn a_corrupted_revision_stream_is_rejected_then_refetched() {
     let digest = h.fleet.add_revision("rev1", bundle(FLEET_YAML));
     h.fleet.set_corrupt(true);
     session.send(assign("rev1", &digest)).await;
+    session.send(request_plan("rev1")).await;
     let failed = session.expect(plan_result).await;
     assert_eq!(failed.revision, "rev1");
     assert!(failed.error.contains("corrupt"), "{}", failed.error);
@@ -999,8 +1000,9 @@ async fn a_corrupted_revision_stream_is_rejected_then_refetched() {
     h.fleet.set_corrupt(false);
     session.send(assign("rev1", &digest)).await;
     session.send(request_plan("rev1")).await;
-    let planned = session.expect(plan_result).await;
-    assert_eq!(planned.error, "");
+    session
+        .expect(|m| plan_result(m).filter(|p| p.error.is_empty()))
+        .await;
     assert!(h.state_dir().join("revisions/rev1/buckle.yaml").is_file());
     h.stop().await.expect("clean exit");
 }

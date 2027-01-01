@@ -604,7 +604,7 @@ pub(super) async fn fleet_of(state: &AppState) -> Result<Fleet, ApiError> {
         ..Default::default()
     };
     for h in &hosts {
-        counts.online += u32::from(h.connection == buckle_api::Connection::Online);
+        counts.online += u32::from(h.connection != buckle_api::Connection::Offline);
         counts.healthy += u32::from(h.health == HealthSummary::Healthy);
         counts.failing += u32::from(h.health == HealthSummary::Failing);
         counts.drifted += u32::from(h.drifted);

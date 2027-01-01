@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use tokio::sync::mpsc;
 
 /// The first message of a session, agent → control plane.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Hello {
     /// The host identity (agent.yaml `host_id`, else the hostname).
     pub host_id: String,
@@ -222,8 +222,7 @@ pub struct HostUpdate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplyPolicy {
-    /// The server has not said: it predates local applies, and would take
-    /// one's result for a rollout's.
+    /// The server has not said.
     #[default]
     Unknown,
     /// Root on the host may re-apply the revision the host is on.

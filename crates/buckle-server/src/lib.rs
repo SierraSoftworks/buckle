@@ -9,7 +9,7 @@
 //! * [`rollout`] — the persisted rollout controller, driving hosts through a
 //!   [`rollout::HostLink`] with time from a [`clock::Clock`].
 //! * [`stacks`] — the state of Terraform stacks, and who may write it.
-//! * [`grpc`] — the agent-facing `Fleet` service (token and Tailscale auth).
+//! * [`grpc`] — the plugin service, which agents connect to (token and Tailscale auth).
 //! * [`web`] — the operator API, SSE, OIDC sign-in and the embedded UI.
 
 pub mod actions;

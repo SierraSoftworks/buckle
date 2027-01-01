@@ -122,9 +122,7 @@ pub struct RolloutHost {
     /// The reboot the host's run asked for in this rollout, once it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reboot: Option<HostReboot>,
-    /// A host, a whole cluster applied through an executor (an executor
-    /// that predates placements), one workload placement on a cluster, or
-    /// a Terraform stack.
+    /// A host, one workload placement on a cluster, or a Terraform stack.
     #[serde(default)]
     pub kind: crate::TargetKind,
     /// The dependency step inside the phase the target's current step runs

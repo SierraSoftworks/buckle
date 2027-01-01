@@ -1,10 +1,12 @@
-//! An in-process `Fleet` server implemented with tonic. Tests accept sessions
+//! An in-process server of the plugin protocol. Tests accept sessions
 //! one at a time, script ServerMessages into them and read the AgentMessages
 //! the agent sends back.
 
+use buckle_proto::bridge::{AgentStream, Backend, Bridge};
 use buckle_proto::v1 as pb;
 use buckle_proto::v1::fleet_server::{Fleet, FleetServer};
-use futures::Stream;
+use buckle_proto::v3::plugins_server::PluginsServer;
+use futures::{Stream, StreamExt};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -173,19 +175,19 @@ impl FakeFleet {
         self.inner.attempts.lock().expect("lock").clone()
     }
 
-    /// The tonic service.
-    pub fn service(&self) -> FleetServer<FakeFleet> {
-        FleetServer::new(self.clone())
+    fn router(&self) -> tonic::transport::server::Router {
+        tonic::transport::Server::builder()
+            .add_service(PluginsServer::new(Bridge(self.clone())))
+            .add_service(FleetServer::new(self.clone()))
     }
 
     /// Serves over in-memory pipes; the returned channel connects to it.
     pub fn in_memory_channel(&self) -> tonic::transport::Channel {
         let (conn_tx, conn_rx) =
             mpsc::unbounded_channel::<Result<tokio::io::DuplexStream, std::io::Error>>();
-        let service = self.service();
+        let router = self.router();
         tokio::spawn(async move {
-            let _ = tonic::transport::Server::builder()
-                .add_service(service)
+            let _ = router
                 .serve_with_incoming(UnboundedReceiverStream::new(conn_rx))
                 .await;
         });
@@ -209,10 +211,9 @@ impl FakeFleet {
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let service = self.service();
+        let router = self.router();
         tokio::spawn(async move {
-            let _ = tonic::transport::Server::builder()
-                .add_service(service)
+            let _ = router
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await;
         });
@@ -223,15 +224,11 @@ impl FakeFleet {
 type ServerStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 #[tonic::async_trait]
-impl Fleet for FakeFleet {
-    type SessionStream = ServerStream<pb::ServerMessage>;
-    type FetchRevisionStream = ServerStream<pb::Chunk>;
-    type ReadStackStateStream = ServerStream<pb::Chunk>;
-
+impl Backend for FakeFleet {
     async fn session(
         &self,
-        request: Request<Streaming<pb::AgentMessage>>,
-    ) -> Result<Response<Self::SessionStream>, Status> {
+        request: Request<AgentStream>,
+    ) -> Result<Response<ServerStream<pb::ServerMessage>>, Status> {
         self.inner
             .attempts
             .lock()
@@ -246,7 +243,7 @@ impl Fleet for FakeFleet {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         let mut inbound = request.into_inner();
-        let hello = match inbound.message().await? {
+        let hello = match inbound.next().await.transpose()? {
             Some(pb::AgentMessage {
                 msg: Some(pb::agent_message::Msg::Hello(hello)),
             }) => hello,
@@ -258,7 +255,7 @@ impl Fleet for FakeFleet {
         };
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            while let Ok(Some(message)) = inbound.message().await {
+            while let Some(Ok(message)) = inbound.next().await {
                 if in_tx.send((Instant::now(), message)).is_err() {
                     break;
                 }
@@ -277,10 +274,10 @@ impl Fleet for FakeFleet {
         Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
     }
 
-    async fn fetch_revision(
+    async fn revision(
         &self,
         request: Request<pb::FetchRevisionRequest>,
-    ) -> Result<Response<Self::FetchRevisionStream>, Status> {
+    ) -> Result<Response<ServerStream<pb::Chunk>>, Status> {
         let id = request.into_inner().revision;
         self.inner.fetches.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -318,7 +315,7 @@ impl Fleet for FakeFleet {
         Ok(Response::new(Box::pin(futures::stream::iter(chunks))))
     }
 
-    async fn fetch_secrets(
+    async fn secrets(
         &self,
         request: Request<pb::FetchSecretsRequest>,
     ) -> Result<Response<pb::SecretBundle>, Status> {
@@ -336,7 +333,7 @@ impl Fleet for FakeFleet {
     }
 
     /// Echoes the request in the token; refuses the target `denied`.
-    async fn issue_identity(
+    async fn identity(
         &self,
         request: Request<pb::IssueIdentityRequest>,
     ) -> Result<Response<pb::IssuedIdentity>, Status> {
@@ -366,7 +363,7 @@ impl Fleet for FakeFleet {
 
     /// Answers as a steward that did what was asked; refuses the cluster
     /// `denied`.
-    async fn node_operation(
+    async fn node(
         &self,
         request: Request<pb::NodeOperationRequest>,
     ) -> Result<Response<pb::NodeOperationResult>, Status> {
@@ -387,6 +384,19 @@ impl Fleet for FakeFleet {
             },
             ..Default::default()
         }))
+    }
+}
+
+#[tonic::async_trait]
+impl Fleet for FakeFleet {
+    type SessionStream = ServerStream<pb::ServerMessage>;
+    type ReadStackStateStream = ServerStream<pb::Chunk>;
+
+    async fn session(
+        &self,
+        _: Request<Streaming<pb::AgentMessage>>,
+    ) -> Result<Response<Self::SessionStream>, Status> {
+        Err(Status::unimplemented("for Buckle 2"))
     }
 
     async fn open_stack(

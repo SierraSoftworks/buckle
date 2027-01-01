@@ -23,6 +23,14 @@ pub trait HostLink: Send + Sync + 'static {
 struct Session {
     id: u64,
     tx: mpsc::UnboundedSender<ServerMessage>,
+    /// Its agent is there to be upgraded, and not for work.
+    outdated: bool,
+}
+
+/// What an outdated agent is told.
+fn is_about_the_agent(message: &ServerMessage) -> bool {
+    use buckle_proto::v1::server_message::Msg;
+    matches!(message.msg, Some(Msg::Upgrade(_) | Msg::Ack(_)))
 }
 
 /// One outbound channel per connected host.
@@ -49,10 +57,24 @@ impl Sessions {
     /// Registers a session for `host`, replacing (and so closing) any
     /// previous one. Returns the session id and the receiving end.
     pub fn attach(&self, host: &str) -> (u64, mpsc::UnboundedReceiver<ServerMessage>) {
+        self.attach_as(host, false)
+    }
+
+    /// As [`Sessions::attach`], for an agent that can only be upgraded: for
+    /// anything else the host has no session.
+    pub fn attach_outdated(&self, host: &str) -> (u64, mpsc::UnboundedReceiver<ServerMessage>) {
+        self.attach_as(host, true)
+    }
+
+    fn attach_as(
+        &self,
+        host: &str,
+        outdated: bool,
+    ) -> (u64, mpsc::UnboundedReceiver<ServerMessage>) {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::unbounded_channel();
         if let Ok(mut map) = self.inner.lock() {
-            map.insert(host.to_owned(), Session { id, tx });
+            map.insert(host.to_owned(), Session { id, tx, outdated });
         }
         (id, rx)
     }
@@ -89,7 +111,9 @@ impl Sessions {
 impl HostLink for Sessions {
     fn send(&self, host: &str, message: ServerMessage) -> bool {
         match self.inner.lock() {
-            Ok(map) => map.get(host).is_some_and(|s| s.tx.send(message).is_ok()),
+            Ok(map) => map.get(host).is_some_and(|s| {
+                (!s.outdated || is_about_the_agent(&message)) && s.tx.send(message).is_ok()
+            }),
             Err(_) => false,
         }
     }
@@ -97,7 +121,10 @@ impl HostLink for Sessions {
     fn is_connected(&self, host: &str) -> bool {
         self.inner
             .lock()
-            .map(|m| m.get(host).is_some_and(|s| !s.tx.is_closed()))
+            .map(|m| {
+                m.get(host)
+                    .is_some_and(|s| !s.outdated && !s.tx.is_closed())
+            })
             .unwrap_or(false)
     }
 }

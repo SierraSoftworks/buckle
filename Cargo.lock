@@ -780,9 +780,13 @@ dependencies = [
 name = "buckle-proto"
 version = "2.0.0-dev"
 dependencies = [
+ "futures",
  "prost",
  "prost-types",
  "protoc-bin-vendored",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",

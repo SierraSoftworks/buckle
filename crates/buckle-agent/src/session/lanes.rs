@@ -8,8 +8,8 @@
 //! watch and concurrency budget (the executor's per-plan cap). Lanes share
 //! the session, the report sink and the revision store.
 //!
-//! A lane opens with the first targeted instruction for its cluster (an
-//! older server sends those without a lease) or with a [`Instruction::Lease`],
+//! A lane opens with the first targeted instruction for its cluster or with a
+//! [`Instruction::Lease`],
 //! which also starts the **watch**: health read when the cluster changes
 //! (Nomad blocking queries, a Kubernetes watch stream) and every
 //! [`WatchConfig::health`] regardless, the applied revision re-planned for

@@ -21,6 +21,7 @@ use crate::driver::terraform::Terraform;
 use crate::driver::{Act, Approval, Checks, Cx, action_failed, failed_outcome};
 use crate::sink::ReportSink;
 use crate::store::{AgentState, PendingReboot, Store};
+use crate::transport::convert::unit_selector;
 use crate::transport::grpc::set_parent_from_traceparent;
 use crate::transport::{
     DurableReport, Hello, Instruction, LocalRollbackRecord, Report, RevisionSource, Session,
@@ -297,9 +298,6 @@ struct Data {
     secrets: HashMap<RevisionId, Arc<SecretStore>>,
     /// Persisted in agent.json: applied and stable revision, facts, …
     agent: AgentState,
-    /// The selector each recent plan digest was made with (only selected
-    /// plans are remembered).
-    selects: HashMap<String, String>,
     /// The facts tree last reported to a server.
     reported_facts: Option<serde_json::Value>,
     /// Tarball digests the server named for revisions (Assign, Welcome):
@@ -562,15 +560,6 @@ impl CheckSchedule {
     }
 }
 
-/// A filt-rs task selector matching every task of `modules`.
-fn unit_selector(modules: &[String]) -> String {
-    modules
-        .iter()
-        .map(|m| format!("unit.id == {}", serde_json::Value::String(m.clone())))
-        .collect::<Vec<_>>()
-        .join(" || ")
-}
-
 impl Agent {
     /// An agent for `config` over `transport`, changing this machine
     /// through `host`.
@@ -714,7 +703,15 @@ impl Agent {
             tracing::debug!(?hello, "connecting");
             let used_bootstrap = hello.bootstrap;
             let connected = tokio::select! {
-                result = shared.transport.connect(hello) => Some(result),
+                result = tokio::time::timeout(
+                    shared.options.welcome_timeout,
+                    shared.transport.connect(hello),
+                ) => Some(result.unwrap_or_else(|_| {
+                    Err(buckle_core::error::user(
+                        "The server did not answer in time.",
+                        &["Check that the server is healthy; the agent keeps trying."],
+                    ))
+                })),
                 _ = shutdown.cancelled() => None,
                 _ = shared.stop.cancelled() => None,
             };
@@ -1966,13 +1963,6 @@ impl Shared {
         .await;
         match result {
             Ok(HostPlan { plan, facts }) => {
-                if let Some(select) = &select {
-                    let mut data = self.data.lock().await;
-                    if data.selects.len() >= 64 {
-                        data.selects.clear();
-                    }
-                    data.selects.insert(plan.digest.to_string(), select.clone());
-                }
                 self.remember_facts(facts).await;
                 self.remember_plan(&plan).await;
                 tracing::Span::current().record("buckle.plan.digest", plan.digest.as_str());
@@ -2229,16 +2219,6 @@ impl Shared {
         force: bool,
     ) {
         let connected_before = self.connected.load(Ordering::SeqCst);
-        // The approved plan was made with the RequestPlan's selector: the
-        // server echoes it; older servers do not, so fall back to the one
-        // this agent remembers planning that digest with.
-        let select = match select {
-            Some(select) => Some(select),
-            None => match &plan_digest {
-                Some(digest) => self.data.lock().await.selects.get(digest).cloned(),
-                None => None,
-            },
-        };
         let prepared = async {
             let rev = self.ensure_revision(&revision, None).await?;
             self.ensure_secrets(&revision, &rev).await;
@@ -2601,7 +2581,7 @@ impl Shared {
             return;
         };
         tracing::warn!(modules = ?modules, stable = %stable.short(), %reason, "rolling failed units back to the stable revision");
-        let selector = unit_selector(&modules);
+        let selector = unit_selector(&modules).unwrap_or_default();
         let result = async {
             let rev = self.ensure_revision(&stable, None).await?;
             let mut ctx = self
@@ -2822,7 +2802,7 @@ impl Shared {
         let planned = match drifted.all(|unit| units.iter().any(|u| *u == unit)) {
             true => found,
             false => {
-                job.ctx.select = Some(unit_selector(units));
+                job.ctx.select = unit_selector(units);
                 narrowed = self.host.plan(job, &Cx::default()).await?;
                 &narrowed
             }

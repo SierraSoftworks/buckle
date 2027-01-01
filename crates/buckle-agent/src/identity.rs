@@ -632,13 +632,21 @@ mod tests {
     async fn a_task_asks_the_server_for_a_node_operation() {
         use buckle_core::task::{ClusterCredentials, NodeOp, NodeRequest};
         use secrecy::ExposeSecret;
-        let (fleet, _sessions) = crate::tests::fake_server::FakeFleet::new();
+        let (fleet, mut sessions) = crate::tests::fake_server::FakeFleet::new();
         let dir = tempfile::tempdir().unwrap();
         let transport = Arc::new(crate::transport::grpc::GrpcTransport::from_channel(
             fleet.in_memory_channel(),
             crate::store::Store::new(dir.path()),
             Some("boot".into()),
         ));
+        // It is asked for in the agent's session.
+        let connected = tokio::spawn({
+            let transport = transport.clone();
+            async move { transport.connect(crate::transport::Hello::default()).await }
+        });
+        let server = sessions.accept().await;
+        server.send(crate::tests::welcome(None, None)).await;
+        let _session = connected.await.unwrap().unwrap();
         let tasks = TaskCredentials {
             credentials: Arc::new(Credentials::new(transport, reqwest::Client::new())),
             revision: Some(RevisionId::new("abc")),

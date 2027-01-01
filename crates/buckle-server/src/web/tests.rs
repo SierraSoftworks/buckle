@@ -3870,6 +3870,11 @@ async fn admins_suspend_and_resume_units_by_target_or_selector() {
             .call(move |db| db.hosts().set_applied_revision(&h, "r1"))
             .await
             .unwrap();
+        // `old` runs an agent of Buckle 2.
+        if host == "old" {
+            sessions.push(e.sessions.attach_outdated(host));
+            continue;
+        }
         sessions.push(e.sessions.attach(host));
         e.state.controller.connected(crate::rollout::Connected {
             host: host.to_owned(),
@@ -3878,12 +3883,6 @@ async fn admins_suspend_and_resume_units_by_target_or_selector() {
             last_plan_digest: None,
             unreported_apply_revisions: Vec::new(),
             new_session: true,
-            // `old` runs an agent that cannot hold a module.
-            capabilities: if host == "old" {
-                Vec::new()
-            } else {
-                vec![crate::rollout::UNIT_PAUSE_CAPABILITY.to_owned()]
-            },
             boot_id: None,
             dns_name: None,
         });
@@ -3942,7 +3941,7 @@ async fn admins_suspend_and_resume_units_by_target_or_selector() {
             StatusCode::NOT_FOUND,
         ),
         (
-            "an agent that cannot hold it",
+            "an agent of Buckle 2",
             web(Some("old"), None, "why"),
             StatusCode::CONFLICT,
         ),

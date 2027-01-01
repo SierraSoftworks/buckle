@@ -5,31 +5,15 @@ package buckle.v1;
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/duration.proto";
 
-// The fleet protocol between Buckle agents and the Buckle server.
+// The messages that the server's controller and the agent's session are
+// written in. Between a server and an agent of Buckle 3 they travel as the
+// plugin protocol (buckle/v3/plugin.proto).
 //
-// One long-lived bidirectional Session stream per agent carries control and
-// reporting messages; bulk content (revision trees, large blobs) is fetched
-// through separate server-streaming calls so it never blocks the session.
+// An agent of Buckle 2 speaks this protocol itself. It can still open a
+// Session, for the server to upgrade it, and is given no work.
 service Fleet {
   // The long-lived session. The agent speaks first with Hello.
   rpc Session(stream AgentMessage) returns (stream ServerMessage);
-
-  // The tarball (gzip) of a revision's modules/, vars/ and buckle.yaml.
-  rpc FetchRevision(FetchRevisionRequest) returns (stream Chunk);
-
-  // Secrets the host needs for modules it selected after its facts changed.
-  rpc FetchSecrets(FetchSecretsRequest) returns (SecretBundle);
-
-  // A short-lived JWT the agent exchanges for a cluster credential (a Nomad
-  // ACL login, or a Kubernetes bearer token). Granted only for a cluster
-  // target the host may act for, and audited.
-  rpc IssueIdentity(IssueIdentityRequest) returns (IssuedIdentity);
-
-  // A host asks the steward of a cluster it is a node of for an operation
-  // on its own node. The host holds no cluster credential for it: the
-  // server checks the request, picks the pool a join is for, and hands it
-  // to the cluster's steward.
-  rpc NodeOperation(NodeOperationRequest) returns (NodeOperationResult);
 
   // A runner begins to work on a Terraform stack: it gets the secrets the
   // stack references and, for anything that may change the stack, the
@@ -88,8 +72,7 @@ message Hello {
   // server has not acknowledged yet (it follows the Welcome). A server
   // waiting on such an apply waits for the result instead of re-sending it.
   repeated string unreported_apply_revisions = 10;
-  // Optional behaviours this agent understands (e.g. "force_plan"), so the
-  // server can offer them only where they work.
+  // Optional behaviours an agent of Buckle 2 announces.
   repeated string capabilities = 11;
   // The identity of the current boot (Linux boot_id), when the host exposes
   // one. A server waiting on a reboot (ApplyResult.reboot) takes a session
@@ -413,9 +396,8 @@ message Interrupt {
 }
 
 // The steward acts on one node of a cluster it holds the lease of, with a
-// `node` credential, and answers with a NodeOperationDone. Sent to agents
-// that announce the `node_ops` capability. It is served beside the
-// cluster's lane, so an apply under way does not hold a booting node up.
+// `node` credential, and answers with a NodeOperationDone. It is served beside
+// the cluster's lane, so an apply under way does not hold a booting node up.
 message RunNodeOperation {
   // Names the request; echoed in the answer.
   string op_id = 1;
@@ -448,10 +430,9 @@ message NodeOperationDone {
   string error = 3;
 }
 
-// Check for drift now, as the agent's own drift pass does (and correcting
-// it where its `drift.correct` says so), and report it. Sent to agents that
-// announce the `check_drift` capability. For a cluster target it goes to the
-// cluster's steward, whose lane re-plans the applied revision.
+// Check for drift now, as the agent's own drift pass does, and report it. For
+// a cluster target it goes to the cluster's steward, whose lane re-plans the
+// applied revision.
 message CheckDrift {
   // The cluster target to check; empty for the host itself.
   string target = 1;
@@ -646,12 +627,16 @@ message ClusterTarget {
   // nothing for them, removes nothing of theirs and reports their checks
   // as paused.
   repeated string paused_workloads = 8;
+  // What the repository calls the target. For a stack, the Terraform target
+  // that it runs on.
+  string name = 9;
 }
 
 message RequestPlan {
   string revision = 1;
-  // Optional task selector (filt-rs) to restrict the plan.
-  string select = 2;
+  reserved 2;
+  // Of a host, only these units. None: all of them.
+  repeated string units = 5;
   // The target this concerns: a cluster target's name, or empty for the
   // host itself.
   string target = 3;
@@ -674,11 +659,11 @@ message Apply {
   // W3C trace context of the rollout span driving this apply; the agent's
   // `agent.apply` span uses it as its parent. Empty when not traced.
   string traceparent = 8;
-  // The task selector of the RequestPlan whose plan was approved; the agent
-  // re-plans with it so the digest can match. Empty: the whole revision.
-  string select = 9;
+  reserved 9;
+  // The units of the RequestPlan whose plan was approved.
+  repeated string units = 15;
   // Apply whatever the host plans now, without comparing digests: an
-  // operator's force apply. Needs the "force_plan" capability.
+  // operator's force apply.
   bool force_plan = 10;
   // The approved intent digest (PlanResult.approval_digest). When set, the
   // agent compares it with its fresh plan's intent instead of plan_digest.
@@ -689,7 +674,7 @@ message Apply {
   // With `target`: the one workload placement this concerns. Empty: the
   // whole cluster.
   string workload = 13;
-  // With `select`: units of the host that the rollout left out because
+  // With `units`: units of the host that the rollout left out because
   // nothing it gives them changed. Once the run succeeds they count as on
   // `revision`, as they are.
   repeated string carried_units = 14;
@@ -707,9 +692,10 @@ message Rollback {
   // With `target`: the one workload placement this concerns. Empty: the
   // whole cluster.
   string workload = 6;
-  // The units the rollout had something for (a task selector, as in
-  // RequestPlan): the others are left alone. Empty: the whole revision.
-  string select = 7;
+  reserved 7;
+  // The units the rollout had something for: the others are left alone.
+  // None: the whole revision.
+  repeated string units = 9;
   // As in Apply.
   repeated string carried_units = 8;
 }

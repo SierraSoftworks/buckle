@@ -79,6 +79,9 @@ pub struct UnitsResponse {
 #[serde(rename_all = "snake_case")]
 pub enum Connection {
     Online,
+    /// Connected with an agent of Buckle 2, which can only be upgraded: it
+    /// gets no work.
+    Outdated,
     Offline,
 }
 

@@ -325,14 +325,11 @@ pub fn runner_lacks(
     host: &HostRecord,
     facts: &serde_json::Value,
     connected: bool,
-    capable: bool,
 ) -> Option<String> {
     if host.status != HostStatus::Active {
         Some("is not active".to_owned())
     } else if !connected {
         Some("is offline".to_owned())
-    } else if !capable {
-        Some("has an agent that predates stacks".to_owned())
     } else {
         buckle_core::stacks::opentofu(facts).err()
     }

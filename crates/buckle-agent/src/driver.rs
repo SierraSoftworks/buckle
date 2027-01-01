@@ -219,7 +219,7 @@ impl From<ApplyOutcome> for Acted {
 /// operator forced the apply, or it is a rollback: anything goes.
 #[derive(Debug, Clone, Default)]
 pub struct Approval {
-    /// The approved plan's intent digest (an older server sends none).
+    /// The approved plan's intent digest (none when an operator forces it).
     pub intent: Option<String>,
     /// The approved plan's full digest.
     pub plan: Option<String>,
