@@ -4282,6 +4282,9 @@ async fn a_cut_off_apply_shows_wherever_the_unit_does() {
             panic!("{page:?}")
         };
         assert_eq!(placed.target, "home");
+        let units: buckle_api::UnitList =
+            test::call_and_read_body_json(&app, get("/api/v1/units?q=home")).await;
+        assert_eq!(units.items[0].target.as_deref(), Some("home"));
         (
             placed.standing.message.clone(),
             list.stacks[0].standing.message.clone(),

@@ -25,6 +25,7 @@ pub fn detail(
     }
     let mut detail = declared.unwrap_or_default();
     detail.unit = id.to_string();
+    detail.drifted = db.placements().drifted(&detail.unit)?;
     if let Some(placed) = placed {
         detail.standing = placed.standing;
         detail.targets = placed.targets;

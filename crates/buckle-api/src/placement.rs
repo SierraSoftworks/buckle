@@ -49,6 +49,9 @@ pub struct UnitState {
     pub standing: Status,
     /// How many targets it is on.
     pub targets: u32,
+    /// The target, where it is on one alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     /// Its placements by state.
     pub counts: Vec<StateCount>,
 }
@@ -60,6 +63,9 @@ pub struct UnitList {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
     pub counts: Vec<StateCount>,
+    /// The drivers that any unit has, whatever was asked for.
+    #[serde(default)]
+    pub drivers: Vec<String>,
 }
 
 /// A unit by itself (`GET /units/{driver}/{name}`). Where it is, and how it
@@ -77,6 +83,9 @@ pub struct UnitDetail {
     /// Its placements by state.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub counts: Vec<StateCount>,
+    /// How many of its resources changed outside Buckle.
+    #[serde(default)]
+    pub drifted: u32,
     /// What has to be done before it, as `needs` says it, outputs that it
     /// reads included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -5246,7 +5246,7 @@ impl Controller {
                         }
                         Some(pi) => rows.push(placement_row(
                             &id,
-                            &host.id,
+                            (&host.id, self.cluster_driver(&host.id)),
                             &p,
                             pi,
                             &phases[pi].name,
@@ -5308,6 +5308,8 @@ impl Controller {
                         revision: target_revision,
                         phase_index: Some(pi),
                         kind,
+                        driver: (kind == TargetKind::Workload)
+                            .then(|| self.cluster_driver(&host.id)),
                         units,
                         ..Default::default()
                     },
@@ -8526,7 +8528,15 @@ impl Controller {
             {
                 continue;
             }
-            let row = placement_row(&id, &record.id, &p, si, STRAGGLERS, &rev, now);
+            let row = placement_row(
+                &id,
+                (&record.id, self.cluster_driver(&record.id)),
+                &p,
+                si,
+                STRAGGLERS,
+                &rev,
+                now,
+            );
             self.add_straggler_row(ri, row);
         }
     }
@@ -9401,7 +9411,7 @@ impl Controller {
                     if let Some(pi) = p.phase.filter(|&pi| pi >= from) {
                         rows.push(placement_row(
                             &id,
-                            &host.id,
+                            (&host.id, self.cluster_driver(&host.id)),
                             &p,
                             pi,
                             &phases[pi].name,
@@ -9983,7 +9993,7 @@ impl Controller {
 /// to `revision`.
 fn placement_row(
     rollout: &str,
-    cluster: &str,
+    (cluster, driver): (&str, buckle_core::model::Driver),
     p: &Placement,
     pi: usize,
     phase: &str,
@@ -10007,6 +10017,7 @@ fn placement_row(
             revision: revision.to_owned(),
             phase_index: Some(pi),
             kind: TargetKind::Workload,
+            driver: Some(driver),
             removal: p.removal,
             after: p.after.clone(),
             ..Default::default()

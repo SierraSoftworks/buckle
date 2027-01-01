@@ -355,7 +355,7 @@ impl<'c> Placements<'c> {
         let (filter, mut args) = query.filter();
         // SQLite takes the message from the row that has the smallest state.
         let units = format!(
-            "SELECT unit, MIN(state) AS worst, message, COUNT(*) AS n, SUM(state = 0), SUM(state = 1), SUM(state = 2), SUM(state = 3), SUM(state = 4), SUM(state = 5) FROM placements WHERE {filter} GROUP BY unit"
+            "SELECT unit, MIN(state) AS worst, message, COUNT(*) AS n, SUM(state = 0), SUM(state = 1), SUM(state = 2), SUM(state = 3), SUM(state = 4), SUM(state = 5), CASE COUNT(*) WHEN 1 THEN MIN(target) END AS target FROM placements WHERE {filter} GROUP BY unit"
         );
         let counts = {
             let sql = format!("SELECT worst, COUNT(*) FROM ({units}) GROUP BY worst");
@@ -377,7 +377,7 @@ impl<'c> Placements<'c> {
         }
         args.push(i64::from(query.limit).into());
         let sql = format!(
-            "SELECT * FROM ({units}) WHERE {rest} ORDER BY worst, unit LIMIT ?{}",
+            "SELECT u.*, (SELECT {RUNS_ON} FROM hosts WHERE host_id = u.target AND kind = 'stack') FROM ({units}) u WHERE {rest} ORDER BY worst, unit LIMIT ?{}",
             args.len()
         );
         let mut stmt = self.conn.prepare_cached(&sql).map_err(db_error)?;
@@ -391,12 +391,37 @@ impl<'c> Placements<'c> {
                     unit: r.get(0)?,
                     standing: Status::new(state_of(r.get(1)?), r.get::<_, String>(2)?),
                     targets: r.get(3)?,
+                    target: match r.get(11)? {
+                        Some(runs_on) => Some(runs_on),
+                        None => r.get(10)?,
+                    },
                     counts: counts_of(counts),
                 })
             })
             .and_then(Iterator::collect)
             .map_err(db_error)?;
         Ok(StatePage { items, counts })
+    }
+
+    /// The drivers of all units.
+    pub fn drivers(&self) -> Result<Vec<String>> {
+        self.conn
+            .prepare_cached(
+                "SELECT DISTINCT substr(unit, 1, instr(unit, '/') - 1) FROM placements ORDER BY 1",
+            )
+            .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+            .map_err(db_error)
+    }
+
+    /// How many of a unit's resources changed outside Buckle, on all of its
+    /// targets.
+    pub fn drifted(&self, unit: &str) -> Result<u32> {
+        self.conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM placements JOIN host_drift ON host_id = target AND module = ?2 WHERE unit = ?1",
+            )
+            .and_then(|mut q| q.query_row([unit, name_of(unit)], |r| r.get(0)))
+            .map_err(db_error)
     }
 
     /// One placement as the lists have it.

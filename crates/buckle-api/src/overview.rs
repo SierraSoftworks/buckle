@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Overview {
     pub fleet: Fleet,
+    /// The units on any target, by state.
+    #[serde(default)]
+    pub units: Vec<crate::StateCount>,
     /// The rollout in progress, or else the newest, without the text its
     /// plans write ([`crate::FleetPlan::outline`]): `GET
     /// /api/v1/rollouts/{id}` has that. `None` before the first.

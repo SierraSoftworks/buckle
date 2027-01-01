@@ -536,6 +536,9 @@ pub struct HostRuntime {
     /// a stack.
     #[serde(default)]
     pub kind: TargetKind,
+    /// A placement's driver; none for one that an upgrade from 2.x found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<buckle_core::model::Driver>,
     /// What a stack's row goes by beyond its phase; `None` for the rest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack: Option<StackRow>,

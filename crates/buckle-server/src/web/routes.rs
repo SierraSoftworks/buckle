@@ -3,7 +3,7 @@
 use super::auth::{self, Administrative, Authenticated};
 use super::{ApiError, AppState};
 use crate::rollout::Command;
-use crate::store::{AuditFilter, NewAudit, PlacementRecord, kv::keys};
+use crate::store::{AuditFilter, NewAudit, PlacementQuery, PlacementRecord, kv::keys};
 use actix_web::http::StatusCode;
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, web};
 use buckle_api::Stands as _;
@@ -1068,7 +1068,7 @@ async fn host_detail(
     let only = unit.clone();
     let summary = summary_or_404(&state, &id).await?;
     let lookup = id.clone();
-    let (paused_units, facts, units, runs, health, mut drift, latest, record) = state
+    let (paused_units, facts, units, runs, health, mut drift, latest, record, placed) = state
         .store
         .read(move |db| {
             let only = only.as_deref();
@@ -1097,9 +1097,17 @@ async fn host_detail(
                 db.drift().for_host(&lookup)?,
                 db.runs().latest_for_host(&lookup)?,
                 db.hosts().target(&lookup)?,
+                db.placements()
+                    .list(&PlacementQuery {
+                        target: Some(lookup.clone()),
+                        limit: WHOLE_DETAIL,
+                        ..Default::default()
+                    })?
+                    .items,
             ))
         })
         .await?;
+    let mut placements = placed;
     let (partial, resources, health_checks) = units;
     let (facts, facts_at) = facts.unzip();
     let facts = facts.unwrap_or_default();
@@ -1123,6 +1131,7 @@ async fn host_detail(
         workloads.retain(|w| w.name == *unit);
         actions.retain(|a| a.module == *unit);
         drift.retain(|d| d.module == *unit);
+        placements.retain(|p| p.unit.split_once('/').is_some_and(|(_, name)| name == unit));
     }
     Ok(HttpResponse::Ok().json(HostDetail {
         summary,
@@ -1139,6 +1148,7 @@ async fn host_detail(
         executors,
         actions,
         paused_units,
+        placements,
     }))
 }
 

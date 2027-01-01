@@ -74,6 +74,10 @@ pub struct RolloutHost {
     /// `host` names. Each placement is its own row (`kind: workload`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload: Option<String>,
+    /// The path of the unit that the row is about (`nomad/web`); none for a
+    /// host's row, which has all of its units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     pub phase: String,
     pub wave: Option<u32>,
     pub state: HostRolloutState,

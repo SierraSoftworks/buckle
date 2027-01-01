@@ -135,6 +135,13 @@ pub fn host(
     let mut row = RolloutHost {
         host: h.host.clone(),
         workload: (!h.workload.is_empty()).then(|| h.workload.clone()),
+        unit: match (h.runtime.driver, h.runtime.kind) {
+            (_, buckle_api::TargetKind::Stack) => {
+                buckle_core::stacks::of_target(&h.host).map(|name| format!("terraform/{name}"))
+            }
+            (Some(driver), _) => Some(format!("{driver}/{}", h.workload)),
+            _ => None,
+        },
         phase: h.phase.clone(),
         wave: h.wave,
         state: h.state.api(),

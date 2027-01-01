@@ -105,13 +105,14 @@ pub async fn placements(state: &AppState, query: ListQuery) -> Result<HttpRespon
 pub async fn units(state: &AppState, query: ListQuery) -> Result<HttpResponse, ApiError> {
     let query = query.read()?;
     let limit = query.limit as usize;
-    let page = state
+    let (page, drivers) = state
         .store
-        .read(move |db| db.placements().units(&query))
+        .read(move |db| Ok((db.placements().units(&query)?, db.placements().drivers()?)))
         .await?;
     let last = page.items.last().filter(|_| page.items.len() == limit);
     Ok(HttpResponse::Ok().json(UnitList {
         next: last.map(|u| Cursor::write(u.standing.state, &u.unit, "")),
+        drivers,
         items: page.items,
         counts: page.counts,
     }))

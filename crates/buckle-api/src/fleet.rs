@@ -250,6 +250,9 @@ pub struct HostDetail {
     /// The modules (a cluster's: workloads) suspended on this target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paused_units: Vec<PausedUnit>,
+    /// How each of its units stands here, the most pressing first.
+    #[serde(default)]
+    pub placements: Vec<crate::PlacementState>,
 }
 
 /// An action an operator can run on a target

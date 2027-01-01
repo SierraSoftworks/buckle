@@ -6,6 +6,7 @@
 
 use super::rollouts::{self, Bodies};
 use super::{ApiError, AppState};
+use crate::store::PlacementQuery;
 use crate::store::kv::keys;
 use actix_web::http::header;
 use actix_web::web::Bytes;
@@ -102,11 +103,15 @@ fn lapses(overview: &Overview, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
 async fn build(state: &AppState) -> Result<Overview, ApiError> {
     let fleet = super::routes::fleet_of(state).await?;
     let active = fleet.active_rollout.clone();
-    let (latest, paused) = state
+    let (latest, paused, units) = state
         .store
         .read(|db| {
             let newest = db.rollouts().list(1, 0)?.into_iter().next();
-            Ok((newest.map(|r| r.id), db.paused().list()?))
+            let units = db.placements().units(&PlacementQuery {
+                limit: 1,
+                ..Default::default()
+            })?;
+            Ok((newest.map(|r| r.id), db.paused().list()?, units.counts))
         })
         .await?;
     let rollout = match active.or(latest) {
@@ -142,6 +147,7 @@ async fn build(state: &AppState) -> Result<Overview, ApiError> {
         .await?;
     Ok(Overview {
         fleet,
+        units,
         rollout,
         revisions,
         rollouts: rollouts::summaries(state, records).await?,
