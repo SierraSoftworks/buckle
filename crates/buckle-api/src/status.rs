@@ -376,7 +376,10 @@ impl Stands for RolloutSummary {
             S::Detected => "Queued behind another rollout".into(),
             S::Planning => self.waits_for.clone().unwrap_or("Planning".into()),
             S::AwaitingApproval => at("Waits for approval", " of"),
-            S::Rolling => at("Rolling out", ""),
+            S::Rolling => {
+                let waits = self.waits_for.clone();
+                waits.unwrap_or_else(|| at("Rolling out", ""))
+            }
             S::Baking => format!("{}, watching its checks", at("Applied", "")),
             S::Paused => match &self.pause_reason {
                 // `paused by alice`.
@@ -490,13 +493,10 @@ impl Stands for HostSummary {
                 )
             });
         }
-        if let Some(steward) = cluster
-            .filter(|c| c.steward_outdated)
-            .and_then(|c| c.steward.as_deref())
-        {
+        if let Some(agent) = cluster.and_then(|c| c.outdated_agent.as_deref()) {
             return Status::new(
                 State::NeedsYou,
-                format!("Upgrade {steward}, the agent that serves it"),
+                format!("Upgrade {agent}, the agent that serves it"),
             );
         }
         if let Some(c) = cluster.filter(|c| c.reachable == Some(false)) {
@@ -772,7 +772,7 @@ mod tests {
     )]
     #[case::steward_too_old(
         json!({"kind": "cluster", "cluster_status":
-            {"workloads": 3, "steward": "s1", "executor": "s1", "steward_outdated": true}}),
+            {"workloads": 3, "outdated_agent": "s1"}}),
         State::NeedsYou, "Upgrade s1, the agent that serves it"
     )]
     #[case::unreachable(

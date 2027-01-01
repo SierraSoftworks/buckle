@@ -528,4 +528,20 @@ impl FleetService {
         }
         self.events.stack_changed(stack);
     }
+
+    /// The same where the plugin ended before the run did: what had begun
+    /// leaves its unit locked until somebody has looked.
+    pub(super) async fn run_cut(&self, host: &str, target: &str, run: &str) {
+        let (Some(stack), Some(states)) = (of_target(target), &self.stacks) else {
+            return;
+        };
+        let by = Holder {
+            host: host.to_owned(),
+            run: run.to_owned(),
+        };
+        if let Err(error) = states.lose(stack, &by, self.now()).await {
+            tracing::error!(buckle.stack = %stack, run, %error, "the lock of a run that was cut could not be settled")
+        }
+        self.events.stack_changed(stack);
+    }
 }

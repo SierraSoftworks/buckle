@@ -1836,6 +1836,9 @@ impl FleetService {
             }
         }
         match &msg {
+            agent_message::Msg::Result(r) if r.cut && !r.run_id.is_empty() => {
+                self.run_cut(host, &target, &r.run_id).await
+            }
             agent_message::Msg::Plan(buckle_proto::v1::PlanResult { run_id, .. })
             | agent_message::Msg::Result(buckle_proto::v1::ApplyResult { run_id, .. })
                 if !run_id.is_empty() =>

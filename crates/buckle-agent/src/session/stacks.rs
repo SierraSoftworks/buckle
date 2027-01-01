@@ -256,7 +256,7 @@ impl Shared {
             None => buckle_core::error::system(
                 what,
                 &[
-                    "Look before you try again: what OpenTofu made in its last moments may be missing from the stack's state, and another apply would make that a second time. Import it or remove it first.",
+                    "Look before you try again: what OpenTofu made in its last moments may be missing from the stack's state, and another apply would make that a second time. Import it or remove it first, and then unlock the stack if it is still locked.",
                 ],
             ),
         };
@@ -264,7 +264,10 @@ impl Shared {
         let result = Report::ApplyResult {
             report_id,
             revision: run.revision,
-            outcome: crate::driver::action_failed(&error, Instant::now()),
+            outcome: buckle_core::engine::ApplyOutcome {
+                cut: true,
+                ..crate::driver::action_failed(&error, Instant::now())
+            },
             applied_revision: None,
         };
         let about = About::target(buckle_core::stacks::target(&run.stack));

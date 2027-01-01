@@ -3356,6 +3356,50 @@ async fn a_run_keeps_a_state_while_it_holds_the_lock(
     assert_eq!(kept == two, as_it_came, "what is in the store");
 }
 
+/// The end of an Apply gives the lock back, except where the plugin ended
+/// first and the Apply had begun: nobody knows what that did last.
+#[rstest::rstest]
+#[case::ended(true, false, false)]
+#[case::cut(true, true, true)]
+#[case::cut_before_it_began(false, true, false)]
+#[tokio::test]
+async fn an_apply_that_was_cut_leaves_its_unit_locked(
+    #[case] begun: bool,
+    #[case] cut: bool,
+    #[case] locked: bool,
+) {
+    let (s, token) = stack_host(&[], &[("role", "runner")]).await;
+    let (tx, mut stream, reply) = open(s.addr, hello("pi-1", &token, "3.0.0")).await;
+    expect_welcome(reply);
+    s.holds("apply-1").await;
+    if begun {
+        let parts = state_parts("apply-1", 0, b"one", true);
+        let client = client(s.addr).await;
+        client.write(with_token(parts, &token)).await.unwrap();
+    }
+    let result = buckle_proto::v1::ApplyResult {
+        target: buckle_core::stacks::target("dns"),
+        run_id: "apply-1".into(),
+        revision: "abc".into(),
+        report_id: 7,
+        cut,
+        ..Default::default()
+    };
+    let msg = Some(agent_message::Msg::Result(result));
+    tx.send(AgentMessage { msg }).await.unwrap();
+    assert_eq!(next_ack(&mut stream).await, vec![7]);
+    let lock = s.stacks.locked("dns").await.unwrap();
+    assert_eq!(lock.is_some_and(|l| l.unsure), locked);
+    let holder = crate::stacks::Holder {
+        host: "pi-1".into(),
+        run: "apply-2".into(),
+    };
+    let next = s
+        .stacks
+        .lock("dns", &holder, "apply", "abc", chrono::Utc::now());
+    assert_eq!(next.await.is_err(), locked);
+}
+
 /// An import has no Apply, so it asks for the lock itself.
 #[tokio::test]
 async fn an_import_takes_the_lock_and_gives_it_back() {

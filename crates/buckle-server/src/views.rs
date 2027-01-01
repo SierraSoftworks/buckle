@@ -259,15 +259,9 @@ pub fn cluster_status(
         }
     }
     let steward = host.steward.clone().or(executor);
-    let speaks = steward
-        .as_deref()
-        .map(|id| db.hosts().get(id))
-        .transpose()?;
-    let outdated = speaks
-        .flatten()
-        .is_some_and(|h| h.connection == buckle_api::Connection::Outdated);
+    let outdated_agent = outdated_agent(db, host, steward.as_deref(), fleet)?;
     Ok(Some(ClusterStatus {
-        steward_outdated: outdated,
+        outdated_agent,
         executor: steward.clone(),
         steward,
         reachable: host.reachable,
@@ -279,6 +273,30 @@ pub fn cluster_status(
         failing,
         deploying,
     }))
+}
+
+/// The agent of cluster `target` that has to be upgraded before the cluster
+/// gets any work: its steward, or one that is connected and could be.
+fn outdated_agent(
+    db: &crate::store::Db<'_>,
+    target: &HostRecord,
+    steward: Option<&str>,
+    fleet: Option<&Revision>,
+) -> buckle_core::Result<Option<String>> {
+    let outdated = |h: &HostRecord| h.connection == buckle_api::Connection::Outdated;
+    let found = match (steward, fleet) {
+        (Some(id), _) => db.hosts().get(id)?.filter(outdated),
+        (None, Some(fleet)) => {
+            let spec = target.cluster.as_ref().map(|c| &c.spec);
+            let may = |h: &HostRecord| {
+                crate::workload::serves(h, &target.id, &fleet.fleet, |_| spec.cloned())
+            };
+            let hosts = db.hosts().list()?;
+            hosts.into_iter().find(|h| outdated(h) && may(h))
+        }
+        (None, None) => None,
+    };
+    Ok(found.map(|h| h.id))
 }
 
 /// The machines of cluster `target`, or of the one that it is a part of, with

@@ -137,8 +137,9 @@ anything in it differs. The rest of the phase does not wait: only what needs the
 
 - **It fails**: what needs it waits. **Retry** plans what is left to do.
 - **Its runner disappears during an apply**: the stack fails and stays locked, and no other host
-  takes it over. When the runner returns it hands over the state it kept. One that returns without
-  its `state_dir` never runs the apply again: the stack stays locked until an admin unlocks it.
+  takes it over. When the runner returns it hands over the state it kept. If its agent was still
+  running, the apply ends as usual. If the agent had ended too, nobody knows what the apply did last,
+  so the stack stays locked until an admin has looked and unlocks it.
 - **The rollout is aborted**: OpenTofu is interrupted, and stops once the resource it is working on
   is done.
 - **The rollout is rolled back**: stacks stay as they are, since undoing one may delete what it

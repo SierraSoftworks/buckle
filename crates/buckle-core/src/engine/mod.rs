@@ -530,6 +530,10 @@ pub struct ApplyOutcome {
     /// not reached by then were left for after the reboot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reboot: Option<crate::reboot::RebootRequest>,
+    /// Whoever drove the run ended before it did: what it did last is not
+    /// known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
 
 impl ApplyOutcome {

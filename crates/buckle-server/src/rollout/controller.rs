@@ -909,6 +909,9 @@ pub(super) fn not_ready(
     t.waiting.clone()
 }
 
+/// Why a cluster without a steward cannot take work.
+const NO_AGENT: &str = "no up-to-date agent that may serve it is connected";
+
 fn not_ready_yet(cluster: &str, why: &str) -> String {
     format!("{cluster} is not ready: {why}")
 }
@@ -2667,10 +2670,16 @@ impl Controller {
                         self.fail_host(ri, hi, &why);
                     }
                 }
-                // Only the result of applying the previous stable revision is
-                // the rollback's: a forward result that failed and left the
-                // host on that revision (applied_revision) is not.
-                HostPhase::RollingBack if prev.as_deref() == Some(result.revision.as_str()) => {
+                // Only the result of the rollback's own run counts, or, where
+                // it names none, of applying the previous stable revision: a
+                // forward result that failed and left the host on that
+                // revision (applied_revision) is not it.
+                HostPhase::RollingBack
+                    if match result.run_id.is_empty() {
+                        false => self.ends_apply(ri, hi, &result),
+                        true => prev.as_deref() == Some(result.revision.as_str()),
+                    } =>
+                {
                     if result.succeeded {
                         self.set_host_state(
                             ri,
@@ -7342,6 +7351,25 @@ impl Controller {
             })
     }
 
+    /// The cluster that keeps phase `p` from going on, while nothing in it runs.
+    fn waits_for(&self, ri: usize, p: usize, unready: &BTreeMap<String, String>) -> Option<String> {
+        let live = &self.live[ri];
+        let rows = live.phase_hosts(p);
+        let mut rows = rows.iter().map(|&hi| &live.hosts[hi]);
+        if rows.clone().any(|h| h.state.in_flight()) {
+            return None;
+        }
+        if let Some((cluster, why)) = unready.iter().next() {
+            return Some(not_ready_yet(cluster, why));
+        }
+        let led = |h: &RolloutHostRecord| self.executors.contains_key(&h.host);
+        let waits = |h: &RolloutHostRecord| {
+            h.runtime.kind == TargetKind::Workload && h.state == HostPhase::PlanPending
+        };
+        let row = rows.find(|h| waits(h) && !led(h))?;
+        Some(not_ready_yet(&row.host, NO_AGENT))
+    }
+
     /// Opens the rows of phase `p` whose current step's needs are now done:
     /// each is planned for real (a cluster gets an executor first; a plan
     /// made as a preview is made again by [`Controller::refresh_previews`])
@@ -7352,10 +7380,7 @@ impl Controller {
         let mut opened: Vec<usize> = Vec::new();
         let joined = self.joinable(ri);
         let unready = self.await_clusters(ri, p).await;
-        let waits_for = unready
-            .iter()
-            .next()
-            .map(|(id, why)| not_ready_yet(id, why));
+        let waits_for = self.waits_for(ri, p, &unready);
         let live = &mut self.live[ri];
         if live.record.runtime.waits_for != waits_for {
             live.record.runtime.waits_for = waits_for;
@@ -7378,7 +7403,12 @@ impl Controller {
             for hi in rows {
                 let gate = match self.gate(ri, hi).await {
                     Gate::Open => self.ready(ri, hi, &unready),
-                    other => other,
+                    other => {
+                        // Its cluster's time starts once nothing else is in
+                        // the way.
+                        self.live[ri].hosts[hi].runtime.unready_since = None;
+                        other
+                    }
                 };
                 let waiting = match gate {
                     Gate::Open => {
@@ -7532,8 +7562,8 @@ impl Controller {
         for hi in rows {
             let h = &mut self.live[ri].hosts[hi];
             if h.runtime.unready_since.is_some() && !self.executors.contains_key(&h.host) {
-                let why = "no up-to-date agent that may serve it is connected".to_owned();
-                unready.entry(h.host.clone()).or_insert(why);
+                let unled = unready.entry(h.host.clone());
+                unled.or_insert_with(|| NO_AGENT.to_owned());
             }
             if unready.contains_key(&h.host) && !h.runtime.has_needs() {
                 h.runtime.unready_since = Some(now);
@@ -9279,7 +9309,11 @@ impl Controller {
     fn joinable(&self, ri: usize) -> usize {
         let live = &self.live[ri];
         let current = live.record.runtime.current_phase;
-        let waits = |hi: &usize| live.hosts[*hi].runtime.unready_since.is_some();
+        let waits = |hi: &usize| {
+            let h = &live.hosts[*hi];
+            h.runtime.unready_since.is_some()
+                && matches!(h.state, HostPhase::PlanPending | HostPhase::Planned)
+        };
         current + usize::from(!live.phase_hosts(current).iter().any(waits))
     }
 

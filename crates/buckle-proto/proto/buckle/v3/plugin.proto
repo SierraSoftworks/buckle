@@ -276,7 +276,8 @@ message TargetMachine {
 }
 
 // What the server makes of a step is in `detail`; it shows the others as they
-// are.
+// are. An Apply of a unit with a state counts as begun with its first step or
+// saved state: if the plugin loses it after that, it is not sent again.
 message Step {
   // The Act it belongs to. A step of an Apply names its revision and digest.
   string run = 1;
@@ -339,6 +340,11 @@ message Finished {
     Acted acted = 18;
     Reverted reverted = 19;
   }
+
+  // The plugin ended before the run did and is back, so it cannot say what the
+  // run did last. If that had begun, its unit's lock stays until somebody has
+  // looked and unlocks it.
+  bool cut = 20;
 }
 
 message UnitResult {

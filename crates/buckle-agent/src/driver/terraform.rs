@@ -218,6 +218,7 @@ impl Driver for Terraform {
             started_at: Some(*started_at),
             finished_at: Some(chrono::Utc::now()),
             reboot: None,
+            cut: false,
         };
         if let Some(e) = error {
             outcome.succeeded = false;

@@ -218,6 +218,8 @@ message ApplyResult {
   LocalOrigin local = 21;
   // Apply.run_id.
   string run_id = 22;
+  // The agent ended before the run did: what it did last is not known.
+  bool cut = 23;
 }
 
 message Reboot {

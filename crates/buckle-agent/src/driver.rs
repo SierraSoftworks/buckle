@@ -277,6 +277,7 @@ pub(crate) fn failed_outcome(
         started_at: None,
         finished_at: None,
         reboot: None,
+        cut: false,
     }
 }
 

@@ -929,6 +929,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             reboot: None,
+            cut: false,
         }
     }
 

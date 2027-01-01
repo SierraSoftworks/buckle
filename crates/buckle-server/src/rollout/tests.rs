@@ -5170,6 +5170,50 @@ async fn a_canary_cluster_that_is_down_holds_back_the_next_phase(
     assert!(rows.iter().all(up), "{rows:#?}");
 }
 
+/// The same where the agent leaves after the previews, and one of the
+/// cluster's units needs another.
+#[tokio::test(start_paused = true)]
+async fn linked_units_on_a_cluster_that_lost_its_agent_hold_back_the_next_phase() {
+    let mut h = Harness::new().await;
+    let phases = "  health: { bake: 30s }\n  phases:\n    - { name: first, select: 'target.id == \"n1\"' }\n    - { name: canary, select: 'target.id == \"home-nomad\"' }\n    - { name: prod, select: 'true' }\n";
+    let targets =
+        NOMAD_CLUSTER.replace("plugin.labels.tier == \"nomad\"", "plugin.host == \"out\"");
+    let files = [
+        FLAT,
+        &[
+            (
+                "nomad/web/unit.yaml",
+                "needs: ['nomad/postgres']\nspec:\n  resources: [web.nomad.hcl]\n",
+            ),
+            ("nomad/web/web.nomad.hcl", "job \"web\" {}\n"),
+            ("host/web/unit.yaml", "bake: 2h\n"),
+        ],
+    ]
+    .concat();
+    h.revision_with("r1", phases, &targets, &files).await;
+    h.enrol("out", "other").await;
+    h.enrol("n1", "nomad").await;
+    h.connect("out", None);
+    h.connect("n1", None);
+    let id = h.start("r1").await;
+    h.wait(&id, "the first phase baking", |_, hs| {
+        host(hs, "n1").state == HostPhase::Baking
+    })
+    .await;
+    h.disconnect("out");
+    let (r, _) = h.wait_state(&id, RolloutState::Paused).await;
+    assert!(r.runtime.pause.unwrap().reason.contains("agent"));
+
+    h.connect("out", None);
+    h.command(Command::Resume {
+        rollout: id.clone(),
+        note: String::new(),
+    })
+    .await
+    .unwrap();
+    h.wait_state(&id, RolloutState::Completed).await;
+}
+
 /// A cluster that does not answer, or whose last machine the rollout itself
 /// drained, cannot take work, whatever it said last.
 #[rstest::rstest]

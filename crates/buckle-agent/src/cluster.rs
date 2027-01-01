@@ -807,6 +807,7 @@ impl ClusterPlan {
             started_at: Some(started_at),
             finished_at: Some(Utc::now()),
             reboot: None,
+            cut: false,
         }
     }
 }

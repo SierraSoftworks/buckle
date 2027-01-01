@@ -681,6 +681,7 @@ pub fn report_to_proto(report: &Report) -> pb::AgentMessage {
             workload: String::new(),
             report_id: *report_id,
             needs_attention: needs_attention(outcome),
+            cut: outcome.cut,
             revision: revision.0.clone(),
             plan_digest: outcome.plan_digest.to_string(),
             succeeded: outcome.succeeded,

@@ -183,8 +183,10 @@ name such an agent, by `plugin.issuer` and `plugin.subject`; one written for hos
   `GET /api/v1/plugins` lists it with the selector that would let it serve; it starts once a
   commit has that.
 - **Refused**, it is audited as `plugin.refused`, a few times an hour at most.
-- **Revoked** by a commit that takes it out of `served_by`, or its key out of the issuer's `keys`.
-  Deleting the service account or job is not enough: a token it already has counts until it ends.
+- **Revoked** by a commit that takes it out of `served_by`, or its key out of the issuer's `keys`,
+  once the rollout of that commit is done: until then the one before is in force too. To stop a plugin
+  at once, stop its job and revoke what it holds at the cluster. Deleting the service account alone is
+  not enough: a token it already has counts until it ends.
 - **Two of one name** end each other's sessions, which is audited as `plugin.contested`.
 
 Its session ends with the token. The agent presents a renewed one from `token_file` within the

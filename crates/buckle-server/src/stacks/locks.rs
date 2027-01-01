@@ -135,6 +135,15 @@ impl States {
                 &["The server keeps trying; check that it can reach the store."],
             )
         } else {
+            let advice: &'static [&'static str] = if held.unsure {
+                &[
+                    "That host lost the run after it had begun, so nothing ends it: see what it changed, then unlock the unit and retry.",
+                ]
+            } else {
+                &[
+                    "Wait for it to end. If that host is gone for good, unlock the unit; what the run changed may then be missing from its state.",
+                ]
+            };
             StateError::blocked(
                 format!(
                     "{} is locked by an {} on {} since {}.",
@@ -143,9 +152,7 @@ impl States {
                     held.holder.host,
                     held.since.format("%Y-%m-%d %H:%M UTC")
                 ),
-                &[
-                    "Wait for it to end. If that host is gone for good, unlock the unit; what the run changed may then be missing from its state.",
-                ],
+                advice,
             )
         })
     }
@@ -274,40 +281,54 @@ impl States {
         let mut ended = Vec::new();
         for (key, json) in locks {
             let lock: Lock = decode(&json)?;
-            let over = lock.finished || lock.unsure;
-            if lock.holder.host != host || over || runs.contains(&lock.holder.run) {
+            if lock.holder.host != host || runs.contains(&lock.holder.run) {
                 continue;
             }
             let unit = key.trim_start_matches(PREFIX).to_owned();
-            let kept = lock.operation == "apply" && self.began(&unit, &lock).await;
-            let then = match kept {
-                true => {
-                    self.is_unsure(&unit, &lock.holder).await?;
-                    "it had begun, so the unit stays locked until somebody has looked"
-                }
-                false => {
-                    self.finish(&unit, &lock.holder, at).await?;
-                    "it had not begun, so its lock went back"
-                }
-            };
-            let entry = NewAudit {
-                at,
-                actor: host.to_owned(),
-                action: "stack.run.lost".into(),
-                outcome: if kept { "failed" } else { "ok" }.into(),
-                subject: Some(unit.clone()),
-                message: format!(
-                    "{host} no longer knows of its {} of {}: {then}",
-                    lock.operation,
-                    shown(&unit)
-                ),
-                detail: Some(serde_json::json!({ "lock": lock })),
-                trace_id: None,
-            };
-            self.store.call(move |db| db.audit().add(&entry)).await?;
-            ended.push(unit);
+            if self.lose(&unit, &lock.holder, at).await? {
+                ended.push(unit);
+            }
         }
         Ok(ended)
+    }
+
+    /// The plugin of `holder` no longer knows what became of its run. An apply
+    /// that had begun leaves the unit locked. Returns whether the lock changed.
+    pub async fn lose(&self, unit: &str, holder: &Holder, at: DateTime<Utc>) -> Result<bool> {
+        let Some(lock) = self.locked(unit).await?.filter(|l| l.holder == *holder) else {
+            return Ok(false);
+        };
+        if lock.finished || lock.unsure {
+            return Ok(false);
+        }
+        let kept = lock.operation == "apply" && self.began(unit, &lock).await;
+        let then = match kept {
+            true => {
+                self.is_unsure(unit, holder).await?;
+                "it had begun, so the unit stays locked until somebody has looked"
+            }
+            false => {
+                self.finish(unit, holder, at).await?;
+                "it had not begun, so its lock went back"
+            }
+        };
+        let entry = NewAudit {
+            at,
+            actor: holder.host.clone(),
+            action: "stack.run.lost".into(),
+            outcome: if kept { "failed" } else { "ok" }.into(),
+            subject: Some(unit.to_owned()),
+            message: format!(
+                "{} does not know how its {} of {} ended: {then}",
+                holder.host,
+                lock.operation,
+                shown(unit)
+            ),
+            detail: Some(serde_json::json!({ "lock": lock })),
+            trace_id: None,
+        };
+        self.store.call(move |db| db.audit().add(&entry)).await?;
+        Ok(true)
     }
 
     /// Takes a unit's lock away from whoever holds it, on an operator's

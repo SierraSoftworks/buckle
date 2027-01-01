@@ -615,6 +615,7 @@ fn finished(names: &Names, f: v3::Finished) -> Option<v1::agent_message::Msg> {
             target: place.target,
             local: f.origin.map(origin_v1),
             run_id: f.run,
+            cut: f.cut,
         }),
         What::Reverted(r) => Msg::Rollback(v1::LocalRollback {
             modules: f.units.iter().map(|u| unit(driver, &u.unit)).collect(),
@@ -977,6 +978,7 @@ fn applied(names: &Names, r: v1::ApplyResult) -> v3::Finished {
             .map(|(unit, result)| v3::UnitResult { unit, ..result })
             .collect(),
         needs_you: r.needs_attention,
+        cut: r.cut,
         reboot: r.reboot.map(reboot),
         origin: r.local.map(origin),
         what: Some(v3::finished::What::Applied(v3::Applied {
