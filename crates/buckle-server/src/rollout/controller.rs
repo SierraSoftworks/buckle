@@ -1278,6 +1278,7 @@ impl Controller {
                     record.finished_at = Some(now);
                     record.runtime.stragglers_open = false;
                     record.runtime.end_reason = Some(why.clone());
+                    record.runtime.refused = true;
                     let audit = NewAudit {
                         at: now,
                         actor: "controller".into(),
@@ -4550,11 +4551,7 @@ impl Controller {
         // An approval gate keeps a change from rolling out blind: a phase is
         // approved only once every phase before it has finished, so its
         // approver has seen how they went.
-        let running: Vec<&str> = self.live[ri].record.runtime.phases[..pi]
-            .iter()
-            .filter(|p| !matches!(p.state, PhaseState::Done | PhaseState::Skipped))
-            .map(|p| p.name.as_str())
-            .collect();
+        let running = view::unfinished_before(&self.live[ri].record, pi);
         if !running.is_empty() {
             return Err(CommandError::conflict(
                 format!(
@@ -5037,6 +5034,7 @@ impl Controller {
             if only.is_none() {
                 // Nothing can be ordered: the revision is wrong, and a
                 // queued one may start.
+                self.live[ri].record.runtime.refused = true;
                 self.finish(
                     ri,
                     RolloutState::Aborted,
@@ -6814,6 +6812,7 @@ impl Controller {
         let next_id = self.live[next].record.id.clone();
         if let Err(e) = self.freeze(next, None).await {
             tracing::error!(rollout = %next_id, error = %e, "a queued rollout could not start");
+            self.live[next].record.runtime.refused = true;
             self.finish(
                 next,
                 RolloutState::Aborted,

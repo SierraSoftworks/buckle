@@ -125,6 +125,7 @@ pub fn host_summary(
         last_seen: host.last_seen,
         notes: host.notes.clone(),
         upgrade: None,
+        failing: Vec::new(),
         cluster_status: None,
     }
 }
@@ -164,6 +165,28 @@ pub fn current_checks(
     let mut checks = db.health().checks(host)?;
     checks.retain(|c| !removed.contains(&c.module));
     Ok(checks)
+}
+
+/// Adds to `summary` what takes more than `host`'s row: which of its checks
+/// fail, and how a cluster stands.
+pub fn detail_summary(
+    db: &crate::store::Db<'_>,
+    host: &HostRecord,
+    facts: &Arc<serde_json::Value>,
+    fleet: Option<&Revision>,
+    summary: &mut HostSummary,
+) -> buckle_core::Result<()> {
+    summary.cluster_status = cluster_status(db, host, facts, fleet)?;
+    if host.kind == buckle_api::TargetKind::Host
+        && host.health == buckle_api::HealthSummary::Failing
+    {
+        summary.failing = current_checks(db, &host.id)?
+            .into_iter()
+            .filter(|c| c.required && c.status == "fail")
+            .map(|c| format!("{}/{}", c.module, c.check))
+            .collect();
+    }
+    Ok(())
 }
 
 /// How cluster target `host` stands: its last executor (kv
@@ -473,8 +496,14 @@ pub async fn load_summary(
             };
             let facts = db.hosts().facts_or_null(&id)?;
             let mut summary = host_summary(&h, &facts, rev.as_deref());
-            summary.cluster_status = cluster_status(db, &h, &facts, rev.as_deref())?;
-            Ok(Some(summary.stand()))
+            detail_summary(db, &h, &facts, rev.as_deref(), &mut summary)?;
+            let mut summary = summary.stand();
+            if h.kind == buckle_api::TargetKind::Stack
+                && let Some(s) = stacks::standings(db, rev.as_deref())?.remove(&h.id)
+            {
+                summary.standing = s;
+            }
+            Ok(Some(summary))
         })
         .await
         .ok()

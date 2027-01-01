@@ -8,6 +8,7 @@
 //! demo starts from the same place.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use buckle_api::{
     AgentUpgrade, ApproveRequest, AuditEntry, Connection, ContinueRequest, Fleet, HostDetail,
@@ -22,7 +23,7 @@ use chrono::Utc;
 
 use super::{data, flag, stacks};
 use crate::api::ApiError;
-use crate::logic::live;
+use crate::logic::{live, units};
 
 pub(super) struct State {
     pub hosts: Vec<HostSummary>,
@@ -120,12 +121,23 @@ impl State {
 
     /// Brings how everything stands in line with what changed since.
     fn restand(&mut self) {
-        self.hosts.iter_mut().for_each(Stands::restand);
-        self.clusters.iter_mut().for_each(Stands::restand);
+        let stacks: BTreeMap<String, buckle_api::Status> = stacks_of(self)
+            .into_iter()
+            .map(|d| (units::stack_target(&d.summary.name), d.summary.standing))
+            .collect();
         for d in &mut self.details {
+            d.summary.failing = failing(d);
             d.summary.restand();
+            if let Some(standing) = stacks.get(&d.summary.id) {
+                d.summary.standing = standing.clone();
+            }
+            if let Some(h) = self.hosts.iter_mut().find(|h| h.id == d.summary.id) {
+                h.failing.clone_from(&d.summary.failing);
+            }
             d.latest_run.iter_mut().for_each(Stands::restand);
         }
+        self.hosts.iter_mut().for_each(Stands::restand);
+        self.clusters.iter_mut().for_each(Stands::restand);
         self.rollouts.iter_mut().for_each(restand_rollout);
     }
 
@@ -162,11 +174,35 @@ pub(super) fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     })
 }
 
+/// The required checks that fail on a host.
+fn failing(d: &HostDetail) -> Vec<String> {
+    let host = d.summary.kind == buckle_api::TargetKind::Host;
+    d.health_checks
+        .iter()
+        .filter(|c| host && c.required && c.status == "fail")
+        .map(|c| format!("{}/{}", c.module, c.check))
+        .collect()
+}
+
 fn restand_rollout(r: &mut RolloutDetail) {
+    use buckle_api::{PhaseState, State, Status};
     r.summary.restand();
+    let mut before: Vec<String> = Vec::new();
     for p in &mut r.phases {
         p.restand();
-        p.hosts.iter_mut().for_each(Stands::restand);
+        for h in &mut p.hosts {
+            h.restand();
+            // Nobody can approve it yet.
+            if h.needs_approval && h.standing.state == State::NeedsYou && !before.is_empty() {
+                let have = if before.len() == 1 { "has" } else { "have" };
+                let what = &h.standing.message;
+                let message = format!("{what} once {} {have} finished", before.join(", "));
+                h.standing = Status::new(State::Waiting, message);
+            }
+        }
+        if !matches!(p.state, PhaseState::Done | PhaseState::Skipped) {
+            before.push(p.name.clone());
+        }
     }
 }
 

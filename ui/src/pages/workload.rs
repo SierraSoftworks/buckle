@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::components::ui::Badge;
+use crate::components::ui::{Badge, StatusLine};
 use buckle_api::{Connection, HostDetail, HostRolloutState, HostStatus, HostSummary};
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -23,7 +23,7 @@ use crate::components::{
 use crate::hooks::{use_fetch, use_live_value};
 use crate::logic::format::{count, rollout_label};
 use crate::logic::live::{apply_fleet, apply_rollout};
-use crate::logic::tone::{Tone, host_state_label};
+use crate::logic::tone::Tone;
 use crate::logic::workloads::gather;
 
 #[derive(Properties, PartialEq)]
@@ -181,7 +181,7 @@ pub fn workload_page(props: &Props) -> Html {
                                         { format!(" · {}: ", h.host) }
                                         if h.removal { <Badge tone={Tone::Warn}>{ "removing" }</Badge>{ " " } }
                                         if quiet { <Pill state={h.standing.state} label="unchanged" /> }
-                                        else { <Pill state={h.standing.state} label={host_state_label(h.state)} /> }
+                                        else { <StatusLine of={h.standing.clone()} /> }
                                         <span class="muted">{ format!(" in {}", h.phase) }</span>
                                     </span>
                                 }

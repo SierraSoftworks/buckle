@@ -31,6 +31,18 @@ fn hosts(db: &Db<'_>) -> buckle_core::Result<Targets> {
     Ok(out)
 }
 
+/// How each stack stands, by target id: the fleet's row of a stack knows
+/// neither its lock nor its rollout.
+pub fn standings(
+    db: &Db<'_>,
+    revision: Option<&Revision>,
+) -> buckle_core::Result<BTreeMap<String, buckle_api::Status>> {
+    let stacks = list(db, revision)?.stacks.into_iter();
+    Ok(stacks
+        .map(|s| (buckle_core::stacks::target(&s.name), s.standing))
+        .collect())
+}
+
 /// Every stack, and the runners `revision` (the reference one) declares.
 pub fn list(db: &Db<'_>, revision: Option<&Revision>) -> buckle_core::Result<StackList> {
     let rows = db.hosts().stacks()?;

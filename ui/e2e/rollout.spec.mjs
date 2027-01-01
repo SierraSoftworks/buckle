@@ -38,7 +38,7 @@ describe("the rollout pipeline", () => {
   test("a block's card says where its target stands and why, on hover and focus", async () => {
     const { page, close } = await open("/rollouts/42");
     const block = page.locator('.block[data-host="pi-5"]');
-    assert.equal(await block.getAttribute("aria-label"), "pi-5: failed, needs attention");
+    assert.match(await block.getAttribute("aria-label"), /^pi-5: failed: nomad failed on pi-5.*needs attention/);
     await block.hover();
     const pi5 = card(page, "pi-5");
     await pi5.waitFor();
@@ -78,14 +78,17 @@ describe("the rollout pipeline", () => {
     await close();
   });
 
-  test("the gate in front of an unapproved stage is closed", async () => {
-    const { page, close } = await open("/rollouts/42");
-    const gate = page.locator('.pipeline__step:has(.stage[data-stage="cloud"]) .gate');
-    await gate.waitFor();
-    assert.match(await gate.getAttribute("class"), /gate--awaiting/);
-    assert.match(await gate.getAttribute("class"), /gate--closed/);
-    assert.match(await page.locator('.stage[data-stage="home"] .stage__meta').first().textContent(), /1 failed/);
-    await close();
+  test("the gate in front of an unapproved stage waits, then closes once the stages before it are done", async () => {
+    for (const [flags, wants] of [["", [/gate--waiting/]], ["awaiting", [/gate--awaiting/, /gate--closed/]]]) {
+      const { page, close } = await open("/rollouts/42", { flags });
+      const cloud = page.locator('.pipeline__step:has(.stage[data-stage="cloud"])');
+      await cloud.locator(".gate").waitFor();
+      for (const want of wants) assert.match(await cloud.locator(".gate").getAttribute("class"), want);
+      // Only what can be approved now asks for someone.
+      const asks = await cloud.locator(".block.state--needs-you").count();
+      assert.equal(asks > 0, flags === "awaiting", `${asks} blocks ask for approval`);
+      await close();
+    }
   });
 
   test("workloads follow the hosts in a section per cluster, waiting ones hollow and unchanged ones by their state", async () => {

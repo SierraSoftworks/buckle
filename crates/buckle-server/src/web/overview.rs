@@ -10,7 +10,9 @@ use crate::store::kv::keys;
 use actix_web::http::header;
 use actix_web::web::Bytes;
 use actix_web::{HttpRequest, HttpResponse};
-use buckle_api::{AgentUpgrade, Overview};
+use buckle_api::attention::OFFLINE_ATTENTION;
+use buckle_api::{AgentUpgrade, Connection, Overview};
+use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -25,6 +27,9 @@ struct Ready {
     /// What the server knew then: the store's version, and the agent
     /// upgrades in progress, which it keeps in memory.
     at: (u64, BTreeMap<String, AgentUpgrade>),
+    /// When a host will have been offline for long enough to ask for
+    /// someone, which changes the answer by itself.
+    until: Option<DateTime<Utc>>,
     body: Bytes,
     etag: String,
 }
@@ -36,9 +41,13 @@ pub async fn respond(state: &AppState, req: &HttpRequest) -> Result<HttpResponse
         let mut ready = state.overview.0.lock().await;
         let at = (state.store.version(), state.upgrades.all());
         match &*ready {
-            Some(r) if r.at == at => (r.body.clone(), r.etag.clone()),
+            Some(r) if r.at == at && r.until.is_none_or(|until| Utc::now() <= until) => {
+                (r.body.clone(), r.etag.clone())
+            }
             _ => {
-                let body = serde_json::to_vec(&build(state).await?).map_err(|e| {
+                let overview = build(state).await?;
+                let until = lapses(&overview);
+                let body = serde_json::to_vec(&overview).map_err(|e| {
                     buckle_core::error::wrap_system(
                         e,
                         "The overview could not be serialised.",
@@ -49,6 +58,7 @@ pub async fn respond(state: &AppState, req: &HttpRequest) -> Result<HttpResponse
                 let body = Bytes::from(body);
                 *ready = Some(Ready {
                     at,
+                    until,
                     body: body.clone(),
                     etag: etag.clone(),
                 });
@@ -76,6 +86,17 @@ pub async fn respond(state: &AppState, req: &HttpRequest) -> Result<HttpResponse
         return Ok(response.finish());
     }
     Ok(response.content_type("application/json").body(body))
+}
+
+/// The first moment at which a host now offline asks for someone.
+fn lapses(overview: &Overview) -> Option<DateTime<Utc>> {
+    let now = Utc::now();
+    let hosts = overview.fleet.hosts.iter();
+    hosts
+        .filter(|h| h.connection == Connection::Offline)
+        .filter_map(|h| Some(h.last_seen? + Duration::seconds(OFFLINE_ATTENTION)))
+        .filter(|at| *at > now)
+        .min()
 }
 
 async fn build(state: &AppState) -> Result<Overview, ApiError> {

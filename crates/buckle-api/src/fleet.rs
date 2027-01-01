@@ -127,6 +127,9 @@ pub struct HostSummary {
     /// For a cluster: its executor and workload tally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_status: Option<crate::ClusterStatus>,
+    /// For a host: the required checks that fail, as `module/check`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<String>,
     pub status: HostStatus,
     /// How it stands, in one state and a sentence ([`crate::Status`]).
     #[serde(default)]

@@ -181,7 +181,7 @@ fn row(
                 <RouteLink to={Route::Stack { name: s.name.clone() }} classes={classes!("mono", "strong")}>{ s.name.clone() }</RouteLink>
                 if !s.info.description.is_empty() { <span class="cell-sub">{ s.info.description.clone() }</span> }
             </td>
-            <td>
+            <td class="cell-state">
                 <StatusLine of={s.standing.clone()} />
                 if s.rollout.is_some() { <span class="cell-sub">{ rollout_link(s) }</span> }
             </td>

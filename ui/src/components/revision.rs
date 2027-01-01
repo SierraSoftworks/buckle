@@ -3,7 +3,7 @@
 //! it and, at the right of the commit hash, the one control (or marker)
 //! that fits where it stands.
 
-use buckle_api::{RevisionStatus, RevisionSummary, RolloutSummary, State};
+use buckle_api::{RevisionStatus, RevisionSummary, RolloutSummary};
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 
@@ -298,7 +298,7 @@ pub fn rollout_progress(props: &RolloutProgressProps) -> Html {
     };
     html! {
         <div class="rollout-line" data-rollout={r.id.clone()}>
-            <Pill state={State::from(r.state)} label={rollout_state_label(r.state)} {title} />
+            <Pill state={r.standing.state} label={rollout_state_label(r.state)} {title} />
             if let Some(c) = r.changes { <Changes tally={Tally::from(c)} /> }
             if let Some(p) = phase { <span class="muted">{ format!("in {p}") }</span> }
             if r.hosts_total > 0 {

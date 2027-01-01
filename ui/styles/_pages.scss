@@ -43,25 +43,14 @@
     text-decoration: none;
     font-variant-numeric: tabular-nums;
 
-    &::before {
-      content: "";
-      display: inline-block;
-      width: 8px;
-      height: 8px;
-      margin-right: 0.35rem;
-      border-radius: 2px;
-      background: var(--tone, var(--yi-neutral));
-      vertical-align: 0;
+    .state-icon {
+      --state-size: 12px;
+
+      margin: -2px 0.35rem 0 0;
     }
 
     &:hover {
       color: var(--yi-fg);
-    }
-
-    // Drift is counted on top of the states, not as a part of the bar.
-    &--aside::before {
-      background: transparent;
-      box-shadow: inset 0 0 0 1.5px var(--tone);
     }
   }
 

@@ -12,7 +12,7 @@ use super::countdown::Countdown;
 use super::diff::secret_text;
 use super::link::RouteLink;
 use super::split_button::{MenuItem, SplitButton};
-use super::ui::{Pill, StatusLine, state_icon};
+use super::ui::{StatusLine, state_icon};
 use crate::app::Route;
 use crate::logic::card::card;
 use crate::logic::clusters::tally;
@@ -29,10 +29,9 @@ pub fn unit_query(entry: &RolloutHost) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// A target's name, with the cluster a workload runs on, its state and
-/// since when, and the way to its own page.
-pub fn unit_head(h: &RolloutHost, target: Option<&HostSummary>, now: DateTime<Utc>) -> Html {
-    let outside = h.phase == OUTSIDE_STAGE;
+/// A target's name, with the cluster a workload runs on, since when it
+/// stands where it does, and the way to its own page.
+pub fn unit_head(h: &RolloutHost, now: DateTime<Utc>) -> Html {
     let kind = match (h.workload.is_some(), h.kind) {
         (true, _) => "workload",
         (_, TargetKind::Cluster) => "cluster",
@@ -48,11 +47,6 @@ pub fn unit_head(h: &RolloutHost, target: Option<&HostSummary>, now: DateTime<Ut
                 <strong class="unit-card__name">{ units::name(h).to_owned() }</strong>
                 if let Some(c) = units::cluster(h) { <span class="muted">{ format!(" on {c}") }</span> }
             </span>
-            if outside {
-                if let Some(t) = target { <StatusLine of={t.standing.clone()} /> }
-            } else {
-                <Pill state={h.standing.state} label={host_state_label(h.state)} />
-            }
             <span class="muted">
                 if let Some(until) = baking {
                     <Countdown {until} />{ " left" }
@@ -93,8 +87,9 @@ pub fn unit_card(
     if h.phase == OUTSIDE_STAGE {
         return html! {
             <div class="unit-card">
-                { unit_head(h, target, now) }
-                <p>{ "Not in this rollout: registered since it started, or in no phase." }</p>
+                { unit_head(h, now) }
+                if let Some(t) = target { <StatusLine of={t.standing.clone()} /> }
+                <p class="muted">{ "Not in this rollout: registered since it started, or in no phase." }</p>
             </div>
         };
     }
@@ -111,7 +106,8 @@ pub fn unit_card(
         .flatten();
     html! {
         <div class="unit-card">
-            { unit_head(h, target, now) }
+            { unit_head(h, now) }
+            <StatusLine of={h.standing.clone()} />
             { for c.why.iter().cloned().chain(fleet_says(h, target)).map(|(tone, text)| html! {
                 <p class={classes!("unit-card__why", matches!(tone, Tone::Danger | Tone::Warn).then(|| tone.class()))}>{ secret_text(&text) }</p>
             }) }

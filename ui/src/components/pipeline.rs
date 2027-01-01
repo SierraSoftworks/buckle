@@ -33,7 +33,6 @@ use crate::api;
 use crate::app::Route;
 use crate::hooks::{Fetch, use_fetch, use_live_value};
 use crate::logic::areas::Runs;
-use crate::logic::clusters::waiting;
 use crate::logic::format::config_duration;
 use crate::logic::live::apply_fleet;
 use crate::logic::pipeline::{Gate, GateKind, GateState, OUTSIDE_STAGE, Stage, fleet_map, layout};
@@ -318,7 +317,6 @@ fn legend(has_cluster: bool, has_stack: bool, has_removal: bool) -> Html {
     html! {
         <ul class="legend" aria-label="Block marks">
             { for State::ALL.iter().map(|s| item(classes!(state_class(*s)), s.label())) }
-            { item(classes!("state--ok", "block--regressed"), "health failing") }
             { item(classes!("state--failed", "block--attention"), "rollback failed") }
             if has_stack { { item(classes!("state--ok", "block--stack"), "stack") } }
             if has_cluster { { item(classes!("state--ok", "block--cluster"), "workload") } }
@@ -387,6 +385,9 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
     if c.failed > 0 {
         tally.push(format!("{} failed", c.failed));
     }
+    if c.rolled_back > 0 {
+        tally.push(format!("{} rolled back", c.rolled_back));
+    }
     if c.held > 0 {
         tally.push(format!("{} held", c.held));
     }
@@ -420,7 +421,7 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
             <header class="stage__head">
                 <div class="stage__title">
                     <h3 class="stage__name">{ phase.name.clone() }</h3>
-                    <Pill state={State::from(phase.state)} label={phase_state_label(phase.state)} title={phase.standing.message.clone()} />
+                    <Pill state={phase.standing.state} label={phase_state_label(phase.state)} title={phase.standing.message.clone()} />
                 </div>
                 <div class="stage__meta">
                     <span>{ tally.join(" · ") }</span>
@@ -501,9 +502,6 @@ fn outside_column(stage: &Stage, props: &PipelineProps) -> Html {
 fn block(entry: &RolloutHost, props: &PipelineProps, on_pick: &Option<Callback<String>>) -> Html {
     let key = units::key(entry);
     let mut look = block_look(entry, target(props, entry));
-    if let Some(w) = waiting(entry) {
-        look.label.push_str(&format!(", {}", w.describe()));
-    }
     let selected = props.selected.as_deref() == Some(key.as_str());
     if selected {
         look.classes.push("block--selected");

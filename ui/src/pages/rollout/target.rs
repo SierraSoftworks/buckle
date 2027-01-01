@@ -2,13 +2,15 @@
 //! the rollout and its own actions.
 
 use buckle_api::{
-    HostRolloutState, HostSummary, PlanGroup, RolloutDetail, RolloutHost, RolloutPhase, TargetKind,
+    HostRolloutState, HostSummary, PlanGroup, RolloutDetail, RolloutHost, RolloutPhase, Status,
+    TargetKind,
 };
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 
 use super::{Ask, Scope, baking, earlier_running, failed, finished_state, tone_of_event};
 use crate::components::plan::body as plan_body;
+use crate::components::ui::StatusLine;
 use crate::components::unit_card::unit_head;
 use crate::components::{
     Changes, ErrorBlock, ErrorState, Kind, Loading, MenuItem, Pill, RunReportView, Segmented,
@@ -218,12 +220,13 @@ pub(super) fn target_pane(props: &TargetPaneProps) -> Html {
     html! {
         <div class="target-pane" data-testid="rollout-target" data-target={units::key(h)}>
             <div class="target-pane__head">
-                { unit_head(h, props.target.as_ref(), props.now) }
+                { unit_head(h, props.now) }
                 if props.admin && !units::settled(h) {
                     <SplitButton items={target_menu(&props.detail, h, &props.on_ask)} small=true
                         menu_label={format!("More actions for {}", units::name(h))} testid="host-actions" />
                 }
             </div>
+            <StatusLine of={beside_error(h)} />
             <ErrorBlock error={h.error_detail.clone()} raw={h.error.clone().map(AttrValue::from)} tone={host_error_tone(h)}
                 actions={replan.unwrap_or_default()} />
             { for standing(h).into_iter().map(|(tone, text)| html! {
@@ -301,6 +304,18 @@ fn checks(phase: &RolloutPhase, h: &RolloutHost) -> Html {
             }) }
         </ul>
     }
+}
+
+/// How the target stands, less its error, which has a block of its own.
+fn beside_error(h: &RolloutHost) -> Status {
+    let repeats = |e: String| h.standing.message.contains(e.trim_end_matches('.'));
+    let message = match h.state {
+        _ if !host_error_headline(h).is_some_and(repeats) => return h.standing.clone(),
+        HostRolloutState::RolledBack => "Rolled back",
+        HostRolloutState::Held => "Held",
+        _ => "",
+    };
+    Status::new(h.standing.state, message)
 }
 
 /// Why the target stands where it does, apart from its error, which has a

@@ -653,6 +653,7 @@ mod tests {
             kind: TargetKind::Host,
             cluster: None,
             cluster_status: None,
+            failing: Vec::new(),
             status: HostStatus::Active,
             standing: Default::default(),
             connection: Connection::Online,

@@ -72,8 +72,7 @@
   }
 
   &.state--off {
-    border-color: var(--yi-line-strong);
-    background: repeating-linear-gradient(135deg, var(--yi-line-strong) 0 1.5px, transparent 1.5px 4px);
+    background: repeating-linear-gradient(135deg, var(--state) 0 1.5px, transparent 1.5px 4px);
   }
 }
 
@@ -99,7 +98,7 @@
     overflow: hidden;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
   }
 
   b {
@@ -113,8 +112,29 @@
   }
 }
 
+// A column of its own never shrinks to a word a line.
+.cell-state .standing {
+  min-width: 11rem;
+}
+
+.cell-state .standing__text {
+  -webkit-line-clamp: 3;
+}
+
+// All of it where it is what the reader came for.
+.unit-card .standing__text,
+.target-pane .standing__text {
+  -webkit-line-clamp: 8;
+}
+
 .pill .state-icon {
   --state-size: 11px;
 
   border-radius: 3px;
+}
+
+.tab-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
 }

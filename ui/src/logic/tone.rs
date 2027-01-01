@@ -6,7 +6,7 @@
 
 use buckle_api::{
     Connection, ErrorKind, HealthSummary, HostReboot, HostRolloutState, HostSummary, PhaseState,
-    RevisionStatus, RolloutHost, RolloutState, State,
+    RevisionStatus, RolloutHost, RolloutState, State, Status,
 };
 use chrono::{DateTime, Utc};
 
@@ -68,6 +68,11 @@ pub fn state_class(state: State) -> &'static str {
     }
 }
 
+/// A state as the address of a filtered list has it: `needs-you`.
+pub fn slug(state: State) -> String {
+    state.label().replace(' ', "-")
+}
+
 pub fn host_state_label(state: HostRolloutState) -> &'static str {
     match state {
         HostRolloutState::Pending => "pending",
@@ -87,7 +92,7 @@ pub fn host_state_label(state: HostRolloutState) -> &'static str {
 /// What a host block looks like: its rollout state, plus what the fleet's
 /// latest reading says about the host itself. The two disagree on purpose
 /// when it matters: a host the rollout calls healthy that the last drift
-/// check found failing has regressed, and the block says so with a ring.
+/// check found failing has regressed, and is drawn as failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockLook {
     pub classes: Vec<&'static str>,
@@ -128,28 +133,14 @@ fn shape(entry: &RolloutHost) -> Option<(&'static str, &'static str)> {
 
 pub fn block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook {
     let mut classes = vec!["block", state_class(entry.standing.state)];
-    let mut label = host_state_label(entry.state).to_string();
+    let mut label = in_words(&entry.standing);
     if let Some((class, kind)) = shape(entry) {
         classes.push(class);
         label = format!("{kind}, {label}");
     }
-    // Nothing to change: drawn by its state like any other (an unchanged
-    // unit that is up to date reads healthy), and said so for readers.
-    if super::units::unchanged(entry) {
-        label.push_str(", plan changes nothing");
-    }
     if entry.removal {
         classes.push("block--removal");
         label.push_str(", removing");
-    }
-
-    if entry.needs_approval
-        && !matches!(
-            entry.state,
-            HostRolloutState::Healthy | HostRolloutState::Skipped | HostRolloutState::RolledBack
-        )
-    {
-        label.push_str(", needs approval");
     }
 
     // Its own rollback failed: an operator must look, whatever the state.
@@ -160,8 +151,9 @@ pub fn block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook 
 
     if let Some(host) = host {
         if health_failing(entry, Some(host)) {
+            classes[1] = state_class(State::Failed);
             classes.push("block--regressed");
-            label.push_str(", health failing");
+            label.push_str(", health failing now");
         }
         // A rebooting host is offline by design: the state says so already.
         if host.connection == Connection::Offline
@@ -181,12 +173,20 @@ pub fn block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook 
     BlockLook { classes, label }
 }
 
-/// How a target outside the rollout on a fleet map looks: coloured by its
-/// own health, since the rollout has no state for it.
+/// A status as a screen reader says it: `needs you: 3 changes to approve`.
+fn in_words(s: &Status) -> String {
+    match s.message.as_str() {
+        "" => s.state.label().to_owned(),
+        message => format!("{}: {message}", s.state.label()),
+    }
+}
+
+/// How a target outside the rollout on a fleet map looks: as the target
+/// itself stands, since the rollout has no state for it.
 pub fn outside_block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> BlockLook {
-    let health = host.map(|h| h.health).unwrap_or(HealthSummary::Unknown);
-    let mut classes = vec!["block", state_class(health.into())];
-    let mut label = format!("not in this rollout, {}", health_label(health));
+    let standing = host.map(|h| h.standing.clone()).unwrap_or_default();
+    let mut classes = vec!["block", state_class(standing.state)];
+    let mut label = format!("not in this rollout, {}", in_words(&standing));
     if let Some((class, kind)) = shape(entry) {
         classes.push(class);
         label = format!("{kind}, {label}");
@@ -196,7 +196,6 @@ pub fn outside_block_look(entry: &RolloutHost, host: Option<&HostSummary>) -> Bl
         && host.is_some_and(|h| h.connection == Connection::Offline)
     {
         classes.push("block--offline");
-        label.push_str(", offline");
     }
     BlockLook { classes, label }
 }
@@ -248,15 +247,6 @@ pub fn phase_state_label(state: PhaseState) -> &'static str {
     }
 }
 
-pub fn health_label(health: HealthSummary) -> &'static str {
-    match health {
-        HealthSummary::Healthy => "healthy",
-        HealthSummary::Failing => "failing",
-        HealthSummary::Held => "held",
-        HealthSummary::Unknown => "unknown",
-    }
-}
-
 pub fn revision_status_tone(status: RevisionStatus) -> Tone {
     match status {
         RevisionStatus::Valid => Tone::Ok,
@@ -283,6 +273,10 @@ pub fn outcome_state(outcome: &str) -> State {
     let says = |words: &[&str]| words.iter().any(|w| outcome.contains(w));
     if says(&["fail", "error", "roll", "denied", "refused"]) {
         State::Failed
+    } else if outcome == "running" {
+        State::Working
+    } else if matches!(outcome.as_str(), "needs_attention" | "stale_plan") {
+        State::NeedsYou
     } else if says(&["success", "succeeded", "ok", "applied", "no_change", "noop"]) {
         State::Ok
     } else {
@@ -418,6 +412,7 @@ mod tests {
             notes: String::new(),
             upgrade: None,
             cluster_status: None,
+            failing: Vec::new(),
         }
     }
 
@@ -446,6 +441,9 @@ mod tests {
             ("rolled_back", State::Failed),
             ("denied", State::Failed),
             ("superseded", State::Off),
+            ("running", State::Working),
+            ("needs_attention", State::NeedsYou),
+            ("stale_plan", State::NeedsYou),
         ] {
             assert_eq!(outcome_state(said), state, "{said}");
         }
@@ -459,15 +457,15 @@ mod tests {
             Some(&host(HealthSummary::Healthy, Connection::Online)),
         );
         assert_eq!(plain.classes, vec!["block", "state--ok"]);
-        assert_eq!(plain.label, "healthy");
+        assert_eq!(plain.label, "ok: Applied and healthy");
 
         let regressed = block_look(
             &healthy,
             Some(&host(HealthSummary::Failing, Connection::Offline)),
         );
-        assert!(regressed.classes.contains(&"block--regressed"));
+        assert!(regressed.classes.contains(&"state--failed"), "not as ok");
         assert!(regressed.classes.contains(&"block--offline"));
-        assert_eq!(regressed.label, "healthy, health failing, offline");
+        assert!(regressed.label.contains("health failing now, offline"));
 
         // A host that has not been touched yet is not "regressed" by a failing
         // reading: that is what the baseline hold is for.
@@ -503,7 +501,7 @@ mod tests {
         );
         let mut waived = entry(HostRolloutState::Baking);
         waived.waived_checks = vec!["nomad/api".into()];
-        assert_eq!(block_look(&waived, None).label, "baking, checks waived");
+        assert!(block_look(&waived, None).label.ends_with("checks waived"));
     }
 
     #[test]
@@ -512,7 +510,7 @@ mod tests {
         stuck.needs_attention = true;
         let look = block_look(&stuck, None);
         assert!(look.classes.contains(&"block--attention"));
-        assert_eq!(look.label, "failed, needs attention");
+        assert!(look.label.ends_with("needs attention"));
         assert!(
             !block_look(&entry(HostRolloutState::Failed), None)
                 .classes

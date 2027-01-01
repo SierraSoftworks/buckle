@@ -658,7 +658,7 @@ impl Item {
             State::Failed => "failed",
             State::NeedsYou => "blocked",
             State::Waiting => "not started",
-            State::Off => "skipped",
+            State::Off => "rolled back",
         }
     }
 }
@@ -679,11 +679,12 @@ pub struct TargetProgress {
 impl TargetProgress {
     /// The colour and name of each part of its bar, in order; what has not
     /// started is the bar's empty track.
-    const PARTS: [(State, &'static str); 4] = [
+    const PARTS: [(State, &'static str); 5] = [
         (State::Ok, "done"),
         (State::Working, "running"),
         (State::Failed, "failed"),
         (State::NeedsYou, "blocked"),
+        (State::Off, "rolled back"),
     ];
 
     pub fn count(&self, state: State) -> usize {
@@ -907,16 +908,19 @@ fn item(
             .find(|r| r.resource == id)
             .map(|r| r.state)
     });
-    let undone = reach == Reach::RolledBack || ran == Some(StepState::RolledBack);
-    let state = match ran.map(State::from) {
-        Some(State::Ok) | None if undone => State::Failed,
-        Some(state) => state,
+    let state = match ran {
+        // Undone with the rest of its module: not what went wrong.
+        Some(StepState::RolledBack) => State::Off,
+        Some(StepState::Changed | StepState::Unchanged) | None if reach == Reach::RolledBack => {
+            State::Off
+        }
+        Some(StepState::Skipped | StepState::NotRun) => State::Waiting,
+        Some(state) => state.into(),
         // Already in place by the time it was reached.
         None if reach.applied() => State::Ok,
         None => State::Waiting,
     };
     let said = match state {
-        State::Failed if undone => Some("rolled back".to_owned()),
         State::Failed | State::NeedsYou => step
             .and_then(|s| s.error.as_ref())
             .map(|e| e.message.clone()),
@@ -989,7 +993,12 @@ fn stands(h: &RolloutHost, reach: Reach, target: Option<&HostSummary>) -> (Statu
             "not reached",
             Some("it failed before this".into()),
         ),
-        Reach::Rest if h.needs_approval => say(State::NeedsYou, "needs approval", None),
+        Reach::Rest if h.needs_approval && h.standing.state == State::NeedsYou => {
+            say(State::NeedsYou, "needs approval", None)
+        }
+        Reach::Rest if h.needs_approval => {
+            say(State::Waiting, "waiting", Some(h.standing.message.clone()))
+        }
         Reach::Rest => match clusters::waiting(h) {
             Some(w) if w.blocked() => say(State::NeedsYou, "waiting", Some(w.describe())),
             Some(w) => say(State::Waiting, "waiting", Some(w.describe())),

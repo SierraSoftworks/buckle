@@ -16,18 +16,19 @@ use yew::prelude::*;
 use crate::api;
 use crate::app::{Route, use_auth};
 use crate::components::revision::RolloutProgress;
+use crate::components::ui::state_icon;
 use crate::components::{
     Commit, CommitCard, Empty, ErrorState, Loading, Meter, PageHead, Panel, Pill, Pipeline,
     Refresh, RevisionLog, RouteLink, Segment, use_revision_actions, use_stack_changes,
     use_unit_changes,
 };
 use crate::hooks::{Fetch, use_debounced, use_fetch, use_live_value, use_now, use_rollout_runs};
-use crate::logic::fleet::{FleetStates, fleet_states};
+use crate::logic::fleet::fleet_states;
 use crate::logic::format::{commit, count, relative, timestamp};
 use crate::logic::live::{apply_overview, overview_behind, rollout_refetch_at};
 use crate::logic::pause::{listed, review_due, review_text};
 use crate::logic::pipeline::layout;
-use crate::logic::tone::{Tone, rollout_finished, tone_of};
+use crate::logic::tone::{rollout_finished, slug};
 use crate::pages::rollout::{
     controls, next_approval, phase_approvable, use_rollout_actions, wanting_approval,
 };
@@ -258,66 +259,49 @@ fn latest(
     </> }
 }
 
+/// The states in the order the bar has them: as it should be first.
+const BAR: [State; 6] = [
+    State::Ok,
+    State::Working,
+    State::NeedsYou,
+    State::Failed,
+    State::Waiting,
+    State::Off,
+];
+
 /// The fleet at a glance: one bar of every host and workload by its state
-/// now, with the unusual states named beside the counts. Each part links to
-/// the hosts (or clusters) in that state.
+/// now. Each part links to the hosts in that state, or to the workloads
+/// where no host is.
 fn fleet_bar(f: &Fleet) -> Html {
     let s = fleet_states(&f.hosts, &f.clusters);
-    let parts = parts(&s);
+    let (hosts, workloads) = (f.hosts.len(), s.workloads.values().sum::<usize>());
+    let parts: Vec<(usize, State)> = BAR.iter().map(|state| (s.count(*state), *state)).collect();
     let segments: Vec<Segment> = parts
         .iter()
-        .map(|(n, tone, label, _)| Segment::new(*n, *tone, label))
+        .map(|(n, state)| Segment::new(*n, *state, state.label()))
         .collect();
-    // Deploying is workloads only: those are on the Workloads page.
-    let to = |show: &str| {
-        if show.is_empty() {
-            Route::Workloads
-        } else {
-            Route::Hosts
-        }
-    };
-    let link = |show: &str| match show {
-        "" => Vec::new(),
-        s => vec![("show".to_string(), s.to_string())],
-    };
     html! {
         <section class="fleet-bar" aria-label="Fleet health" data-testid="fleet-bar">
             <div class="fleet-bar__head">
-                <RouteLink to={Route::Hosts} classes="fleet-bar__total">{ count(s.hosts, "host", "hosts") }</RouteLink>
-                if s.workloads > 0 {
-                    <RouteLink to={Route::Workloads} classes="fleet-bar__total">{ count(s.workloads, "workload", "workloads") }</RouteLink>
+                <RouteLink to={Route::Hosts} classes="fleet-bar__total">{ count(hosts, "host", "hosts") }</RouteLink>
+                if workloads > 0 {
+                    <RouteLink to={Route::Workloads} classes="fleet-bar__total">{ count(workloads, "workload", "workloads") }</RouteLink>
                 }
                 <span class="fleet-bar__legend">
-                    { for parts.iter().filter(|(n, ..)| *n > 0).map(|(n, state, label, show)| html! {
-                        <RouteLink to={to(show)} query={link(show)}
-                            classes={classes!("fleet-bar__part", tone_of(*state).class())} data_state={*label}>
-                            { format!("{n} {label}") }
-                        </RouteLink>
+                    { for parts.iter().filter(|(n, _)| *n > 0).map(|(n, state)| {
+                        let (to, query) = match s.hosts.contains_key(state) {
+                            true => (Route::Hosts, vec![("show".to_owned(), slug(*state))]),
+                            false => (Route::Workloads, Vec::new()),
+                        };
+                        html! {
+                            <RouteLink {to} {query} classes="fleet-bar__part" data_state={slug(*state)}>
+                                { state_icon(*state) }{ format!("{n} {}", state.label()) }
+                            </RouteLink>
+                        }
                     }) }
-                    if s.drifted > 0 {
-                        <RouteLink to={Route::Hosts} query={link("drifted")}
-                            classes={classes!("fleet-bar__part", "fleet-bar__part--aside", Tone::Warn.class())} data_state="drifted"
-                            title="Drift is not a state of its own: these hosts are also counted above">
-                            { format!("{} drifted", s.drifted) }
-                        </RouteLink>
-                    }
                 </span>
             </div>
-            <Meter {segments} total={s.total()} rest="other" class="fleet-bar__meter" />
+            <Meter {segments} total={hosts + workloads} rest="other" class="fleet-bar__meter" />
         </section>
     }
-}
-
-/// The bar's parts in order: each count, its tone, its name and the hosts
-/// filter it links to.
-fn parts(s: &FleetStates) -> [(usize, State, &'static str, &'static str); 7] {
-    [
-        (s.healthy, State::Ok, "healthy", "healthy"),
-        (s.deploying, State::Working, "deploying", ""),
-        (s.held, State::NeedsYou, "held", "held"),
-        (s.failing, State::Failed, "failing", "failing"),
-        (s.offline, State::Waiting, "offline", "offline"),
-        (s.unknown, State::Waiting, "no reading", "unknown"),
-        (s.pending, State::NeedsYou, "awaiting approval", "pending"),
-    ]
 }

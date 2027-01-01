@@ -6,7 +6,7 @@
 //! bootstrap wizard, [`super::add_agent`]) and upgrade every reachable agent
 //! behind the server's version at once.
 
-use buckle_api::{Connection, HostStatus, HostSummary};
+use buckle_api::{Connection, HostStatus, HostSummary, State};
 use serde::{Deserialize, Serialize};
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -14,7 +14,7 @@ use yewi::{Banner, NavTarget, Size, TabLink, TabNav, TabsVariant, Tone, attrs};
 
 use crate::api;
 use crate::app::{Route, use_auth};
-use crate::components::ui::StatusLine;
+use crate::components::ui::{StatusLine, state_icon};
 use crate::components::{
     Button, Confirm, Empty, ErrorState, HostLink, Kind, Loading, MenuItem, PageHead, Refresh,
     RouteLink, RunAction, SplitButton, icons, use_host_approval, use_toast,
@@ -23,6 +23,7 @@ use crate::hooks::{use_fetch, use_live_value, use_now};
 use crate::logic::fleet::{agents_behind, expected_version, matches_filter, same_version};
 use crate::logic::format::{age, commit, count, relative, timestamp};
 use crate::logic::live::apply_fleet;
+use crate::logic::tone::slug;
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Query {
@@ -35,15 +36,14 @@ struct Query {
     join: String,
 }
 
-const FILTERS: &[(&str, &str)] = &[
-    ("all", "All"),
-    ("pending", "Pending"),
-    ("healthy", "Healthy"),
-    ("failing", "Failing"),
-    ("held", "Held"),
-    ("offline", "Offline"),
-    ("drifted", "Drifted"),
-    ("paused", "Paused"),
+/// The states a list can be narrowed to, the most pressing first.
+const FILTERS: [State; 6] = [
+    State::Failed,
+    State::NeedsYou,
+    State::Working,
+    State::Waiting,
+    State::Ok,
+    State::Off,
 ];
 
 /// A query as the pairs of its URL.
@@ -210,16 +210,35 @@ pub fn hosts() -> Html {
                 .iter()
                 .filter(|h| h.status == HostStatus::Pending)
                 .collect();
-            let tabs = FILTERS.iter().map(|(key, label)| {
-                let n = f.hosts.iter().filter(|h| matches_filter(h, key)).count();
-                let to = Query { show: if *key == "all" { String::new() } else { key.to_string() }, ..query.clone() };
+            let tab = |key: String, label: Html| {
+                let n = f.hosts.iter().filter(|h| matches_filter(h, &key)).count();
+                // A state no host is in is left out, unless it is shown.
+                if n == 0 && key != show && key != "all" {
+                    return html! {};
+                }
+                let to = Query {
+                    show: if key == "all" {
+                        String::new()
+                    } else {
+                        key.clone()
+                    },
+                    ..query.clone()
+                };
                 html! {
-                    <TabLink href={NavTarget::route(Route::Hosts).query(pairs(&to))} current={*key == show}
+                    <TabLink href={NavTarget::route(Route::Hosts).query(pairs(&to))} current={key == show}
                         count={n.to_string()}>
-                        { *label }
+                        { label }
                     </TabLink>
                 }
-            });
+            };
+            let tabs =
+                std::iter::once(tab("all".into(), html! { "All" }))
+                    .chain(FILTERS.iter().map(|s| {
+                    tab(
+                        slug(*s),
+                        html! { <span class="tab-state">{ state_icon(*s) }{ s.label() }</span> },
+                    )
+                }));
             html! { <>
                 if !pending.is_empty() {
                     <Banner tone={Tone::Warn} class="pending" attrs={attrs! { "data-testid" => "pending-registrations" }}>

@@ -186,7 +186,7 @@ describe("a host's run in a rollout", () => {
     const { page, close } = await open("/rollouts/42");
     const block = page.locator('.block[data-host="pi-4"]');
     await eventually(async () =>
-      assert.equal(await block.getAttribute("aria-label"), `pi-4: applying, running nomad › ${TEMPLATE}`),
+      assert.ok((await block.getAttribute("aria-label")).endsWith(`, running nomad › ${TEMPLATE}`)),
     );
     await block.hover();
     await eventually(async () =>

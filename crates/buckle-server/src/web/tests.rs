@@ -4054,6 +4054,11 @@ async fn stacks_are_listed_with_their_runners_and_what_reads_them() {
     let ids = |of: &[buckle_api::HostSummary]| of.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
     assert_eq!(ids(&fleet.stacks), ["stack:dns", "stack:site"]);
     assert_eq!(ids(&fleet.hosts), ["pi"]);
+    let standing = list.stacks.iter().map(|s| &s.standing);
+    assert!(
+        fleet.stacks.iter().map(|s| &s.standing).eq(standing),
+        "a stack stands the same wherever it is asked for"
+    );
 
     let body = test::call_and_read_body(&app, get("/api/v1/stacks/dns")).await;
     assert!(!String::from_utf8_lossy(&body).contains("hunter22"));

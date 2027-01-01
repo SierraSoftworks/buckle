@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use crate::components::ui::{Badge, StatusLine};
-use buckle_api::{ClusterStatus, HealthSummary, HostSummary};
+use buckle_api::{ClusterStatus, HostSummary, State};
 use serde::{Deserialize, Serialize};
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -41,13 +41,9 @@ fn search_matches(c: &HostSummary, q: &str) -> bool {
         || spec.is_some_and(|s| s.kind.as_str().contains(&q))
 }
 
-/// Whether a cluster wants a look: a failing check, or no host to speak
-/// for the workloads it has.
+/// Whether a cluster wants a look.
 fn needs_attention(c: &HostSummary) -> bool {
-    let status = c.cluster_status.clone().unwrap_or_default();
-    c.health == HealthSummary::Failing
-        || !status.failing.is_empty()
-        || (status.workloads > 0 && status.executor.is_none())
+    c.standing.state <= State::NeedsYou
 }
 
 #[function_component(Clusters)]

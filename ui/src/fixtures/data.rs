@@ -375,6 +375,7 @@ pub fn hosts(now: DateTime<Utc>) -> Vec<HostSummary> {
                 },
                 upgrade: None,
                 cluster_status: None,
+                failing: Vec::new(),
             }
         })
         .collect()
@@ -669,7 +670,7 @@ pub fn active_rollout(now: DateTime<Utc>) -> RolloutDetail {
     cloud_hosts.push(dns);
     let cloud = phase(
         "cloud",
-        PhaseState::AwaitingApproval,
+        PhaseState::Pending,
         "50%",
         "if_destructive",
         300,
@@ -843,6 +844,9 @@ pub fn hold_at_cloud_gate(detail: &mut RolloutDetail, now: DateTime<Utc>) {
                 }
             }
         }
+    }
+    if let Some(cloud) = detail.phases.iter_mut().find(|p| p.name == "cloud") {
+        cloud.state = PhaseState::AwaitingApproval;
     }
     detail.summary.state = RolloutState::AwaitingApproval;
     detail.summary.current_phase = Some("cloud".into());
@@ -2466,6 +2470,7 @@ pub fn clusters(now: DateTime<Utc>) -> Vec<HostSummary> {
                 notes: String::new(),
                 upgrade: None,
                 cluster_status: None,
+                failing: Vec::new(),
             }
         };
     let nomad =

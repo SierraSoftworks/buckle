@@ -10,7 +10,7 @@ describe("the stacks page", () => {
   test("says where each stack stands, and opens one from its row", async () => {
     const { page, close } = await open("/stacks");
     for (const [name, want] of [
-      ["dns", /needs you.*to approve.*rollout #42/s],
+      ["dns", /waiting.*to approve once home has finished.*rollout #42/s],
       ["grey-site", /In sync/],
       ["roadmap-site", /needs you.*1 resource changed/s],
       ["schemas-site", /waiting.*Nothing applied yet/s],
@@ -25,7 +25,7 @@ describe("the stacks page", () => {
   });
 
   test("narrows to those that need a look", async () => {
-    const { page, close } = await open("/stacks");
+    const { page, close } = await open("/stacks", { flags: "awaiting" });
     await page.getByTestId("stacks-view").getByRole("radio", { name: "Needs attention" }).click();
     await eventually(async () => assert.equal(await row(page, "grey-site").count(), 0));
     await row(page, "dns").waitFor();

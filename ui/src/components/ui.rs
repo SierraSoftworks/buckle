@@ -11,7 +11,7 @@ use yewi::attrs;
 
 use super::diff::secret_text;
 use crate::api::ApiError;
-use crate::logic::tone::{Tone, state_class};
+use crate::logic::tone::{Tone, slug, state_class};
 
 impl Tone {
     /// The yewi tone drawn for this one.
@@ -109,7 +109,7 @@ pub struct StatusLineProps {
 pub fn status_line(props: &StatusLineProps) -> Html {
     let Status { state, message, .. } = &props.of;
     html! {
-        <span class={classes!("standing", state_class(*state))} data-standing={state.label().replace(' ', "-")} title={message.clone()}>
+        <span class={classes!("standing", state_class(*state))} data-standing={slug(*state)} title={message.clone()}>
             { state_icon(*state) }
             <span class="standing__text">
                 if *state != State::Ok { <b>{ state.label() }</b>{ " " } }

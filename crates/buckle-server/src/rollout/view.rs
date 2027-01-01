@@ -72,6 +72,21 @@ pub fn needs_approval(
     })
 }
 
+/// The phases before phase `index` that have not finished: until they have,
+/// its plans can be looked at but not approved.
+pub fn unfinished_before(record: &RolloutRecord, index: usize) -> Vec<&str> {
+    let before = record.runtime.phases.iter().take(index);
+    before
+        .filter(|p| {
+            !matches!(
+                p.state,
+                buckle_api::PhaseState::Done | buckle_api::PhaseState::Skipped
+            )
+        })
+        .map(|p| p.name.as_str())
+        .collect()
+}
+
 /// The plan documents a set of rows name, as the UI reads them. Rows are
 /// read without their plans, which only what shows them needs.
 #[derive(Debug, Default)]
@@ -183,7 +198,30 @@ pub fn host(
 /// How row `h` stands, where the record says more than `row` does.
 fn finer(record: &RolloutRecord, h: &RolloutHostRecord, row: &RolloutHost) -> Option<Status> {
     let action = record.runtime.action.as_ref().map(|a| &a.label);
+    let over = record.is_terminal() && !record.runtime.stragglers_open;
+    let first = match h.runtime.phase_index {
+        Some(i) if row.needs_approval => unfinished_before(record, i),
+        _ => Vec::new(),
+    };
     Some(match (h.state, action) {
+        (
+            HostPhase::PlanPending
+            | HostPhase::Planned
+            | HostPhase::Held
+            | HostPhase::Baseline
+            | HostPhase::Missed,
+            _,
+        ) if over => Status::new(State::Off, "Never started, the rollout ended first"),
+        // Nobody can approve it yet.
+        (HostPhase::Planned, _) if !first.is_empty() && row.standing.state == State::NeedsYou => {
+            let what = match action {
+                Some(label) => format!("{label} to approve"),
+                None => row.standing.message.clone(),
+            };
+            let have = if first.len() == 1 { "has" } else { "have" };
+            let when = format!("once {} {have} finished", first.join(", "));
+            Status::new(State::Waiting, format!("{what} {when}"))
+        }
         (HostPhase::Baseline, _) => {
             Status::new(State::Working, "Checking its health before it changes")
         }
@@ -279,7 +317,7 @@ pub fn summary(record: &RolloutRecord, progress: Progress) -> RolloutSummary {
         .iter()
         .filter(|s| s.phase_index.is_some())
         .count() as u32;
-    let summary = RolloutSummary {
+    let mut summary = RolloutSummary {
         id: record.id.clone(),
         name: buckle_api::rollout_name(&record.id),
         revision: record.revision.clone(),
@@ -316,8 +354,13 @@ pub fn summary(record: &RolloutRecord, progress: Progress) -> RolloutSummary {
             }),
         changes: None,
         reapply: record.runtime.reapply,
-    };
-    summary.stand()
+    }
+    .stand();
+    if record.state == buckle_api::RolloutState::Aborted && record.runtime.refused {
+        let why = summary.standing.message;
+        summary.standing = Status::new(State::Failed, why);
+    }
+    summary
 }
 
 /// Hosts grouped by plan digest, without the plans.

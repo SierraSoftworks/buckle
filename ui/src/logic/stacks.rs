@@ -44,7 +44,7 @@ pub fn what(s: &StackSummary) -> What {
     let entry = s.rollout.as_ref().map(|r| &r.entry);
     if s.lock.as_ref().is_some_and(|l| !l.online && !l.finished) {
         What::Stranded
-    } else if entry.is_some_and(|e| e.needs_approval) {
+    } else if entry.is_some_and(|e| e.needs_approval && e.standing.state == State::NeedsYou) {
         What::NeedsApproval
     } else if entry
         .is_some_and(|e| !matches!(e.state, S::Pending | S::Planned | S::Healthy | S::Skipped))

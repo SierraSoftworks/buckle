@@ -6,12 +6,13 @@
 //! server works it out where it makes the object ([`Stands::stand`]); whoever
 //! changes one afterwards (a live update, a fixture) does so again.
 
+use crate::attention::OFFLINE_ATTENTION;
 use crate::{
     Connection, HealthSummary, HostRolloutState, HostStatus, HostSummary, ModuleState, PhaseState,
     RolloutHost, RolloutNodeState, RolloutPhase, RolloutState, RolloutSummary, RolloutWaitKind,
     RunReport, RunState, StackSummary, StepState, TargetKind, UpgradeState,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 /// What a status asks of its reader: its colour, its icon and its order, the
@@ -190,12 +191,13 @@ impl From<ModuleState> for State {
     fn from(state: ModuleState) -> Self {
         use ModuleState as S;
         match state {
-            S::Pending | S::NotStarted | S::Deferred => State::Waiting,
+            S::Pending | S::Deferred => State::Waiting,
             S::Running => State::Working,
             S::Blocked | S::Indeterminate => State::NeedsYou,
             S::Applied | S::Unchanged => State::Ok,
             S::Failed | S::Unhealthy | S::RolledBack => State::Failed,
-            S::Skipped => State::Off,
+            // Its run ended before it: nothing will start it.
+            S::NotStarted | S::Skipped => State::Off,
         }
     }
 }
@@ -204,12 +206,12 @@ impl From<StepState> for State {
     fn from(state: StepState) -> Self {
         use StepState as S;
         match state {
-            S::Pending | S::NotRun => State::Waiting,
+            S::Pending => State::Waiting,
             S::Running => State::Working,
             S::Blocked => State::NeedsYou,
             S::Changed | S::Unchanged => State::Ok,
             S::Failed | S::RolledBack => State::Failed,
-            S::Skipped => State::Off,
+            S::NotRun | S::Skipped => State::Off,
         }
     }
 }
@@ -226,8 +228,9 @@ impl From<HealthSummary> for State {
 }
 
 impl RolloutHost {
-    fn changes(&self) -> u32 {
-        self.plan_changes.unwrap_or(0) + self.plan_removals.unwrap_or(0)
+    /// How much its plan changes, once one has said so.
+    fn changes(&self) -> Option<u32> {
+        Some(self.plan_changes? + self.plan_removals.unwrap_or(0))
     }
 
     /// The gist of `error`: a structured one's first sentence.
@@ -246,31 +249,35 @@ impl Stands for RolloutHost {
 
     fn status(&self) -> Status {
         use HostRolloutState as S;
-        let as_is = Status::new(self.state.into(), "");
         let say = |message: String| Status::new(self.state.into(), message);
         let error = self.headline().map(str::to_owned);
-        let changes = count(self.changes(), "change", "changes");
+        let changes = count(self.changes().unwrap_or(0), "change", "changes");
         match self.state {
             S::Pending | S::PlanPending | S::Planned => {
-                if let Some(w) = &self.waiting {
-                    let state = match w.kind {
-                        RolloutWaitKind::Blocked => State::NeedsYou,
-                        _ => as_is.state,
-                    };
-                    return Status::new(state, w.reason.as_str());
+                let wait = self.waiting.as_ref();
+                if let Some(w) = wait.filter(|w| w.kind == RolloutWaitKind::Blocked) {
+                    return Status::new(State::NeedsYou, w.reason.as_str());
                 }
+                // Before what it waits for by itself: its approval can be
+                // given meanwhile.
                 if self.needs_approval {
-                    let what = match self.removal {
-                        true => "Its removal".to_owned(),
-                        false => changes,
+                    let what = match (self.removal, self.changes()) {
+                        (true, _) => "Its removal".to_owned(),
+                        (false, None) => "Its plan".to_owned(),
+                        (false, Some(0)) => "A plan without changes".to_owned(),
+                        (false, _) => changes,
                     };
                     return Status::new(State::NeedsYou, format!("{what} to approve"));
+                }
+                if let Some(w) = wait {
+                    return say(w.reason.clone());
                 }
                 if self.kind != TargetKind::Host && self.executor.is_none() {
                     return say("Waits for an agent that can run it".into());
                 }
                 say(match (self.state, self.changes()) {
-                    (S::Planned, 0) => "Planned, nothing to change".into(),
+                    (S::Planned, None) => "Planned".into(),
+                    (S::Planned, Some(0)) => "Planned, nothing to change".into(),
                     (S::Planned, _) => format!("{changes} planned"),
                     (S::PlanPending, _) => "Waits for its plan".into(),
                     _ => error.unwrap_or_else(|| "Queued".into()),
@@ -290,7 +297,7 @@ impl Stands for RolloutHost {
                 say(match (draining, self.removal) {
                     (Some(node), _) => format!("Draining its {} node", node.cluster),
                     (None, true) => "Removing".into(),
-                    (None, false) if self.changes() == 0 => "Applying".into(),
+                    (None, false) if self.changes().unwrap_or(0) == 0 => "Applying".into(),
                     (None, false) => format!("Applying {changes}"),
                 })
             }
@@ -310,7 +317,7 @@ impl Stands for RolloutHost {
             }
             S::Healthy => say(match (self.removal, self.changes(), &self.earlier[..]) {
                 (true, ..) => "Removed".into(),
-                (false, 0, []) => "Nothing to change".into(),
+                (false, Some(0), []) => "Nothing to change".into(),
                 _ => "Applied and healthy".into(),
             }),
             S::Failed => say(error.unwrap_or_else(|| match &self.failed_module {
@@ -354,20 +361,36 @@ impl Stands for RolloutSummary {
 
     fn status(&self) -> Status {
         use RolloutState as S;
-        let phase = self.current_phase.as_deref().unwrap_or("the rollout");
-        let ended = |without: &str| self.end_reason.clone().unwrap_or_else(|| without.into());
+        let phase = self.current_phase.as_deref();
+        // `verb canary`, or `verb` alone.
+        let at = |verb: &str, of: &str| phase.map_or(verb.into(), |p| format!("{verb}{of} {p}"));
+        let newer = self.superseded_by.as_deref().map(|id| {
+            let name = crate::rollout_name(id);
+            format!("Superseded by {}", name.as_deref().unwrap_or(id))
+        });
+        let ended = |without: &str| {
+            let why = newer.clone().or_else(|| self.end_reason.clone());
+            why.unwrap_or_else(|| without.into())
+        };
         let message = match self.state {
             S::Detected => "Queued behind another rollout".into(),
             S::Planning => "Planning".into(),
-            S::AwaitingApproval => format!("{phase} waits for approval"),
-            S::Rolling => format!("Rolling out {phase}"),
-            S::Baking => format!("Applied {phase}, watching its checks"),
+            S::AwaitingApproval => at("Waits for approval", " of"),
+            S::Rolling => at("Rolling out", ""),
+            S::Baking => format!("{}, watching its checks", at("Applied", "")),
             S::Paused => match &self.pause_reason {
-                Some(why) => format!("Paused: {why}"),
+                // `paused by alice`.
+                Some(why) => match why.strip_prefix("paused ") {
+                    Some(by) => format!("Paused {by}"),
+                    None => format!("Paused: {why}"),
+                },
                 None => "Paused".into(),
             },
             S::RollingBack => "Rolling back".into(),
             S::RolledBack => ended("Rolled back"),
+            S::Completed if self.hosts_failed > 0 => {
+                format!("Completed, {} failed", self.hosts_failed)
+            }
             S::Completed => "Completed".into(),
             S::Aborted => ended("Aborted"),
             S::Skipped => ended("Skipped"),
@@ -413,32 +436,59 @@ impl Stands for HostSummary {
         &mut self.standing
     }
 
-    /// The most pressing of what is known of a host or a cluster.
+    /// The most pressing of what is known of a host or a cluster, and what
+    /// that would hide.
     fn status(&self) -> Status {
+        let cluster = self.cluster_status.as_ref();
+        let names = |all: &[String]| all.join(", ");
+        let failing = |unnamed: &str| match (cluster, self.health) {
+            (Some(c), _) if !c.failing.is_empty() => Some(format!("{} failing", names(&c.failing))),
+            (_, HealthSummary::Failing) => Some(match self.failing.as_slice() {
+                [] => unnamed.to_owned(),
+                checks => format!("{} failing", names(checks)),
+            }),
+            _ => None,
+        };
         match self.status {
             HostStatus::Pending => return Status::new(State::NeedsYou, "Asks to join the fleet"),
-            HostStatus::Paused => return Status::new(State::Off, "Paused"),
+            HostStatus::Paused => {
+                let but =
+                    failing("health checks failing").map_or(String::new(), |f| format!(", {f}"));
+                return Status::new(State::Off, format!("Paused{but}"));
+            }
             HostStatus::Active => {}
         }
         // Its last reading says nothing about now.
         if self.connection == Connection::Offline && self.kind == TargetKind::Host {
-            return Status::new(State::Waiting, "Offline");
+            let gone = |at| Utc::now() - at > Duration::seconds(OFFLINE_ATTENTION);
+            let state = match self.last_seen.is_none_or(gone) {
+                true => State::NeedsYou,
+                false => State::Waiting,
+            };
+            return Status::new(
+                state,
+                match self.drifted {
+                    true => "Offline, and changed outside Buckle before that",
+                    false => "Offline",
+                },
+            );
         }
-        let cluster = self.cluster_status.as_ref();
         if let Some(c) = cluster.filter(|c| c.reachable == Some(false)) {
             let why = first_said([c.reachable_error.as_deref()]);
             return Status::new(State::Failed, why.unwrap_or("Cannot be reached"));
         }
-        let names = |all: &[String]| all.join(", ");
-        match (self.health, cluster.filter(|c| !c.failing.is_empty())) {
-            (_, Some(c)) => {
-                return Status::new(State::Failed, format!("{} failing", names(&c.failing)));
-            }
-            (HealthSummary::Failing, None) => {
-                return Status::new(State::Failed, "Health checks failing");
-            }
-            (HealthSummary::Held, None) => return Status::new(State::NeedsYou, "Health held"),
-            _ => {}
+        if cluster.is_some_and(|c| c.workloads > 0 && c.executor.is_none()) {
+            return Status::new(State::NeedsYou, "No agent can run its workloads");
+        }
+        if let Some(failing) = failing("Health checks failing") {
+            let also = match self.drifted {
+                true => "; changed outside Buckle too",
+                false => "",
+            };
+            return Status::new(State::Failed, format!("{failing}{also}"));
+        }
+        if self.health == HealthSummary::Held {
+            return Status::new(State::NeedsYou, "Health held");
         }
         if let Some(u) = &self.upgrade {
             return match u.state {
@@ -577,9 +627,13 @@ mod tests {
         json!({"state": "planned", "plan_changes": 1, "needs_approval": true}),
         State::NeedsYou, "1 change to approve"
     )]
-    #[case::needs_another(
-        json!({"state": "planned", "needs_approval": true,
+    #[case::to_approve_meanwhile(
+        json!({"state": "planned", "needs_approval": true, "plan_changes": 1,
             "waiting": {"kind": "needs", "reason": "grafana needs loki"}}),
+        State::NeedsYou, "1 change to approve"
+    )]
+    #[case::waits_for_another(
+        json!({"state": "planned", "waiting": {"kind": "needs", "reason": "grafana needs loki"}}),
         State::Waiting, "grafana needs loki"
     )]
     #[case::blocked_by_a_failure(
@@ -635,14 +689,26 @@ mod tests {
         json!({"status": "pending", "connection": "offline"}),
         State::NeedsYou, "Asks to join the fleet"
     )]
-    #[case::paused(json!({"status": "paused", "health": "failing"}), State::Off, "Paused")]
+    #[case::paused(json!({"status": "paused"}), State::Off, "Paused")]
+    #[case::paused_and_failing(
+        json!({"status": "paused", "health": "failing", "failing": ["nomad/api"]}),
+        State::Off, "Paused, nomad/api failing"
+    )]
     #[case::offline(
-        json!({"connection": "offline", "health": "failing"}),
+        json!({"connection": "offline", "health": "failing", "last_seen": Utc::now()}),
         State::Waiting, "Offline"
+    )]
+    #[case::offline_for_long(
+        json!({"connection": "offline", "last_seen": "2026-12-01T00:00:00Z"}),
+        State::NeedsYou, "Offline"
+    )]
+    #[case::failing_by_name(
+        json!({"health": "failing", "failing": ["nomad/api", "apt/updates"]}),
+        State::Failed, "nomad/api, apt/updates failing"
     )]
     #[case::failing_before_drifted(
         json!({"health": "failing", "drifted": true}),
-        State::Failed, "Health checks failing"
+        State::Failed, "Health checks failing; changed outside Buckle too"
     )]
     #[case::drifted(json!({"drifted": true}), State::NeedsYou, "Changed outside Buckle")]
     #[case::new(
@@ -651,13 +717,17 @@ mod tests {
     )]
     #[case::a_cluster_has_no_agent_of_its_own(
         json!({"kind": "cluster", "connection": "offline", "cluster_status":
-            {"workloads": 3, "failing": ["loki", "grafana"]}}),
+            {"executor": "pi-1", "workloads": 3, "failing": ["loki", "grafana"]}}),
         State::Failed, "loki, grafana failing"
     )]
     #[case::deploying(
         json!({"kind": "cluster", "cluster_status":
-            {"workloads": 3, "deploying": [{"workload": "loki"}]}}),
+            {"executor": "pi-1", "workloads": 3, "deploying": [{"workload": "loki"}]}}),
         State::Working, "Deploying loki"
+    )]
+    #[case::no_steward(
+        json!({"kind": "cluster", "health": "unknown", "cluster_status": {"workloads": 3}}),
+        State::NeedsYou, "No agent can run its workloads"
     )]
     #[case::unreachable(
         json!({"kind": "cluster", "cluster_status": {"reachable": false}}),
@@ -715,11 +785,23 @@ mod tests {
     #[case::rolling(json!({}), State::Working, "Rolling out canary", Some(25))]
     #[case::to_approve(
         json!({"state": "awaiting_approval"}),
-        State::NeedsYou, "canary waits for approval", Some(25)
+        State::NeedsYou, "Waits for approval of canary", Some(25)
     )]
     #[case::paused(
         json!({"state": "paused", "pause_reason": "1 of 1 failures"}),
         State::NeedsYou, "Paused: 1 of 1 failures", Some(25)
+    )]
+    #[case::paused_by_hand(
+        json!({"state": "paused", "pause_reason": "paused by alice"}),
+        State::NeedsYou, "Paused by alice", Some(25)
+    )]
+    #[case::superseded(
+        json!({"state": "skipped", "end_reason": "superseded by 2", "superseded_by": "2"}),
+        State::Off, "Superseded by 2", None
+    )]
+    #[case::completed_in_part(
+        json!({"state": "completed", "hosts_failed": 2}),
+        State::Ok, "Completed, 2 failed", None
     )]
     #[case::aborted(
         json!({"state": "aborted", "end_reason": "aborted by alice"}),

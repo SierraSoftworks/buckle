@@ -160,6 +160,7 @@ mod tests {
             notes: String::new(),
             upgrade: None,
             cluster_status: None,
+            failing: Vec::new(),
         }
     }
 

@@ -261,8 +261,11 @@ impl FleetService {
 
     async fn publish_host(&self, id: &str) {
         if let Some(mut host) = crate::views::load_summary(&self.store, &self.revisions, id).await {
-            host.upgrade = self.upgrades.get(id);
-            self.events.target_changed(host.stand());
+            if let Some(upgrade) = self.upgrades.get(id) {
+                host.upgrade = Some(upgrade);
+                host.restand();
+            }
+            self.events.target_changed(host);
         }
     }
 

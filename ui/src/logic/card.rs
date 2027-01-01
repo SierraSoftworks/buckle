@@ -75,12 +75,14 @@ pub fn card(
     }
 }
 
+/// What its `standing` leaves out.
 fn why(h: &RolloutHost) -> Vec<(Tone, String)> {
+    let adds = |text: &str| !h.standing.message.contains(text.trim_end_matches('.'));
     let mut out = Vec::new();
     let error = host_error_headline(h);
     // The headline may say already that the rollback failed.
     let said = error.as_ref().is_some_and(|e| e.contains("roll"));
-    out.extend(error.map(|e| (host_error_tone(h), e)));
+    out.extend(error.filter(|e| adds(e)).map(|e| (host_error_tone(h), e)));
     if h.needs_attention {
         let text = if said {
             "It may be on a mix of revisions."
@@ -90,7 +92,7 @@ fn why(h: &RolloutHost) -> Vec<(Tone, String)> {
         out.push((Tone::Danger, text.into()));
     }
     let waits = clusters::waiting(h);
-    if let Some(w) = &waits {
+    if let Some(w) = waits.filter(|w| h.waiting.is_some() && adds(&w.describe())) {
         let tone = if w.blocked() {
             Tone::Warn
         } else {
@@ -105,10 +107,7 @@ fn why(h: &RolloutHost) -> Vec<(Tone, String)> {
             | HostRolloutState::Planned
             | HostRolloutState::Held
     );
-    if h.needs_approval && !started {
-        out.push((Tone::Warn, format!("Waits for {} to be approved.", h.phase)));
-    }
-    if !h.baseline_failing.is_empty() && !started {
+    if !h.baseline_failing.is_empty() && !started && adds(&h.baseline_failing.join(", ")) {
         out.push((
             Tone::Warn,
             format!(
@@ -128,8 +127,6 @@ fn why(h: &RolloutHost) -> Vec<(Tone, String)> {
             Tone::Neutral,
             "Not planned: nothing it is given changed since it last applied.".into(),
         ));
-    } else if units::unchanged(h) {
-        out.push((Tone::Neutral, "Already as configured.".into()));
     } else if h.drifted_from.is_some() && !started {
         out.push((
             Tone::Warn,
@@ -301,6 +298,7 @@ fn planned(plan: &FleetPlan, target: &str) -> Vec<Line> {
 mod tests {
     use super::*;
     use crate::logic::run::tests::{module, report, step};
+    use buckle_api::Stands;
     use serde_json::json;
 
     fn host(more: serde_json::Value) -> RolloutHost {
@@ -321,30 +319,32 @@ mod tests {
     }
 
     #[test]
-    fn a_card_says_why_a_target_stands_where_it_does() {
-        for (what, more, says, fix) in [
+    fn a_card_adds_only_what_the_targets_standing_leaves_out() {
+        let failed = json!({"state": "failed", "error_detail":
+            {"kind": "user", "message": "no port", "advice": ["add one"]}});
+        for (more, adds, fix) in [
+            (failed, None, Some("add one")),
             (
-                "failed",
-                json!({"state": "failed", "error_detail": {"kind": "user", "message": "no port", "advice": ["add one"]}}),
-                "no port",
-                Some("add one"),
-            ),
-            (
-                "queued",
                 json!({"waiting": {"kind": "limit", "reason": "nomad is on 1 of 1"}}),
-                "nomad is on 1 of 1",
+                None,
                 None,
             ),
             (
-                "gated",
-                json!({"needs_approval": true}),
-                "Waits for home to be approved.",
+                json!({"needs_approval": true,
+                    "waiting": {"kind": "limit", "reason": "nomad is on 1 of 1"}}),
+                Some("nomad is on 1 of 1"),
+                None,
+            ),
+            (
+                json!({"needs_approval": true, "baseline_failing": ["nomad/api"]}),
+                Some("Already failing before this rollout: nomad/api."),
                 None,
             ),
         ] {
-            let c = card(&host(more), None, None, Utc::now());
-            assert_eq!(c.why[0].1, says, "{what}");
-            assert_eq!(c.fix.as_deref(), fix, "{what}");
+            let host = host(more.clone()).stand();
+            let c = card(&host, None, None, Utc::now());
+            assert_eq!(c.why.first().map(|(_, w)| w.as_str()), adds, "{more}");
+            assert_eq!(c.fix.as_deref(), fix, "{more}");
         }
     }
 

@@ -89,7 +89,7 @@ pub fn outcome(o: &ScheduleOccurrence, now: DateTime<Utc>, progress: bool) -> Ht
                 { rollout_label(&r.id) }
             </RouteLink>
             if !progress {
-                <Pill state={State::from(r.state)} label={rollout_state_label(r.state)} />
+                <Pill state={r.standing.state} label={rollout_state_label(r.state)} title={r.standing.message.clone()} />
             }
             if !progress && r.hosts_failed > 0 {
                 <span class="text-danger">{ format!("{} failed", r.hosts_failed) }</span>

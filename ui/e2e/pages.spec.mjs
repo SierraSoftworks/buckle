@@ -8,11 +8,11 @@ describe("every page renders in demo mode", () => {
   test("overview shows the fleet in one bar and the latest rollout's card", async () => {
     const { page, close } = await open("/");
     assert.equal(await heading(page), "Overview");
-    // Every host and workload by its state now, in one bar; drift on top.
+    // Every host and workload by its state now, in one bar.
     const bar = page.getByTestId("fleet-bar");
     await bar.waitFor();
     const legend = await bar.locator(".fleet-bar__legend").textContent();
-    for (const want of [/\d+ healthy/, /\d+ failing/, /\d+ held/, /\d+ offline/, /\d+ drifted/]) assert.match(legend, want);
+    for (const want of [/\d+ ok/, /\d+ failed/, /\d+ needs you/, /\d+ waiting/]) assert.match(legend, want);
     assert.match(await bar.textContent(), /\d+ hosts.*\d+ workloads/);
     assert.match(await bar.getByRole("link", { name: /\d+ workloads/ }).getAttribute("href"), /\/workloads$/);
     // The latest rollout: its name leads the subject, and the card carries
@@ -28,12 +28,11 @@ describe("every page renders in demo mode", () => {
     await page.locator('.overview__fleet .stage[data-stage="not in this rollout"] a.block').first().waitFor();
     const drawn = await page.locator(".overview__fleet a.block").count();
     const hosts = Number((await bar.locator(".fleet-bar__total").first().textContent()).match(/\d+/)[0]);
-    const pending = Number((legend.match(/(\d+) awaiting approval/) ?? [0, 0])[1]);
     // Workloads are drawn beside the hosts but are not counted with them.
     const workloads = await page.locator(".overview__fleet a.block.block--cluster").count();
     // So are the stacks, those the rollout leaves out beside the rest.
     const stacks = page.locator(".overview__fleet a.block.block--stack");
-    assert.equal(drawn - workloads - (await stacks.count()), hosts + pending, "every host in the fleet is on the map");
+    assert.equal(drawn - workloads - (await stacks.count()), hosts, "every host in the fleet is on the map");
     for (const [stage, name] of [["cloud", "dns"], ["home", "backups"], ["not in this rollout", "grey-site"]]) {
       await page.locator(`.overview__fleet .stage[data-stage="${stage}"] .block--stack[data-host="stack:${name}"]`).waitFor();
     }
@@ -255,9 +254,9 @@ describe("every page renders in demo mode", () => {
     const rows = page.getByTestId("hosts-table").locator("tbody tr");
     assert.equal(await rows.first().getAttribute("data-host"), "rpi-new");
     assert.equal(await rows.count(), 27);
-    await page.getByRole("link", { name: /^Failing/ }).click();
+    await page.getByRole("link", { name: /^failed/ }).click();
     await eventually(async () => assert.equal(await rows.count(), 2));
-    assert.match(page.url(), /show=failing/);
+    assert.match(page.url(), /show=failed/);
     await page.getByRole("combobox", { name: "Search hosts" }).fill("hz-");
     await eventually(async () => assert.equal(await rows.count(), 1));
     await close();
