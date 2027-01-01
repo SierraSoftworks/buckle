@@ -16,8 +16,8 @@ describe("the rollout pipeline", () => {
     assert.equal(await heading(page), "Rollout #42");
     const blocks = page.locator(".pipeline .stage .block");
     await blocks.first().waitFor();
-    const units = await blocks.evaluateAll((els) => els.map((e) => [e.dataset.host, e.dataset.workload ?? ""].join("/")));
-    assert.equal(units.length, 33, "the rollout targets 25 hosts, 6 workloads and 2 stacks");
+    const units = await blocks.evaluateAll((els) => els.map((e) => [e.dataset.host, e.dataset.unit ?? ""].join("/")));
+    assert.equal(units.length, 33, "the rollout targets 25 hosts and 8 units");
     assert.equal(new Set(units).size, units.length, "no unit is drawn twice");
     // Stage membership: each host appears under one data-stage only.
     const byStage = await page.locator(".stage").evaluateAll((stages) =>
@@ -91,35 +91,35 @@ describe("the rollout pipeline", () => {
     }
   });
 
-  test("workloads follow the hosts in a section per cluster, waiting ones hollow and unchanged ones by their state", async () => {
+  test("units follow the hosts in a section per cluster, waiting ones hollow and unchanged ones by their state", async () => {
     const { page, close } = await open("/rollouts/42");
     const home = page.locator('.stage[data-stage="home"]');
     const section = home.locator('.stage__cluster[data-cluster="home-nomad"]');
     await section.waitFor();
     assert.equal((await section.locator(".stage__cluster-label").textContent()).trim(), "home-nomad");
-    // Hosts come first, then the cluster's workloads.
-    const order = await home.locator(".block").evaluateAll((els) => els.map((e) => e.dataset.workload ?? "host"));
-    assert.equal(order.indexOf("atuin"), order.length - 4, "workloads after every host");
-    // postgresql and paste change nothing, nor does the stack beside them:
+    // Hosts come first, then the cluster's units.
+    const order = await home.locator(".block").evaluateAll((els) => els.map((e) => e.dataset.unit ?? "host"));
+    assert.equal(order.indexOf("nomad/atuin"), order.length - 4, "units after every host");
+    // postgresql and paste change nothing, nor does the Terraform unit beside them:
     // drawn by their state, and counted.
     for (const w of ["postgresql", "paste"]) {
-      assert.match(await section.locator(`.block[data-workload="${w}"]`).getAttribute("class"), /state--ok/);
+      assert.match(await section.locator(`.block[data-unit="nomad/${w}"]`).getAttribute("class"), /state--ok/);
     }
     assert.match(await home.locator(".stage__meta").first().textContent(), /3 unchanged/);
-    // A workload that left the configuration is struck through.
-    assert.match(await section.locator('.block[data-workload="grey"]').getAttribute("class"), /block--removal/);
-    assert.match(await page.locator('.block[data-workload="grafana"]').getAttribute("class"), /state--waiting/);
+    // A unit that left the configuration is struck through.
+    assert.match(await section.locator('.block[data-unit="nomad/grey"]').getAttribute("class"), /block--removal/);
+    assert.match(await page.locator('.block[data-unit="nomad/grafana"]').getAttribute("class"), /state--waiting/);
     // Their cards: what applies one, where it waits (in the server's words),
-    // and the way to the workload at its cluster.
+    // and the way to the unit.
     const says = async (name, want) => {
-      await page.locator(`.block[data-workload="${name}"]`).hover();
+      await page.locator(`.block[data-unit="nomad/${name}"]`).hover();
       const shown = card(page, name);
       await shown.waitFor();
       await eventually(async () => assert.match(await shown.textContent(), want));
       return shown;
     };
-    const atuin = await says("atuin", /on home-nomad.*Applied by pi-1.*server 1\/2 healthy/s);
-    assert.match(await atuin.getByRole("link", { name: "Open workload" }).getAttribute("href"), /^\/workloads\/atuin\?cluster=home-nomad/);
+    const atuin = await says("atuin", /on home-nomad.*Served by pi-1.*server 1\/2 healthy/s);
+    assert.match(await atuin.getByRole("link", { name: "Open unit" }).getAttribute("href"), /^\/units\/nomad\/atuin/);
     await says("grey", /Left the configuration: this removes it/);
     await says("grafana", /needs host\/nomad: waiting for lab-1, lab-3/);
     await close();
@@ -144,7 +144,7 @@ describe("what a rollout changes", () => {
     }
     assert.equal(await area(page, "tailscale").count(), 0, "a module that changes nothing is no area");
     assert.match(await page.getByTestId("areas-foot").textContent(), /tailscale.*not changed by this commit.*No plan yet: .*az-1/s);
-    assert.equal(await page.getByTestId("area-name").textContent(), "nomad");
+    assert.equal(await page.getByTestId("area-name").textContent(), "host/nomad");
     // Nothing was picked, so nothing in the pipeline is set back.
     assert.equal(await page.locator(".block--dim").count(), 0);
     await close();
@@ -184,7 +184,7 @@ describe("what a rollout changes", () => {
     await area(page, "grey").click();
     await eventually(async () => assert.match(page.url(), /area=grey/));
     const lit = page.locator(".block:not(.block--dim)");
-    assert.equal(await lit.count(), 5, "four hosts and the workload");
+    assert.equal(await lit.count(), 5, "four hosts and the unit");
     const pane = page.getByTestId("area-pane");
     // What its plan warns of is told with it, a long one wrapped.
     const warnings = pane.getByTestId("plan-warning");
@@ -222,7 +222,7 @@ describe("what a rollout changes", () => {
     await row("pi-5").getByRole("button", { name: "pi-5", exact: true }).click();
     const target = page.locator('[data-testid="rollout-target"][data-target="pi-5"]');
     await target.waitFor();
-    await page.getByRole("button", { name: "Back to nomad" }).click();
+    await page.getByRole("button", { name: "Back to host/nomad" }).click();
     await list.waitFor();
     await close();
   });
@@ -250,11 +250,11 @@ describe("approving a phase", () => {
     const dialog = page.getByRole("alertdialog", { name: "Approve cloud of rollout #42" });
     await dialog.waitFor();
     const summary = await dialog.getByTestId("approval-summary").textContent();
-    assert.match(summary, /12 hosts and 1 stack/);
+    assert.match(summary, /12 hosts and 1 unit/);
     assert.match(summary, /6 destructive steps, including 3 removals/);
     assert.match(summary, /5b1c9e02 e07aa341/);
     assert.match(await dialog.getByTestId("approval-warnings").textContent(), /apt\.package\[grey-agent\]/);
-    const approve = dialog.getByRole("button", { name: "Approve 12 hosts and 1 stack" });
+    const approve = dialog.getByRole("button", { name: "Approve 12 hosts and 1 unit" });
     assert.ok(await approve.isDisabled(), "approval waits for the destructive steps to be acknowledged");
     await dialog.getByRole("checkbox", { name: /I have reviewed the 6 destructive steps/ }).check();
     assert.ok(await approve.isEnabled());

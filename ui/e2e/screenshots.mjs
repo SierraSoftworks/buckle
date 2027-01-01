@@ -61,19 +61,19 @@ const SHOTS = [
   },
   {
     name: "hosts-pending",
-    path: "/hosts",
+    path: "/targets",
     target: (p) => [p.getByTestId("pending-registrations"), p.locator(".toolbar")],
     pad: 14,
   },
   {
     name: "hosts-approve",
-    path: "/hosts",
+    path: "/targets",
     setup: (p) => p.getByTestId("pending-registrations").getByRole("button", { name: "Approve…" }).click(),
     target: dialog,
   },
   {
     name: "host-labels",
-    path: "/hosts/pi-2",
+    path: "/targets/pi-2",
     setup: async (p) => {
       await p.getByRole("button", { name: "Add label" }).click();
       await p.getByLabel("Label 1 key").fill("site");
@@ -83,9 +83,9 @@ const SHOTS = [
   },
   {
     name: "add-agent-platform",
-    path: "/hosts",
+    path: "/targets",
     setup: async (p) => {
-      await p.getByTestId("hosts-actions").locator(".yi-split-button__toggle").click();
+      await p.getByTestId("targets-actions").locator(".yi-split-button__toggle").click();
       await p.getByRole("menuitem", { name: "Add an agent…" }).click();
       await dialog(p).getByRole("radio", { name: /Linux/ }).click();
     },
@@ -93,9 +93,9 @@ const SHOTS = [
   },
   {
     name: "add-agent-details",
-    path: "/hosts",
+    path: "/targets",
     setup: async (p) => {
-      await p.getByTestId("hosts-actions").locator(".yi-split-button__toggle").click();
+      await p.getByTestId("targets-actions").locator(".yi-split-button__toggle").click();
       await p.getByRole("menuitem", { name: "Add an agent…" }).click();
       await dialog(p).getByRole("radio", { name: /Linux/ }).click();
       await dialog(p).getByRole("button", { name: "Next" }).click();
@@ -108,9 +108,9 @@ const SHOTS = [
   },
   {
     name: "add-agent-command",
-    path: "/hosts",
+    path: "/targets",
     setup: async (p) => {
-      await p.getByTestId("hosts-actions").locator(".yi-split-button__toggle").click();
+      await p.getByTestId("targets-actions").locator(".yi-split-button__toggle").click();
       await p.getByRole("menuitem", { name: "Add an agent…" }).click();
       await dialog(p).getByRole("radio", { name: /Linux/ }).click();
       await dialog(p).getByRole("button", { name: "Next" }).click();
@@ -123,30 +123,32 @@ const SHOTS = [
     },
     target: dialog,
   },
-  { name: "host-actions", path: "/hosts/lab-3", target: (p) => p.locator(".page-head"), pad: 14 },
+  { name: "targets-list", path: "/targets", target: (p) => [p.locator(".page-head"), p.getByTestId("targets-table").locator("tbody tr").nth(11)], pad: 14 },
+  { name: "host-actions", path: "/targets/lab-3", target: (p) => p.locator(".page-head"), pad: 14 },
   {
     name: "host-upgrade",
-    path: "/hosts/lab-3",
+    path: "/targets/lab-3",
     setup: (p) => p.getByRole("button", { name: "Upgrade agent…" }).click(),
     target: dialog,
   },
-  { name: "host-drift", path: "/hosts/hz-3", target: (p) => panel(p, "Drift") },
+  { name: "host-drift", path: "/targets/hz-3", target: (p) => panel(p, "Drift") },
   {
     name: "host-suspend",
-    path: "/hosts/pi-2",
+    path: "/targets/pi-2",
     setup: async (p) => {
-      await p.getByTestId("actions-tailscale").locator(".yi-split-button__face").click();
+      await p.getByTestId("actions-tailscale").locator(".yi-split-button__toggle").click();
+      await p.getByRole("menuitem", { name: "Suspend…" }).click();
       await dialog(p).locator('input[type="date"]').fill("2026-12-01");
       await dialog(p).getByRole("textbox", { name: /Reason/ }).fill("Rotating its auth key");
     },
     target: dialog,
   },
   { name: "overview-suspended", path: "/", target: (p) => p.locator("#suspended") },
-  { name: "stacks-list", path: "/stacks", target: (p) => p.locator("main .page"), pad: 14 },
+  { name: "units-terraform", path: "/units?driver=terraform", target: (p) => p.locator("main .page"), pad: 14 },
   {
-    name: "stacks-stack",
-    path: "/stacks/dns",
-    setup: (p) => p.getByTestId("stack-resources").waitFor(),
+    name: "unit-terraform",
+    path: "/units/terraform/dns",
+    setup: (p) => p.getByTestId("tf-resources").waitFor(),
     target: (p) => [p.locator(".page-head"), panel(p, "Resources")],
     pad: 14,
   },

@@ -26,7 +26,7 @@ use super::meter::{Meter, stage_segments};
 use super::split_button::MenuItem;
 use super::stack_actions::use_stack_changes;
 use super::ui::{Pill, state_icon};
-use super::unit_card::{unit_card, unit_query};
+use super::unit_card::unit_card;
 use crate::api;
 use crate::app::Route;
 use crate::hooks::{Fetch, use_fetch, use_live_value};
@@ -155,11 +155,7 @@ fn on(target: Option<Element>) -> On {
     }
     match el.closest(".block[data-host]").ok().flatten() {
         Some(block) => {
-            let host = block.get_attribute("data-host").unwrap_or_default();
-            let key = match block.get_attribute("data-workload") {
-                Some(w) => buckle_api::placement_key(&host, Some(&w)),
-                None => host,
-            };
+            let key = block.get_attribute("data-key").unwrap_or_default();
             On::Block(block, key)
         }
         None => On::Nothing,
@@ -473,7 +469,7 @@ fn state_counts(stage: &Stage) -> Html {
     }
 }
 
-/// A stage's blocks: its hosts, then its stacks and each cluster's workloads
+/// A stage's blocks: its hosts, then its Terraform units and each cluster's
 /// under a heading, which is what tells them apart.
 fn sections(stage: &Stage, block: impl Fn(&RolloutHost) -> Html) -> Html {
     let style = format!("--per-row: {}", stage.per_row);
@@ -486,18 +482,18 @@ fn sections(stage: &Stage, block: impl Fn(&RolloutHost) -> Html) -> Html {
             }
             if !stage.stacks.is_empty() {
                 <div class="stage__cluster" data-testid="stage-stacks">
-                    <RouteLink to={Route::Stacks} classes={classes!("stage__cluster-label")}>{ "Stacks" }</RouteLink>
-                    <div class="stage__blocks" style={style.clone()} role="list" aria-label="Stacks">
+                    <RouteLink to={Route::Units} query={vec![("driver".to_owned(), "terraform".to_owned())]} classes={classes!("stage__cluster-label")}>{ "terraform" }</RouteLink>
+                    <div class="stage__blocks" style={style.clone()} role="list" aria-label="Terraform units">
                         { for stage.stacks.iter().map(|h| block(h)) }
                     </div>
                 </div>
             }
             { for stage.clusters.iter().map(|c| html! {
                 <div class="stage__cluster" data-cluster={c.cluster.to_owned()}>
-                    <RouteLink to={Route::Cluster { id: c.cluster.to_owned() }} classes={classes!("stage__cluster-label")}>
+                    <RouteLink to={Route::target(c.cluster)} classes={classes!("stage__cluster-label")}>
                         { c.cluster.to_owned() }
                     </RouteLink>
-                    <div class="stage__blocks" style={style.clone()} role="list" aria-label={format!("Workloads on {}", c.cluster)}>
+                    <div class="stage__blocks" style={style.clone()} role="list" aria-label={format!("Units on {}", c.cluster)}>
                         { for c.units.iter().map(|h| block(h)) }
                     </div>
                 </div>
@@ -559,12 +555,12 @@ fn block(entry: &RolloutHost, props: &PipelineProps, on_pick: &Option<Callback<S
     match on_pick {
         Some(pick) => html! {
             <button type="button" class={classes} aria-label={label} aria-pressed={selected.to_string()}
-                onclick={pick.reform(move |_: MouseEvent| key.clone())}
-                data-host={entry.host.clone()} data-workload={entry.workload.clone()} data-state={state} />
+                onclick={pick.reform({ let key = key.clone(); move |_: MouseEvent| key.clone() })}
+                data-host={entry.host.clone()} data-unit={entry.unit.clone()} data-key={key.clone()} data-state={state} />
         },
         None => html! {
-            <RouteLink to={Route::unit(entry)} query={unit_query(entry)} {classes} {label}
-                data_host={entry.host.clone()} data_workload={entry.workload.clone()} data_state={state} />
+            <RouteLink to={Route::unit(entry)} {classes} {label}
+                data_host={entry.host.clone()} data_unit={entry.unit.clone()} data_key={key.clone()} data_state={state} />
         },
     }
 }

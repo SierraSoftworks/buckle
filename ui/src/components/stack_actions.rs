@@ -141,6 +141,11 @@ fn unlock_warning(s: &StackSummary) -> Html {
             <p>{ format!("The run on {} is over, but its state is not in the store yet. Unlocking gives up on it: what the run changed would then be missing from the state.", lock.host) }</p>
         };
     }
+    if lock.unsure {
+        return html! {
+            <p>{ format!("{} lost the run after it had begun. What that run changed may be missing from the state, and the next plan then offers to create it again: import it instead.", lock.host) }</p>
+        };
+    }
     html! { <>
         <p>{ format!("{} may still be running OpenTofu. A second run beside it can create the same resources twice, so make sure that the first one is over: that the host is switched off, say.", lock.host) }</p>
         <p class="muted">{ "What that run changed may be missing from the state. The next plan then offers to create it again: import it instead." }</p>
@@ -160,13 +165,13 @@ fn push_state(s: &StackSummary, close: Callback<()>) -> Html {
     };
     let host = match &s.host {
         Some(host) => html! { <span class="mono">{ host.clone() }</span> },
-        None => html! { { format!("a host of the runner {}", s.info.runner) } },
+        None => html! { { format!("an agent that serves {}", s.info.runner) } },
     };
     html! {
         <Modal title={format!("Give {} a state", s.name)} on_close={close} {footer}>
-            <p>{ "If its resources exist already, bring their state before the first apply, or they are made a second time. The state is encrypted before it leaves the runner, so run this on " }{ host }{ ", in the directory Terraform manages them from now:" }</p>
+            <p>{ "If its resources exist already, bring their state before the first apply, or they are made a second time. The state is encrypted before it leaves that host, so run this on " }{ host }{ ", in the directory Terraform manages them from now:" }</p>
             <p><Copyable text={command} /></p>
-            <p class="muted">{ "Then re-plan the stack in its rollout, which compares it with that state. A stack whose resources do not exist yet needs none: approve its first plan." }</p>
+            <p class="muted">{ "Then re-plan the unit in its rollout, which compares it with that state. One whose resources do not exist yet needs none: approve its first plan." }</p>
         </Modal>
     }
 }

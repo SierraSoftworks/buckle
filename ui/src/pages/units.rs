@@ -1,248 +1,149 @@
-//! Workloads: every workload the fleet runs, across all its clusters, one
-//! row each. The cluster page's Workloads card turned sideways: how its
-//! placements read (a meter and a chip per cluster), the revision applied,
-//! drift and when it was last read. Click a row for the workload's page.
+//! Units: everything that Buckle manages, whichever driver does it, each on
+//! one line with where it is and how it stands. Asked for a page at a time,
+//! the most pressing first, since a fleet can have thousands.
 
-use buckle_api::{HostDetail, State};
+use buckle_api::{UnitList, UnitState};
 use serde::{Deserialize, Serialize};
 use yew::prelude::*;
 use yew_router::prelude::*;
 
 use crate::api::{self, ApiError};
-use crate::app::{Route, use_auth};
-use crate::components::ui::state_icon;
+use crate::app::Route;
+use crate::components::list::{named_state, open_row, state_tabs};
+use crate::components::ui::StatusLine;
 use crate::components::{
-    Empty, ErrorState, Loading, Meter, PageHead, Panel, Pill, Refresh, RouteLink, Segment,
-    Segmented, WorkloadActions, use_workload_rollout,
+    Button, Empty, ErrorState, Loading, PageHead, Panel, Refresh, RouteLink, Segmented,
 };
-use crate::hooks::{use_fetch, use_now};
-use crate::logic::clusters::WorkloadState;
-use crate::logic::format::{commit, count, relative_opt, timestamp};
-use crate::logic::workloads::{FleetWorkload, gather, matches};
+use crate::hooks::{use_fetch, use_placement_changes};
+use crate::logic::format::count;
+use crate::logic::tone::slug;
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Query {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     q: String,
-    /// `attention`: only workloads failing or drifted somewhere.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    driver: String,
+    /// A state, by its slug.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     show: String,
 }
 
-/// Every cluster's detail, for the workloads they run.
-pub(crate) async fn cluster_details() -> Result<Vec<HostDetail>, ApiError> {
-    let fleet = api::fleet().await?;
-    let details = futures::future::join_all(fleet.clusters.iter().map(|c| api::host(&c.id))).await;
-    details.into_iter().collect()
+/// The first `pages` pages of what `query` asks for.
+async fn list(query: Query, pages: usize) -> Result<UnitList, ApiError> {
+    let state = named_state(&query.show);
+    let mut all = api::units(&query.q, &query.driver, state, None).await?;
+    for _ in 1..pages {
+        let Some(after) = all.next.take() else { break };
+        let more = api::units(&query.q, &query.driver, state, Some(&after)).await?;
+        all.items.extend(more.items);
+        all.next = more.next;
+    }
+    Ok(all)
 }
 
-fn attention(w: &FleetWorkload) -> bool {
-    w.state() == WorkloadState::Failing || w.drifted()
-}
-
-#[function_component(Workloads)]
-pub fn workloads() -> Html {
-    let now = use_now(15);
-    let auth = use_auth();
-    let rollouts = use_workload_rollout();
-    // A row's actions roll out across its placements.
-    let on_action = auth.is_admin().then(|| rollouts.on_action.clone());
-    let location = use_location();
+#[function_component(Units)]
+pub fn units() -> Html {
     let navigator = use_navigator();
-    let query: Query = location
+    let query: Query = use_location()
         .and_then(|l| l.query::<Query>().ok())
         .unwrap_or_default();
-    let data = use_fetch((), |_| cluster_details());
+    let pages = use_state_eq(|| 1);
+    {
+        let pages = pages.clone();
+        use_effect_with(query.clone(), move |_| pages.set(1));
+    }
+    let data = use_fetch((query.clone(), *pages), |(query, pages)| list(query, pages));
+    use_placement_changes(&data);
 
-    let set_query = {
-        let navigator = navigator.clone();
-        Callback::from(move |q: Query| {
-            if let Some(n) = &navigator {
-                let _ = n.replace_with_query(&Route::Workloads, &q);
-            }
-        })
-    };
-    let on_show = {
-        let (set, q) = (set_query.clone(), query.clone());
+    let on_driver = {
+        let (navigator, query) = (navigator.clone(), query.clone());
         Callback::from(move |v: AttrValue| {
-            set.emit(Query {
-                show: if v == "all" {
-                    String::new()
-                } else {
-                    v.to_string()
-                },
-                ..q.clone()
-            })
-        })
-    };
-    let on_open = {
-        let navigator = navigator.clone();
-        Callback::from(move |(e, name): (MouseEvent, String)| {
-            let own = e
-                .target_dyn_into::<web_sys::Element>()
-                .and_then(|t| t.closest("a, button").ok().flatten())
-                .is_some();
-            if let (false, Some(n)) = (own, &navigator) {
-                n.push(&Route::Workload { name });
+            let driver = match v.as_str() {
+                "all" => String::new(),
+                v => v.to_owned(),
+            };
+            if let Some(n) = &navigator {
+                let query = Query {
+                    driver,
+                    ..query.clone()
+                };
+                let _ = n.replace_with_query(&Route::Units, &query);
             }
         })
+    };
+    let more = {
+        let pages = pages.clone();
+        Callback::from(move |_: MouseEvent| pages.set(*pages + 1))
     };
 
-    let (body, subtitle) = match (data.value(), &data.error) {
-        (None, Some(e)) => (
-            html! { <ErrorState error={e.clone()} retry={data.reload.clone()} /> },
-            String::new(),
-        ),
-        (None, None) => (
-            html! { <Loading label="Loading workloads…" /> },
-            String::new(),
-        ),
-        (Some(details), _) => {
-            let pairs: Vec<_> = details.iter().map(|d| (d.clone(), None)).collect();
-            let all = gather(&pairs);
-            let failing = all
+    let body = match (data.value(), &data.error) {
+        (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={data.reload.clone()} /> },
+        (None, None) => html! { <Loading label="Loading units…" /> },
+        (Some(l), _) if l.drivers.is_empty() => html! {
+            <Empty title="No units yet"
+                message="A folder DRIVER/NAME with a unit.yaml in the repository is a unit. It appears here once a rollout has put it on a target." />
+        },
+        (Some(l), _) => {
+            let counts: Vec<_> = l
+                .counts
                 .iter()
-                .filter(|w| w.state() == WorkloadState::Failing)
-                .count();
-            let drifted = all.iter().filter(|w| w.drifted()).count();
-            let mut subtitle = count(all.len(), "workload", "workloads");
-            if failing > 0 {
-                subtitle.push_str(&format!(" · {failing} failing"));
-            }
-            if drifted > 0 {
-                subtitle.push_str(&format!(" · {drifted} drifted"));
-            }
-            let rows: Vec<&FleetWorkload> = all
-                .iter()
-                .filter(|w| matches(w, &query.q))
-                .filter(|w| query.show != "attention" || attention(w))
+                .map(|c| (c.state, c.count as usize))
                 .collect();
-            let body = html! { <>
+            let others = [("q", query.q.clone()), ("driver", query.driver.clone())];
+            let drivers = std::iter::once("all").chain(l.drivers.iter().map(String::as_str));
+            html! { <>
                 <div class="toolbar">
-                    <Segmented label="Workloads shown" testid="workloads-view"
-                        value={if query.show == "attention" { "attention" } else { "all" }}
-                        options={vec![("all".into(), "All".into()), ("attention".into(), "Needs attention".into())]}
-                        on_change={on_show} />
+                    <Segmented label="Driver" testid="unit-drivers"
+                        value={if query.driver.is_empty() { "all".to_owned() } else { query.driver.clone() }}
+                        options={drivers.map(|d| (d.to_owned().into(), d.to_owned().into())).collect::<Vec<_>>()}
+                        on_change={on_driver} />
+                    { state_tabs(&Route::Units, &counts, named_state(&query.show), &others) }
                 </div>
-                if all.is_empty() {
-                    <Empty title="No workloads" message="Workloads appear once a cluster's revision selects them: add nomad/NAME/unit.yaml or kubernetes/NAME/unit.yaml." />
-                } else if rows.is_empty() {
-                    <Empty title="No workloads match" message="Clear the search or show all." />
+                if l.items.is_empty() {
+                    <Empty title="No units match" message="Clear the search or choose another filter." />
                 } else {
-                    <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true attrs={yewi::attrs! { "data-testid" => "workloads-table" }}>
-                            <thead><tr>
-                                <th scope="col">{ "Workload" }</th>
-                                <th scope="col">{ "Health" }</th>
-                                <th scope="col">{ "Clusters" }</th>
-                                <th scope="col">{ "Revision" }</th>
-                                <th scope="col">{ "Health read" }</th>
-                                if on_action.is_some() { <th scope="col"><span class="visually-hidden">{ "Actions" }</span></th> }
-                            </tr></thead>
-                            <tbody>{ for rows.into_iter().map(|w| row(w, &on_open, on_action.as_ref(), now)) }</tbody>
+                    <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true attrs={yewi::attrs! { "data-testid" => "units-table" }}>
+                        <thead><tr>
+                            <th scope="col">{ "Unit" }</th>
+                            <th scope="col">{ "Status" }</th>
+                        </tr></thead>
+                        <tbody>{ for l.items.iter().map(|u| row(u, navigator.clone())) }</tbody>
                     </yewi::SimpleTable>
+                    if l.next.is_some() {
+                        <div class="list-more"><Button onclick={more}>{ "Show more" }</Button></div>
+                    }
                 }
-            </> };
-            (body, subtitle)
+            </> }
         }
     };
 
     html! {
         <div class="page page--wide">
-            <PageHead title="Workloads"
-                subtitle={html! { { if subtitle.is_empty() { "What the fleet's clusters run.".to_string() } else { subtitle } } }}
+            <PageHead title="Units" subtitle={html! { "What Buckle manages, whichever driver does it." }}
                 actions={html! { <Refresh loading={data.loading} reload={data.reload.clone()} /> }} />
             <Panel>{ body }</Panel>
-            { rollouts.dialog }
         </div>
     }
 }
 
-/// A placement's chip: its cluster, coloured by how it reads there.
-pub(crate) fn placement_chip(name: &str, cluster: &str, state: WorkloadState) -> Html {
-    html! {
-        <yewi::Tag class="placement-chip"
-            href={yewi::NavTarget::route(Route::Workload { name: name.to_owned() }).query([("cluster", cluster.to_owned())])}
-            attrs={yewi::attrs! {
-                "title" => format!("{name} on {cluster}: {}", state.label()),
-                "data-host" => cluster.to_owned(),
-                "data-state" => state.label().replace(' ', "-"),
-            }}>
-            { state_icon(state.into()) }
-            { cluster.to_owned() }
-        </yewi::Tag>
-    }
-}
-
-fn row(
-    w: &FleetWorkload,
-    on_open: &Callback<(MouseEvent, String)>,
-    on_action: Option<&Callback<(String, buckle_api::ActionInfo)>>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Html {
-    let onclick = {
-        let (on_open, name) = (on_open.clone(), w.name.clone());
-        Callback::from(move |e: MouseEvent| on_open.emit((e, name.clone())))
+fn row(u: &UnitState, navigator: Option<Navigator>) -> Html {
+    let to = Route::path(&u.unit);
+    let on = match &u.target {
+        Some(target) => format!("on {target}"),
+        None if u.unit.starts_with("host/") => {
+            format!("on {}", count(u.targets as usize, "host", "hosts"))
+        }
+        None => format!("on {}", count(u.targets as usize, "target", "targets")),
     };
-    let tally = |s: WorkloadState| w.placements.iter().filter(|p| p.row.state == s).count();
-    let segments = vec![
-        Segment::new(
-            tally(WorkloadState::Running),
-            State::from(WorkloadState::Running),
-            "running",
-        ),
-        Segment::new(
-            tally(WorkloadState::Deploying),
-            State::from(WorkloadState::Deploying),
-            "deploying",
-        ),
-        Segment::new(
-            tally(WorkloadState::Failing),
-            State::from(WorkloadState::Failing),
-            "failing",
-        ),
-        Segment::new(
-            tally(WorkloadState::Suspended),
-            State::from(WorkloadState::Suspended),
-            "suspended",
-        ),
-    ];
-    let state = w.state();
-    let reasons: Vec<String> = w
-        .placements
-        .iter()
-        .filter_map(|p| p.row.reason.as_ref().map(|r| format!("{}: {r}", p.cluster)))
-        .collect();
     html! {
-        <tr data-workload={w.name.clone()} data-state={state.label().replace(' ', "-")} class="yi-table__row yi-table__row--clickable" {onclick}>
-            <td>
-                <RouteLink to={Route::Workload { name: w.name.clone() }} classes={classes!("mono", "strong")}>{ w.name.clone() }</RouteLink>
-                if !w.description.is_empty() { <span class="cell-sub">{ w.description.clone() }</span> }
+        <tr key={u.unit.clone()} data-unit={u.unit.clone()} data-state={slug(u.standing.state)}
+            class="yi-table__row yi-table__row--clickable" onclick={open_row(navigator, to.clone())}>
+            <td class="unit-name">
+                <RouteLink {to} classes={classes!("mono", "strong")}>{ u.unit.clone() }</RouteLink>
+                <span class="cell-sub">{ on }</span>
             </td>
-            <td class="workloads__health">
-                <Meter {segments} total={w.placements.len()} rest="not applied" />
-                if state == WorkloadState::Failing {
-                    { for reasons.first().map(|r| html! { <span class="cell-sub muted">{ r.clone() }</span> }) }
-                }
-            </td>
-            <td>
-                <span class="chips">
-                    { for w.placements.iter().map(|p| placement_chip(&w.name, &p.cluster, p.row.state)) }
-                </span>
-            </td>
-            <td class="nowrap">
-                { match w.applied() {
-                    Some((at, rev)) => html! { <span class="mono" title={format!("{rev}, applied {}", timestamp(*at))}>{ commit(rev) }</span> },
-                    None => html! { <span class="muted">{ "nothing yet" }</span> },
-                } }
-                if w.drifted() { { " " }<Pill state={State::NeedsYou} label="drifted" /> }
-            </td>
-            <td class="nowrap" title={w.read_at().map(timestamp)}>{ relative_opt(w.read_at(), now) }</td>
-            if let Some(on_action) = on_action {
-                <td class="row-controls">
-                    <WorkloadActions workload={w.name.clone()} actions={w.actions.clone()} on_action={on_action.clone()}
-                        small=true testid={format!("workload-actions-{}", w.name)} />
-                </td>
-            }
+            <td class="cell-state"><StatusLine of={u.standing.clone()} /></td>
         </tr>
     }
 }

@@ -370,13 +370,11 @@ pub fn rollout_page(props: &Props) -> Html {
                 }
             } else {
                 let all = || d.phases.iter().flat_map(|p| &p.hosts);
-                let workloads = all().filter(|h| units::is_placement(h)).count();
+                let on_targets = all().filter(|h| units::is_placement(h) || h.kind == TargetKind::Stack).count();
                 let clusters = all().filter(|h| h.kind == TargetKind::Cluster && h.workload.is_none()).count();
-                let stacks = all().filter(|h| h.kind == TargetKind::Stack).count();
-                let hosts = all().count() - workloads - clusters - stacks;
+                let hosts = all().count() - on_targets - clusters;
                 let mut parts = vec![count(hosts, "host", "hosts")];
-                if workloads > 0 { parts.push(count(workloads, "workload", "workloads")); }
-                if stacks > 0 { parts.push(count(stacks, "stack", "stacks")); }
+                if on_targets > 0 { parts.push(count(on_targets, "unit", "units")); }
                 if clusters > 0 { parts.push(count(clusters, "cluster", "clusters")); }
                 let unchanged = all().filter(|h| units::unchanged(h)).count();
                 let mut line = format!("{} in {} stages · {}/{} done", parts.join(", "), d.phases.len(), s.hosts_done, s.hosts_total);

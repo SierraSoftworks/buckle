@@ -16,6 +16,7 @@ use yew::prelude::*;
 
 use crate::api::{self, ApiError};
 use crate::logic::areas::Runs;
+use crate::logic::live::changes_placements;
 use crate::logic::run::{Applied, RefetchPolicy, Watch, follow, follow_runs, refetch_key};
 use crate::store::use_live;
 
@@ -29,6 +30,32 @@ pub struct Fetch<T> {
     pub reload: Callback<()>,
     /// Replaces the data, e.g. with what an action's response returned.
     pub set: Callback<T>,
+}
+
+impl<T> Clone for Fetch<T> {
+    fn clone(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            error: self.error.clone(),
+            loading: self.loading,
+            reload: self.reload.clone(),
+            set: self.set.clone(),
+        }
+    }
+}
+
+/// Whether it is the same answer, for a page that hands its fetch down.
+impl<T> PartialEq for Fetch<T> {
+    fn eq(&self, other: &Self) -> bool {
+        let same = match (&self.data, &other.data) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same && self.error == other.error
+            && self.loading == other.loading
+            && self.reload == other.reload
+    }
 }
 
 impl<T> Fetch<T> {
@@ -132,6 +159,24 @@ where
         }
     }
     Some(value)
+}
+
+/// Fetches `fetch` again soon after anything happened that can change how a
+/// unit stands: once for all that happens within a moment, and not for each
+/// step of a run.
+#[hook]
+pub fn use_placement_changes<T: 'static>(fetch: &Fetch<T>) {
+    let live = use_live();
+    let changed = fetch.data.as_ref().is_some_and(|d| {
+        live.log
+            .since(d.0)
+            .is_some_and(|events| events.iter().any(|e| changes_placements(e)))
+    });
+    let (reload, loading) = (fetch.reload.clone(), fetch.loading);
+    use_effect_with((changed, loading), move |(changed, loading)| {
+        let timer = (*changed && !*loading).then(|| Timeout::new(1_500, move || reload.emit(())));
+        move || drop(timer)
+    });
 }
 
 /// Where a run report comes from.

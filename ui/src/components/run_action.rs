@@ -1,8 +1,8 @@
 //! Action rollouts, through the stable revision's phases (approvals, waves,
 //! baseline and bake, failure budgets), opening the rollout once started:
-//! "Run action…" on the Hosts page runs a module's action on the hosts a
-//! selector matches; a workload's actions run across its placements from
-//! the Workloads views ([`use_workload_rollout`]).
+//! "Run action…" on the Targets page runs a host unit's action on the hosts a
+//! selector matches; a unit's own page runs its actions wherever it is
+//! ([`use_unit_rollout`]).
 
 use crate::components::ui::Badge;
 use buckle_api::{ActionInfo, FleetAction, StartActionRollout};
@@ -16,6 +16,7 @@ use crate::api;
 use crate::app::Route;
 use crate::hooks::{use_debounced, use_fetch};
 use crate::logic::actions::{fleet_key, rollout_item_label, rollout_label};
+use crate::logic::units::name_of;
 
 #[derive(Properties, PartialEq)]
 pub struct RunActionProps {
@@ -36,7 +37,7 @@ pub fn run_action(props: &RunActionProps) -> Html {
     let busy = use_state(|| false);
     let error = use_state(|| None::<String>);
 
-    // Workloads' actions run from the Workloads views, across placements.
+    // Those of clusters' units run from the unit's page.
     let actions: Vec<FleetAction> = offered
         .data
         .as_ref()
@@ -122,7 +123,7 @@ pub fn run_action(props: &RunActionProps) -> Html {
                     if let Some(d) = &f.action.description { <p>{ d.clone() }</p> }
                     <p class="muted small" data-testid="run-action-targets">{ format!("Runs on {}", f.targets.join(", ")) }</p>
                 }
-                <p class="muted">{ "Each host runs it from the revision it runs, through the stable revision's phases: approvals, waves, baseline and bake, and failure budgets. Workloads' actions are on the Workloads pages." }</p>
+                <p class="muted">{ "Each host runs it from the revision it runs, through the stable revision's phases: approvals, waves, baseline and bake, and failure budgets. The actions of clusters' units are on their own pages." }</p>
             </Confirm>
         }
 }
@@ -153,51 +154,55 @@ fn start(body: StartActionRollout, label: String, (busy, error, toast, navigator
 }
 
 #[derive(Properties, PartialEq)]
-pub struct WorkloadRolloutProps {
-    pub workload: String,
+pub struct UnitRolloutProps {
+    /// Its path.
+    pub unit: String,
     pub action: ActionInfo,
     pub on_close: Callback<()>,
 }
 
-/// A workload's action across every cluster running it, placement by
-/// placement through the stable revision's phases.
-#[function_component(WorkloadRollout)]
-pub fn workload_rollout(props: &WorkloadRolloutProps) -> Html {
+/// A unit's action on every target that it is on, one after the other
+/// through the stable revision's phases.
+#[function_component(UnitRollout)]
+pub fn unit_rollout(props: &UnitRolloutProps) -> Html {
     let navigator = use_navigator();
     let toast = use_toast();
     let offered = use_fetch((), |_| async { api::fleet_actions("").await });
     let busy = use_state(|| false);
     let error = use_state(|| None::<String>);
     let chosen = use_state(|| props.action.instances);
-    let (workload, action) = (props.workload.clone(), props.action.clone());
-    let found = offered.data.as_ref().and_then(|d| {
-        d.1.iter()
-            .find(|f| f.workload && f.action.module == workload && f.action.name == action.name)
-            .cloned()
+    let (unit, action) = (props.unit.clone(), props.action.clone());
+    let name = name_of(&unit).to_owned();
+    let workload = !unit.starts_with("host/");
+    let found = offered.value().and_then(|all| {
+        let it = |f: &&FleetAction| {
+            f.workload == workload && f.action.module == name && f.action.name == action.name
+        };
+        all.iter().find(it).cloned()
     });
 
     let on_confirm = {
         let (busy, error, toast, found) =
             (busy.clone(), error.clone(), toast.clone(), found.clone());
-        let (workload, action, instances) = (workload.clone(), action.clone(), *chosen);
+        let (unit, action, instances) = (unit.clone(), action.clone(), *chosen);
         Callback::from(move |note: String| {
             if found.is_none() {
                 error.set(Some(format!(
-                    "No cluster running {workload} offers {} now.",
+                    "No target of {unit} offers {} now.",
                     action.label
                 )));
                 return;
             }
             start(
                 StartActionRollout {
-                    module: workload.clone(),
+                    module: name.clone(),
                     action: action.name.clone(),
-                    workload: true,
+                    workload,
                     selector: None,
                     note,
                     instances,
                 },
-                format!("{} of {workload}", action.label),
+                format!("{} of {unit}", action.label),
                 (
                     busy.clone(),
                     error.clone(),
@@ -218,11 +223,11 @@ pub fn workload_rollout(props: &WorkloadRolloutProps) -> Html {
     let listed_error = offered.error.as_ref().map(|e| e.to_string());
 
     html! {
-        <Confirm title={format!("{} {workload} on every cluster", action.label)} confirm_label={label}
+        <Confirm title={format!("{} {unit} on every target", action.label)} confirm_label={label}
             danger={action.confirm} note=true note_required={action.confirm} note_placeholder="Why, for the audit log"
             busy={*busy} error={(*error).clone().or(listed_error)} {on_confirm} {on_cancel}>
             <p>
-                <Badge mono=true>{ format!("{workload}/{}", action.name) }</Badge>{ " " }
+                <Badge mono=true>{ format!("{unit}: {}", action.name) }</Badge>{ " " }
                 <Badge>{ action.kind.clone() }</Badge>
             </p>
             if let Some(d) = &action.description { <p>{ d.clone() }</p> }
@@ -233,91 +238,81 @@ pub fn workload_rollout(props: &WorkloadRolloutProps) -> Html {
                 }} />
             }
             { match &found {
-                Some(f) => html! { <p class="muted small" data-testid="workload-rollout-targets">{ format!("Runs on {}", f.targets.join(", ")) }</p> },
-                None if !offered.loading => html! { <p class="muted">{ "No cluster running it offers this action now: its clusters must be active, with an applied revision." }</p> },
+                Some(f) => html! { <p class="muted small" data-testid="unit-rollout-targets">{ format!("Runs on {}", f.targets.join(", ")) }</p> },
+                None if !offered.loading => html! { <p class="muted">{ "None of its targets offers this action now: a target has to be active and to have a revision applied." }</p> },
                 None => html! {},
             } }
-            <p class="muted">{ "Each placement runs it from the revision its cluster runs, in turn through the stable revision's phases: approvals, waves, baseline and bake, and failure budgets." }</p>
+            <p class="muted">{ "Each target runs it from the revision that it is on, in turn through the stable revision's phases: approvals, waves, baseline and bake, and failure budgets." }</p>
         </Confirm>
     }
 }
 
-/// A page's workload-wide actions: a click names the workload and action,
-/// and opens the rollout dialog (render `dialog` on the page).
-pub struct WorkloadRollouts {
+/// What the actions of a unit's page do: a click names the unit and the
+/// action, and opens the rollout dialog (render `dialog` on the page).
+pub struct UnitRollouts {
     pub on_action: Callback<(String, ActionInfo)>,
     pub dialog: Html,
 }
 
 #[hook]
-pub fn use_workload_rollout() -> WorkloadRollouts {
+pub fn use_unit_rollout() -> UnitRollouts {
     let open = use_state(|| None::<(String, ActionInfo)>);
     let on_action = {
         let open = open.clone();
         Callback::from(move |picked| open.set(Some(picked)))
     };
     let dialog = match &*open {
-        Some((workload, action)) => {
+        Some((unit, action)) => {
             let on_close = {
                 let open = open.clone();
                 Callback::from(move |_| open.set(None))
             };
-            html! { <WorkloadRollout workload={workload.clone()} action={action.clone()} {on_close} /> }
+            html! { <UnitRollout unit={unit.clone()} action={action.clone()} {on_close} /> }
         }
         None => html! {},
     };
-    WorkloadRollouts { on_action, dialog }
+    UnitRollouts { on_action, dialog }
 }
 
 #[derive(Properties, PartialEq)]
-pub struct WorkloadActionsProps {
-    pub workload: String,
-    /// What its placements offer ([`crate::logic::workloads::FleetWorkload::actions`]).
+pub struct UnitActionsProps {
+    /// Its path.
+    pub unit: String,
     pub actions: Vec<ActionInfo>,
     pub on_action: Callback<(String, ActionInfo)>,
-    /// Set where its placements can be checked for drift: a "Check drift"
-    /// item after its actions, asking every one of them.
+    /// Set where it can be checked for drift.
     #[prop_or_default]
     pub on_check_drift: Option<Callback<()>>,
+    /// Set where it drifted: what then comes first.
     #[prop_or_default]
-    pub small: bool,
+    pub repair: Option<MenuItem>,
     #[prop_or_default]
     pub testid: Option<AttrValue>,
 }
 
-/// A workload's actions across all its placements as one split button, the
-/// first on its face, then checking every placement for drift where
-/// offered; nothing when it offers neither.
-#[function_component(WorkloadActions)]
-pub fn workload_actions(props: &WorkloadActionsProps) -> Html {
-    let items = props
-        .actions
-        .iter()
-        .map(|a| {
-            let (on_action, picked) =
-                (props.on_action.clone(), (props.workload.clone(), a.clone()));
-            MenuItem::new(
-                rollout_item_label(a),
-                Callback::from(move |_: MouseEvent| on_action.emit(picked.clone())),
-            )
-            .title(format!(
-                "Roll it out across every cluster running {}{}",
-                props.workload,
-                a.description
-                    .as_deref()
-                    .map(|d| format!(": {d}"))
-                    .unwrap_or_default()
-            ))
-        })
-        .chain(props.on_check_drift.as_ref().map(|check| {
-            super::drift_item(
-                check,
-                &format!("Check every cluster running {} for drift", props.workload),
-            )
-        }))
-        .collect::<Vec<_>>();
+/// What can be done about a unit wherever it is, as one split button: its
+/// repair where it drifted, its own actions, then a check for drift.
+#[function_component(UnitActions)]
+pub fn unit_actions(props: &UnitActionsProps) -> Html {
+    let own = props.actions.iter().map(|a| {
+        let (on_action, picked) = (props.on_action.clone(), (props.unit.clone(), a.clone()));
+        let onclick = Callback::from(move |_: MouseEvent| on_action.emit(picked.clone()));
+        let what = a.description.as_deref().unwrap_or("Runs it");
+        MenuItem::new(rollout_item_label(a), onclick).title(format!("{what}, on every target"))
+    });
+    let check = props
+        .on_check_drift
+        .as_ref()
+        .map(|check| super::drift_item(check, "Look for drift on every target that it is on"));
+    let items: Vec<MenuItem> = props
+        .repair
+        .clone()
+        .into_iter()
+        .chain(own)
+        .chain(check)
+        .collect();
     html! {
-        <SplitButton {items} small={props.small} menu_label={format!("More {} actions", props.workload)}
+        <SplitButton {items} menu_label={format!("More actions for {}", props.unit)}
             testid={props.testid.clone()} />
     }
 }

@@ -155,7 +155,7 @@ impl RevisionActions {
                 <Confirm title={format!("Repair {scope}")} confirm_label="Plan the repair" note=true
                     busy={self.busy} error={self.error.clone()} on_confirm={self.run.clone()} on_cancel={cancel}>
                     <p>{ "Plans what would put it back to the revision that already runs, and shows the difference. Nothing changes until that plan is approved, unless the unit approves its own repairs." }</p>
-                    if scope.target.is_none() {
+                    if scope.target.is_none() && scope.units.is_empty() {
                         <p class="muted">{ "This plans every unit on every target. To repair one, start from its own page." }</p>
                     }
                 </Confirm>

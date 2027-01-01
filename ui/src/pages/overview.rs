@@ -1,4 +1,4 @@
-//! Overview (design §12): one bar of every host and workload by its state
+//! Overview: one bar of every host and unit by its state
 //! now, the latest rollout's card with its decisions while it is live, the
 //! whole fleet laid out on that rollout's stages, and the last five
 //! revisions with their rollouts. What needs attention is the app bar's
@@ -8,8 +8,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use buckle_api::{
-    Fleet, HostSummary, Overview, PausedUnit, RevisionSummary, RolloutDetail, RolloutState, State,
-    TargetKind,
+    HostSummary, Overview, PausedUnit, RevisionSummary, RolloutDetail, RolloutState, State,
 };
 use yew::prelude::*;
 
@@ -20,15 +19,17 @@ use crate::components::ui::state_icon;
 use crate::components::{
     Commit, CommitCard, Empty, ErrorState, Loading, Meter, PageHead, Panel, Pill, Pipeline,
     Refresh, RevisionLog, RouteLink, Segment, use_revision_actions, use_stack_changes,
-    use_unit_changes,
 };
-use crate::hooks::{Fetch, use_debounced, use_fetch, use_live_value, use_now, use_rollout_runs};
-use crate::logic::fleet::fleet_states;
+use crate::hooks::{
+    Fetch, use_debounced, use_fetch, use_live_value, use_now, use_placement_changes,
+    use_rollout_runs,
+};
 use crate::logic::format::{commit, count, relative, timestamp};
 use crate::logic::live::{apply_overview, overview_behind, rollout_refetch_at};
 use crate::logic::pause::{listed, review_due, review_text};
 use crate::logic::pipeline::layout;
 use crate::logic::tone::{rollout_finished, slug};
+use crate::logic::units::path_on;
 use crate::pages::rollout::{
     controls, next_approval, phase_approvable, use_rollout_actions, wanting_approval,
 };
@@ -42,7 +43,7 @@ pub fn overview() -> Html {
     let overview = use_live_value(&page, apply_overview);
     // What no event carries: asked for again once one says it changed.
     use_stack_changes(&page);
-    use_unit_changes(&page);
+    use_placement_changes(&page);
     use_rollout_changes(&page);
 
     let rollout = overview.as_ref().and_then(|o| o.rollout.as_ref());
@@ -74,7 +75,7 @@ pub fn overview() -> Html {
             let mut rollouts = o.rollouts.clone();
             rollouts.extend(rollout.map(|d| d.summary.clone()));
             html! { <>
-                { fleet_bar(&o.fleet) }
+                { fleet_bar(o) }
                 <Panel title="Latest rollout" class="overview__rollout"
                     actions={rollout.filter(|_| auth.is_admin())
                         .map(|d| controls(d, approvable(d).as_deref(), &actions.open))
@@ -86,7 +87,7 @@ pub fn overview() -> Html {
                     } }
                 </Panel>
                 <Panel title="Fleet" class="overview__fleet"
-                    subtitle="Every host, workload and stack on the latest rollout's stages: its state in that rollout, with its current health and connection">
+                    subtitle="Every host and unit on the latest rollout's stages: its state in that rollout, with its current health and connection">
                     { match rollout {
                         Some(d) => html! { <Pipeline detail={d.clone()} fleet={Rc::new(o.fleet.clone())} {runs} whole_fleet=true legend=true {now} /> },
                         None => html! { <Empty title="No stages yet" message="The fleet is laid out on a rollout's stages once the first rollout starts." /> },
@@ -149,7 +150,7 @@ fn use_rollout_changes(page: &Fetch<Overview>) {
     });
 }
 
-/// The modules and workloads suspended across the fleet, those due a
+/// The units suspended across the fleet, those due a
 /// review first: each with why, by whom and since when, linked to where it
 /// is resumed. Nothing while none is suspended.
 fn suspended(
@@ -163,7 +164,7 @@ fn suspended(
     let total = units.len();
     let due = units.iter().filter(|p| review_due(p, now)).count();
     let mut subtitle = format!(
-        "{} left alone by rollouts, drift correction and actions until resumed",
+        "{} left alone by rollouts, repairs and actions until resumed",
         count(total, "unit", "units")
     );
     if due > 0 {
@@ -181,23 +182,16 @@ fn suspended(
                 </tr></thead>
                 <tbody>
                     { for listed(units, now).into_iter().map(|p| {
-                        let kind = targets.get(&p.target).map(|t| t.kind).unwrap_or_default();
-                        let cluster = kind != TargetKind::Host;
+                        let path = targets.get(&p.target).map_or_else(|| format!("host/{}", p.unit), |t| path_on(t, &p.unit));
                         html! {
                             <tr key={format!("{}/{}", p.target, p.unit)} data-unit={p.unit.clone()} data-host={p.target.clone()}
                                 data-review={review_due(&p, now).then_some("due")}>
                                 <td>
-                                    if cluster {
-                                        <RouteLink to={Route::Workload { name: p.unit.clone() }} query={vec![("cluster".to_owned(), p.target.clone())]}
-                                            classes={classes!("mono", "strong")}>{ p.unit.clone() }</RouteLink>
-                                        <span class="cell-sub muted">{ "workload" }</span>
-                                    } else {
-                                        <RouteLink to={Route::Host { id: p.target.clone() }} classes={classes!("mono", "strong")}>{ p.unit.clone() }</RouteLink>
-                                        <span class="cell-sub muted">{ "unit" }</span>
-                                    }
+                                    <RouteLink to={Route::path(&path)} query={vec![("target".to_owned(), p.target.clone())]}
+                                        classes={classes!("mono", "strong")}>{ path.clone() }</RouteLink>
                                 </td>
                                 <td>
-                                    <RouteLink to={Route::target(&p.target, kind)} classes="mono">{ p.target.clone() }</RouteLink>
+                                    <RouteLink to={Route::target(&p.target)} classes="mono">{ p.target.clone() }</RouteLink>
                                 </td>
                                 <td>{ p.note.clone() }</td>
                                 <td class="nowrap">
@@ -273,33 +267,39 @@ const BAR: [State; 6] = [
     State::Off,
 ];
 
-/// The fleet at a glance: one bar of every host and workload by its state
-/// now. Each part links to the hosts in that state, or to the workloads
-/// where no host is.
-fn fleet_bar(f: &Fleet) -> Html {
-    let s = fleet_states(&f.hosts, &f.clusters);
-    let (hosts, workloads) = (f.hosts.len(), s.workloads.values().sum::<usize>());
-    let parts: Vec<(usize, State)> = BAR.iter().map(|state| (s.count(*state), *state)).collect();
+/// The fleet at a glance: one bar of every host and unit by its state now.
+/// Each part links to the units in that state, or to the hosts where no unit
+/// is.
+fn fleet_bar(o: &Overview) -> Html {
+    let hosts = |state| {
+        let of = o.fleet.hosts.iter();
+        of.filter(|h| h.standing.state == state).count()
+    };
+    let units = |state| {
+        let of = o.units.iter().filter(|c| c.state == state);
+        of.map(|c| c.count as usize).sum::<usize>()
+    };
+    let (all_hosts, all_units) = (
+        o.fleet.hosts.len(),
+        o.units.iter().map(|c| c.count as usize).sum::<usize>(),
+    );
+    let parts: Vec<(usize, State)> = BAR.iter().map(|s| (hosts(*s) + units(*s), *s)).collect();
     let segments: Vec<Segment> = parts
         .iter()
         .map(|(n, state)| Segment::new(*n, *state, state.label()))
         .collect();
+    let of_driver = vec![("driver".to_owned(), "host".to_owned())];
     html! {
         <section class="fleet-bar" aria-label="Fleet health" data-testid="fleet-bar">
             <div class="fleet-bar__head">
-                <RouteLink to={Route::Hosts} classes="fleet-bar__total">{ count(hosts, "host", "hosts") }</RouteLink>
-                if workloads > 0 {
-                    <RouteLink to={Route::Workloads} classes="fleet-bar__total">{ count(workloads, "workload", "workloads") }</RouteLink>
-                }
+                <RouteLink to={Route::Targets} query={of_driver} classes="fleet-bar__total">{ count(all_hosts, "host", "hosts") }</RouteLink>
+                <RouteLink to={Route::Units} classes="fleet-bar__total">{ count(all_units, "unit", "units") }</RouteLink>
                 <span class="fleet-bar__legend">
                     { for parts.iter().filter(|(n, _)| *n > 0).map(|(n, state)| {
-                        let (to, query) = match s.hosts.contains_key(state) {
-                            true => (Route::Hosts, vec![("show".to_owned(), slug(*state))]),
-                            false => (Route::Workloads, Vec::new()),
-                        };
-                        // A list holds one kind: what of each there is.
-                        let of = |m: &std::collections::BTreeMap<State, usize>| m.get(state).copied().unwrap_or_default();
-                        let title = format!("{}, {}", count(of(&s.hosts), "host", "hosts"), count(of(&s.workloads), "workload", "workloads"));
+                        let to = if units(*state) > 0 { Route::Units } else { Route::Targets };
+                        let query = vec![("show".to_owned(), slug(*state).to_string())];
+                        // A list holds one of the two: what of each there is.
+                        let title = format!("{}, {}", count(hosts(*state), "host", "hosts"), count(units(*state), "unit", "units"));
                         html! {
                             <RouteLink {to} {query} {title} classes="fleet-bar__part" data_state={slug(*state)}>
                                 { state_icon(*state) }{ format!("{n} {}", state.label()) }
@@ -308,7 +308,7 @@ fn fleet_bar(f: &Fleet) -> Html {
                     }) }
                 </span>
             </div>
-            <Meter {segments} total={hosts + workloads} rest="other" class="fleet-bar__meter" />
+            <Meter {segments} total={all_hosts + all_units} rest="other" class="fleet-bar__meter" />
         </section>
     }
 }

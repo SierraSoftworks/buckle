@@ -16,11 +16,13 @@ use yew::prelude::*;
 
 use super::target::{TargetPane, approvable_alone};
 use super::{Ask, failed};
+use crate::app::Route;
 use crate::components::diff::FactExemplars;
 use crate::components::plan::{Mark as Change, mark as change_mark};
 use crate::components::ui::{Badge, Note, NoteKind, state_icon};
 use crate::components::{
-    Button, Countdown, DiffView, Meter, Pill, PlanGroupView, Segment, Segmented, icons, secret_text,
+    Button, Countdown, DiffView, Meter, Pill, PlanGroupView, RouteLink, Segment, Segmented, icons,
+    secret_text,
 };
 use crate::logic::areas::{
     Area, Areas, Problem, Reach, Runs, TargetProgress, module_of, problems, progress, warnings,
@@ -102,7 +104,7 @@ pub(super) fn changes_pane(props: &ChangesProps) -> Html {
             };
             html! { <>
                 if let Some(a) = area {
-                    <p class="areas__back"><button type="button" class="link-button" onclick={back}>{ format!("Back to {}", a.name) }</button></p>
+                    <p class="areas__back"><button type="button" class="link-button" onclick={back}>{ format!("Back to {}", a.path) }</button></p>
                 }
                 <TargetPane key={units::key(h)} detail={d.clone()} host={h.clone()} target={props.hosts.get(&h.host).cloned()} plans={props.plans.clone()}
                     admin={props.admin} on_ask={props.on_ask.clone()} on_run={props.on_run.clone()} now={props.now} />
@@ -166,7 +168,7 @@ fn item(a: &Area, props: &ChangesProps, areas_shown: bool) -> Html {
         <li>
             <button type="button" class={classes!("area", open.then_some("area--open"))} aria-pressed={open.to_string()}
                 data-area={a.name.clone()} {onclick}>
-                <span class="area__name">{ a.name.clone() }</span>
+                <span class="area__name">{ a.path.clone() }</span>
                 <span class="area__count" title={format!("applied on {} of {}", a.applied(), count(total, "target", "targets"))}>
                     { format!("{}/{total}", a.applied()) }
                 </span>
@@ -203,7 +205,7 @@ fn area_pane(props: &ChangesProps, a: &Area, phases: &Phases) -> Html {
         });
     let head = html! {
         <div class="areas__head">
-            <h3 data-testid="area-name">{ a.name.clone() }</h3>
+            <h3 data-testid="area-name"><RouteLink to={Route::path(&a.path)}>{ a.path.clone() }</RouteLink></h3>
             <p class="muted">{ secret_text(&a.summary) }</p>
             if a.unplanned.is_none() {
                 <Segmented label="Show" testid="area-view" value={if by_target { "progress" } else { "changes" }}
@@ -419,7 +421,7 @@ fn lost(steps: &[&FleetStep]) -> Html {
     html! {
         <Note kind={NoteKind::Warn} testid="stack-lost">
             <strong>{ said }</strong>
-            { " A rollback leaves stacks as they are, so it does not undo this." }
+            { " A rollback leaves Terraform units as they are, so it does not undo this." }
         </Note>
     }
 }

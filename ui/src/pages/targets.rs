@@ -1,95 +1,178 @@
-//! Hosts (design §12): every agent on one line: its state (health, or
-//! offline, plus anything out of the ordinary), effective labels, platform,
-//! applied revision (quiet when stable) and last contact. Hover a name for
-//! the host's card, click a row to open it. Pending registrations come first
-//! so they are approved rather than forgotten. Admins can add an agent (the
-//! bootstrap wizard, [`super::add_agent`]) and upgrade every reachable agent
-//! behind the server's version at once.
+//! Targets: everywhere that units go, whichever driver puts them there: each
+//! on one line with the agent that serves it and how it stands. Registrations
+//! come first, so that they are approved rather than forgotten. Beside them,
+//! the plugins: the processes that offer the drivers, and who they are.
+//! Admins add agents ([`super::add_agent`]) and clusters, run a host unit's
+//! action on many hosts, and upgrade every agent behind the server's version.
 
-use buckle_api::{Connection, HostStatus, HostSummary, State};
+use buckle_api::{
+    Connection, Fleet, HostStatus, HostSummary, Plugin, StackRunner, State, Status, UpgradeState,
+};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use yew::prelude::*;
 use yew_router::prelude::*;
-use yewi::{Banner, NavTarget, Size, TabLink, TabNav, TabsVariant, Tone, attrs};
+use yewi::{Banner, attrs};
 
 use crate::api;
 use crate::app::{Route, use_auth};
-use crate::components::ui::{StatusLine, state_icon};
+use crate::components::list::{named_state, open_row, state_tabs};
+use crate::components::ui::{Badge, StatusLine};
 use crate::components::{
-    Button, Confirm, Empty, ErrorState, HostLink, Kind, Loading, MenuItem, PageHead, Refresh,
-    RouteLink, RunAction, SplitButton, icons, use_host_approval, use_toast,
+    Button, Confirm, Empty, ErrorState, HostLink, Kind, Loading, MenuItem, PageHead, Panel,
+    Refresh, RouteLink, RunAction, Segmented, SplitButton, icons, use_host_approval,
+    use_stack_changes, use_toast,
 };
 use crate::hooks::{use_fetch, use_live_value, use_now};
-use crate::logic::fleet::{agents_behind, expected_version, matches_filter, same_version};
-use crate::logic::format::{age, commit, count, relative, timestamp};
+use crate::logic::fleet::{agents_behind, expected_version, same_version};
+use crate::logic::format::{commit, count, relative, relative_opt, timestamp};
 use crate::logic::live::apply_fleet;
 use crate::logic::tone::slug;
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Query {
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    show: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     q: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    driver: String,
+    /// A state, by its slug.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    show: String,
+    /// `plugins`: those in place of the targets.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    view: String,
     /// The Add an agent ticket Tailscale returned with.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     join: String,
 }
 
-/// The states a list can be narrowed to, the most pressing first.
-const FILTERS: [State; 6] = [
-    State::Failed,
-    State::NeedsYou,
-    State::Working,
-    State::Waiting,
-    State::Ok,
-    State::Off,
-];
-
-/// A query as the pairs of its URL.
-fn pairs(q: &Query) -> Vec<(&'static str, String)> {
-    [("show", &q.show), ("q", &q.q), ("join", &q.join)]
-        .into_iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, v)| (k, v.clone()))
-        .collect()
+#[derive(Clone, Copy, PartialEq)]
+enum Open {
+    AddAgent,
+    AddCluster,
+    Run,
+    UpgradeAll,
 }
 
-fn search_matches(h: &HostSummary, q: &str) -> bool {
-    let q = q.trim().to_lowercase();
-    q.is_empty()
-        || h.id.to_lowercase().contains(&q)
-        || h.groups.iter().any(|g| g.to_lowercase().contains(&q))
-        || h.effective_labels
-            .iter()
-            .any(|(k, v)| format!("{k}={v}").to_lowercase().contains(&q))
-        || h.platform.as_deref().is_some_and(|p| p.contains(&q))
-        || h.standing.message.to_lowercase().contains(&q)
+/// A target, as its row says it.
+struct Target<'a> {
+    id: &'a str,
+    driver: &'a str,
+    served: String,
+    standing: &'a Status,
+    /// A host's or a cluster's own record.
+    summary: Option<&'a HostSummary>,
 }
 
-#[function_component(Hosts)]
-pub fn hosts() -> Html {
+impl<'a> Target<'a> {
+    fn of_host(h: &'a HostSummary) -> Self {
+        Self {
+            id: &h.id,
+            driver: "host",
+            served: "served by its own agent".into(),
+            standing: &h.standing,
+            summary: Some(h),
+        }
+    }
+
+    fn of_cluster(c: &'a HostSummary) -> Self {
+        let status = c.cluster_status.as_ref();
+        let mut served = match status.and_then(|s| s.steward.as_ref()) {
+            Some(agent) => format!("served by {agent}"),
+            None => "no agent serves it".into(),
+        };
+        let machines = status.map(|s| s.machines.as_slice()).unwrap_or_default();
+        let known = machines.iter().filter(|m| m.host.is_some()).count();
+        if known < machines.len() {
+            served.push_str(&format!(
+                ", {known} of its {} in Buckle",
+                count(machines.len(), "machine", "machines")
+            ));
+        }
+        Self {
+            id: &c.id,
+            driver: c
+                .cluster
+                .as_ref()
+                .map_or("cluster", |i| i.spec.kind.as_str()),
+            served,
+            standing: &c.standing,
+            summary: Some(c),
+        }
+    }
+
+    fn of_runner(r: &'a StackRunner) -> Self {
+        let able = r.hosts.iter().filter(|h| h.problem.is_none());
+        let able: Vec<&str> = able.map(|h| h.id.as_str()).collect();
+        Self {
+            id: &r.name,
+            driver: "terraform",
+            served: match able.is_empty() {
+                true => "no agent can serve it".into(),
+                false => format!("served by {}", able.join(", ")),
+            },
+            standing: &r.standing,
+            summary: None,
+        }
+    }
+
+    fn matches(&self, q: &str) -> bool {
+        let q = q.trim().to_lowercase();
+        let has = |text: &str| text.to_lowercase().contains(&q);
+        q.is_empty()
+            || has(self.id)
+            || has(self.driver)
+            || has(&self.served)
+            || has(&self.standing.message)
+            || self.summary.is_some_and(|h| {
+                let labels = h.effective_labels.iter().map(|(k, v)| format!("{k}={v}"));
+                h.groups.iter().any(|g| has(g))
+                    || h.platform.as_deref().is_some_and(has)
+                    || labels.into_iter().any(|l| has(&l))
+            })
+    }
+
+    /// A registration first, then the worst, then by name.
+    fn rank(&self) -> (bool, State, &str) {
+        let pending = self
+            .summary
+            .is_some_and(|h| h.status == HostStatus::Pending);
+        (!pending, self.standing.state, self.id)
+    }
+}
+
+fn targets_of<'a>(fleet: &'a Fleet, runners: &'a [StackRunner]) -> Vec<Target<'a>> {
+    let hosts = fleet.hosts.iter().map(Target::of_host);
+    let clusters = fleet.clusters.iter().map(Target::of_cluster);
+    let runners = runners.iter().map(Target::of_runner);
+    let mut all: Vec<Target> = hosts.chain(clusters).chain(runners).collect();
+    all.sort_by(|a, b| a.rank().cmp(&b.rank()));
+    all
+}
+
+#[function_component(Targets)]
+pub fn targets() -> Html {
     let now = use_now(15);
     let auth = use_auth();
     let toast = use_toast();
-    let location = use_location();
     let navigator = use_navigator();
-    let query: Query = location
+    let query: Query = use_location()
         .and_then(|l| l.query::<Query>().ok())
         .unwrap_or_default();
+    let plugins_shown = query.view == "plugins";
     let fleet = use_fetch((), |_| api::fleet());
     let live = use_live_value(&fleet, apply_fleet);
+    let stacks = use_fetch((), |_| api::stacks());
+    use_stack_changes(&stacks);
     let approval = use_host_approval(fleet.reload.clone());
-    let upgrading = use_state(|| false);
-    let adding = use_state(|| false);
-    let running = use_state(|| false);
+    let open = use_state_eq(|| None::<Open>);
     let busy = use_state(|| false);
     // Back from Tailscale with a ticket: the wizard stays open on it until closed.
     {
-        let adding = adding.clone();
+        let open = open.clone();
         use_effect_with(query.join.is_empty(), move |empty| {
             if !*empty {
-                adding.set(true);
+                open.set(Some(Open::AddAgent));
             }
         });
     }
@@ -98,61 +181,62 @@ pub fn hosts() -> Html {
         let navigator = navigator.clone();
         move |q: Query| {
             if let Some(n) = &navigator {
-                let _ = n.replace_with_query(&Route::Hosts, &q);
+                let _ = n.replace_with_query(&Route::Targets, &q);
             }
         }
     };
     // The version agents converge to, and who is not on it yet.
-    let target = live
+    let version = live
         .as_ref()
         .and_then(|f| f.desired_agent_version.clone().or(f.server_version.clone()));
     let behind = live
         .as_ref()
-        .zip(target.as_deref())
-        .map(|(f, t)| agents_behind(&f.hosts, t))
+        .zip(version.as_deref())
+        .map(|(f, v)| agents_behind(&f.hosts, v))
         .unwrap_or_default();
     let upgrade_ids: Vec<String> = behind.upgradable.iter().map(|h| h.id.clone()).collect();
     // Nobody left to upgrade (here or elsewhere): the dialog closes for good.
     {
-        let upgrading = upgrading.clone();
+        let open = open.clone();
         use_effect_with(upgrade_ids.is_empty(), move |empty| {
-            if *empty {
-                upgrading.set(false);
+            if *empty && *open == Some(Open::UpgradeAll) {
+                open.set(None);
             }
         });
     }
+    let close = {
+        let open = open.clone();
+        Callback::from(move |()| open.set(None))
+    };
+    let item = |label: &'static str, what: Open| {
+        let open = open.clone();
+        MenuItem::new(
+            label,
+            Callback::from(move |_: MouseEvent| open.set(Some(what))),
+        )
+    };
 
     let upgrade_all = {
-        let (upgrading, busy, toast, reload) = (
-            upgrading.clone(),
-            busy.clone(),
-            toast.clone(),
-            fleet.reload.clone(),
-        );
-        let (ids, target) = (upgrade_ids.clone(), target.clone().unwrap_or_default());
+        let (close, busy, reload) = (close.clone(), busy.clone(), fleet.reload.clone());
+        let (ids, version) = (upgrade_ids.clone(), version.clone().unwrap_or_default());
         Callback::from(move |_note: String| {
-            let (upgrading, busy, toast, reload) = (
-                upgrading.clone(),
-                busy.clone(),
-                toast.clone(),
-                reload.clone(),
-            );
-            let (ids, target) = (ids.clone(), target.clone());
+            let (close, busy, toast, reload) =
+                (close.clone(), busy.clone(), toast.clone(), reload.clone());
+            let (ids, version) = (ids.clone(), version.clone());
             busy.set(true);
             wasm_bindgen_futures::spawn_local(async move {
-                let results = futures::future::join_all(
-                    ids.iter()
-                        .map(|id| api::upgrade_host(id, Some(target.clone()))),
-                )
-                .await;
-                let failed: Vec<String> = results
+                let asks = ids
+                    .iter()
+                    .map(|id| api::upgrade_host(id, Some(version.clone())));
+                let failed: Vec<String> = futures::future::join_all(asks)
+                    .await
                     .into_iter()
                     .filter_map(|r| r.err().map(|e| e.to_string()))
                     .collect();
                 let asked = ids.len() - failed.len();
                 if asked > 0 {
                     toast.ok(format!(
-                        "{} will upgrade to {target} once idle.",
+                        "{} will upgrade to {version} once idle.",
                         count(asked, "agent", "agents")
                     ));
                 }
@@ -160,95 +244,84 @@ pub fn hosts() -> Html {
                     toast.error(format!("Not upgraded: {}", failed.join(" ")));
                 }
                 busy.set(false);
-                upgrading.set(false);
+                close.emit(());
                 reload.emit(());
             });
         })
     };
 
-    // A click anywhere on a row opens the host, except on a control of its own.
-    let on_open = {
-        let navigator = navigator.clone();
-        Callback::from(move |(e, id): (MouseEvent, String)| {
-            let own = e
-                .target_dyn_into::<web_sys::Element>()
-                .and_then(|t| t.closest("a, button, input").ok().flatten())
-                .is_some();
-            if let (false, Some(n)) = (own, &navigator) {
-                n.push(&Route::Host { id });
-            }
-        })
-    };
-
-    let body = match (&live, &fleet.error) {
+    let runners = stacks
+        .value()
+        .map(|l| l.runners.as_slice())
+        .unwrap_or_default();
+    let all = live.as_ref().map(|f| targets_of(f, runners));
+    let body = match (&all, &fleet.error) {
+        _ if plugins_shown => html! { <Panel><Plugins q={query.q.clone()} /></Panel> },
         (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={fleet.reload.clone()} /> },
-        (None, None) => html! { <Loading label="Loading hosts…" /> },
-        (Some(f), _) if f.hosts.is_empty() => html! {
-            <Empty title="No hosts have enrolled"
-                message="Add an agent to get the one command that installs Buckle on a host and enrols it.">
+        (None, None) => html! { <Loading label="Loading targets…" /> },
+        (Some(all), _) if all.is_empty() => html! {
+            <Empty title="No targets yet"
+                message="Add an agent to get the one command that installs Buckle on a host and enrols it. Clusters and Terraform targets are declared under fleet.targets in buckle.yaml.">
                 if auth.is_admin() {
-                    <Button kind={Kind::Primary} onclick={{ let a = adding.clone(); Callback::from(move |_| a.set(true)) }}>{ "Add an agent…" }</Button>
+                    <Button kind={Kind::Primary} onclick={{ let o = open.clone(); Callback::from(move |_| o.set(Some(Open::AddAgent))) }}>{ "Add an agent…" }</Button>
                 }
             </Empty>
         },
-        (Some(f), _) => {
-            let show = match query.show.as_str() {
-                s if FILTERS.iter().any(|f| slug(*f) == s) => s,
-                _ => "all",
-            };
-            let mut rows: Vec<&HostSummary> = f
-                .hosts
+        (Some(all), _) => {
+            let pending: Vec<&HostSummary> = all
                 .iter()
-                .filter(|h| matches_filter(h, show) && search_matches(h, &query.q))
-                .collect();
-            rows.sort_by(|a, b| {
-                (a.status != HostStatus::Pending, &a.id)
-                    .cmp(&(b.status != HostStatus::Pending, &b.id))
-            });
-            let pending: Vec<&HostSummary> = f
-                .hosts
-                .iter()
+                .filter_map(|t| t.summary)
                 .filter(|h| h.status == HostStatus::Pending)
                 .collect();
-            let tab = |key: String, label: Html| {
-                let n = f.hosts.iter().filter(|h| matches_filter(h, &key)).count();
-                // A state no host is in is left out, unless it is shown.
-                if n == 0 && key != show && key != "all" {
-                    return html! {};
-                }
-                let to = Query {
-                    show: if key == "all" {
-                        String::new()
-                    } else {
-                        key.clone()
-                    },
-                    ..query.clone()
-                };
-                html! {
-                    <TabLink href={NavTarget::route(Route::Hosts).query(pairs(&to))} current={key == show}
-                        count={n.to_string()}>
-                        { label }
-                    </TabLink>
-                }
+            let mut drivers: Vec<&str> = all.iter().map(|t| t.driver).collect();
+            drivers.sort_unstable();
+            drivers.dedup();
+            let found: Vec<&Target> = all
+                .iter()
+                .filter(|t| query.driver.is_empty() || t.driver == query.driver)
+                .filter(|t| t.matches(&query.q))
+                .collect();
+            let counts: Vec<(State, usize)> = State::ALL
+                .into_iter()
+                .map(|s| (s, found.iter().filter(|t| t.standing.state == s).count()))
+                .collect();
+            let show = named_state(&query.show);
+            let others = [("q", query.q.clone()), ("driver", query.driver.clone())];
+            let rows: Vec<&&Target> = found
+                .iter()
+                .filter(|t| show.is_none_or(|s| t.standing.state == s))
+                .collect();
+            let on_driver = {
+                let (set_query, query) = (set_query.clone(), query.clone());
+                Callback::from(move |v: AttrValue| {
+                    let driver = match v.as_str() {
+                        "all" => String::new(),
+                        v => v.to_owned(),
+                    };
+                    set_query(Query {
+                        driver,
+                        ..query.clone()
+                    });
+                })
             };
-            let tabs =
-                std::iter::once(tab("all".into(), html! { "All" }))
-                    .chain(FILTERS.iter().map(|s| {
-                    tab(
-                        slug(*s),
-                        html! { <span class="tab-state">{ state_icon(*s) }{ s.label() }</span> },
-                    )
-                }));
+            let hosts = live
+                .as_ref()
+                .map(|f| f.hosts.as_slice())
+                .unwrap_or_default();
+            let expect = Expect {
+                stable: live.as_ref().and_then(|f| f.stable_revision.as_deref()),
+                agent: expected_version(hosts, version.as_deref()),
+            };
             html! { <>
                 if !pending.is_empty() {
-                    <Banner tone={Tone::Warn} class="pending" attrs={attrs! { "data-testid" => "pending-registrations" }}>
+                    <Banner tone={yewi::Tone::Warn} class="pending" attrs={attrs! { "data-testid" => "pending-registrations" }}>
                         <div class="pending__body">
                         <strong>{ format!("{} awaiting registration approval: ", pending.len()) }</strong>
                         { for pending.iter().map(|h| {
                             let ask = approval.on_ask.reform({ let h = (*h).clone(); move |_: MouseEvent| h.clone() });
                             html! {
                                 <span class="banner__item">
-                                    <RouteLink to={Route::Host { id: h.id.clone() }} classes="mono">{ h.id.clone() }</RouteLink>
+                                    <RouteLink to={Route::target(&h.id)} classes="mono">{ h.id.clone() }</RouteLink>
                                     <span class="muted small">{ format!(" enrolled {}", relative(h.first_seen, now)) }</span>
                                     if auth.is_admin() {
                                         <Button small=true kind={Kind::Primary} onclick={ask}>{ "Approve…" }</Button>
@@ -259,92 +332,125 @@ pub fn hosts() -> Html {
                         </div>
                     </Banner>
                 }
+                if let Some(e) = &stacks.error {
+                    <p class="text-warn" role="alert">{ format!("The Terraform targets could not be loaded: {e}") }</p>
+                }
                 <div class="toolbar">
-                    <TabNav label="Show" variant={TabsVariant::Pill} size={Size::Small}>{ for tabs }</TabNav>
+                    if drivers.len() > 1 {
+                        <Segmented label="Driver" testid="target-drivers"
+                            value={if query.driver.is_empty() { "all".to_owned() } else { query.driver.clone() }}
+                            options={std::iter::once("all").chain(drivers).map(|d| (d.to_owned().into(), d.to_owned().into())).collect::<Vec<_>>()}
+                            on_change={on_driver} />
+                    }
+                    { state_tabs(&Route::Targets, &counts, show, &others) }
                 </div>
                 if rows.is_empty() {
-                    <Empty title="No hosts match" message="Clear the search or choose another filter." />
+                    <Empty title="No targets match" message="Clear the search or choose another filter." />
                 } else {
-                    <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true attrs={yewi::attrs! { "data-testid" => "hosts-table" }}>
-                            <thead><tr>
-                                <th scope="col">{ "Host" }</th>
-                                <th scope="col">{ "State" }</th>
-                                <th scope="col">{ "Labels" }</th>
-                                <th scope="col">{ "Platform" }</th>
-                                <th scope="col">{ "Revision" }</th>
-                                <th scope="col">{ "Last seen" }</th>
-                            </tr></thead>
-                            <tbody>{ for rows.into_iter().map(|h| row(h, &Expect {
-                                stable: f.stable_revision.as_deref(),
-                                agent: expected_version(&f.hosts, target.as_deref()),
-                            }, &on_open, now)) }</tbody>
+                    <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true attrs={yewi::attrs! { "data-testid" => "targets-table" }}>
+                        <thead><tr>
+                            <th scope="col">{ "Target" }</th>
+                            <th scope="col">{ "Status" }</th>
+                            <th scope="col">{ "Labels" }</th>
+                            <th scope="col">{ "Revision" }</th>
+                            <th scope="col">{ "Last seen" }</th>
+                        </tr></thead>
+                        <tbody>{ for rows.into_iter().map(|t| row(t, &expect, navigator.clone(), now)) }</tbody>
                     </yewi::SimpleTable>
                 }
             </> }
         }
     };
+    let on_view = {
+        let set_query = set_query.clone();
+        Callback::from(move |v: AttrValue| {
+            set_query(Query {
+                view: if v == "plugins" {
+                    v.to_string()
+                } else {
+                    String::new()
+                },
+                ..Query::default()
+            });
+        })
+    };
+    let dialog = match (*open).filter(|_| auth.is_admin()) {
+        Some(Open::Run) => html! { <RunAction on_close={close.clone()} /> },
+        Some(Open::AddCluster) => {
+            let (close, reload) = (close.clone(), fleet.reload.clone());
+            html! {
+                <super::add_cluster::AddCluster on_close={Callback::from(move |()| { close.emit(()); reload.emit(()); })} />
+            }
+        }
+        Some(Open::AddAgent) => {
+            let (close, set_query, query) = (close.clone(), set_query.clone(), query.clone());
+            let resume = (!query.join.is_empty()).then(|| query.join.clone());
+            let on_close = Callback::from(move |()| {
+                close.emit(());
+                if !query.join.is_empty() {
+                    set_query(Query {
+                        join: String::new(),
+                        ..query.clone()
+                    });
+                }
+            });
+            let hosts = live.as_ref().map(|f| f.hosts.clone()).unwrap_or_default();
+            html! { <super::add_agent::AddAgent {hosts} {resume} {on_close} /> }
+        }
+        Some(Open::UpgradeAll) if !upgrade_ids.is_empty() => html! {
+            <Confirm title={format!("Upgrade agents to {}", version.clone().unwrap_or_default())}
+                confirm_label={format!("Upgrade {}", count(upgrade_ids.len(), "agent", "agents"))}
+                busy={*busy} on_confirm={upgrade_all} on_cancel={close.clone()}>
+                <p>{ "Each agent downloads the release from GitHub, verifies its digest and swaps its binary once nothing else is queued, then restarts into it." }</p>
+                <ul class="confirm__facts" data-testid="upgrade-all-hosts">
+                    { for behind.upgradable.iter().map(|h| html! {
+                        <li><span class="mono">{ h.id.clone() }</span>{ format!(" from {}", h.agent_version.as_deref().unwrap_or("an unknown version")) }</li>
+                    }) }
+                </ul>
+                if !behind.offline.is_empty() {
+                    <p class="muted">{ format!(
+                        "Skipped while offline: {}. Upgrade all again once they reconnect.",
+                        behind.offline.iter().map(|h| h.id.as_str()).collect::<Vec<_>>().join(", "),
+                    ) }</p>
+                }
+            </Confirm>
+        },
+        _ => html! {},
+    };
+    // Agents left behind are the likeliest next step.
+    let mut items: Vec<MenuItem> = (!upgrade_ids.is_empty())
+        .then(|| item("Upgrade all agents…", Open::UpgradeAll))
+        .into_iter()
+        .chain([
+            item("Add an agent…", Open::AddAgent),
+            item("Add a cluster…", Open::AddCluster),
+            item("Run action…", Open::Run),
+        ])
+        .collect();
+    items[0].kind = Kind::Primary;
 
     html! {
         <div class="page page--wide">
-            <PageHead title="Hosts" subtitle={html! { "Label changes apply to the next rollout's selection." }}
+            <PageHead title="Targets" subtitle={html! { { if plugins_shown {
+                    "The processes that offer drivers, and who they proved to be."
+                } else {
+                    "Where units go, and the agent that puts them there."
+                } } }}
                 actions={html! { <>
-                    <Refresh loading={fleet.loading} reload={fleet.reload.clone()} />
+                    <Segmented label="Show" testid="targets-view" value={if plugins_shown { "plugins" } else { "targets" }}
+                        options={vec![("targets".into(), "Targets".into()), ("plugins".into(), "Plugins".into())]}
+                        on_change={on_view} />
+                    <Refresh loading={fleet.loading || stacks.loading} reload={{
+                        let (fleet, stacks) = (fleet.reload.clone(), stacks.reload.clone());
+                        Callback::from(move |()| { fleet.emit(()); stacks.emit(()); })
+                    }} />
                     if auth.is_admin() {
-                        <SplitButton menu_label="More fleet actions" testid="hosts-actions" items={
-                            // Agents left behind are the likeliest next step.
-                            (!upgrade_ids.is_empty()).then(|| {
-                                let u = upgrading.clone();
-                                MenuItem::new("Upgrade all agents…", Callback::from(move |_| u.set(true)))
-                            })
-                            .into_iter()
-                            .chain([
-                                { let a = adding.clone(); MenuItem::new("Add an agent…", Callback::from(move |_| a.set(true))) },
-                                { let r = running.clone(); MenuItem::new("Run action…", Callback::from(move |_| r.set(true))) },
-                            ])
-                            .enumerate()
-                            .map(|(i, item)| if i == 0 { item.kind(Kind::Primary) } else { item })
-                            .collect::<Vec<_>>()
-                        } />
+                        <SplitButton menu_label="More actions" testid="targets-actions" {items} />
                     }
                 </> }} />
             { body }
-            if auth.is_admin() && *running {
-                <RunAction on_close={{ let r = running.clone(); Callback::from(move |_| r.set(false)) }} />
-            }
-            if auth.is_admin() && *adding {
-                <super::add_agent::AddAgent
-                    hosts={live.as_ref().map(|f| f.hosts.clone()).unwrap_or_default()}
-                    resume={(!query.join.is_empty()).then(|| query.join.clone())}
-                    on_close={{
-                        let (adding, set_query, query) = (adding.clone(), set_query.clone(), query.clone());
-                        Callback::from(move |_| {
-                            adding.set(false);
-                            if !query.join.is_empty() {
-                                set_query(Query { join: String::new(), ..query.clone() });
-                            }
-                        })
-                    }} />
-            }
-            { approval.dialog.clone() }
-            if *upgrading && !upgrade_ids.is_empty() {
-                <Confirm title={format!("Upgrade agents to {}", target.clone().unwrap_or_default())}
-                    confirm_label={format!("Upgrade {}", count(upgrade_ids.len(), "agent", "agents"))}
-                    busy={*busy} on_confirm={upgrade_all}
-                    on_cancel={{ let u = upgrading.clone(); Callback::from(move |_| u.set(false)) }}>
-                    <p>{ "Each agent downloads the release from GitHub, verifies its digest and swaps its binary once nothing else is queued, then restarts into it." }</p>
-                    <ul class="confirm__facts" data-testid="upgrade-all-hosts">
-                        { for behind.upgradable.iter().map(|h| html! {
-                            <li><span class="mono">{ h.id.clone() }</span>{ format!(" from {}", h.agent_version.as_deref().unwrap_or("an unknown version")) }</li>
-                        }) }
-                    </ul>
-                    if !behind.offline.is_empty() {
-                        <p class="muted">{ format!(
-                            "Skipped while offline: {}. Upgrade all again once they reconnect.",
-                            behind.offline.iter().map(|h| h.id.as_str()).collect::<Vec<_>>().join(", "),
-                        ) }</p>
-                    }
-                </Confirm>
-            }
+            { approval.dialog }
+            { dialog }
         </div>
     }
 }
@@ -355,61 +461,33 @@ struct Expect<'a> {
     agent: Option<&'a str>,
 }
 
-fn row(
-    h: &HostSummary,
-    expect: &Expect<'_>,
-    on_open: &Callback<(MouseEvent, String)>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Html {
-    let offline = h.connection == Connection::Offline;
-    let platform = [h.platform.as_deref(), h.arch.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-    // The agent's version only where it is not the one agents converge to.
-    let skew = h
-        .agent_version
-        .as_deref()
-        .filter(|v| expect.agent.is_some_and(|e| !same_version(e, v)));
-    let onclick = {
-        let (on_open, id) = (on_open.clone(), h.id.clone());
-        Callback::from(move |e: MouseEvent| on_open.emit((e, id.clone())))
-    };
+fn row(t: &Target, expect: &Expect<'_>, navigator: Option<Navigator>, now: DateTime<Utc>) -> Html {
+    let to = Route::target(t.id);
     html! {
-        <tr data-host={h.id.clone()} class="yi-table__row yi-table__row--clickable" {onclick}>
-            <td class="nowrap"><HostLink id={h.id.clone()} host={h.clone()} {now} /></td>
-            <td class="cell-state nowrap" title={h.health_at.map(|at| format!("health read {} ago ({})", age(Some(at), now), timestamp(at)))}>
-                <StatusLine of={h.standing.clone()} />
-                // A reading is only worth a line of its own once it is old.
-                if let Some(at) = h.health_at.filter(|at| !offline && now - *at > chrono::Duration::hours(1)) {
-                    <span class="cell-sub text-warn" title={timestamp(at)}>{ format!("read {} ago", age(Some(at), now)) }</span>
+        <tr key={t.id.to_owned()} data-host={t.id.to_owned()} data-driver={t.driver.to_owned()} data-state={slug(t.standing.state)}
+            class="yi-table__row yi-table__row--clickable" onclick={open_row(navigator, to.clone())}>
+            <td>
+                if let Some(h) = t.summary {
+                    <HostLink id={h.id.clone()} host={h.clone()} {now} />
+                } else {
+                    <RouteLink {to} classes={classes!("mono", "strong")}>{ t.id.to_owned() }</RouteLink>
                 }
+                <span class="cell-sub">{ format!("{}, {}", t.driver, t.served) }</span>
+                { for t.summary.and_then(|h| agent_note(h, expect.agent)) }
             </td>
+            <td class="cell-state"><StatusLine of={t.standing.clone()} /></td>
             <td class="cell-labels">
-                { for h.effective_labels.iter().map(|(k, v)| html! {
-                    <span class={classes!("label", h.labels.contains_key(k).then_some("label--server"))}
-                        title={if h.labels.contains_key(k) { "set by an operator" } else { "reported by the agent" }}>
+                { for t.summary.iter().flat_map(|h| h.effective_labels.iter().map(|(k, v)| (k, v, h.labels.contains_key(k)))).map(|(k, v, set)| html! {
+                    <span class={classes!("label", set.then_some("label--server"))}
+                        title={if set { "set by an operator" } else { "reported by the agent" }}>
                         { format!("{k}={v}") }
                     </span>
                 }) }
             </td>
             <td class="nowrap">
-                <span title={h.agent_version.as_ref().map(|v| format!("agent {v}"))}>{ platform }</span>
-                if let Some(v) = skew {
-                    <span class="cell-sub text-warn" title={format!("expected {}", expect.agent.unwrap_or_default())}>{ format!("agent {v}") }</span>
-                }
-                if let Some(u) = &h.upgrade {
-                    <span class="cell-sub" title={u.error.clone()}>{ match u.state {
-                        buckle_api::UpgradeState::Requested => format!("upgrading to {}", u.version),
-                        buckle_api::UpgradeState::Failed => format!("upgrade to {} failed", u.version),
-                    } }</span>
-                }
-            </td>
-            <td class="nowrap">
-                { match &h.applied_revision {
+                { match t.summary.and_then(|h| h.applied_revision.as_ref()) {
                     // The stable revision is the norm: shown quietly, so a
-                    // host on anything else stands out.
+                    // target on anything else stands out.
                     Some(r) if Some(r.as_str()) == expect.stable => html! {
                         <span class="mono muted" title={format!("{r} (stable)")}>{ commit(r) }{ " " }<span class="stable-mark">{ icons::check() }</span></span>
                     },
@@ -417,17 +495,126 @@ fn row(
                     None => html! { <span class="muted">{ "—" }</span> },
                 } }
             </td>
-            <td class="nowrap" title={h.last_seen.map(timestamp)}>
-                if offline { <span class="text-warn">{ relative_opt(h.last_seen, now) }</span> } else { { relative_opt(h.last_seen, now) } }
-            </td>
+            <td class="nowrap">{ seen(t.summary, now) }</td>
         </tr>
     }
 }
 
-fn relative_opt(
-    at: Option<chrono::DateTime<chrono::Utc>>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> String {
-    at.map(|a| relative(a, now))
-        .unwrap_or_else(|| "never".into())
+/// When a host's agent was last heard from; a cluster is read, not heard.
+fn seen(h: Option<&HostSummary>, now: DateTime<Utc>) -> Html {
+    let Some(h) = h else {
+        return html! { <span class="muted">{ "—" }</span> };
+    };
+    let (at, late) = match h.cluster {
+        Some(_) => (h.health_at, false),
+        None => (h.last_seen, h.connection == Connection::Offline),
+    };
+    html! {
+        <span class={classes!(late.then_some("text-warn"))} title={at.map(timestamp)}>{ relative_opt(at, now) }</span>
+    }
+}
+
+/// What there is to say of a host's agent, where it is not the one that
+/// agents converge to.
+fn agent_note(h: &HostSummary, expected: Option<&str>) -> Option<Html> {
+    if let Some(u) = &h.upgrade {
+        let text = match u.state {
+            UpgradeState::Requested => format!("upgrading to {}", u.version),
+            UpgradeState::Failed => format!("upgrade to {} failed", u.version),
+        };
+        return Some(html! { <span class="cell-sub" title={u.error.clone()}>{ text }</span> });
+    }
+    let running = h.agent_version.as_deref()?;
+    let expected = expected.filter(|e| !same_version(e, running))?;
+    Some(html! {
+        <span class="cell-sub text-warn" title={format!("expected {expected}")}>{ format!("agent {running}") }</span>
+    })
+}
+
+#[derive(Properties, PartialEq)]
+struct PluginsProps {
+    q: String,
+}
+
+#[function_component(Plugins)]
+fn plugins(props: &PluginsProps) -> Html {
+    let now = use_now(15);
+    let data = use_fetch((), |_| api::plugins());
+    crate::hooks::use_placement_changes(&data);
+    let q = props.q.trim().to_lowercase();
+    let matches = |p: &&Plugin| {
+        q.is_empty()
+            || p.name.to_lowercase().contains(&q)
+            || p.drivers.iter().any(|d| d.name.contains(&q))
+            || p.subject
+                .as_deref()
+                .is_some_and(|s| s.to_lowercase().contains(&q))
+    };
+    match (data.value(), &data.error) {
+        (None, Some(e)) => html! { <ErrorState error={e.clone()} retry={data.reload.clone()} /> },
+        (None, None) => html! { <Loading label="Loading plugins…" /> },
+        (Some(all), _) => {
+            let rows: Vec<&Plugin> = all.iter().filter(matches).collect();
+            if rows.is_empty() {
+                return html! {
+                    <Empty title={if all.is_empty() { "No plugins yet" } else { "No plugins match" }}
+                        message="An agent is a plugin too: each appears here once it has connected." />
+                };
+            }
+            html! {
+                <yewi::SimpleTable variant={yewi::TableVariant::Ruled} wrap=true attrs={yewi::attrs! { "data-testid" => "plugins-table" }}>
+                    <thead><tr>
+                        <th scope="col">{ "Plugin" }</th>
+                        <th scope="col">{ "Status" }</th>
+                        <th scope="col">{ "Drivers" }</th>
+                        <th scope="col">{ "Serves" }</th>
+                        <th scope="col">{ "Identity" }</th>
+                        <th scope="col">{ "Last seen" }</th>
+                    </tr></thead>
+                    <tbody>{ for rows.into_iter().map(|p| plugin_row(p, now)) }</tbody>
+                </yewi::SimpleTable>
+            }
+        }
+    }
+}
+
+fn plugin_row(p: &Plugin, now: DateTime<Utc>) -> Html {
+    // What its machine is called, then what else it works on.
+    let own = p.machine.then(|| p.name.clone());
+    let serves: Vec<String> = own.into_iter().chain(p.serves.iter().cloned()).collect();
+    html! {
+        <tr key={p.name.clone()} data-plugin={p.name.clone()} data-state={slug(p.status.state)}>
+            <td>
+                <span class="mono strong">{ p.name.clone() }</span>
+                if let Some(v) = &p.version { <span class="cell-sub nowrap">{ v.clone() }</span> }
+            </td>
+            <td class="cell-state"><StatusLine of={p.status.clone()} /></td>
+            <td>
+                if p.drivers.is_empty() { <span class="muted">{ "not said yet" }</span> }
+                <span class="chips">{ for p.drivers.iter().map(|d| html! {
+                    <Badge mono=true title={(!d.version.is_empty()).then(|| AttrValue::from(format!("version {}", d.version)))}>{ d.name.clone() }</Badge>
+                }) }</span>
+            </td>
+            <td>
+                if serves.is_empty() {
+                    <span class="muted">{ "nothing" }</span>
+                    <span class="cell-sub">{ "a target selects it with " }<code class="mono small">{ format!("served_by: {}", p.selector) }</code></span>
+                } else {
+                    <span class="chips">{ for serves.iter().map(|t| html! {
+                        <RouteLink to={Route::target(t)} classes="mono">{ t.clone() }</RouteLink>
+                    }) }</span>
+                }
+            </td>
+            <td>
+                { match &p.subject {
+                    Some(subject) => html! { <>
+                        <span class="mono small">{ subject.clone() }</span>
+                        if let Some(issuer) = &p.issuer { <span class="cell-sub">{ format!("from {issuer}") }</span> }
+                    </> },
+                    None => html! { <span class="muted">{ "its own credential" }</span> },
+                } }
+            </td>
+            <td class="nowrap" title={p.last_seen.map(timestamp)}>{ relative_opt(p.last_seen, now) }</td>
+        </tr>
+    }
 }

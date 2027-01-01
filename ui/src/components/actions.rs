@@ -168,8 +168,8 @@ pub fn drift_item(check: &Callback<()>, title: &str) -> MenuItem {
     .title(title.to_owned())
 }
 
-/// What a page's drift checks do: ask each named target (a cluster, for the
-/// named workload's placement) to check for drift now, toast the outcome,
+/// What a page's drift checks do: ask each named target to check for drift
+/// now, in the unit named or in all that it has, toast the outcome,
 /// then `on_asked` (to reload what the check reports).
 #[hook]
 pub fn use_drift_check(on_asked: Callback<()>) -> Callback<(Vec<String>, Option<String>)> {
@@ -189,7 +189,7 @@ pub fn use_drift_check(on_asked: Callback<()>) -> Callback<(Vec<String>, Option<
             }
             toast.ok(match (&workload, asked.as_slice()) {
                 (Some(w), [one]) => format!("Asked {one} to check {w} for drift."),
-                (Some(w), many) => format!("Asked {} clusters to check {w} for drift.", many.len()),
+                (Some(w), many) => format!("Asked {} targets to check {w} for drift.", many.len()),
                 (None, [one]) => format!("Asked {one} to check for drift."),
                 (None, many) => format!("Asked {} targets to check for drift.", many.len()),
             });
@@ -222,8 +222,8 @@ pub struct AnyTargetActions {
     pub dialog: Html,
 }
 
-/// [`use_target_actions`] for a page acting on more than one target (a
-/// workload's placements, each on its cluster).
+/// [`use_target_actions`] for a page acting on more than one target: a
+/// unit's.
 #[hook]
 pub fn use_actions(on_started: Callback<()>) -> AnyTargetActions {
     let toast = use_toast();

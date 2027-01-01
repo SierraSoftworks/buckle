@@ -2,14 +2,14 @@
 //! how it stands, then what it runs. The same
 //! card wherever a host is named, so hovering answers "how is it?" and a
 //! click opens the host for everything else. A cluster's card tallies its
-//! workloads and names what it is deploying and who speaks for it.
+//! units and names what it is deploying and the agent that serves it.
 
 use buckle_api::{HostSummary, UpgradeState};
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 
 use super::link::RouteLink;
-use super::ui::{Badge, HoverTip, StatusLine};
+use super::ui::{HoverTip, StatusLine};
 use crate::app::Route;
 use crate::logic::clusters::deploying_text;
 use crate::logic::format::{commit, count, relative, relative_opt};
@@ -32,27 +32,13 @@ pub fn host_link(props: &HostLinkProps) -> Html {
         .as_ref()
         .map(|h| host_card(h, props.now))
         .unwrap_or_default();
-    let kind = props.host.as_ref().map(|h| h.kind).unwrap_or_default();
     html! {
         <HoverTip link=true {tip}>
-            <RouteLink to={Route::target(&props.id, kind)} classes={props.classes.clone()}>
+            <RouteLink to={Route::target(&props.id)} classes={props.classes.clone()}>
                 { props.id.clone() }
             </RouteLink>
         </HoverTip>
     }
-}
-
-/// What kind of cluster a target is, where it is one.
-pub fn cluster_badge(h: &HostSummary) -> Html {
-    let Some(c) = &h.cluster else {
-        return html! {};
-    };
-    let title = if c.declared {
-        "a cluster target declared in buckle.yaml"
-    } else {
-        "a cluster target created through the API"
-    };
-    html! { <Badge {title}>{ format!("{} cluster", c.spec.kind) }</Badge> }
 }
 
 fn host_card(h: &HostSummary, now: DateTime<Utc>) -> Html {
@@ -72,7 +58,6 @@ fn host_card(h: &HostSummary, now: DateTime<Utc>) -> Html {
         <span class="host-card" data-testid="host-card">
             <span class="host-card__head">
                 <strong class="mono">{ h.id.clone() }</strong>
-                { cluster_badge(h) }
                 <StatusLine of={h.standing.clone()} />
             </span>
             <span class="host-card__facts">
@@ -92,17 +77,18 @@ fn host_card(h: &HostSummary, now: DateTime<Utc>) -> Html {
     }
 }
 
+/// A cluster, as its name is pointed at.
 fn cluster_card(h: &HostSummary, c: &buckle_api::ClusterInfo, now: DateTime<Utc>) -> Html {
     let status = h.cluster_status.clone().unwrap_or_default();
     html! {
         <span class="host-card" data-testid="host-card">
             <span class="host-card__head">
                 <strong class="mono">{ h.id.clone() }</strong>
-                { cluster_badge(h) }
                 <StatusLine of={h.standing.clone()} />
             </span>
             <span class="host-card__facts">
-                <span>{ count(status.workloads as usize, "workload", "workloads") }
+                <span>{ format!("{} target", c.spec.kind) }</span>
+                <span>{ count(status.workloads as usize, "unit", "units") }
                     if !status.failing.is_empty() {
                         { " · " }<span class="text-danger">{ format!("{} failing", status.failing.join(", ")) }</span>
                     }
@@ -110,9 +96,9 @@ fn cluster_card(h: &HostSummary, c: &buckle_api::ClusterInfo, now: DateTime<Utc>
                 if !status.deploying.is_empty() {
                     <span>{ format!("deploying {}", deploying_text(&status.deploying)) }</span>
                 }
-                <span>{ match &status.executor {
-                    Some(e) => html! { <>{ "executor " }<span class="mono">{ e.clone() }</span></> },
-                    None => html! { <span class="muted">{ "no executor yet" }</span> },
+                <span>{ match &status.steward {
+                    Some(e) => html! { <>{ "served by " }<span class="mono">{ e.clone() }</span></> },
+                    None => html! { <span class="muted">{ "no agent serves it" }</span> },
                 } }</span>
                 if let Some(api) = c.spec.api.as_deref() { <span class="mono">{ api.to_owned() }</span> }
                 if let Some(r) = &h.applied_revision {

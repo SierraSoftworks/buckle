@@ -4,8 +4,8 @@
 use yew::prelude::*;
 use yewi::IconData;
 
-/// A workload: a diamond in a diamond.
-pub const WORKLOAD: IconData =
+/// A unit: a diamond in a diamond.
+pub const UNIT: IconData =
     IconData::new("M12 3.2 20.8 12 12 20.8 3.2 12zM12 8.3 15.7 12 12 15.7 8.3 12z");
 
 fn icon(children: Html) -> Html {

@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use buckle_api::{
-    HealthSummary, HostRolloutState, LiveEvent, PlanGroup, StackOutputView, StackReader,
-    StackReaderKind, StackSummary, State, TargetKind,
+    HealthSummary, HostRolloutState, LiveEvent, PlanGroup, StackOutputView, StackSummary, State,
+    TargetKind,
 };
 use serde_json::Value;
 
@@ -15,6 +15,8 @@ use super::units;
 /// What there is to do about a stack; how it stands is its `standing`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum What {
+    /// The host lost the run that holds its lock, and what it changed.
+    Cut,
     /// The run that holds its lock lost its host.
     Stranded,
     NeedsApproval,
@@ -23,11 +25,6 @@ pub enum What {
     Drifted,
     /// Nothing of its own.
     Settled,
-}
-
-/// Whether a person is asked for something, or something went wrong.
-pub fn attention(s: &StackSummary) -> bool {
-    s.standing.state <= State::NeedsYou
 }
 
 /// `4 resources changed outside Buckle`.
@@ -42,7 +39,9 @@ pub fn drift_text(n: usize) -> String {
 pub fn what(s: &StackSummary) -> What {
     use HostRolloutState as S;
     let entry = s.rollout.as_ref().map(|r| &r.entry);
-    if s.lock.as_ref().is_some_and(|l| !l.online && !l.finished) {
+    if s.lock.as_ref().is_some_and(|l| l.unsure) {
+        What::Cut
+    } else if s.lock.as_ref().is_some_and(|l| !l.online && !l.finished) {
         What::Stranded
     } else if entry.is_some_and(|e| e.needs_approval && e.standing.state == State::NeedsYou) {
         What::NeedsApproval
@@ -91,7 +90,7 @@ pub fn actions(s: &StackSummary) -> Vec<StackAction> {
     let mut out = Vec::new();
     match what(s) {
         What::NeedsApproval => out.push(A::Approve),
-        What::Stranded => out.push(A::Unlock),
+        What::Cut | What::Stranded => out.push(A::Unlock),
         What::Drifted => out.push(A::Repair),
         _ => {}
     }
@@ -119,13 +118,6 @@ pub fn changes_stacks(event: &LiveEvent) -> bool {
         LiveEvent::RolloutChanged { rollout } => super::tone::rollout_finished(rollout.state),
         _ => false,
     }
-}
-
-pub fn search_matches(s: &StackSummary, q: &str) -> bool {
-    let q = q.trim().to_lowercase();
-    [&s.name, &s.info.description, &s.info.runner]
-        .into_iter()
-        .any(|t| t.to_lowercase().contains(&q))
 }
 
 /// A resource, by its address inside its module.
@@ -291,23 +283,6 @@ fn write_list(out: &mut String, items: &[Value], depth: usize) {
     out.push_str(&format!("{}]", "  ".repeat(depth)));
 }
 
-/// `stack git-tool-site, workload ghost`.
-pub fn readers_text(readers: &[StackReader]) -> String {
-    let parts: Vec<String> = readers
-        .iter()
-        .map(|r| format!("{} {}", reader_kind(r.kind), r.name))
-        .collect();
-    parts.join(", ")
-}
-
-pub fn reader_kind(kind: StackReaderKind) -> &'static str {
-    match kind {
-        StackReaderKind::Stack => "stack",
-        StackReaderKind::Module => "host unit",
-        StackReaderKind::Workload => "workload",
-    }
-}
-
 /// Whether the stack has published `o`.
 pub fn published(o: &StackOutputView) -> bool {
     o.value.is_some() || o.fingerprint.is_some()
@@ -355,6 +330,7 @@ mod tests {
             since: Utc::now(),
             finished,
             online,
+            unsure: false,
         })
     }
 

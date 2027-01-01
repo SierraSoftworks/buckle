@@ -74,7 +74,7 @@ pub fn fleet_key(f: &FleetAction) -> String {
 pub fn rollout_label(f: &FleetAction) -> String {
     let n = f.targets.len();
     let (one, many) = if f.workload {
-        ("cluster", "clusters")
+        ("target", "targets")
     } else {
         ("host", "hosts")
     };
@@ -154,7 +154,7 @@ mod tests {
         for (targets, workload, expected) in [
             (vec!["a"], false, "Run Restart on 1 host"),
             (vec!["a", "b"], false, "Run Restart on 2 hosts"),
-            (vec!["a", "b"], true, "Run Restart on 2 clusters"),
+            (vec!["a", "b"], true, "Run Restart on 2 targets"),
         ] {
             let f = FleetAction {
                 action: action("web", "Restart", false),

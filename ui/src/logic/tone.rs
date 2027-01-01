@@ -137,9 +137,9 @@ pub fn standing_now(entry: &RolloutHost, host: Option<&HostSummary>) -> Status {
 fn kind(entry: &RolloutHost) -> Option<&'static str> {
     use buckle_api::TargetKind as K;
     match entry.kind {
-        _ if super::units::is_placement(entry) => Some("workload"),
+        _ if super::units::is_placement(entry) => Some("unit"),
         K::Cluster | K::Workload => Some("cluster"),
-        K::Stack => Some("stack"),
+        K::Stack => Some("unit"),
         K::Host => None,
     }
 }
@@ -375,6 +375,7 @@ mod tests {
             kind: Default::default(),
             step: 0,
             workload: None,
+            unit: None,
             executor: None,
             bake: None,
             preview: false,

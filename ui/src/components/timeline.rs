@@ -170,7 +170,7 @@ fn action_rollout(x: &RolloutSummary, now: DateTime<Utc>) -> Html {
 /// An action run on one target: the action, then who ran it where, when,
 /// how it went and how long it took. It opens that target.
 fn action_run(r: &ActionRun, now: DateTime<Utc>) -> Html {
-    let to = Route::target(&r.target, r.kind);
+    let to = Route::target(&r.target);
     let label = r
         .label
         .clone()
@@ -223,7 +223,7 @@ fn schedule_title(s: &ScheduleInfo) -> Html {
 
 /// Which targets a schedule picks.
 fn schedule_scope(s: &ScheduleInfo) -> Html {
-    let noun = if s.workload { "Placements" } else { "Targets" };
+    let noun = if s.workload { "Units" } else { "Targets" };
     match &s.selector {
         Some(sel) => {
             html! { <span>{ format!("{noun} matching ") }<span class="mono">{ sel.clone() }</span></span> }

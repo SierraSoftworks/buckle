@@ -8,35 +8,35 @@ describe("every page renders in demo mode", () => {
   test("overview shows the fleet in one bar and the latest rollout's card", async () => {
     const { page, close } = await open("/");
     assert.equal(await heading(page), "Overview");
-    // Every host and workload by its state now, in one bar.
+    // Every host and unit by its state now, in one bar.
     const bar = page.getByTestId("fleet-bar");
     await bar.waitFor();
     const legend = await bar.locator(".fleet-bar__legend").textContent();
     for (const want of [/\d+ ok/, /\d+ failed/, /\d+ needs you/, /\d+ waiting/]) assert.match(legend, want);
-    assert.match(await bar.textContent(), /\d+ hosts.*\d+ workloads/);
-    assert.match(await bar.getByRole("link", { name: /\d+ workloads/ }).getAttribute("href"), /\/workloads$/);
+    assert.match(await bar.textContent(), /\d+ hosts.*\d+ units/);
+    assert.match(await bar.getByRole("link", { name: /\d+ units/ }).getAttribute("href"), /\/units$/);
     // The latest rollout: its name leads the subject, and the card carries
     // its state, what it changes and its progress. Its controls sit at the
     // top right of the card they act on.
     await page.locator(".overview__rollout .yi-panel__actions").getByTestId("rollout-controls").getByRole("button", { name: "Pause" }).waitFor();
     const card = page.locator(".overview__rollout .commit");
     assert.equal((await card.locator(".commit__rollout").textContent()).trim(), "#42");
-    assert.match(await card.locator(".commit__meta").textContent(), /\d+ host units.*\d+ workloads/);
+    assert.match(await card.locator(".commit__meta").textContent(), /\d+ units/);
     const line = card.locator(".rollout-line");
     assert.match(await line.textContent(), /rolling.*in home.*\d+\/\d+ done/);
     assert.match(await line.getByTestId("tally").textContent(), /~\d+/);
     await page.locator('.overview__fleet .stage[data-stage="not in this rollout"] a.block').first().waitFor();
     const drawn = await page.locator(".overview__fleet a.block").count();
     const hosts = Number((await bar.locator(".fleet-bar__total").first().textContent()).match(/\d+/)[0]);
-    // Workloads are drawn beside the hosts but are not counted with them.
+    // Units of clusters are drawn beside the hosts but are not counted with them.
     const workloads = await page.locator(".overview__fleet [data-cluster] a.block").count();
-    // So are the stacks, those the rollout leaves out beside the rest.
+    // So are Terraform's, those the rollout leaves out beside the rest.
     const stacks = page.locator(".overview__fleet [data-testid='stage-stacks'] a.block");
     assert.equal(drawn - workloads - (await stacks.count()), hosts, "every host in the fleet is on the map");
     for (const [stage, name] of [["cloud", "dns"], ["home", "backups"], ["not in this rollout", "grey-site"]]) {
       await page.locator(`.overview__fleet .stage[data-stage="${stage}"] .block[data-host="stack:${name}"]`).waitFor();
     }
-    assert.ok(workloads >= 1, "workloads are on the map");
+    assert.ok(workloads >= 1, "a cluster's units are on the map");
     assert.equal(await page.locator(".gitlog__item").count(), 5);
     await close();
   });
@@ -67,7 +67,7 @@ describe("every page renders in demo mode", () => {
     const dialog = page.getByRole("alertdialog", { name: "Approve cloud of rollout #42" });
     assert.match(await dialog.getByTestId("approval-summary").textContent(), /12 hosts/);
     await dialog.getByRole("checkbox", { name: /I have reviewed/ }).check();
-    await dialog.getByRole("button", { name: "Approve 12 hosts and 1 stack" }).click();
+    await dialog.getByRole("button", { name: "Approve 12 hosts and 1 unit" }).click();
     await page.getByRole("status").filter({ hasText: "Approved cloud: 3 plans bound." }).waitFor();
     await decide(page, "Pause");
     await page.getByRole("alertdialog", { name: "Pause rollout #42" }).getByRole("button", { name: "Pause rollout" }).click();
@@ -219,7 +219,7 @@ describe("every page renders in demo mode", () => {
   });
 
   test("an action run on a host joins the timeline", async () => {
-    const { page, close } = await open("/hosts/lab-3");
+    const { page, close } = await open("/targets/lab-3");
     await act(page.getByTestId("host-actions"), "Upgrade packages common");
     await page.getByRole("status").filter({ hasText: "Upgrade packages started on lab-3" }).waitFor();
     await page.getByRole("link", { name: "Rollouts", exact: true }).first().click();
@@ -245,167 +245,173 @@ describe("every page renders in demo mode", () => {
     await close();
   });
 
-  test("hosts table lists pending registrations first and filters", async () => {
-    const { page, close } = await open("/hosts");
-    assert.equal(await heading(page), "Hosts");
-    await page.getByTestId("hosts-table").waitFor();
-    // Clusters have their own page.
-    assert.equal(await page.getByTestId("clusters-table").count(), 0);
-    const rows = page.getByTestId("hosts-table").locator("tbody tr");
+  test("targets list pending registrations first, then the worst, of every driver, and narrow", async () => {
+    const { page, close } = await open("/targets");
+    assert.equal(await heading(page), "Targets");
+    const rows = page.getByTestId("targets-table").locator("tbody tr");
+    await rows.first().waitFor();
     assert.equal(await rows.first().getAttribute("data-host"), "rpi-new");
-    assert.equal(await rows.count(), 27);
+    assert.equal(await rows.nth(1).getAttribute("data-state"), "failed");
+    const row = (id) => page.getByTestId("targets-table").locator(`tr[data-host="${id}"]`);
+    await eventually(async () => assert.match(await row("home").textContent(), /terraform, served by pi-1/));
+    assert.match(await row("home-nomad").textContent(), /nomad, served by pi-1, 3 of its 4 machines in Buckle/);
+    assert.match(await row("lab-nomad").textContent(), /nomad, no agent serves it/);
+    await page.getByTestId("target-drivers").getByRole("radio", { name: "host" }).click();
+    await eventually(async () => assert.equal(await rows.count(), 27));
     await page.getByRole("link", { name: /^failed/ }).click();
     await eventually(async () => assert.equal(await rows.count(), 2));
     assert.match(page.url(), /show=failed/);
-    await page.getByRole("combobox", { name: "Search hosts" }).fill("hz-");
+    await page.getByRole("combobox", { name: "Search targets" }).fill("hz-");
     await eventually(async () => assert.equal(await rows.count(), 1));
     await close();
   });
 
-  test("workloads list each workload once across its clusters, opening its page", async () => {
-    const { page, close } = await open("/workloads");
-    assert.equal(await heading(page), "Workloads");
-    await page.getByRole("navigation").getByRole("link", { name: "Workloads" }).waitFor();
-    const rows = page.getByTestId("workloads-table").locator("tbody tr");
+  test("plugins say what they offer, what they serve and who they are", async () => {
+    const { page, close } = await open("/targets");
+    await page.getByTestId("targets-view").getByRole("radio", { name: "Plugins" }).click();
+    const plugin = (name) => page.getByTestId("plugins-table").locator(`tr[data-plugin="${name}"]`);
+    await eventually(async () => assert.match(await plugin("pi-1").textContent(), /host.*terraform.*home-nomad/s));
+    // One that serves nothing yet says how a target selects it.
+    assert.match(await plugin("buckle-unifi").textContent(), /unifi.*served_by: plugin\.subject == "default\/buckle-unifi".*nomad\.home\.example/s);
+    assert.match(page.url(), /view=plugins/);
+    await close();
+  });
+
+  test("units list each once, whatever its driver, and a unit its targets", async () => {
+    const { page, close } = await open("/units");
+    assert.equal(await heading(page), "Units");
+    const rows = page.getByTestId("units-table").locator("tbody tr");
     await rows.first().waitFor();
-    // The worst first: atuin is deploying.
-    assert.equal(await rows.first().getAttribute("data-workload"), "atuin");
-    const paste = page.locator('tr[data-workload="paste"]');
-    const chips = await paste.locator(".placement-chip").evaluateAll((els) => els.map((e) => e.dataset.host));
-    assert.deepEqual(chips, ["home-nomad", "lab-nomad"], "one chip per cluster it runs on");
-    await page.getByRole("combobox", { name: "Search workloads" }).fill("lab");
-    await eventually(async () => assert.equal(await rows.count(), 2));
-    await paste.locator(".placement-chip", { hasText: "lab-nomad" }).click();
-    assert.equal(await heading(page), "paste");
-    assert.match(page.url(), /\/workloads\/paste\?cluster=lab-nomad/);
-    // One table, a row per cluster it runs on; the cluster it was opened for is open.
+    assert.equal(await rows.first().getAttribute("data-state"), "failed", "the worst first");
+    await page.getByTestId("unit-drivers").getByRole("radio", { name: "nomad" }).click();
+    await eventually(async () => assert.equal(await rows.count(), 5));
+    const paste = page.locator('tr[data-unit="nomad/paste"]');
+    assert.match(await paste.textContent(), /on 2 targets/);
+    await page.getByRole("combobox", { name: "Search units" }).fill("pas");
+    await eventually(async () => assert.equal(await rows.count(), 1));
+    await paste.locator("td").nth(1).click();
+    assert.equal(await heading(page), "nomad/paste");
+    // A row for each target it is on, opening and closing like the target's own.
     const placements = page.getByTestId("placements");
     await eventually(async () => {
-      const hosts = await placements.locator("tbody tr[data-workload]").evaluateAll((els) => els.map((e) => e.dataset.host));
+      const hosts = await placements.locator("tbody tr[data-unit]").evaluateAll((els) => els.map((e) => e.dataset.host));
       assert.deepEqual(hosts.sort(), ["home-nomad", "lab-nomad"]);
     });
-    await placements.locator('tr[data-detail-of="paste"][data-host="lab-nomad"]').waitFor();
-    // A row opens and closes like the cluster page's.
     const home = placements.locator('tr[data-detail-of="paste"][data-host="home-nomad"]');
+    await placements.locator('tr[data-unit="nomad/paste"][data-host="home-nomad"]', { hasText: "passing" }).waitFor();
     const wasOpen = await home.count();
-    await placements.locator('tr[data-workload="paste"][data-host="home-nomad"]').click();
+    await placements.locator('tr[data-unit="nomad/paste"][data-host="home-nomad"]').click();
     await eventually(async () => assert.equal(await home.count(), 1 - wasOpen));
-    assert.match(await page.getByTestId("workload-rollout").textContent(), /home-nomad: unchanged/);
+    assert.match(await page.getByTestId("unit-rollout").textContent(), /home-nomad.*nothing to change/s);
     await close();
   });
 
-  test("clusters list their workloads and executor, those needing a look first", async () => {
-    const { page, close } = await open("/clusters");
-    assert.equal(await heading(page), "Clusters");
-    const rows = page.getByTestId("clusters-table").locator("tbody tr");
-    await rows.first().waitFor();
-    assert.match(await page.locator(".page-head").textContent(), /2 clusters · 5 workloads · 1 needs attention/);
-    // lab-nomad has a workload and no host to speak for it.
-    assert.equal(await rows.first().getAttribute("data-host"), "lab-nomad");
-    assert.match(await rows.first().textContent(), /not in buckle.yaml/);
-    assert.match(await rows.first().textContent(), /none yet/);
-    const home = page.locator('tr[data-host="home-nomad"]');
-    assert.match(await home.textContent(), /3 workloads/);
-    assert.match(await home.textContent(), /deploying atuin \(server 1\/2 healthy\)/);
-    assert.match(await home.textContent(), /pi-1/);
-    await page.getByRole("button", { name: /Add a cluster/ }).first().waitFor();
-    await page.getByRole("combobox", { name: "Search clusters" }).fill("site=home");
-    await eventually(async () => assert.equal(await rows.count(), 1));
-    await home.click();
-    await page.waitForURL(/\/clusters\/home-nomad/);
+  test("a host's unit has a page like any other, and a link opens it at one target", async () => {
+    const { page, close } = await open("/targets/hz-3");
+    await page.locator('#units tr[data-unit="host/common"]').getByRole("link", { name: "host/common" }).click();
+    assert.equal(await heading(page), "host/common");
+    assert.match(page.url(), /target=hz-3/);
+    await page.getByTestId("placements").locator('tr[data-detail-of="common"][data-host="hz-3"]').waitFor();
+    assert.equal(await page.getByTestId("placements").locator("tr[data-detail-of]").count(), 1);
     await close();
   });
 
-  test("a cluster shows its workloads with their health, the latest run and the agents able to act for it", async () => {
-    const { page, close } = await open("/clusters/home-nomad");
+  test("a Terraform target lists the agents that can serve it and its units", async () => {
+    const { page, close } = await open("/targets/home");
+    await page.getByTestId("terraform-target").waitFor();
+    assert.match(await page.getByTestId("serving").textContent(), /nas-1.*has no OpenTofu.*pi-1.*OpenTofu 1\./s);
+    await page.locator('tr[data-unit="terraform/grey-site"] td').nth(2).click();
+    assert.equal(await heading(page), "terraform/grey-site");
+    await close();
+  });
+
+  test("a cluster shows its units with their health, the latest run and the agents able to act for it", async () => {
+    const { page, close } = await open("/targets/home-nomad");
     assert.equal(await heading(page), "home-nomad");
-    for (const panel of ["Summary", "Labels", "Workloads", "Recent runs"]) {
+    for (const panel of ["Details", "Labels", "Units", "Recent runs"]) {
       await page.getByRole("heading", { name: panel, exact: true }).waitFor();
     }
-    // Health and the latest run live in the Workloads card, not cards of their own.
+    // Health and the latest run live in the Units card, not cards of their own.
     for (const panel of ["Health", "Latest run", "Notes"]) {
       assert.equal(await page.locator(".yi-panel__title", { hasText: new RegExp(`^${panel}$`) }).count(), 0, panel);
     }
-    // Actions are each workload's own, on its row, not in the page's head.
+    // Actions are each unit's own, on its row, not in the page's head.
     assert.equal(await page.locator(".page-head").getByRole("button", { name: /Restart/ }).count(), 0);
-    // Notes sit under the summary.
-    const summary = page.locator(".panel", { has: page.getByRole("heading", { name: "Summary", exact: true }) });
+    // Notes sit under the details.
+    const summary = page.locator(".panel", { has: page.getByRole("heading", { name: "Details", exact: true }) });
     await summary.getByRole("textbox", { name: "Notes" }).waitFor();
-    // The agents its executors selector matches, the steward marked.
-    const executors = page.getByTestId("cluster-executors");
-    assert.equal(await executors.locator("li").count(), 4);
-    assert.match(await executors.locator('li[data-host="pi-1"]').textContent(), /steward/);
-    assert.match(await page.getByTestId("cluster-steward").textContent(), /pi-1.*reaches the cluster · watched \d+m ago/s);
+    // The agents that its served_by selects, the one that does marked.
+    const serving = page.getByTestId("serving");
+    assert.equal(await serving.locator("li").count(), 4);
+    assert.match(await serving.locator('li[data-host="pi-1"]').textContent(), /serves it now/);
+    assert.match(await page.getByTestId("served-by").textContent(), /pi-1.*reaches the cluster · watched \d+m ago/s);
     assert.equal(await page.getByText("Would land in").count(), 0);
 
-    const workloads = page.getByTestId("workloads");
-    const atuin = workloads.locator('tr[data-workload="atuin"]');
+    const units = page.getByTestId("units");
+    const atuin = units.locator('tr[data-unit="nomad/atuin"]');
     assert.equal(await atuin.getAttribute("data-state"), "deploying");
-    assert.match(await atuin.getByTestId("workload-progress").textContent(), /server 1\/2 healthy/);
-    assert.match(await atuin.getByTestId("workload-run").textContent(), /running/);
+    assert.match(await atuin.getByTestId("unit-progress").textContent(), /server 1\/2 healthy/);
+    assert.match(await atuin.getByTestId("unit-run").textContent(), /running/);
     // No Jobs column: a job links into the cluster's UI from its resource row.
-    assert.equal(await workloads.getByRole("columnheader", { name: "Jobs" }).count(), 0);
-    const link = workloads
+    assert.equal(await units.getByRole("columnheader", { name: "Jobs" }).count(), 0);
+    const link = units
       .locator('tr[data-detail-of="atuin"] .run-step[data-resource="nomad.job[default/atuin]"]')
       .getByRole("link", { name: "Open default/atuin in the cluster's UI" });
     assert.equal(await link.getAttribute("href"), "https://nomad.home.example:4646/ui/jobs/atuin@default");
-    const postgresql = workloads.locator('tr[data-workload="postgresql"]');
+    const postgresql = units.locator('tr[data-unit="nomad/postgresql"]');
     assert.equal(await postgresql.getAttribute("data-state"), "running");
-    assert.match(await postgresql.getByTestId("workload-checks").textContent(), /1 of 1 check passing/);
-    assert.match(await workloads.locator('tr[data-workload="grey"]').textContent(), /no longer selected/);
-    // The running workload starts open on its checks, the run's steps and its resources;
+    assert.match(await postgresql.getByTestId("unit-checks").textContent(), /1 of 1 check passing/);
+    assert.match(await units.locator('tr[data-unit="nomad/grey"]').textContent(), /no longer selected/);
+    // The unit being applied starts open on its checks, the run's steps and its resources;
     // a closed row's detail is not in the page.
-    const detail = workloads.locator('tr[data-detail-of="atuin"]');
+    const detail = units.locator('tr[data-detail-of="atuin"]');
     await detail.waitFor();
     assert.equal(await detail.locator(".checks__item").count(), 2);
     await detail.locator('.run-step[data-step="nomad.job[default/atuin]"]').waitFor();
     await detail.locator('.run-step[data-resource="nomad.job[default/atuin]"]').waitFor();
     await atuin.click();
     await eventually(async () => assert.equal(await detail.count(), 0));
-    assert.equal(await workloads.locator('tr[data-detail-of="postgresql"]').count(), 0);
+    assert.equal(await units.locator('tr[data-detail-of="postgresql"]').count(), 0);
     await postgresql.click();
-    await workloads.locator('tr[data-detail-of="postgresql"] .checks__item').first().waitFor();
+    await units.locator('tr[data-detail-of="postgresql"] .checks__item').first().waitFor();
     // An older run from the list replaces what the card shows.
     await page.locator("tr[data-run] button", { hasText: "Report" }).last().click();
     await page.getByRole("button", { name: "Show the newest" }).waitFor();
-    assert.match(await postgresql.getByTestId("workload-run").textContent(), /unchanged/);
+    assert.match(await postgresql.getByTestId("unit-run").textContent(), /unchanged/);
     assert.ok(!(await offered(page.getByTestId("cluster-actions"))).menu.includes("Remove…"), "declared in buckle.yaml");
-    // A host address lands on the cluster's own page, and the reverse.
-    await page.goto(page.url().replace("/clusters/home-nomad", "/hosts/home-nomad"));
-    await page.waitForURL(/\/clusters\/home-nomad/);
     await close();
   });
 
-  test("a cluster's lease moves to another agent, and the host holding it says so", async () => {
-    const { page, close } = await open("/hosts/pi-1");
-    await page.locator(".page-head").getByRole("link", { name: "stewards home-nomad" }).click();
+  test("a cluster is served from another agent, and the host serving it says so", async () => {
+    const { page, close } = await open("/targets/pi-1");
+    await page.locator(".page-head").getByRole("link", { name: "serves home-nomad" }).click();
     assert.equal(await heading(page), "home-nomad");
-    await page.getByRole("button", { name: "Move stewardship…" }).click();
+    await page.getByRole("button", { name: "Serve from another agent…" }).click();
     const dialog = page.getByRole("alertdialog");
-    const to = dialog.getByTestId("steward-to");
+    const to = dialog.getByTestId("serve-from");
     const target = await to.locator("option").nth(1).getAttribute("value");
     await to.selectOption(target);
-    await dialog.getByRole("button", { name: "Move stewardship" }).click();
-    await eventually(async () => assert.match(await page.getByTestId("cluster-steward").textContent(), new RegExp(target)));
-    assert.match(await page.getByTestId("cluster-executors").locator(`li[data-host="${target}"]`).textContent(), /steward/);
+    await dialog.getByRole("button", { name: "Serve from another agent" }).click();
+    await eventually(async () => assert.match(await page.getByTestId("served-by").textContent(), new RegExp(target)));
+    assert.match(await page.getByTestId("serving").locator(`li[data-host="${target}"]`).textContent(), /serves it now/);
     await close();
   });
 
-  test("a cluster without workloads applied waits for an executor", async () => {
-    const { page, close } = await open("/clusters/lab-nomad");
+  test("a cluster that no agent serves says so", async () => {
+    const { page, close } = await open("/targets/lab-nomad");
     assert.equal(await heading(page), "lab-nomad");
-    const grafana = page.getByTestId("workloads").locator('tr[data-workload="grafana"]');
+    const grafana = page.getByTestId("units").locator('tr[data-unit="nomad/grafana"]');
     assert.equal(await grafana.getAttribute("data-state"), "not-applied-yet");
-    assert.match(await page.getByTestId("cluster-executors").textContent(), /No active agent matches/);
+    assert.match(await page.getByTestId("serving").textContent(), /No active agent matches/);
     // Added through the API, so it can be forgotten; a declared one cannot.
     assert.ok((await offered(page.getByTestId("cluster-actions"))).menu.includes("Remove…"));
     await close();
   });
 
-  test("a host shows facts, its modules with health and blueprint, drift and runs", async () => {
-    const { page, close } = await open("/hosts/hz-3");
+  test("a host shows facts, its units with health and blueprint, drift and runs", async () => {
+    const { page, close } = await open("/targets/hz-3");
     assert.equal(await heading(page), "hz-3");
-    for (const panel of ["Summary", "Labels", "Units", "Drift", "Recent runs", "Facts"]) {
+    for (const panel of ["Details", "Labels", "Units", "Drift", "Recent runs", "Facts"]) {
       await page.getByRole("heading", { name: panel, exact: true }).waitFor();
     }
     const titles = await page.locator(".yi-panel__title").allTextContents();
@@ -415,7 +421,7 @@ describe("every page renders in demo mode", () => {
     await swappiness.waitFor();
     assert.match(await swappiness.textContent(), /keep/);
     // Each check reads once, with a mark per recent rollout.
-    const nomad = page.locator('#units tr[data-module="nomad"]');
+    const nomad = page.locator('#units tr[data-unit="host/nomad"]');
     if ((await page.locator('#units tr[data-detail-of="nomad"]').count()) === 0) await nomad.click();
     const api = page.locator('.checks__item[data-check="nomad/api"]');
     assert.equal(await api.count(), 1);
@@ -552,7 +558,7 @@ describe("every page renders in demo mode", () => {
     const { page, close } = await open("/no/such/page");
     await page.getByText("Nothing here").waitFor();
     await close();
-    const deep = await open("/hosts/pi-5");
+    const deep = await open("/targets/pi-5");
     assert.equal(await heading(deep.page), "pi-5");
     await deep.close();
   });
@@ -562,7 +568,8 @@ describe("empty and not-permitted states", () => {
   test("an empty fleet says what to do next on every page", async () => {
     for (const [path, text] of [
       ["/", "No stages yet"],
-      ["/hosts", "No hosts have enrolled"],
+      ["/targets", "No targets yet"],
+      ["/units", "No units yet"],
       ["/rollouts", "No revisions yet"],
       ["/schedules", "No schedules"],
       ["/audit", "Nothing audited yet"],
@@ -579,7 +586,7 @@ describe("empty and not-permitted states", () => {
     for (const name of ["Approve cloud…", "Pause", "Abort…"]) {
       assert.equal(await page.getByRole("button", { name }).count(), 0, name);
     }
-    await page.goto(page.url().replace("/rollouts/42", "/hosts/pi-1"));
+    await page.goto(page.url().replace("/rollouts/42", "/targets/pi-1"));
     await page.getByRole("heading", { name: "Labels", exact: true }).waitFor();
     assert.equal(await page.getByTestId("host-actions").count(), 0);
     assert.equal(await page.getByRole("button", { name: "Add label" }).count(), 0);
@@ -587,9 +594,9 @@ describe("empty and not-permitted states", () => {
   });
 
   test("loading states show while the server answers", async () => {
-    const { page, close } = await open("/hosts", { flags: "slow" });
-    await page.getByText("Loading hosts…").waitFor();
-    await page.getByTestId("hosts-table").waitFor();
+    const { page, close } = await open("/targets", { flags: "slow" });
+    await page.getByText("Loading targets…").waitFor();
+    await page.getByTestId("targets-table").waitFor();
     await close();
   });
 });

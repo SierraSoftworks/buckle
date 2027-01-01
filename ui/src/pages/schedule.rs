@@ -2,19 +2,16 @@
 //! now, each with how the latest run went there; and every occurrence,
 //! newest first, with the rollout it started (or why it started none).
 
-use buckle_api::{ScheduleDetail, ScheduleOccurrence, ScheduleTarget, State, TargetKind};
+use buckle_api::{ScheduleDetail, ScheduleOccurrence, ScheduleTarget, State};
 use chrono::{DateTime, Utc};
 use yew::prelude::*;
 
 use super::schedules::{outcome, scope};
 use crate::api;
-use crate::app::Route;
 use crate::components::revision::RolloutProgress;
 use crate::components::timeline::{cron_text, schedule_label};
 use crate::components::ui::facts_list;
-use crate::components::{
-    Empty, ErrorState, HostLink, Loading, PageHead, Panel, Pill, Refresh, RouteLink,
-};
+use crate::components::{Empty, ErrorState, HostLink, Loading, PageHead, Panel, Pill, Refresh};
 use crate::hooks::{use_fetch, use_now};
 use crate::logic::format::{relative, short_duration, timestamp};
 use crate::logic::tone::host_state_label;
@@ -69,14 +66,12 @@ pub fn schedule_page(props: &Props) -> Html {
 
 fn summary(d: &ScheduleDetail, now: DateTime<Utc>) -> Html {
     let s = &d.schedule;
-    let noun = if s.workload { "Workload" } else { "Unit" };
     facts_list(vec![
         (
             "Action",
             html! { <>
                 { schedule_label(s) }
                 <span class="muted mono">{ format!(" {}/{}", s.module, s.action) }</span>
-                <span class="muted">{ format!(" ({} action)", noun.to_lowercase()) }</span>
             </> },
         ),
         ("Runs on", scope(s)),
@@ -129,11 +124,7 @@ fn targets(list: &[ScheduleTarget], now: DateTime<Utc>) -> Html {
             <tbody>{ for list.iter().map(|t| html! {
                 <tr data-target={t.id.clone()}>
                     <td class="nowrap">
-                        if t.kind == TargetKind::Host {
-                            <HostLink id={t.id.clone()} {now} />
-                        } else {
-                            <RouteLink to={Route::target(&t.id, t.kind)} classes="mono strong">{ t.id.clone() }</RouteLink>
-                        }
+                        <HostLink id={t.id.clone()} {now} />
                     </td>
                     <td>
                         { match &t.last {

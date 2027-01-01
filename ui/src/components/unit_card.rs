@@ -24,20 +24,12 @@ use crate::logic::tone::{
 };
 use crate::logic::units;
 
-/// A placement's link opens its workload at the cluster it runs on.
-pub fn unit_query(entry: &RolloutHost) -> Vec<(String, String)> {
-    units::cluster(entry)
-        .map(|c| vec![("cluster".to_owned(), c.to_owned())])
-        .unwrap_or_default()
-}
-
-/// A target's name, with the cluster a workload runs on, since when it
+/// A target's name, with the cluster a unit is on, since when it
 /// stands where it does, and the way to its own page.
 pub fn unit_head(h: &RolloutHost, now: DateTime<Utc>) -> Html {
-    let kind = match (h.workload.is_some(), h.kind) {
-        (true, _) => "workload",
-        (_, TargetKind::Cluster) => "cluster",
-        (_, TargetKind::Stack) => "stack",
+    let kind = match (h.unit.is_some() || h.workload.is_some(), h.kind) {
+        (true, _) | (_, TargetKind::Stack) => "unit",
+        (_, TargetKind::Cluster) => "target",
         _ => "host",
     };
     let baking = h
@@ -58,7 +50,7 @@ pub fn unit_head(h: &RolloutHost, now: DateTime<Utc>) -> Html {
                     { relative(h.updated_at, now) }
                 }
             </span>
-            <RouteLink to={Route::unit(h)} query={unit_query(h)} classes={classes!("unit-card__open")}>
+            <RouteLink to={Route::unit(h)} classes={classes!("unit-card__open")}>
                 { format!("Open {kind}") }
             </RouteLink>
         </div>
@@ -111,7 +103,7 @@ pub fn unit_card(
             if let Some(m) = baking { <p>{ format!("Baking for {m}.") }</p> }
             if let Some(s) = workloads { <p>{ tally(s).join(" · ") }</p> }
             if h.kind != TargetKind::Host && let Some(e) = &h.executor {
-                <p class="muted">{ if h.kind == TargetKind::Stack { "Runs on " } else { "Applied by " } }<span class="mono">{ e.clone() }</span></p>
+                <p class="muted">{ "Served by " }<span class="mono">{ e.clone() }</span></p>
             }
             if let Some(fix) = &c.fix {
                 <p class="muted" data-testid="unit-fix"><strong>{ "To fix: " }</strong>{ secret_text(fix) }</p>

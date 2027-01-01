@@ -12,9 +12,11 @@ use std::collections::BTreeMap;
 
 use buckle_api::{
     AgentUpgrade, ApproveRequest, AuditEntry, Connection, ContinueRequest, Fleet, HostDetail,
-    HostPatch, HostPreview, HostRolloutState, HostStatus, HostSummary, LiveEvent, Me, Page,
-    PhaseState, RevisionStatus, RevisionSummary, RolloutDetail, RolloutEvent, RolloutState,
-    RolloutSummary, RunReport, RunSummary, Stands, UpgradeState,
+    HostPatch, HostPreview, HostRolloutState, HostStatus, HostSummary, LiveEvent, Me,
+    OfferedDriver, Page, PhaseState, PlacementList, PlacementState, Plugin, RevisionStatus,
+    RevisionSummary, RolloutDetail, RolloutEvent, RolloutState, RolloutSummary, RunReport,
+    RunSummary, Stands, State as Standing, StateCount, Status, UnitDetail, UnitList, UnitState,
+    UpgradeState,
 };
 use buckle_api::{
     JoinMethod, JoinOptions, JoinPlatform, JoinRequest, JoinState, JoinTicket, TailscaleJoinOptions,
@@ -23,6 +25,7 @@ use chrono::Utc;
 
 use super::{data, flag, stacks};
 use crate::api::ApiError;
+use crate::logic::clusters::{self, WorkloadState};
 use crate::logic::{live, units};
 
 pub(super) struct State {
@@ -393,8 +396,251 @@ pub fn host(id: &str) -> Result<HostDetail, ApiError> {
         s.details
             .iter()
             .find(|d| d.summary.id == id)
-            .cloned()
+            .map(placed)
             .ok_or_else(|| ApiError::NotFound(format!("No host '{id}'.")))
+    })
+}
+
+/// A target's record with how each of its units stands there, as the server
+/// keeps it.
+fn placed(d: &HostDetail) -> HostDetail {
+    let report = d.latest_run.as_ref();
+    let rows = clusters::unit_rows(d, report).into_iter();
+    let placements = rows.map(|r| {
+        let drifted = d.drift.iter().any(|x| x.module == r.name);
+        let standing = match r.state {
+            _ if r.paused.is_some() => Status::new(Standing::Off, "Suspended"),
+            WorkloadState::Running if drifted => {
+                Status::new(Standing::NeedsYou, "Differs from what was applied")
+            }
+            WorkloadState::Running => Status::new(Standing::Ok, "Running"),
+            WorkloadState::Failing => Status::new(
+                Standing::Failed,
+                r.reason.unwrap_or("Fails its checks".into()),
+            ),
+            WorkloadState::Deploying => {
+                let how = r.progress.map(|p| format!(": {p}")).unwrap_or_default();
+                Status::new(Standing::Working, format!("Applying{how}"))
+            }
+            state => Status::new(state.into(), "Not applied yet"),
+        };
+        PlacementState {
+            target: d.summary.id.clone(),
+            unit: units::path_on(&d.summary, &r.name),
+            standing,
+            revision: d.summary.applied_revision.clone().unwrap_or_default(),
+            rollout_id: None,
+            applied_at: r.applied.map(|(at, _)| at),
+        }
+    });
+    HostDetail {
+        placements: placements.collect(),
+        ..d.clone()
+    }
+}
+
+/// Every placement of the demo's fleet.
+fn all_placements(s: &State) -> Vec<PlacementState> {
+    let registered = s.details.iter().filter(|d| {
+        d.summary.kind != buckle_api::TargetKind::Stack && d.summary.status != HostStatus::Pending
+    });
+    let on_targets = registered.flat_map(|d| placed(d).placements);
+    let terraform = stacks_of(s).into_iter().map(|d| PlacementState {
+        target: d.summary.info.runner.clone(),
+        unit: format!("terraform/{}", d.summary.name),
+        standing: d.summary.standing.clone(),
+        revision: d.summary.applied_revision.clone().unwrap_or_default(),
+        rollout_id: None,
+        applied_at: d.summary.applied_at,
+    });
+    on_targets.chain(terraform).collect()
+}
+
+pub(super) fn counts<'a>(of: impl Iterator<Item = &'a Status> + Clone) -> Vec<StateCount> {
+    let count = |state| of.clone().filter(|s| s.state == state).count() as u32;
+    let all = Standing::ALL.into_iter().map(|state| StateCount {
+        state,
+        count: count(state),
+    });
+    all.filter(|c| c.count > 0).collect()
+}
+
+/// The units of the demo, each standing as the worst of where it is.
+fn unit_states(s: &State) -> Vec<UnitState> {
+    let mut by: BTreeMap<String, Vec<PlacementState>> = BTreeMap::new();
+    for p in all_placements(s) {
+        by.entry(p.unit.clone()).or_default().push(p);
+    }
+    by.into_iter()
+        .map(|(unit, on)| {
+            let worst = on.iter().map(|p| &p.standing).min_by_key(|s| s.state);
+            UnitState {
+                unit,
+                standing: worst.cloned().unwrap_or_default(),
+                targets: on.len() as u32,
+                target: (on.len() == 1).then(|| on[0].target.clone()),
+                counts: counts(on.iter().map(|p| &p.standing)),
+            }
+        })
+        .collect()
+}
+
+pub fn units(q: &str, driver: &str, state: Option<Standing>) -> Result<UnitList, ApiError> {
+    with(|s| {
+        let all = unit_states(s);
+        let driver_of = |u: &UnitState| u.unit.split('/').next().unwrap_or_default().to_owned();
+        let mut drivers: Vec<String> = all.iter().map(driver_of).collect();
+        drivers.dedup();
+        let found = all.into_iter().filter(|u| {
+            u.unit.contains(&q.to_lowercase()) && (driver.is_empty() || driver_of(u) == driver)
+        });
+        let found: Vec<UnitState> = found.collect();
+        let counts = counts(found.iter().map(|u| &u.standing));
+        let shown = found.into_iter();
+        let mut items: Vec<UnitState> = shown
+            .filter(|u| state.is_none_or(|s| u.standing.state == s))
+            .collect();
+        items.sort_by(|a, b| (a.standing.state, &a.unit).cmp(&(b.standing.state, &b.unit)));
+        Ok(UnitList {
+            items,
+            next: None,
+            counts,
+            drivers,
+        })
+    })
+}
+
+pub fn unit(driver: &str, name: &str) -> Result<UnitDetail, ApiError> {
+    let path = format!("{driver}/{name}");
+    with(|s| {
+        let found = unit_states(s).into_iter().find(|u| u.unit == path);
+        let found = found.ok_or_else(|| ApiError::NotFound(format!("No unit '{path}'.")))?;
+        let on: Vec<String> = all_placements(s)
+            .into_iter()
+            .filter(|p| p.unit == path)
+            .map(|p| p.target)
+            .collect();
+        let details: Vec<&HostDetail> = s
+            .details
+            .iter()
+            .filter(|d| on.contains(&d.summary.id))
+            .collect();
+        let view = details
+            .iter()
+            .flat_map(|d| &d.workloads)
+            .find(|w| w.name == name);
+        let declared = driver == "host" || view.is_some();
+        let needed_by = details
+            .iter()
+            .flat_map(|d| {
+                d.workloads
+                    .iter()
+                    .map(|w| (units::path_on(&d.summary, &w.name), w))
+            })
+            .filter(|(_, w)| w.needs.contains(&path))
+            .map(|(unit, _)| unit);
+        let mut actions: Vec<buckle_api::ActionInfo> = Vec::new();
+        for a in details.iter().flat_map(|d| &d.actions) {
+            if a.module == name && !actions.iter().any(|b| b.name == a.name) {
+                actions.push(a.clone());
+            }
+        }
+        let differs = |d: &&&HostDetail| d.drift.iter().any(|x| x.module == name);
+        Ok(UnitDetail {
+            unit: path.clone(),
+            description: view.map(|w| w.description.clone()).unwrap_or_default(),
+            declared,
+            standing: found.standing,
+            targets: found.targets,
+            counts: found.counts,
+            drifted: details.iter().filter(differs).count() as u32,
+            needs: view.map(|w| w.needs.clone()).unwrap_or_default(),
+            needed_by: needed_by.collect(),
+            needed_by_targets: vec![],
+            manages: view.map(|w| w.resources.clone()).unwrap_or_default(),
+            removal: view.map(|w| w.removal.clone()),
+            actions,
+        })
+    })
+}
+
+pub fn placements(path: &str) -> Result<PlacementList, ApiError> {
+    with(|s| {
+        let all = all_placements(s).into_iter();
+        let items: Vec<PlacementState> = all.filter(|p| p.unit == path).collect();
+        Ok(PlacementList {
+            counts: counts(items.iter().map(|p| &p.standing)),
+            items,
+            next: None,
+        })
+    })
+}
+
+pub fn target_unit(id: &str, name: &str) -> Result<HostDetail, ApiError> {
+    let mut d = host(id)?;
+    d.resources.retain(|r| r.module == name);
+    d.health_checks.retain(|c| c.module == name);
+    d.drift.retain(|x| x.module == name);
+    d.workloads.retain(|w| w.name == name);
+    d.actions.retain(|a| a.module == name);
+    d.paused_units.retain(|p| p.unit == name);
+    d.placements.retain(|p| units::name_of(&p.unit) == name);
+    Ok(d)
+}
+
+pub fn plugins() -> Result<Vec<Plugin>, ApiError> {
+    with(|s| {
+        let driver = |name: &str| OfferedDriver {
+            name: name.into(),
+            version: "3.0.0".into(),
+            traits: vec![],
+        };
+        let agents = s.hosts.iter().filter(|h| h.status != HostStatus::Pending);
+        let agents = agents.map(|h| {
+            let steward = |c: &&HostSummary| {
+                let status = c.cluster_status.as_ref();
+                status.and_then(|s| s.steward.as_ref()) == Some(&h.id)
+            };
+            let mut serves: Vec<String> = s
+                .clusters
+                .iter()
+                .filter(steward)
+                .map(|c| c.id.clone())
+                .collect();
+            let mut drivers = vec![driver("host"), driver("nomad"), driver("kubernetes")];
+            if h.id == stacks::RUNNER && !s.stacks.is_empty() {
+                serves.push("home".into());
+                drivers.push(driver("terraform"));
+            }
+            Plugin {
+                name: h.id.clone(),
+                version: h.agent_version.clone(),
+                status: match h.connection {
+                    Connection::Offline => Status::new(Standing::NeedsYou, "Offline"),
+                    _ => Status::new(Standing::Ok, "Connected"),
+                },
+                machine: true,
+                issuer: None,
+                subject: None,
+                drivers,
+                serves,
+                selector: format!("plugin.host == {:?}", h.id),
+                last_seen: h.last_seen,
+            }
+        });
+        let unifi = (!s.hosts.is_empty()).then(|| Plugin {
+            name: "buckle-unifi".into(),
+            version: Some("0.1.0".into()),
+            status: Status::new(Standing::Ok, "Connected"),
+            machine: false,
+            issuer: Some("https://nomad.home.example".into()),
+            subject: Some("default/buckle-unifi".into()),
+            drivers: vec![driver("unifi")],
+            serves: vec![],
+            selector: "plugin.subject == \"default/buckle-unifi\"".into(),
+            last_seen: Some(Utc::now()),
+        });
+        Ok(agents.chain(unifi).collect())
     })
 }
 
@@ -747,6 +993,7 @@ pub fn overview() -> Result<buckle_api::Overview, ApiError> {
     let page = revisions(0)?;
     Ok(buckle_api::Overview {
         fleet,
+        units: units("", "", None)?.counts,
         rollout: shown.map(|id| rollout(&id)).transpose()?,
         revisions: page.items,
         rollouts: all,

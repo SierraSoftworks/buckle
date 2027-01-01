@@ -151,7 +151,7 @@ pub fn rollouts() -> Html {
     };
     let body = match (state, error) {
         (Some(false), _) if show == Show::Actions => html! {
-            <Empty title="No actions yet" message="Actions run from Run action… on the Hosts and Workloads pages, or from a target's page." />
+            <Empty title="No actions yet" message="Actions run from Run action… under Targets, or from the page of a target or a unit." />
         },
         (Some(false), _) => html! {
             <Empty title="No revisions yet" message="Revisions appear as the server's source watcher sees commits (or a webhook tells it)." />

@@ -414,6 +414,7 @@ fn entry(
         kind: Default::default(),
         step: 0,
         workload: None,
+        unit: None,
         executor: None,
         bake: None,
         preview: false,
@@ -443,6 +444,7 @@ fn placement(
     let mut p = entry(cluster, phase, 1, state, digest, now, mins_ago);
     p.kind = buckle_api::TargetKind::Workload;
     p.workload = Some(workload.into());
+    p.unit = Some(format!("nomad/{workload}"));
     p
 }
 
@@ -2517,6 +2519,19 @@ pub fn clusters(now: DateTime<Utc>) -> Vec<HostSummary> {
         reachable: Some(true),
         watched_at: Some(now - Duration::minutes(2)),
         workloads: 3,
+        machines: [
+            ("pi-1", true),
+            ("pi-2", true),
+            ("pi-3", true),
+            ("nuc", true),
+        ]
+        .map(|(name, available)| buckle_api::Machine {
+            name: name.into(),
+            available,
+            host: name.starts_with("pi").then(|| name.into()),
+            unclear: vec![],
+        })
+        .into(),
         failing: vec![],
         deploying: vec![buckle_api::Deploying {
             workload: "atuin".into(),
@@ -2649,6 +2664,7 @@ fn cluster_detail(host: &HostSummary, now: DateTime<Utc>) -> HostDetail {
         },
         actions: demo_actions(host, !home),
         paused_units: vec![],
+        placements: vec![],
     }
 }
 
@@ -2905,6 +2921,7 @@ pub fn host_detail(host: &HostSummary, now: DateTime<Utc>) -> HostDetail {
         executors: vec![],
         actions: demo_actions(host, pending),
         paused_units,
+        placements: vec![],
     }
 }
 
@@ -2933,6 +2950,7 @@ pub(super) fn stack_record(
         executors: vec![],
         actions: vec![],
         paused_units: vec![],
+        placements: vec![],
     }
 }
 

@@ -72,7 +72,7 @@ pub fn schedules() -> Html {
 /// Where a schedule runs its action: the selector, or every target
 /// offering it.
 pub fn scope(s: &ScheduleInfo) -> Html {
-    let noun = if s.workload { "placement" } else { "target" };
+    let noun = if s.workload { "unit" } else { "target" };
     match &s.selector {
         Some(sel) => html! { <span class="mono">{ sel.clone() }</span> },
         None => html! { <span class="muted">{ format!("every {noun} offering it") }</span> },

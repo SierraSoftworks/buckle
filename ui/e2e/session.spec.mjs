@@ -57,11 +57,11 @@ describe("environment", () => {
 
 describe("session", () => {
   test("an expired session that cannot be refreshed goes to sign in, keeping where it was", async () => {
-    const { page, close } = await open("/hosts/pi-1", { flags: "auth=expired", allowErrors: true });
+    const { page, close } = await open("/targets/pi-1", { flags: "auth=expired", allowErrors: true });
     await page.waitForURL(/\/api\/v1\/auth\/login\?/);
     const target = new URL(page.url());
     assert.equal(target.pathname, "/api/v1/auth/login");
-    assert.equal(target.searchParams.get("return_to"), "/hosts/pi-1?demo&auth=expired");
+    assert.equal(target.searchParams.get("return_to"), "/targets/pi-1?demo&auth=expired");
     assert.equal(target.searchParams.get("next"), null, "one spelling: return_to");
     await close();
   });
@@ -106,8 +106,8 @@ describe("session", () => {
     assert.ok(!(await nav.isVisible()) || (await nav.boundingBox()).x < 0);
     await page.getByRole("button", { name: "Navigation" }).click();
     await eventually(async () => assert.ok((await nav.boundingBox()).x >= 0));
-    await nav.getByRole("link", { name: "Hosts" }).click();
-    await page.getByTestId("hosts-table").waitFor();
+    await nav.getByRole("link", { name: "Targets" }).click();
+    await page.getByTestId("targets-table").waitFor();
     await close();
   });
 
