@@ -171,6 +171,8 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       # The release profile (optimised, panic = abort) without its fat LTO and
       # single codegen unit, which only shrink the binary and take minutes.
@@ -192,13 +194,17 @@ jobs:
         run: cargo build --release -p buckle --target x86_64-unknown-linux-musl
       - name: Plan and apply the example inside debian:bookworm
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          docker run --rm -v "$PWD:/src:ro" debian:bookworm /src/scripts/container-test.sh
+          docker run --rm -e GITHUB_TOKEN -v "$PWD:/src:ro" debian:bookworm /src/scripts/container-test.sh
           scripts/container-apply.sh debian:bookworm target/x86_64-unknown-linux-musl/release/buckle
       - name: Plan and apply the example inside ubuntu:24.04
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 /src/scripts/container-test.sh
+          docker run --rm -e GITHUB_TOKEN -v "$PWD:/src:ro" ubuntu:24.04 /src/scripts/container-test.sh
           scripts/container-apply.sh ubuntu:24.04 target/x86_64-unknown-linux-musl/release/buckle
 
   # The one-line installers, against the latest published release: the

@@ -21,6 +21,8 @@
 # Planning is read-only. Two things are left out of the plan because a container cannot
 # answer them: systemd tasks (there is no systemd as PID 1), and with --offline (or
 # BUCKLE_CONTAINER_TEST_OFFLINE=1) the tasks tagged `network` (GitHub, apt keys, image pulls).
+# With GITHUB_TOKEN set, GitHub is asked with it: without one it takes 60 requests an hour
+# from an address, and CI runners share theirs.
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -70,6 +72,18 @@ ensure_base_tools() {
     echo "warning: could not install ${missing[*]}; some tasks may fail to plan" >&2
 }
 
+# Works on a copy of the example whose GitHub releases are asked for with $GITHUB_TOKEN.
+use_github_token() {
+  [ -n "${GITHUB_TOKEN:-}" ] || return 0
+  local copy file
+  copy=$(mktemp -d)
+  cp -R "$example/." "$copy"
+  while IFS= read -r file; do
+    sed -i -E 's/^( *)- github\.release:$/&\n\1    token_env: GITHUB_TOKEN/' "$file"
+  done < <(grep -rl 'github\.release:' "$copy/host")
+  example=$copy
+}
+
 run_inner() {
   local offline=$1 bin=${BUCKLE_BIN:-}
   in_container || die "refusing to write /secrets outside a container (set BUCKLE_CONTAINER_TEST_FORCE=1 to override)"
@@ -88,6 +102,7 @@ run_inner() {
   # shellcheck disable=SC1091
   echo "== $(. /etc/os-release && echo "$PRETTY_NAME") on $(uname -m), $("$bin" --version)"
   stub_secrets
+  use_github_token
   [ "$offline" = 1 ] || ensure_base_tools
 
   local facts=() f
