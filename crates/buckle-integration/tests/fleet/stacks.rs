@@ -29,13 +29,13 @@ fn fleet() -> Fleet {
         )
         .replacen(
             "fleet:\n",
-            "fleet:\n  runners:\n    home: { hosts: 'host.id == \"pi-1\"' }\n  stacks: { state_key: state_key }\n",
+            "fleet:\n  targets:\n    home: { driver: terraform, served_by: 'plugin.host == \"pi-1\"' }\n  state: { key: state_key }\n",
             1,
         );
     common::app_module(base.buckle_yaml(yaml), 1)
-        .repo_file("stacks/dns/stack.yaml", "name: dns\nrunner: home\n")
+        .repo_file("terraform/dns/unit.yaml", "")
         .repo_file(
-            "stacks/dns/main.tf",
+            "terraform/dns/main.tf",
             "resource \"terraform_data\" \"record\" {}\n",
         )
 }
@@ -54,19 +54,18 @@ output "token" {
 /// [`fleet`] with a stack that applies, for `address`, and a module on
 /// `pi-2` that writes what it publishes.
 fn reading(address: &str) -> Fleet {
-    let stack =
-        format!("name: dns\nrunner: home\nremoval: destroy\nvars: {{ address: {address} }}\n");
+    let stack = format!("removal: purge\nvars: {{ address: {address} }}\n");
     fleet()
-        .repo_file("stacks/dns/stack.yaml", stack)
-        .repo_file("stacks/dns/main.tf", RECORD)
+        .repo_file("terraform/dns/unit.yaml", stack)
+        .repo_file("terraform/dns/main.tf", RECORD)
         .module(
             "reader",
-            "name: reader\nwhen: 'host.id == \"pi-2\"'\ntasks:\n  - file.template: { src: reader.conf.j2, dest: /etc/reader.conf, mode: \"0600\" }\n",
+            "when: 'target.id == \"pi-2\"'\nspec:\n  tasks:\n    - file.template: { src: reader.conf.j2, dest: /etc/reader.conf, mode: \"0600\" }\n",
         )
         .file(
             "reader",
             "reader.conf.j2",
-            "{{ stacks.dns.outputs.name }} {{ stacks.dns.outputs.token }}\n",
+            "{{ units['terraform/dns'].outputs.name }} {{ units['terraform/dns'].outputs.token }}\n",
         )
 }
 

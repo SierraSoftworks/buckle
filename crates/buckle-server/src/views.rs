@@ -143,7 +143,7 @@ pub fn workload_views(
         .map(|w| WorkloadView {
             name: w.config.name.clone(),
             description: w.config.description.clone(),
-            needs: w.config.needs.clone(),
+            needs: w.config.needs.iter().map(|n| n.to_string()).collect(),
             resources: w
                 .config
                 .resources
@@ -654,7 +654,7 @@ pub(crate) mod tests {
     fn a_plan_view_keeps_what_a_reviewer_reads() {
         let mut plan = review_plan();
         plan.warnings = vec!["Removing apt.package[grey-agent] can remove packages.".into()];
-        plan.skipped = vec!["backup: host.groups contains \"storage\"".into()];
+        plan.skipped = vec!["backup: target.groups contains \"storage\"".into()];
         let view = plan_view(&plan);
         assert_eq!(
             (view.revision.as_str(), view.host.as_str()),

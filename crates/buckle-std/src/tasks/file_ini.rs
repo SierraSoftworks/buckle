@@ -55,7 +55,7 @@ use tracing::instrument;
 ///
 /// The file must exist unless `create: true`, so a task for a file that only
 /// some hosts have plans as blocked on the others. Mode and ownership are
-/// preserved, and edits of one file are serialised across modules.
+/// preserved, and edits of one file are serialised across units.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {

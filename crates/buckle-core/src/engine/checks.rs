@@ -198,14 +198,7 @@ pub(super) async fn run_scope(
     let targets: Vec<&super::LoadedModule> = match modules {
         Some(names) => names
             .iter()
-            .map(|n| {
-                inputs.revision.module(n).ok_or_else(|| {
-                    crate::error::user(
-                        format!("There is no module named '{n}' in this configuration."),
-                        &["Check the module name; `buckle plan` lists the modules selected for this host."],
-                    )
-                })
-            })
+            .map(|n| inputs.revision.host_unit(n))
             .collect::<crate::Result<Vec<_>>>()?,
         None => planner.select(&contexts)?.order,
     };
@@ -232,7 +225,7 @@ pub(super) async fn run_scope(
                 // A module whose vars do not render cannot run its checks;
                 // report each as unknown rather than failing every module.
                 let reason = format!(
-                    "the module's vars could not be rendered: {}",
+                    "the unit's vars could not be rendered: {}",
                     planner.scrub(&err.message())
                 );
                 for decl in &module.config.health {

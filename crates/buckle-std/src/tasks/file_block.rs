@@ -35,7 +35,7 @@ use tracing::instrument;
 /// The marker lines delimit what Buckle owns, so removal deletes everything
 /// between them, and a file Buckle created is deleted if that leaves it empty.
 /// Two blocks in one file need different `marker`s. Edits of one file are
-/// serialised across modules.
+/// serialised across units.
 ///
 /// `validate` is a command (argv) that checks the new content before it
 /// replaces the file (and while planning); `{path}` stands for a private

@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 
 /// Runs `systemctl daemon-reload`.
 ///
-/// Takes no fields. Intended as a handler (`handlers:` in a module, notified
+/// Takes no fields. Intended as a handler (`handlers:` in a unit, notified
 /// by file or unit tasks): it always plans a change, and the engine runs each
-/// handler once per module however many tasks notified it, before restarts
+/// handler once per unit however many tasks notified it, before restarts
 /// and reloads. There is nothing to undo on removal.
 pub struct SystemdDaemonReload;
 

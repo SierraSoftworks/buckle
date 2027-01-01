@@ -437,7 +437,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("cfg");
         std::fs::create_dir_all(&source).unwrap();
-        std::fs::write(source.join("buckle.yaml"), "version: 2\n").unwrap();
+        std::fs::write(source.join("buckle.yaml"), "version: 3\n").unwrap();
         // Port 0: the server reports what it bound, so no other test can
         // take a port between it being picked and the server binding it.
         let yaml = format!(

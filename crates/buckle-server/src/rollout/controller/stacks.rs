@@ -22,7 +22,7 @@
 
 use super::super::model::{AppliedStack, SettledStack, StackRow};
 use super::*;
-use buckle_core::model::Need;
+use buckle_core::model::Driver;
 use buckle_core::stacks::{OutputRef, of_target};
 use std::sync::Arc;
 
@@ -118,6 +118,21 @@ impl Controller {
         out
     }
 
+    /// What becomes of stack `name` once it leaves the repository: what the
+    /// revision it last applied says. Its row says what the stable revision
+    /// does, which can be older than that while a rollout is under way.
+    async fn removal_of(&self, name: &str, known: &KnownStack) -> buckle_api::StackRemoval {
+        let Some(applied) = &known.applied else {
+            return known.info.removal;
+        };
+        match self.revisions.load(applied).await {
+            Ok(old) => old.stack(name).map_or(known.info.removal, |s| {
+                crate::targets::stack_info(s, &old).removal
+            }),
+            Err(_) => known.info.removal,
+        }
+    }
+
     /// A row in the last phase for each stack that left the repository with
     /// `removal: destroy`: it goes by the revision the stack last applied,
     /// after the other removed stacks that needed it.
@@ -135,8 +150,8 @@ impl Controller {
             let (Some(name), Some(applied)) = (of_target(target), &known.applied) else {
                 continue;
             };
-            if known.info.removal != buckle_api::StackRemoval::Destroy
-                || revision.stack(name).is_some()
+            if revision.stack(name).is_some()
+                || self.removal_of(name, known).await != buckle_api::StackRemoval::Destroy
             {
                 continue;
             }
@@ -160,7 +175,7 @@ impl Controller {
                         theirs.stack(other).is_some_and(|s| {
                             s.needs(theirs)
                                 .iter()
-                                .any(|n| matches!(n, Need::Stack(s) if s == name))
+                                .any(|n| n.on(Driver::Terraform) == Some(name))
                         })
                     })
                     .map(|(other, ..)| (*other).clone())
@@ -223,14 +238,14 @@ impl Controller {
             _ => Vec::new(),
         };
         let hosts = row.runtime.stack.as_ref().and_then(|s| {
-            let hosts = buckle_core::Filter::new(&s.hosts).ok()?;
+            let hosts = crate::fleet::stored_trust(&s.hosts, &revision.fleet)?;
             Some((hosts, limits::runner(&s.runner)))
         });
         let (runner_hosts, limit) = match hosts {
             Some((hosts, limit)) => (
                 targets
                     .iter()
-                    .filter(|(h, _)| h.kind == TargetKind::Host)
+                    .filter(|(h, _)| h.kind == TargetKind::Host && h.executor_of().is_none())
                     .filter(|(h, _)| {
                         crate::fleet::trust_context(h, &revision.fleet).matches(&hosts)
                     })
@@ -479,13 +494,13 @@ impl Controller {
             .find(|h| h.host == target && !h.state.finished())
             .and_then(|h| h.runtime.stack.as_ref());
         if let Some(row) = row {
-            let hosts = buckle_core::Filter::new(&row.hosts).ok()?;
+            let hosts = crate::fleet::stored_trust(&row.hosts, fleet)?;
             return Some((row.runner.clone(), hosts));
         }
         let info = &self.stacks.get(target)?.info;
         let hosts = match fleet.fleet.runners.get(&info.runner) {
-            Some(runner) => runner.hosts.clone(),
-            None => buckle_core::Filter::new(&info.runner_hosts).ok()?,
+            Some(runner) => runner.served_by.clone()?,
+            None => crate::fleet::stored_trust(&info.runner_hosts, fleet)?,
         };
         Some((info.runner.clone(), hosts))
     }
@@ -501,7 +516,7 @@ impl Controller {
         let Some((_, hosts)) = self.runner_of(target, fleet) else {
             return Vec::new();
         };
-        let mut found: Vec<String> = crate::targets::runner_hosts(&hosts, fleet, targets)
+        let mut found: Vec<String> = crate::targets::runner_hosts(Some(&hosts), fleet, targets)
             .filter(|(h, facts)| self.runner_lacks(h, facts).is_none())
             .map(|(h, _)| h.id.clone())
             .collect();
@@ -621,21 +636,30 @@ impl Controller {
         }
         let gone: Vec<String> = self
             .stacks
-            .iter()
-            .filter(|(target, known)| {
+            .keys()
+            .filter(|target| {
                 let name = of_target(target).unwrap_or(target);
-                let kept = known.info.removal == buckle_api::StackRemoval::Keep;
                 // One a newer revision brings back is not gone.
                 self.live
                     .iter()
                     .filter(|l| l.record.id == self.live[ri].record.id || l.record.is_active())
                     .all(|l| l.revision.stack(name).is_none())
-                    && (kept || known.applied.is_none())
             })
-            .map(|(target, _)| target.clone())
+            .cloned()
             .collect();
         for target in gone {
-            self.retire_stack(&target).await;
+            let name = of_target(&target).unwrap_or(&target);
+            let Some(known) = self.stacks.get(&target) else {
+                continue;
+            };
+            let removal = self.removal_of(name, known).await;
+            let kept = removal == buckle_api::StackRemoval::Keep || known.applied.is_none();
+            if let Some(known) = self.stacks.get_mut(&target) {
+                known.info.removal = removal;
+            }
+            if kept {
+                self.retire_stack(&target).await;
+            }
         }
     }
 

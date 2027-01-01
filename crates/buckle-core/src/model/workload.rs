@@ -1,106 +1,14 @@
-//! `workloads/<name>/workload.yaml`: what a cluster target runs (design:
-//! cluster workloads, D4, D5, D5b; resource lists, 2026-11-04). A workload
-//! shares `name`, `description`, `when`, `needs`, `vars`, `health` and
-//! `removal` with a module, but has no tasks, handlers or facts: it is an
-//! ordered list of `resources` (jobs, volumes, variables and the other
-//! cluster entities; on Kubernetes manifests and secrets) applied top to
-//! bottom and removed bottom to top. Its `when` selects over `cluster.*`,
-//! never `host.*`.
+//! Units of the `nomad` and `kubernetes` drivers: an ordered list of
+//! `resources` (jobs, volumes, variables and the other cluster entities; on
+//! Kubernetes manifests and secrets) applied top to bottom and removed
+//! bottom to top.
 
-use super::{ClusterKind, FailureBudget, HealthDecl, Parallelism};
+use super::{
+    ApprovalPolicy, ClusterKind, DriftPolicy, FailureBudget, HealthDecl, Need, Parallelism,
+};
 use crate::Filter;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-
-/// A `needs` entry, as a module, a workload or a stack writes it: a bare
-/// name is the same layer, `module:NAME`, `workload:NAME` and `stack:NAME`
-/// cross the layers (D2), `workload:NAME:CLUSTER` names the workload on one
-/// cluster, and `group:NAME` names every member of a fleet group.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Need {
-    Module(String),
-    Workload(String),
-    /// `workload:NAME:CLUSTER`: the workload's placement on that cluster.
-    Placement {
-        workload: String,
-        cluster: String,
-    },
-    /// `group:NAME`: every target of the group (`fleet.groups`).
-    Group(String),
-    /// `stack:NAME`: a Terraform stack (`stacks/NAME`).
-    Stack(String),
-}
-
-impl Need {
-    /// Parses a `needs` entry written in a file of `layer`.
-    pub fn parse(raw: &str, layer: Layer) -> Need {
-        let raw = raw.trim();
-        if let Some(name) = raw.strip_prefix("module:") {
-            Need::Module(name.trim().to_owned())
-        } else if let Some(name) = raw.strip_prefix("group:") {
-            Need::Group(name.trim().to_owned())
-        } else if let Some(name) = raw.strip_prefix("stack:") {
-            Need::Stack(name.trim().to_owned())
-        } else if let Some(name) = raw.strip_prefix("workload:") {
-            match name.split_once(':') {
-                Some((workload, cluster)) => Need::Placement {
-                    workload: workload.trim().to_owned(),
-                    cluster: cluster.trim().to_owned(),
-                },
-                None => Need::Workload(name.trim().to_owned()),
-            }
-        } else {
-            match layer {
-                Layer::Module => Need::Module(raw.to_owned()),
-                Layer::Workload => Need::Workload(raw.to_owned()),
-                Layer::Stack => Need::Stack(raw.to_owned()),
-            }
-        }
-    }
-
-    /// The needed module's, workload's, group's or stack's name.
-    pub fn name(&self) -> &str {
-        match self {
-            Need::Module(n) | Need::Workload(n) | Need::Group(n) | Need::Stack(n) => n,
-            Need::Placement { workload, .. } => workload,
-        }
-    }
-
-    /// The workload the edge points at, on any cluster or on one.
-    pub fn workload(&self) -> Option<&str> {
-        match self {
-            Need::Workload(w) | Need::Placement { workload: w, .. } => Some(w),
-            Need::Module(_) | Need::Group(_) | Need::Stack(_) => None,
-        }
-    }
-
-    /// `module:NAME`, `workload:NAME`, `workload:NAME:CLUSTER`, `group:NAME`
-    /// or `stack:NAME`: the unambiguous written form.
-    pub fn qualified(&self) -> String {
-        match self {
-            Need::Module(n) => format!("module:{n}"),
-            Need::Workload(n) => format!("workload:{n}"),
-            Need::Placement { workload, cluster } => format!("workload:{workload}:{cluster}"),
-            Need::Group(n) => format!("group:{n}"),
-            Need::Stack(n) => format!("stack:{n}"),
-        }
-    }
-}
-
-impl std::fmt::Display for Need {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.qualified())
-    }
-}
-
-/// The layers of a configuration: modules run on hosts, workloads on
-/// clusters, stacks on runners.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Layer {
-    Module,
-    Workload,
-    Stack,
-}
 
 /// What happens to a workload's objects when it leaves the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -154,7 +62,7 @@ pub enum ResourceKind {
     /// Inline items the executor writes to the cluster's own secret store:
     /// a Nomad variable at the path, or a Kubernetes Secret with the name.
     Secret,
-    /// Plain items, inline or read from files under `files/`, written to a
+    /// Plain items, inline or read from files beside `unit.yaml`, written to a
     /// Nomad variable at the path or a Kubernetes ConfigMap with the name;
     /// jobs read them at run time (`nomadVar`, a mounted ConfigMap).
     Config,
@@ -235,7 +143,7 @@ impl ResourceKind {
         }
     }
 
-    /// Whether the entry names a file under `files/` (as against inline
+    /// Whether the entry names a file beside `unit.yaml` (as against inline
     /// items).
     pub fn is_file(self) -> bool {
         !self.is_items()
@@ -280,7 +188,7 @@ impl std::fmt::Display for ResourceKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceEntry {
     pub kind: ResourceKind,
-    /// The spec under `files/` for file-backed kinds.
+    /// The spec beside `unit.yaml` for file-backed kinds.
     pub file: Option<String>,
     /// A secret's or config's name (a Nomad variable path, a Kubernetes
     /// Secret or ConfigMap name), or a policy's name (defaults to the file
@@ -700,275 +608,65 @@ pub struct DispatchSpec {
     pub payload: Option<String>,
 }
 
-/// `workload.yaml`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "RawWorkload")]
+/// The `unit.yaml` of a `nomad` or `kubernetes` unit.
+#[derive(Debug, Clone, Serialize)]
 pub struct WorkloadConfig {
+    /// The driver it is a unit of.
+    pub kind: ClusterKind,
+    /// The unit's id.
     pub name: String,
-    #[serde(default)]
     pub description: String,
-    /// Selects the cluster targets this workload applies to, over `cluster.*`.
-    /// Absent means every cluster.
-    #[serde(default)]
+    pub labels: IndexMap<String, serde_yaml::Value>,
+    /// Selects among its driver's targets. Absent means every one.
     pub when: Option<Filter>,
-    /// Workloads (bare, `workload:NAME`, or `workload:NAME:CLUSTER` for the
-    /// one on another cluster), modules (`module:NAME`) and groups
-    /// (`group:NAME`) that must apply before this one.
-    #[serde(default)]
-    pub needs: Vec<String>,
+    /// Units and groups that must apply before this one.
+    pub needs: Vec<Need>,
+    /// Defaults; fleet vars override. On Nomad they become the job's HCL2
+    /// variables.
+    pub vars: IndexMap<String, serde_yaml::Value>,
+    /// When a plan waits for an operator; the stricter of this and the
+    /// phase's holds.
+    pub approval: Option<ApprovalPolicy>,
     /// How many placements of this workload a rollout changes at once,
     /// across every phase. Absent: only the phase's `parallel` limits them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel: Option<Parallelism>,
     /// Failed placements of this workload a rollout tolerates before it
     /// starts no further one and holds what needs them. Absent: none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_failures: Option<FailureBudget>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    /// Labels of the workload's placements (`workload.labels.*` in phase
-    /// selectors and groups): scalars, kept in the repository only.
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
-    pub labels: IndexMap<String, serde_yaml::Value>,
-    /// Defaults; fleet vars override. On Nomad they become the job's HCL2
-    /// variables.
-    #[serde(default)]
-    pub vars: IndexMap<String, serde_yaml::Value>,
+    /// How long a rollout watches the placement after a run that changed
+    /// this workload (else one health reading).
+    #[serde(with = "humantime_serde")]
+    pub bake: Option<std::time::Duration>,
+    pub drift: Option<DriftPolicy>,
+    /// Extra checks beside the implicit ones (each job's deployment and
+    /// allocations; a Deployment's rollout and pods).
+    pub health: Vec<HealthDecl>,
+    pub removal: WorkloadRemoval,
     /// Files passed to every job as string variables, by variable name.
-    #[serde(default)]
     pub files: IndexMap<String, String>,
     /// The objects the workload consists of, in the order they apply.
-    #[serde(default)]
     pub resources: Vec<ResourceEntry>,
     /// The namespace the workload's entities live in; created if missing.
     /// On Nomad it is the namespace of the variables (and of a job whose
     /// spec names none); on Kubernetes the one objects without a namespace
     /// land in. Absent: the scheduler's default namespace.
-    #[serde(default)]
     pub namespace: Option<String>,
-    /// Extra checks beside the implicit ones (each job's deployment and
-    /// allocations; a Deployment's rollout and pods).
-    #[serde(default)]
-    pub health: Vec<HealthDecl>,
-    /// How long a rollout watches the placement after a run that changed
-    /// this workload (else one health reading).
-    #[serde(default, with = "humantime_serde")]
-    pub bake: Option<std::time::Duration>,
-    /// How long an apply waits on the scheduler; absent: the executor's
+    /// How long an apply waits on the scheduler; absent: the driver's
     /// defaults.
-    #[serde(default)]
     pub timeouts: WorkloadTimeouts,
     /// Entries (by file or secret name) whose change restarts the jobs even
     /// when their specs did not change.
-    #[serde(default)]
     pub restart_on: Vec<String>,
-    #[serde(default)]
-    pub removal: WorkloadRemoval,
     /// Extra actions beside the implicit ones (Restart, Stop and Roll back
-    /// on every job), in a host module's shape; their kinds are the
-    /// workload action kinds (`dispatch`).
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    /// on every job), in a host unit's shape; their kinds are the workload
+    /// action kinds (`dispatch`).
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub actions: IndexMap<String, super::ActionDecl>,
-    /// The former per-kind keys the file used (`job`, `volumes`, …), for the
-    /// deprecation warning. They are folded into `resources`.
-    #[serde(skip)]
-    pub legacy_keys: Vec<&'static str>,
-}
-
-/// `workload.yaml` as written, with the per-kind keys of the first schema
-/// (`job`, `volumes`, `variables`, `policies`, `namespaces`, `node_pools`,
-/// `manifests`, `secrets`) accepted for one release and folded into
-/// `resources` in the order the executor used to apply them.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawWorkload {
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    when: Option<Filter>,
-    #[serde(default)]
-    needs: Vec<String>,
-    #[serde(default)]
-    parallel: Option<Parallelism>,
-    #[serde(default)]
-    max_failures: Option<FailureBudget>,
-    #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default)]
-    labels: IndexMap<String, serde_yaml::Value>,
-    #[serde(default)]
-    vars: IndexMap<String, serde_yaml::Value>,
-    #[serde(default)]
-    files: IndexMap<String, String>,
-    #[serde(default)]
-    resources: Vec<ResourceEntry>,
-    #[serde(default)]
-    namespace: Option<String>,
-    #[serde(default)]
-    health: Vec<HealthDecl>,
-    #[serde(default, with = "humantime_serde")]
-    bake: Option<std::time::Duration>,
-    #[serde(default)]
-    timeouts: WorkloadTimeouts,
-    #[serde(default)]
-    restart_on: Vec<String>,
-    #[serde(default)]
-    removal: WorkloadRemoval,
-    #[serde(default)]
-    actions: IndexMap<String, super::ActionDecl>,
-
-    // ---- the first schema's keys
-    #[serde(default)]
-    job: Option<LegacyJob>,
-    #[serde(default)]
-    volumes: Vec<String>,
-    #[serde(default)]
-    variables: IndexMap<String, Items>,
-    #[serde(default)]
-    policies: Vec<LegacyPolicy>,
-    #[serde(default)]
-    namespaces: Vec<String>,
-    #[serde(default)]
-    node_pools: Vec<String>,
-    #[serde(default)]
-    manifests: Vec<String>,
-    #[serde(default)]
-    secrets: IndexMap<String, Items>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum LegacyJob {
-    File(String),
-    Full {
-        file: String,
-        #[serde(default)]
-        ignore: Vec<String>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum LegacyPolicy {
-    File(String),
-    Full {
-        file: String,
-        #[serde(default)]
-        attach: Option<PolicyAttach>,
-    },
-}
-
-impl TryFrom<RawWorkload> for WorkloadConfig {
-    type Error = String;
-
-    fn try_from(raw: RawWorkload) -> Result<Self, String> {
-        let mut legacy_keys = Vec::new();
-        let mut resources = Vec::new();
-        let mut legacy = |key: &'static str, entries: Vec<ResourceEntry>| {
-            if !entries.is_empty() {
-                legacy_keys.push(key);
-                resources.extend(entries);
-            }
-        };
-        let files = |kind: ResourceKind, files: Vec<String>| -> Vec<ResourceEntry> {
-            files
-                .into_iter()
-                .map(|f| ResourceEntry::of(kind, f))
-                .collect()
-        };
-        // The order the first executor applied the keys in.
-        legacy("namespaces", files(ResourceKind::Namespace, raw.namespaces));
-        legacy("node_pools", files(ResourceKind::NodePool, raw.node_pools));
-        legacy("volumes", files(ResourceKind::Volume, raw.volumes));
-        legacy(
-            "variables",
-            raw.variables
-                .into_iter()
-                .map(|(path, items)| ResourceEntry::secret(path, items))
-                .collect(),
-        );
-        legacy(
-            "policies",
-            raw.policies
-                .into_iter()
-                .map(|p| match p {
-                    LegacyPolicy::File(file) => ResourceEntry::of(ResourceKind::Policy, file),
-                    LegacyPolicy::Full { file, attach } => ResourceEntry {
-                        attach,
-                        ..ResourceEntry::of(ResourceKind::Policy, file)
-                    },
-                })
-                .collect(),
-        );
-        legacy(
-            "job",
-            raw.job
-                .into_iter()
-                .map(|j| match j {
-                    LegacyJob::File(file) => ResourceEntry::of(ResourceKind::Job, file),
-                    LegacyJob::Full { file, ignore } => ResourceEntry {
-                        ignore,
-                        ..ResourceEntry::of(ResourceKind::Job, file)
-                    },
-                })
-                .collect(),
-        );
-        legacy(
-            "secrets",
-            raw.secrets
-                .into_iter()
-                .map(|(name, items)| ResourceEntry::secret(name, items))
-                .collect(),
-        );
-        legacy("manifests", files(ResourceKind::Manifest, raw.manifests));
-        resources.extend(raw.resources);
-        Ok(WorkloadConfig {
-            name: raw.name,
-            description: raw.description,
-            when: raw.when,
-            needs: raw.needs,
-            parallel: raw.parallel,
-            max_failures: raw.max_failures,
-            tags: raw.tags,
-            labels: raw.labels,
-            vars: raw.vars,
-            files: raw.files,
-            resources,
-            namespace: raw.namespace,
-            health: raw.health,
-            bake: raw.bake,
-            timeouts: raw.timeouts,
-            restart_on: raw.restart_on,
-            removal: raw.removal,
-            actions: raw.actions,
-            legacy_keys,
-        })
-    }
 }
 
 impl WorkloadConfig {
-    /// The placement labels as selector values (`workload.labels.*`).
-    pub fn selector_labels(&self) -> crate::selectors::Labels {
-        self.labels
-            .iter()
-            .filter_map(|(k, v)| Some((k.clone(), serde_json::to_value(v).ok()?)))
-            .collect()
-    }
-
-    pub fn parse(yaml: &str) -> crate::Result<Self> {
-        use crate::error::HumanizableResult;
-        serde_yaml::from_str(yaml).to_human_error()
-    }
-
-    /// The `needs` edges, parsed.
-    pub fn needs(&self) -> Vec<Need> {
-        self.needs
-            .iter()
-            .map(|n| Need::parse(n, Layer::Workload))
-            .collect()
-    }
-
     /// The actions the workload offers without declaring them: none for a
     /// workload without a job.
     pub fn implicit_actions(&self) -> &'static [ImplicitAction] {
@@ -996,33 +694,7 @@ impl WorkloadConfig {
         self.resources.iter().map(ResourceEntry::id).collect()
     }
 
-    /// Which scheduler the workload's resources belong to: `Some(kind)` when
-    /// one of them belongs to one scheduler only, `None` when none does (an
-    /// empty workload, or secrets alone, which either applies) or they mix
-    /// the two (validation rejects that).
-    pub fn cluster_kind(&self) -> Option<ClusterKind> {
-        match (self.uses_nomad_keys(), self.uses_kubernetes_keys()) {
-            (true, false) => Some(ClusterKind::Nomad),
-            (false, true) => Some(ClusterKind::Kubernetes),
-            _ => None,
-        }
-    }
-
-    /// Whether the workload lists a resource only Nomad has.
-    pub fn uses_nomad_keys(&self) -> bool {
-        self.resources
-            .iter()
-            .any(|r| r.kind.scheduler() == Some(ClusterKind::Nomad))
-    }
-
-    /// Whether the workload lists a resource only Kubernetes has.
-    pub fn uses_kubernetes_keys(&self) -> bool {
-        self.resources
-            .iter()
-            .any(|r| r.kind.scheduler() == Some(ClusterKind::Kubernetes))
-    }
-
-    /// Every file under `files/` the workload references, with the kind that
+    /// Every file beside `unit.yaml` the workload references, with the kind that
     /// names it.
     pub fn referenced_files(&self) -> Vec<(ResourceKind, &str)> {
         let mut out: Vec<(ResourceKind, &str)> = Vec::new();
@@ -1095,39 +767,47 @@ impl WorkloadConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Driver;
     use rstest::rstest;
     use std::time::Duration;
 
-    const NOMAD: &str = r#"
-name: atuin
-description: Atuin shell-history sync server.
-when: 'cluster.groups contains "home-cluster"'
-needs: [postgresql, module:nomad]
+    fn nomad(yaml: &str) -> crate::Result<WorkloadConfig> {
+        WorkloadConfig::parse(ClusterKind::Nomad, "w", yaml)
+    }
+
+    fn kubernetes(yaml: &str) -> crate::Result<WorkloadConfig> {
+        WorkloadConfig::parse(ClusterKind::Kubernetes, "w", yaml)
+    }
+
+    const NOMAD: &str = r#"description: Atuin shell-history sync server.
+when: 'target.groups contains "home-cluster"'
+needs: [nomad/postgresql, host/nomad]
 vars:
   atuin_version: "18.6.1"
-resources:
-  - secret: nomad/jobs/atuin
-    items:
-      DATABASE_URL: 'postgres://atuin:{{ secrets.ATUIN_DB_PASSWORD }}@db/atuin'
-      ATUIN_OPEN_REGISTRATION: "false"
-  - { file: atuin.policy.hcl, attach: { job: atuin } }
-  - anonymous.policy.hcl
-  - { file: atuin.nomad.hcl, live_vars: [atuin_version], ignore: ['Meta[autoupdate.*]'], files: { config: config.toml } }
-  - atuin-backup.job.hcl
 health:
   - name: api
     http: { url: 'http://atuin.example/', expect: { status: 200 } }
     required: false
+spec:
+  resources:
+    - secret: nomad/jobs/atuin
+      items:
+        DATABASE_URL: 'postgres://atuin:{{ secrets.ATUIN_DB_PASSWORD }}@db/atuin'
+        ATUIN_OPEN_REGISTRATION: "false"
+    - { file: atuin.policy.hcl, attach: { job: atuin } }
+    - anonymous.policy.hcl
+    - { file: atuin.nomad.hcl, live_vars: [atuin_version], ignore: ['Meta[autoupdate.*]'], files: { config: config.toml } }
+    - atuin-backup.job.hcl
 "#;
 
     #[test]
     fn a_nomad_workload_parses_in_list_order() {
-        let w = WorkloadConfig::parse(NOMAD).expect("workload parses");
+        let w = nomad(NOMAD).expect("workload parses");
         assert_eq!(
-            w.needs(),
+            w.needs,
             vec![
-                Need::Workload("postgresql".into()),
-                Need::Module("nomad".into())
+                Need::unit(Driver::Nomad, "postgresql"),
+                Need::unit(Driver::Host, "nomad")
             ]
         );
         let kinds: Vec<ResourceKind> = w.resources.iter().map(|r| r.kind).collect();
@@ -1150,11 +830,9 @@ health:
         assert_eq!(job.ignore, vec!["Meta[autoupdate.*]"]);
         assert_eq!(job.files["config"], "config.toml");
         assert_eq!(w.jobs().count(), 2);
-        assert_eq!(w.cluster_kind(), Some(ClusterKind::Nomad));
         assert_eq!(w.health[0].display_name(), "api");
         assert!(!w.health[0].required);
         assert_eq!(w.removal, WorkloadRemoval::Stop);
-        assert!(w.legacy_keys.is_empty());
         let files: Vec<&str> = w.referenced_files().into_iter().map(|(_, f)| f).collect();
         assert_eq!(
             files,
@@ -1176,18 +854,16 @@ health:
 
     #[test]
     fn a_kubernetes_workload_parses() {
-        let w = WorkloadConfig::parse(
-            r#"
-name: grafana
-when: 'cluster.kind == "kubernetes"'
-namespace: monitoring
-resources:
-  - secret: grafana-admin
-    type: Opaque
-    items: { admin-password: '{{ secrets.GRAFANA_ADMIN_PASSWORD }}' }
-  - grafana.yaml.j2
-  - { file: web.json, ignore: [spec.replicas] }
-removal: purge
+        let w = kubernetes(
+            r#"removal: purge
+spec:
+  namespace: monitoring
+  resources:
+    - secret: grafana-admin
+      type: Opaque
+      items: { admin-password: '{{ secrets.GRAFANA_ADMIN_PASSWORD }}' }
+    - grafana.yaml.j2
+    - { file: web.json, ignore: [spec.replicas] }
 "#,
         )
         .unwrap();
@@ -1201,40 +877,13 @@ removal: purge
             ]
         );
         assert_eq!(w.resources[0].secret_type.as_deref(), Some("Opaque"));
-        assert_eq!(w.cluster_kind(), Some(ClusterKind::Kubernetes));
         assert_eq!(w.removal, WorkloadRemoval::Purge);
     }
 
     #[test]
-    fn the_first_schemas_keys_fold_into_resources_in_the_old_apply_order() {
-        let w = WorkloadConfig::parse(
-            "name: paste\njob: { file: paste.nomad.hcl, ignore: ['Meta[autoupdate.*]'] }\nvolumes: [paste.volume.hcl]\nvariables:\n  nomad/jobs/paste: { A: '1' }\npolicies:\n  - { file: paste.policy.hcl, attach: { job: paste } }\nnamespaces: [apps.namespace.hcl]\nresources:\n  - { type: quota, file: team.quota.hcl }\n",
-        )
-        .unwrap();
-        let described: Vec<String> = w.resources.iter().map(ResourceEntry::describe).collect();
-        assert_eq!(
-            described,
-            vec![
-                "namespace apps.namespace.hcl",
-                "volume paste.volume.hcl",
-                "secret nomad/jobs/paste",
-                "policy paste.policy.hcl",
-                "job paste.nomad.hcl",
-                "quota team.quota.hcl",
-            ]
-        );
-        assert_eq!(w.resources[4].ignore, vec!["Meta[autoupdate.*]"]);
-        assert_eq!(w.resources[3].attach.as_ref().unwrap().job, "paste");
-        assert_eq!(
-            w.legacy_keys,
-            vec!["namespaces", "volumes", "variables", "policies", "job"]
-        );
-    }
-
-    #[test]
     fn an_entity_only_workload_parses_with_explicit_kinds() {
-        let w = WorkloadConfig::parse(
-            "name: platform\nresources:\n  - team-a.namespace.hcl\n  - pis.pool.hcl\n  - { kind: quota, file: team-a.hcl }\nremoval: keep\n",
+        let w = nomad(
+            "removal: keep\nspec:\n  resources:\n    - team-a.namespace.hcl\n    - pis.pool.hcl\n    - { kind: quota, file: team-a.hcl }\n",
         )
         .unwrap();
         let kinds: Vec<ResourceKind> = w.resources.iter().map(|r| r.kind).collect();
@@ -1249,27 +898,25 @@ removal: purge
         assert_eq!(w.removal, WorkloadRemoval::Keep);
     }
 
-    #[test]
-    fn mixed_or_empty_workloads_have_no_single_kind() {
-        let mixed = WorkloadConfig::parse("name: x\nresources: [x.nomad.hcl, x.yaml]\n").unwrap();
-        assert_eq!(mixed.cluster_kind(), None);
-        assert!(mixed.uses_nomad_keys() && mixed.uses_kubernetes_keys());
-        let empty = WorkloadConfig::parse("name: x\n").unwrap();
-        assert_eq!(empty.cluster_kind(), None);
-        assert!(empty.resources.is_empty());
-        // Secrets are written to either scheduler's store.
-        let secrets =
-            WorkloadConfig::parse("name: x\nresources: [{ secret: s, items: { a: b } }]\n")
-                .unwrap();
-        assert_eq!(secrets.cluster_kind(), None);
-        assert!(!secrets.uses_nomad_keys() && !secrets.uses_kubernetes_keys());
-        assert_eq!(secrets.resources[0].kind, ResourceKind::Secret);
+    #[rstest]
+    #[case::nothing(ClusterKind::Nomad, "", true)]
+    #[case::a_secret_on_either(ClusterKind::Kubernetes, "{ secret: s, items: { a: b } }", true)]
+    #[case::a_job(ClusterKind::Nomad, "x.nomad.hcl", true)]
+    #[case::a_job_on_kubernetes(ClusterKind::Kubernetes, "x.nomad.hcl", false)]
+    #[case::a_manifest_on_nomad(ClusterKind::Nomad, "x.yaml", false)]
+    fn a_unit_lists_only_what_its_driver_applies(
+        #[case] kind: ClusterKind,
+        #[case] resource: &str,
+        #[case] valid: bool,
+    ) {
+        let yaml = format!("spec:\n  resources: [{resource}]\n");
+        assert_eq!(WorkloadConfig::parse(kind, "w", &yaml).is_ok(), valid);
     }
 
     #[test]
     fn a_config_lists_its_files_as_items_and_may_share_a_secrets_name() {
-        let w = WorkloadConfig::parse(
-            "name: x\nresources:\n  - { secret: nomad/jobs/x, items: { token: '{{ secrets.T }}' } }\n  - { config: nomad/jobs/x, files: [config.yaml, extra.toml.j2], items: { mode: fast } }\n  - { config: other, files: { app.conf: app.conf.j2 } }\n  - x.nomad.hcl\n",
+        let w = nomad(
+            "spec:\n  resources:\n    - { secret: nomad/jobs/x, items: { token: '{{ secrets.T }}' } }\n    - { config: nomad/jobs/x, files: [config.yaml, extra.toml.j2], items: { mode: fast } }\n    - { config: other, files: { app.conf: app.conf.j2 } }\n    - x.nomad.hcl\n",
         )
         .unwrap();
         let config = &w.resources[1];
@@ -1284,7 +931,6 @@ removal: purge
         assert_eq!(w.resources[2].files["app.conf"], "app.conf.j2");
         assert!(w.duplicates().is_empty());
         assert!(w.item_collisions().is_empty());
-        assert_eq!(w.cluster_kind(), Some(ClusterKind::Nomad));
         let files: Vec<(ResourceKind, &str)> = w.referenced_files();
         assert!(files.contains(&(ResourceKind::Config, "config.yaml")));
         assert!(files.contains(&(ResourceKind::Config, "app.conf.j2")));
@@ -1292,14 +938,12 @@ removal: purge
         // Serialising keeps the entry a config.
         let yaml = serde_yaml::to_string(&w).unwrap();
         assert!(yaml.contains("config: nomad/jobs/x"), "{yaml}");
-        let again = WorkloadConfig::parse(&yaml).unwrap();
-        assert_eq!(again.resources, w.resources);
     }
 
     #[test]
     fn an_item_set_twice_within_one_config_is_a_collision() {
-        let w = WorkloadConfig::parse(
-            "name: x\nresources:\n  - { config: c, files: [a.yaml] }\n  - { config: c, items: { a.yaml: text } }\n  - { secret: c, items: { a.yaml: 's' } }\n",
+        let w = nomad(
+            "spec:\n  resources:\n    - { config: c, files: [a.yaml] }\n    - { config: c, items: { a.yaml: text } }\n    - { secret: c, items: { a.yaml: 's' } }\n",
         )
         .unwrap();
         assert_eq!(
@@ -1310,9 +954,7 @@ removal: purge
 
     #[test]
     fn ordering_and_duplicates_are_pointed_out() {
-        let w =
-            WorkloadConfig::parse("name: x\nresources: [x.nomad.hcl, x.volume.hcl, x.nomad.hcl]\n")
-                .unwrap();
+        let w = nomad("spec:\n  resources: [x.nomad.hcl, x.volume.hcl, x.nomad.hcl]\n").unwrap();
         let problem = w.ordering_problem().unwrap();
         assert!(
             problem.contains("job x.nomad.hcl before volume x.volume.hcl"),
@@ -1320,99 +962,91 @@ removal: purge
         );
         assert_eq!(w.duplicates(), vec!["job x.nomad.hcl"]);
         // A policy attached to a job may follow it.
-        let w = WorkloadConfig::parse("name: x\nresources: [x.volume.hcl, x.nomad.hcl]\n").unwrap();
+        let w = nomad("spec:\n  resources: [x.volume.hcl, x.nomad.hcl]\n").unwrap();
         assert!(w.ordering_problem().is_none());
     }
 
     #[rstest]
-    #[case::tasks("name: x\ntasks: []\n", "unknown field")]
-    #[case::handlers("name: x\nhandlers: {}\n", "unknown field")]
-    #[case::facts("name: x\nfacts: { provides: [a] }\n", "unknown field")]
-    #[case::removal("name: x\nremoval: delete\n", "unknown variant")]
-    #[case::unknown_suffix("name: x\nresources: [x.hcl]\n", "does not say what it is")]
+    #[case::tasks("spec:\n  tasks: []\n", "unknown field")]
+    #[case::handlers("spec:\n  handlers: {}\n", "unknown field")]
+    #[case::facts("spec:\n  facts: { provides: [a] }\n", "unknown field")]
+    #[case::removal("removal: delete\n", "unknown variant")]
+    #[case::unknown_suffix("spec:\n  resources: [x.hcl]\n", "does not say what it is")]
     #[case::unknown_kind(
-        "name: x\nresources: [{ kind: deployment, file: x.yaml }]\n",
+        "spec:\n  resources: [{ kind: deployment, file: x.yaml }]\n",
         "not a resource kind"
     )]
     #[case::attach_on_a_job(
-        "name: x\nresources: [{ file: x.nomad.hcl, attach: { job: a } }]\n",
+        "spec:\n  resources: [{ file: x.nomad.hcl, attach: { job: a } }]\n",
         "does not apply to a job"
     )]
     #[case::job_files_as_a_list(
-        "name: x\nresources: [{ file: x.nomad.hcl, files: [config.yaml] }]\n",
+        "spec:\n  resources: [{ file: x.nomad.hcl, files: [config.yaml] }]\n",
         "map variable names to files"
     )]
-    #[case::config_and_secret("name: x\nresources: [{ config: c, secret: s }]\n", "not both")]
+    #[case::config_and_secret("spec:\n  resources: [{ config: c, secret: s }]\n", "not both")]
     #[case::config_item_twice(
-        "name: x\nresources: [{ config: c, files: [a.yaml], items: { a.yaml: x } }]\n",
+        "spec:\n  resources: [{ config: c, files: [a.yaml], items: { a.yaml: x } }]\n",
         "both in `items` and in `files`"
     )]
     #[case::config_with_a_file(
-        "name: x\nresources: [{ config: c, file: a.yaml }]\n",
+        "spec:\n  resources: [{ config: c, file: a.yaml }]\n",
         "not one and another"
     )]
     #[case::files_on_a_volume(
-        "name: x\nresources: [{ file: x.volume.hcl, files: { a: a.yaml } }]\n",
+        "spec:\n  resources: [{ file: x.volume.hcl, files: { a: a.yaml } }]\n",
         "does not apply to a volume"
     )]
     #[case::live_vars_on_a_volume(
-        "name: x\nresources: [{ file: x.volume.hcl, live_vars: [v] }]\n",
+        "spec:\n  resources: [{ file: x.volume.hcl, live_vars: [v] }]\n",
         "does not apply to a volume"
     )]
     #[case::ignore_on_a_volume(
-        "name: x\nresources: [{ file: x.volume.hcl, ignore: [Name] }]\n",
+        "spec:\n  resources: [{ file: x.volume.hcl, ignore: [Name] }]\n",
         "does not apply to a volume"
     )]
     #[case::items_on_a_file(
-        "name: x\nresources: [{ file: x.nomad.hcl, items: { a: b } }]\n",
+        "spec:\n  resources: [{ file: x.nomad.hcl, items: { a: b } }]\n",
         "does not apply to a job"
     )]
-    #[case::nothing_named("name: x\nresources: [{ kind: job }]\n", "names its `file`")]
+    #[case::nothing_named("spec:\n  resources: [{ kind: job }]\n", "names its `file`")]
     #[case::two_things(
-        "name: x\nresources: [{ file: x.nomad.hcl, secret: p }]\n",
+        "spec:\n  resources: [{ file: x.nomad.hcl, secret: p }]\n",
         "not one and another"
     )]
     #[case::empty_map(
-        "name: x\nresources: [{ ignore: [a] }]\n",
+        "spec:\n  resources: [{ ignore: [a] }]\n",
         "names a `file`, a `secret` or a `config`"
     )]
-    #[case::legacy_policy_without_file("name: x\npolicies: [{ attach: { job: a } }]\n", "")]
+    #[case::key_of_2x("policies: [x.policy.hcl]\n", "under `spec.resources`")]
+    #[case::spec_key_at_the_top("resources: [x.nomad.hcl]\n", "goes under `spec`")]
     fn bad_workloads_are_rejected(#[case] yaml: &str, #[case] needle: &str) {
-        let err = WorkloadConfig::parse(yaml).expect_err(yaml);
+        let err = nomad(yaml).expect_err(yaml);
         let text = format!("{} {}", err.message(), err.description());
         assert!(text.contains(needle), "{yaml}: {text}");
-    }
-
-    #[test]
-    fn workloads_round_trip_through_serde() {
-        let w = WorkloadConfig::parse(NOMAD).unwrap();
-        let yaml = serde_yaml::to_string(&w).unwrap();
-        let again = WorkloadConfig::parse(&yaml).unwrap();
-        assert_eq!(again.resources, w.resources);
-        assert_eq!(again.needs(), w.needs());
     }
 
     #[rstest]
     #[case::absent("", WorkloadTimeouts::default())]
     #[case::placement(
-        "timeouts: { placement: 10m }\n",
+        "timeouts: { placement: 10m }",
         WorkloadTimeouts { placement: Some(Duration::from_secs(600)), rollout: None }
     )]
     #[case::both(
-        "timeouts: { placement: 30s, rollout: 2h }\n",
+        "timeouts: { placement: 30s, rollout: 2h }",
         WorkloadTimeouts {
             placement: Some(Duration::from_secs(30)),
             rollout: Some(Duration::from_secs(7200)),
         }
     )]
     fn timeouts_are_optional_durations(#[case] yaml: &str, #[case] expected: WorkloadTimeouts) {
-        let w = WorkloadConfig::parse(&format!("name: paste\n{yaml}")).unwrap();
+        let w = nomad(&format!("spec: {{ {yaml} }}")).unwrap();
         assert_eq!(w.timeouts, expected);
     }
 
     #[test]
     fn unknown_timeouts_are_refused() {
-        assert!(WorkloadConfig::parse("name: paste\ntimeouts: { plaecment: 10m }\n").is_err());
+        assert!(nomad("spec: { timeouts: { plaecment: 10m } }").is_err());
     }
 
     #[rstest]
@@ -1426,25 +1060,5 @@ removal: purge
     #[case("config.toml", None)]
     fn kinds_come_from_file_suffixes(#[case] file: &str, #[case] kind: Option<ResourceKind>) {
         assert_eq!(ResourceKind::from_file(file), kind);
-    }
-
-    #[rstest]
-    #[case("nomad", Layer::Workload, Need::Workload("nomad".into()))]
-    #[case("module:nomad", Layer::Workload, Need::Module("nomad".into()))]
-    #[case("workload: postgresql", Layer::Module, Need::Workload("postgresql".into()))]
-    #[case("docker", Layer::Module, Need::Module("docker".into()))]
-    #[case("dns", Layer::Stack, Need::Stack("dns".into()))]
-    #[case("stack: dns", Layer::Workload, Need::Stack("dns".into()))]
-    #[case("group:k3s-servers", Layer::Module, Need::Group("k3s-servers".into()))]
-    #[case("group: k3s-servers", Layer::Workload, Need::Group("k3s-servers".into()))]
-    #[case(
-        "workload:vault:nomad",
-        Layer::Module,
-        Need::Placement { workload: "vault".into(), cluster: "nomad".into() }
-    )]
-    fn needs_resolve_their_layer(#[case] raw: &str, #[case] layer: Layer, #[case] expected: Need) {
-        let need = Need::parse(raw, layer);
-        assert_eq!(need, expected);
-        assert_eq!(Need::parse(&need.qualified(), layer), expected);
     }
 }

@@ -983,7 +983,7 @@ fn stands(h: &RolloutHost, reach: Reach, target: Option<&HostSummary>) -> (Statu
         Reach::Applied => say(
             State::Working,
             "applied",
-            Some("still on other modules".into()),
+            Some("still on other units".into()),
         ),
         Reach::Applying => say(State::Working, "applying", None),
         Reach::Failed if h.needs_attention => say(
@@ -1057,7 +1057,7 @@ mod tests {
                 "modules": [{
                     "module": "web", "hosts": names,
                     "steps": [{
-                        "task": "conf", "kind": "file.template", "key": "/etc/«fact:host.id».conf",
+                        "task": "conf", "kind": "file.template", "key": "/etc/«fact:target.id».conf",
                         "variants": [{"hosts": names, "value": {
                             "kind": "file.template", "key": "/etc/web.conf", "outcome": "change",
                             "diff": "create", "summary": "create /etc/web.conf",
@@ -1067,7 +1067,7 @@ mod tests {
                         "handler": "restart", "kind": "systemd.restart", "summary": "restart web",
                     }}],
                 }, {"module": "idle", "hosts": names, "steps": []}],
-                "facts": [{"path": "host.id", "distinct": 2, "samples": [],
+                "facts": [{"path": "target.id", "distinct": 2, "samples": [],
                     "values": names.iter().map(|n| (*n, *n)).collect::<BTreeMap<_, _>>()}],
             },
         }))
@@ -1123,13 +1123,13 @@ mod tests {
                 (State::Working, "Applying on b", 1),
             ),
             (
-                "applied where the target is on another module",
+                "applied where the target is on another unit",
                 &[("a", "home", "applying"), ("b", "home", "pending")],
                 &[("a", "applied", "changed")],
                 (State::Working, "Applied on 1 of 2", 1),
             ),
             (
-                "not reached on a target that is on another module",
+                "not reached on a target that is on another unit",
                 &[("a", "home", "applying")],
                 &[("a", "pending", "pending")],
                 (State::Waiting, "Not started", 0),
@@ -1255,7 +1255,7 @@ mod tests {
         grafana.state = HostRolloutState::Pending;
         grafana.waiting = Some(buckle_api::RolloutWait {
             kind: buckle_api::RolloutWaitKind::Needs,
-            reason: "needs module:web".into(),
+            reason: "needs host/web".into(),
         });
         let mut leaving = grafana.clone();
         leaving.workload = Some("grey".into());
@@ -1263,7 +1263,7 @@ mod tests {
         d.phases[0].hosts.extend([grafana, leaving]);
         let got = areas(&d, &Runs::new(), &[]);
         let grafana = got.get("grafana").unwrap();
-        assert_eq!(grafana.unplanned.as_deref(), Some("needs module:web"));
+        assert_eq!(grafana.unplanned.as_deref(), Some("needs host/web"));
         assert!(got.get("grey").unwrap().summary.contains("removes"));
     }
 
@@ -1356,7 +1356,7 @@ mod tests {
         let mut plan = rollout(&[("a", "home", "planned")]).fleet.unwrap();
         plan.warnings = [
             "web/command.run[x] always runs",
-            "Changing file.template[/etc/«fact:host.id».conf] restarts it",
+            "Changing file.template[/etc/«fact:target.id».conf] restarts it",
             "webhook/command.run[x] always runs",
         ]
         .into_iter()

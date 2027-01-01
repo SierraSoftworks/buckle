@@ -114,7 +114,7 @@ pub struct ClusterTrust {
     pub cluster: String,
     /// The cluster's member hosts: who may drain their own node.
     pub nodes: Option<buckle_core::Filter>,
-    /// Who may read and deploy (defaults to `nodes`): a trust selector.
+    /// Who may read and deploy: a trust selector.
     pub executors: Option<buckle_core::Filter>,
     /// Whether this is a scoped target on a shared cluster. Managing the
     /// cluster's ACLs belongs to the cluster itself, never to a part of it.
@@ -127,13 +127,13 @@ pub struct ClusterTrust {
 impl ClusterTrust {
     /// Why the host may not have a `purpose` credential, or `Ok`. `ctx` is
     /// the host's selector context, which decides whether it is a node;
-    /// `trusted` its trust context ([`crate::fleet::trust_context`]), which
-    /// decides whether it is an executor: what its agent reports plays no
-    /// part in that.
+    /// `trusted` who it is to trust decisions
+    /// ([`crate::fleet::trust_context`]), which decides whether it is an
+    /// executor: what its agent reports plays no part in that.
     pub fn authorise(
         &self,
         ctx: &buckle_core::selectors::HostContext,
-        trusted: &buckle_core::selectors::HostContext,
+        trusted: &buckle_core::selectors::PluginIdentity,
         purpose: Purpose,
     ) -> std::result::Result<(), String> {
         if !self.buckle_jwt {
@@ -154,17 +154,20 @@ impl ClusterTrust {
                 self.target, self.cluster
             ));
         }
-        let (selector, ctx, role) = match purpose {
-            Purpose::Drain => (self.nodes.as_ref(), ctx, "a node of"),
+        let (matches, role) = match purpose {
+            Purpose::Drain => (
+                self.nodes.as_ref().is_some_and(|f| ctx.matches(f)),
+                "a node of",
+            ),
             Purpose::Read | Purpose::Deploy | Purpose::Acl | Purpose::Node => (
-                self.executors.as_ref().or(self.nodes.as_ref()),
-                trusted,
+                self.executors.as_ref().is_some_and(|f| trusted.matches(f)),
                 "an executor for",
             ),
         };
-        match selector {
-            Some(f) if ctx.matches(f) => Ok(()),
-            _ => Err(format!("{} is not {role} {}", ctx.host.id, self.target)),
+        if matches {
+            Ok(())
+        } else {
+            Err(format!("{} is not {role} {}", ctx.host.id, self.target))
         }
     }
 
@@ -482,6 +485,7 @@ impl Issuer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use buckle_core::selectors::PluginIdentity;
     use rstest::rstest;
 
     fn config() -> IdentityConfig {
@@ -648,8 +652,15 @@ mod tests {
         })
     }
 
-    const NODES: &str = r#"host.id startswith "pi-""#;
-    const SERVERS: &str = r#"host.id == "pi-1""#;
+    fn plugin(host: &str) -> PluginIdentity {
+        PluginIdentity {
+            host: Some(host.into()),
+            ..Default::default()
+        }
+    }
+
+    const NODES: &str = r#"target.id startswith "pi-""#;
+    const SERVERS: &str = r#"plugin.host == "pi-1""#;
 
     #[rstest]
     #[case::executor_reads("pi-1", Purpose::Read, Some(SERVERS), true)]
@@ -657,7 +668,7 @@ mod tests {
     #[case::node_cannot_deploy("pi-2", Purpose::Deploy, Some(SERVERS), false)]
     #[case::node_drains_itself("pi-2", Purpose::Drain, Some(SERVERS), true)]
     #[case::stranger_cannot_drain("nas", Purpose::Drain, Some(SERVERS), false)]
-    #[case::executors_default_to_nodes("pi-2", Purpose::Deploy, None, true)]
+    #[case::nobody_deploys_where_nobody_serves("pi-2", Purpose::Deploy, None, false)]
     #[case::executor_operates_nodes("pi-1", Purpose::Node, Some(SERVERS), true)]
     #[case::node_cannot_operate_nodes("pi-2", Purpose::Node, Some(SERVERS), false)]
     fn grants_follow_the_selectors(
@@ -667,7 +678,10 @@ mod tests {
         #[case] granted: bool,
     ) {
         let t = trust(Some(NODES), executors, true);
-        assert_eq!(t.authorise(&host(id), &host(id), purpose).is_ok(), granted);
+        assert_eq!(
+            t.authorise(&host(id), &plugin(id), purpose).is_ok(),
+            granted
+        );
     }
 
     /// What the agent reports (`ctx`) may make a host a node, never an
@@ -682,16 +696,18 @@ mod tests {
         #[case] purpose: Purpose,
         #[case] granted: bool,
     ) {
-        let role = r#"host.labels.role == "nomad""#;
-        let t = trust(Some(role), None, true);
+        let role = r#"target.labels.role == "nomad""#;
+        let serves = r#"plugin.labels.role == "nomad""#;
+        let t = trust(Some(role), Some(serves), true);
         let mut reported = host("pi-1");
         reported
             .host
             .labels
             .insert("role".into(), serde_json::json!("nomad"));
-        let verified =
-            buckle_core::selectors::HostContext::trusted("pi-1", None, Default::default());
-        assert_eq!(t.authorise(&reported, &verified, purpose).is_ok(), granted);
+        assert_eq!(
+            t.authorise(&reported, &plugin("pi-1"), purpose).is_ok(),
+            granted
+        );
     }
 
     #[rstest]
@@ -701,15 +717,15 @@ mod tests {
         let mut t = trust(None, Some(SERVERS), true);
         t.target = "nomad-public".into();
         t.scoped = true;
-        let got = t.authorise(&host("pi-1"), &host("pi-1"), purpose);
+        let got = t.authorise(&host("pi-1"), &plugin("pi-1"), purpose);
         assert_eq!(got.is_ok(), granted, "{got:?}");
     }
 
     #[test]
     fn a_target_without_buckle_jwt_grants_nothing() {
-        let t = trust(Some(NODES), None, false);
+        let t = trust(Some(NODES), Some(SERVERS), false);
         let err = t
-            .authorise(&host("pi-1"), &host("pi-1"), Purpose::Read)
+            .authorise(&host("pi-1"), &plugin("pi-1"), Purpose::Read)
             .unwrap_err();
         assert!(err.contains("buckle_jwt"), "{err}");
     }

@@ -26,7 +26,7 @@ use tracing::instrument;
 /// ```
 ///
 /// The task never reboots in the middle of a run. Applying it asks for a
-/// reboot; the run carries on through every module, handler and removal, and
+/// reboot; the run carries on through every unit, handler and removal, and
 /// the host reboots once, after the run has been reported (to the server, or
 /// on screen for `buckle apply`). Health checks the run had not reached when
 /// the reboot was asked for run after the reboot instead, as part of the bake.

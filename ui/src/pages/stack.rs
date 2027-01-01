@@ -20,7 +20,7 @@ use crate::app::{Route, use_auth};
 use crate::components::ui::{Badge, HoverTip, Note, NoteKind, StatusLine, facts_list};
 use crate::components::{
     DiffView, Empty, ErrorState, HostLink, Loading, PageHead, Panel, Refresh, RouteLink,
-    RunReportView, StackButton, icons, secret_text, use_stack_actions, use_stack_changes,
+    RunReportView, StackButton, icons, need, secret_text, use_stack_actions, use_stack_changes,
 };
 use crate::hooks::{RunSource, use_fetch, use_live_value, use_now, use_run_report};
 use crate::logic::format::{commit, config_duration, count, relative, timestamp};
@@ -122,7 +122,7 @@ pub fn stack_page(props: &Props) -> Html {
                     <NotesEditor id={target.clone()} notes={s.notes.clone()} {admin} on_saved={data.reload.clone()} embedded=true />
                 </Panel>
                 <div>
-                    <Panel title="Outputs" subtitle="What other stacks, modules and workloads can read">
+                    <Panel title="Outputs" subtitle="What other units can read">
                         { outputs(&d.outputs) }
                     </Panel>
                     if !checks.is_empty() {
@@ -170,7 +170,7 @@ fn drift(s: &StackSummary, now: DateTime<Utc>) -> Html {
         <Panel title="Drift" subtitle={checked}>
             <Note kind={NoteKind::Warn} testid="stack-drift">
                 <strong>{ format!("{}.", drift_text(s.drift.len())) }</strong>
-                { format!(" Buckle does not correct stacks by itself. A re-apply puts it back; or change stacks/{} to match.", s.name) }
+                { format!(" Buckle does not correct stacks by itself. A re-apply puts it back; or change terraform/{} to match.", s.name) }
             </Note>
             { for s.drift.iter().map(drift_item) }
         </Panel>
@@ -209,22 +209,10 @@ fn named(kind: StackReaderKind, name: &str) -> Html {
         StackReaderKind::Stack => Route::Stack { name: name.clone() },
         StackReaderKind::Workload => Route::Workload { name: name.clone() },
         StackReaderKind::Module => {
-            return html! { <span class="mono" title="a module">{ name }</span> };
+            return html! { <span class="mono" title="a host unit">{ name }</span> };
         }
     };
     html! { <RouteLink {to} classes="mono" title={reader_kind(kind)}>{ name }</RouteLink> }
-}
-
-/// A `needs` entry: `stack:dns`, `workload:grey`, `module:nomad`,
-/// `group:core`, or a stack's bare name.
-fn need(entry: &str) -> Html {
-    match entry.split_once(':') {
-        Some(("workload", name)) => named(StackReaderKind::Workload, name),
-        Some(("module", name)) => named(StackReaderKind::Module, name),
-        Some(("stack", name)) => named(StackReaderKind::Stack, name),
-        Some(_) => html! { <span class="mono">{ entry.to_owned() }</span> },
-        None => named(StackReaderKind::Stack, entry),
-    }
 }
 
 fn summary(d: &StackDetail, host: Option<buckle_api::HostSummary>, now: DateTime<Utc>) -> Html {
@@ -300,10 +288,6 @@ fn summary(d: &StackDetail, host: Option<buckle_api::HostSummary>, now: DateTime
     ];
     if !s.info.description.is_empty() {
         rows.insert(0, ("Stack", html! { { s.info.description.clone() } }));
-    }
-    if !s.info.tags.is_empty() {
-        let tags = html! { <>{ for s.info.tags.iter().map(|t| html! { <Badge>{ t.clone() }</Badge> }) }</> };
-        rows.push(("Tags", tags));
     }
     facts_list(rows)
 }

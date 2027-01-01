@@ -23,21 +23,22 @@ pub(super) fn zone(stack: &str, value: &str) -> SecretStore {
     published
 }
 
-const PHASES: &str = "  settle: 1m\n  health: { bake: 1m }\n  phases:\n    - { name: main, select: 'stack.name != \"\"' }\n    - { name: hosts, select: 'host.labels.tier == \"web\"' }\n";
+const PHASES: &str = "  settle: 1m\n  health: { bake: 1m }\n  phases:\n    - { name: main, select: 'target.driver == \"terraform\"' }\n    - { name: hosts, select: 'target.labels.tier == \"web\"' }\n";
 /// Stacks and hosts in one phase.
-const ONE_PHASE: &str = "  settle: 1m\n  health: { bake: 1m }\n  phases:\n    - { name: all, select: 'stack.name != \"\" || host.labels.tier in [\"web\", \"canary\"]' }\n";
+const ONE_PHASE: &str = "  settle: 1m\n  health: { bake: 1m }\n  phases:\n    - { name: all, select: 'target.driver == \"terraform\" || target.labels.tier in [\"web\", \"canary\"]' }\n";
 
-const RUNNERS: &str = "  runners:\n    home: { hosts: 'host.labels.tier == \"canary\"' }\n";
+const RUNNERS: &str =
+    "  targets:\n    home: { driver: terraform, served_by: 'plugin.labels.tier == \"canary\"' }\n";
 
 const TF: (&str, &str) = (
-    "stacks/dns/main.tf",
+    "terraform/dns/main.tf",
     "output \"zone\" {\n  value = \"z\"\n}\noutput \"token\" {\n  value     = \"t\"\n  sensitive = true\n}\n",
 );
-const DNS: (&str, &str) = ("stacks/dns/stack.yaml", "name: dns\nrunner: home\n");
+const DNS: (&str, &str) = ("terraform/dns/unit.yaml", "");
 /// A module that reads what `dns` publishes.
 const WEB: (&str, &str) = (
-    "modules/web/module.yaml",
-    "name: web\nwhen: 'host.labels.tier == \"web\"'\ntasks:\n  - command.run: { run: [\"echo\", \"{{ stacks.dns.outputs.zone }}\"] }\n",
+    "host/web/unit.yaml",
+    "when: 'target.labels.tier == \"web\"'\nspec:\n  tasks:\n    - command.run: { run: [\"echo\", \"{{ units['terraform/dns'].outputs.zone }}\"] }\n",
 );
 
 /// A host labelled `canary` that can run stacks (with the OpenTofu it has),
@@ -165,19 +166,19 @@ async fn a_stack_applies_before_what_reads_its_outputs() {
 /// A stack is planned again only when something it is given changed, itself
 /// or through a stack it reads from; one that is not is shown as done.
 #[rstest]
-#[case::nothing("name: dns\nrunner: home\n", &[])]
-#[case::its_files("name: dns\nrunner: home\nvars: { ttl: 60 }\n", &["stack:cdn", "stack:dns"])]
+#[case::nothing("", &[])]
+#[case::its_files("vars: { ttl: 60 }\n", &["stack:cdn", "stack:dns"])]
 #[tokio::test(start_paused = true)]
 async fn an_unchanged_stack_has_no_plan(#[case] dns: &str, #[case] planned: &[&str]) {
     let h = fleet(Some("1.10.0")).await;
     let cdn = [
         (
-            "stacks/cdn/stack.yaml",
-            "name: cdn\nrunner: home\nvars: { zone: '{{ stacks.dns.outputs.zone }}' }\n",
+            "terraform/cdn/unit.yaml",
+            "vars: { zone: \"{{ units['terraform/dns'].outputs.zone }}\" }\n",
         ),
-        ("stacks/cdn/main.tf", "variable \"zone\" {}\n"),
+        ("terraform/cdn/main.tf", "variable \"zone\" {}\n"),
     ];
-    let files = |dns| [("stacks/dns/stack.yaml", dns), TF, cdn[0], cdn[1]];
+    let files = |dns| [("terraform/dns/unit.yaml", dns), TF, cdn[0], cdn[1]];
     h.revision_with("r1", ONE_PHASE, RUNNERS, &files(DNS.1))
         .await;
     let id = h.start("r1").await;
@@ -295,15 +296,15 @@ async fn a_stack_waits_for_a_host_with_opentofu(#[case] has: Option<&str>, #[cas
 async fn a_runner_runs_as_many_stacks_as_it_says(#[case] parallel: usize) {
     let h = fleet(Some("1.10.0")).await;
     let runners = format!(
-        "  runners:\n    home: {{ hosts: 'host.labels.tier == \"canary\"', parallel: {parallel} }}\n"
+        "  targets:\n    home: {{ driver: terraform, served_by: 'plugin.labels.tier == \"canary\"', spec: {{ parallel: {parallel} }} }}\n"
     );
     let files = [
         DNS,
         TF,
-        ("stacks/cdn/stack.yaml", "name: cdn\nrunner: home\n"),
-        ("stacks/cdn/main.tf", ""),
+        ("terraform/cdn/unit.yaml", ""),
+        ("terraform/cdn/main.tf", ""),
     ];
-    let phases = "  health: { bake: 1m }\n  phases:\n    - { name: all, select: 'stack.name != \"\"', parallel: 5 }\n";
+    let phases = "  health: { bake: 1m }\n  phases:\n    - { name: all, select: 'target.driver == \"terraform\"', parallel: 5 }\n";
     h.script("pi-1", |s| s.silent_apply = true);
     h.revision_with("r1", phases, &runners, &files).await;
     let id = h.start("r1").await;
@@ -326,9 +327,8 @@ async fn a_host_waits_for_the_stack_it_runs() {
         s.unchanged = false;
     });
     // The stack comes first, and the host's row a phase later.
-    let phases =
-        "  health: { bake: 1m }\n  phases:\n    - { name: stacks, select: 'stack.name != \"\"' }\n";
-    let changed = "name: dns\nrunner: home\nvars: { ttl: 60 }\n";
+    let phases = "  health: { bake: 1m }\n  phases:\n    - { name: stacks, select: 'target.driver == \"terraform\"' }\n";
+    let changed = "vars: { ttl: 60 }\n";
     h.revision_with("r2", phases, RUNNERS, &[(DNS.0, changed), TF])
         .await;
     let id = h.start("r2").await;
@@ -420,7 +420,7 @@ async fn an_apply_that_cannot_plan_fails_the_stack_and_a_retry_plans_it_again() 
 /// someone approves.
 #[rstest]
 #[case::kept("", false)]
-#[case::destroyed("removal: destroy\n", true)]
+#[case::destroyed("removal: purge\n", true)]
 #[tokio::test(start_paused = true)]
 async fn a_removed_stack_is_let_go_of(#[case] removal: &str, #[case] destroys: bool) {
     let h = fleet(Some("1.10.0")).await;
@@ -428,6 +428,19 @@ async fn a_removed_stack_is_let_go_of(#[case] removal: &str, #[case] destroys: b
     applied(&h, (DNS.0, &dns)).await;
     let state = br#"{"serial":1,"lineage":"l","meta":{},"encrypted_data":"x"}"#.to_vec();
     h.states.write("dns", state, false).await.unwrap();
+
+    // Its row follows whichever revision was synced last; what it last
+    // applied is what counts.
+    let other = if destroys { "" } else { "removal: purge\n" };
+    let stale = format!("{}{other}", DNS.1);
+    h.revision_with("r0", PHASES, RUNNERS, &[(DNS.0, &stale), TF])
+        .await;
+    let r0 = h.revisions.load("r0").await.unwrap();
+    let now = h.clock.now();
+    h.store
+        .call(move |db| crate::targets::sync_declared(db, &r0, now))
+        .await
+        .unwrap();
 
     h.script("web-1", |s| s.unchanged = false);
     h.script("pi-1", |s| s.target_digest = Some("destroy".into()));
@@ -491,10 +504,10 @@ async fn a_rollback_leaves_stacks_as_they_are() {
     h.stable("r1").await;
     h.connect("pi-1", Some("r1"));
     h.connect("web-1", Some("r1"));
-    let changed = "name: dns\nrunner: home\nvars: { ttl: 60 }\n";
+    let changed = "vars: { ttl: 60 }\n";
     let web = (
-        "modules/web/module.yaml",
-        "name: web\nneeds: ['stack:dns']\nwhen: 'host.labels.tier == \"web\"'\ntasks:\n  - command.run: { run: [\"x\"] }\n",
+        "host/web/unit.yaml",
+        "needs: ['terraform/dns']\nwhen: 'target.labels.tier == \"web\"'\nspec:\n  tasks:\n    - command.run: { run: [\"x\"] }\n",
     );
     let phases = ONE_PHASE.replace(
         "health: { bake: 1m }",

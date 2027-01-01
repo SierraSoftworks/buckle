@@ -17,7 +17,7 @@ new host, joins it to the tailnet when the server can provision it, and enrols t
 2. **Details.** Choose how the agent connects (over Tailscale, or with a join token), its name
    (its tailnet node name over Tailscale), the tags it advertises, and its labels. Labels set here
    are the agent's own; they decide which groups and which rollout phase the host lands in.
-   [Reserved labels](../modules/fleet.md#trust) have fields of their own, each required: they
+   [Reserved labels](../units/fleet.md#trust) have fields of their own, each required: they
    are kept on the join token and set on the server when the host enrols, never in the command.
 
    <Screenshot name="add-agent-details" alt="The Add an agent wizard's connection, name and labels" />
@@ -64,9 +64,9 @@ sudo buckle up \
 The agent starts as a service and connects at once. `journalctl -u buckle-agent -f` shows it
 enrolling; [The agent](../agent/agent.md) lists every option.
 
-::: tip Prerequisites in modules
+::: tip Prerequisites in units
 Anything a host needs before the rest of its configuration (a hostname, Tailscale, a package
-mirror) belongs in a module that the others `need`, not in a bootstrap script. A new host then
+mirror) belongs in a unit that the others `need`, not in a bootstrap script. A new host then
 converges in one pass, in the right order.
 :::
 
@@ -78,7 +78,7 @@ overview both list it.
 <Screenshot name="hosts-pending" alt="The pending registrations banner on the hosts page" />
 
 Check that the name is one you expect, then **Approve…**. A host you do not recognise can be left
-pending, paused, or forgotten. A host missing a [reserved label](../modules/fleet.md#trust) waits
+pending, paused, or forgotten. A host missing a [reserved label](../units/fleet.md#trust) waits
 here whatever the registration mode: the dialog asks for each one it lacks, showing what the
 agent reported for it, and sets them as it approves.
 
@@ -109,8 +109,8 @@ When it is done, the host's **Summary** names the applied revision and **Health*
 On the host itself:
 
 ```sh
-buckle status     # the last apply: every module and step
-buckle health     # the applied modules' health checks, now
+buckle status     # the last apply: every unit and step
+buckle health     # the applied units' health checks, now
 ```
 
 ## Re-enrolling a host

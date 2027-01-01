@@ -126,7 +126,6 @@ pub fn search_matches(s: &StackSummary, q: &str) -> bool {
     let q = q.trim().to_lowercase();
     [&s.name, &s.info.description, &s.info.runner]
         .into_iter()
-        .chain(&s.info.tags)
         .any(|t| t.to_lowercase().contains(&q))
 }
 
@@ -305,7 +304,7 @@ pub fn readers_text(readers: &[StackReader]) -> String {
 pub fn reader_kind(kind: StackReaderKind) -> &'static str {
     match kind {
         StackReaderKind::Stack => "stack",
-        StackReaderKind::Module => "module",
+        StackReaderKind::Module => "host unit",
         StackReaderKind::Workload => "workload",
     }
 }

@@ -405,7 +405,7 @@ fn column(stage: &Stage, props: &PipelineProps, on_pick: &Option<Callback<String
     let bake = match until {
         Some(until) if until > now => html! { <Countdown {until} prefix="bake" /> },
         _ if phase.bake_seconds > 0 => {
-            html! { <span title="the minimum: a changed module's own bake can be longer, and a host whose run changed nothing does not bake">{ format!("bake {}", config_duration(phase.bake_seconds)) }</span> }
+            html! { <span title="the minimum: a changed unit's own bake can be longer, and a host whose run changed nothing does not bake">{ format!("bake {}", config_duration(phase.bake_seconds)) }</span> }
         }
         _ => html! {},
     };

@@ -48,9 +48,9 @@ fn resource_row(r: &Resource, spec: Option<&ClusterSpec>, now: DateTime<Utc>) ->
                             aria-label={format!("Open {} in the cluster's UI", r.key)}>{ ui_name(spec) }{ icons::external() }</a>
                     }
                     if r.cleanup {
-                        <Badge tone={Tone::Warn} title="Deleted from the host if the revision drops it">{ "cleanup" }</Badge>
+                        <Badge tone={Tone::Warn} title="Deleted from the host if the revision drops it">{ "remove" }</Badge>
                     } else {
-                        <Badge title="Left on the host, only forgotten, if the revision drops it">{ "forget only" }</Badge>
+                        <Badge title="Left on the host, only forgotten, if the revision drops it">{ "keep" }</Badge>
                     }
                     <span class="run-step__state">{ r.state.label() }</span>
                 </div>

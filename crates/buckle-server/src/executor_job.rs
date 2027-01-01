@@ -6,7 +6,8 @@
 //! image tag.
 
 use crate::join::JoinSettings;
-use buckle_api::{ClusterKind, ClusterSpec, ExecutorSpec};
+use buckle_api::{ClusterKind, ClusterSpec, ClusterTrust, ExecutorSpec};
+use buckle_core::model::FleetConfig;
 
 /// The image the job runs: the server's release, else its major version.
 pub fn image(settings: &JoinSettings, server_version: &str) -> String {
@@ -15,16 +16,60 @@ pub fn image(settings: &JoinSettings, server_version: &str) -> String {
             .trim_start_matches('v')
             .split(['.', '-'])
             .next()
-            .unwrap_or("2")
+            .unwrap_or("3")
             .to_owned()
     });
     format!("ghcr.io/sierrasoftworks/buckle:{tag}")
 }
 
-/// The executor job for `target`.
+/// The keys and the subject the executor of `target` is known by: for one
+/// that `fleet` declares, the issuer and the subject that its `served_by`
+/// names; else the cluster's own `trust`.
+fn trust(target: &str, spec: &ClusterSpec, fleet: Option<&FleetConfig>) -> ClusterTrust {
+    let Some(fleet) = fleet else {
+        return spec.trust.as_deref().cloned().unwrap_or_default();
+    };
+    let served_by = spec.executors.as_deref().unwrap_or_default();
+    let named = |key: &str| {
+        let pattern = format!(r#"(?i)\bplugin\.{key}\s*==\s*["']([^"']+)["']"#);
+        let found = regex::Regex::new(&pattern).ok()?.captures(served_by)?;
+        Some(found[1].to_owned())
+    };
+    let issuer = named("issuer").unwrap_or_else(|| target.to_owned());
+    let issuer = fleet.fleet.issuers.get(&issuer);
+    ClusterTrust {
+        jwks_url: issuer.and_then(|i| i.jwks.clone()),
+        keys: issuer.and_then(|i| i.keys_json()),
+        issuer: issuer.and_then(|i| i.issuer.clone()),
+        subjects: named("subject").into_iter().collect(),
+    }
+}
+
+/// What a declared target still needs in buckle.yaml before the server lets
+/// its executor in: the keys of whoever signs for `subject`, and a
+/// `served_by` that names it.
+fn declare(
+    target: &str,
+    spec: &ClusterSpec,
+    fleet: &FleetConfig,
+    jwks_url: Option<&str>,
+    subject: &str,
+) -> Option<String> {
+    let served_by = spec.executors.as_deref().unwrap_or_default();
+    if served_by.contains("plugin.subject") && !fleet.fleet.issuers.is_empty() {
+        return None;
+    }
+    let url = jwks_url.unwrap_or("URL of the cluster's key set");
+    Some(format!(
+        "Let the executor in with buckle.yaml: `fleet.issuers.{target}: {{ jwks: \"{url}\" }}`, and under `fleet.targets.{target}` `served_by: 'plugin.issuer == \"{target}\" && plugin.subject == \"{subject}\"'`. Where the server cannot reach the URL, give `keys` in place of `jwks`."
+    ))
+}
+
+/// The executor job for `target`, which `fleet` declares when given.
 pub fn render(
     target: &str,
     spec: &ClusterSpec,
+    fleet: Option<&FleetConfig>,
     settings: &JoinSettings,
     server_version: &str,
 ) -> Result<ExecutorSpec, String> {
@@ -34,9 +79,9 @@ pub fn render(
         ));
     }
     if spec.kind == ClusterKind::Kubernetes {
-        return Ok(kubernetes(target, spec, settings, server_version));
+        return Ok(kubernetes(target, spec, fleet, settings, server_version));
     }
-    let mut trust = spec.trust.as_deref().cloned().unwrap_or_default();
+    let mut trust = trust(target, spec, fleet);
     let subject = trust
         .subjects(spec.kind)
         .into_iter()
@@ -72,7 +117,15 @@ pub fn render(
     if !settings.workload_identity {
         notes.push("This server does not accept workload identities yet: add `workload_identity` to agents.auth in server.yaml and restart it.".to_owned());
     }
-    if trust.jwks_url.is_none() && trust.keys.is_none() {
+    if let Some(fleet) = fleet {
+        notes.extend(declare(
+            target,
+            spec,
+            fleet,
+            trust.jwks_url.as_deref(),
+            &subject,
+        ));
+    } else if trust.jwks_url.is_none() && trust.keys.is_none() {
         notes.push("Give the cluster's key set as trust.keys (`curl $NOMAD_ADDR/.well-known/jwks.json`), or its URL as trust.jwks_url, so the server can check the executor's identity.".to_owned());
     }
     if spec.identity != "workload" {
@@ -100,10 +153,11 @@ pub fn render(
 fn kubernetes(
     target: &str,
     spec: &ClusterSpec,
+    fleet: Option<&FleetConfig>,
     settings: &JoinSettings,
     server_version: &str,
 ) -> ExecutorSpec {
-    let mut trust = spec.trust.as_deref().cloned().unwrap_or_default();
+    let mut trust = trust(target, spec, fleet);
     let subject = trust
         .subjects(spec.kind)
         .into_iter()
@@ -155,8 +209,17 @@ subjects:
     if !settings.workload_identity {
         notes.push("This server does not accept workload identities yet: add `workload_identity` to agents.auth in server.yaml and restart it.".to_owned());
     }
+    if let Some(fleet) = fleet {
+        notes.extend(declare(
+            target,
+            spec,
+            fleet,
+            trust.jwks_url.as_deref(),
+            &subject,
+        ));
+    }
     if trust.keys.is_none() {
-        notes.push("The server reads the cluster's ServiceAccount keys from /openid/v1/jwks, which needs `kubectl create clusterrolebinding service-account-issuer-discovery --clusterrole=system:service-account-issuer-discovery --group=system:unauthenticated`; or pin them as trust.keys (`kubectl get --raw /openid/v1/jwks`).".to_owned());
+        notes.push("The server reads the cluster's ServiceAccount keys from /openid/v1/jwks, which needs `kubectl create clusterrolebinding service-account-issuer-discovery --clusterrole=system:service-account-issuer-discovery --group=system:unauthenticated`; or pin them as `keys` (`kubectl get --raw /openid/v1/jwks`).".to_owned());
     }
     if spec.identity != "workload" {
         notes.push(format!(
@@ -371,7 +434,6 @@ quota {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buckle_api::ClusterTrust;
     use rstest::rstest;
 
     fn settings(fingerprint: Option<&str>, workload_identity: bool) -> JoinSettings {
@@ -404,6 +466,7 @@ mod tests {
         let out = render(
             "home-nomad",
             &spec(Some("http://10.0.0.1:4646/"), None),
+            None,
             &settings(Some("sha256:abcd"), true),
             "2.4.1",
         )
@@ -439,6 +502,7 @@ mod tests {
         let out = render(
             "lab",
             &spec(None, Some(trust)),
+            None,
             &settings(None, true),
             "2.4.1",
         )
@@ -457,7 +521,14 @@ mod tests {
         #[case] api: Option<&str>,
         #[case] note: &str,
     ) {
-        let out = render("c", &spec(api, None), &settings(None, accepts), "2.4.1").unwrap();
+        let out = render(
+            "c",
+            &spec(api, None),
+            None,
+            &settings(None, accepts),
+            "2.4.1",
+        )
+        .unwrap();
         assert!(
             out.notes.iter().any(|n| n.contains(note)),
             "{:?}",
@@ -469,7 +540,14 @@ mod tests {
     fn a_kubernetes_executor_runs_as_the_trusted_service_account() {
         let mut s = spec(Some("https://10.0.0.1:6443"), None);
         s.kind = ClusterKind::Kubernetes;
-        let out = render("lab-k3s", &s, &settings(Some("sha256:abcd"), true), "2.4.1").unwrap();
+        let out = render(
+            "lab-k3s",
+            &s,
+            None,
+            &settings(Some("sha256:abcd"), true),
+            "2.4.1",
+        )
+        .unwrap();
         for needle in [
             "namespace: buckle-system",
             "serviceAccountName: buckle-executor",
@@ -506,7 +584,49 @@ mod tests {
         let mut s = spec(None, None);
         s.kind = kind;
         s.cluster = parent.map(str::to_owned);
-        let err = render("c", &s, &settings(None, true), "2.4.1").unwrap_err();
+        let err = render("c", &s, None, &settings(None, true), "2.4.1").unwrap_err();
         assert!(err.contains(reason), "{err}");
+    }
+
+    /// A target of buckle.yaml takes its keys and its job from there, and
+    /// says what to write while they are missing.
+    #[rstest]
+    #[case::nothing_yet(
+        "plugin.host == 'pi'",
+        "",
+        "default",
+        Some("plugin.subject == \"default/buckle-executor\"")
+    )]
+    #[case::declared(
+        "plugin.issuer == 'lab' && plugin.subject == 'ops/buckle'",
+        "version: 3\nfleet: { issuers: { lab: { jwks: 'https://lab/jwks' } } }\n",
+        "ops",
+        None
+    )]
+    fn a_declared_target_is_served_by_what_buckle_yaml_says(
+        #[case] served_by: &str,
+        #[case] fleet: &str,
+        #[case] namespace: &str,
+        #[case] note: Option<&str>,
+    ) {
+        let fleet = FleetConfig::parse(if fleet.is_empty() {
+            "version: 3\n"
+        } else {
+            fleet
+        })
+        .unwrap();
+        let mut s = spec(Some("http://10.0.0.1:4646"), None);
+        s.executors = Some(served_by.into());
+        let out = render("home", &s, Some(&fleet), &settings(None, true), "3.0.0").unwrap();
+        assert!(
+            out.job.contains(&format!("namespace = \"{namespace}\"")),
+            "{}",
+            out.job
+        );
+        let told = out.notes.iter().find(|n| n.contains("buckle.yaml"));
+        match note {
+            Some(note) => assert!(told.unwrap().contains(note), "{told:?}"),
+            None => assert_eq!(told, None),
+        }
     }
 }

@@ -1,4 +1,4 @@
-//! An action as written in `module.yaml` (or `workload.yaml`): a task an
+//! An action as written in a unit's `spec`: a task an
 //! operator runs on demand, shaped like a handler, plus `confirm` and
 //! `description`.
 //!
@@ -148,7 +148,7 @@ mod tests {
     #[test]
     fn reports_task_keys_an_action_cannot_use() {
         let a: ActionDecl =
-            serde_yaml::from_str("command.run: { run: [\"true\"] }\nid: x\nremoval: leave\n")
+            serde_yaml::from_str("command.run: { run: [\"true\"] }\nid: x\nremoval: keep\n")
                 .unwrap();
         assert_eq!(a.unsupported_keys(), vec!["id", "removal"]);
     }

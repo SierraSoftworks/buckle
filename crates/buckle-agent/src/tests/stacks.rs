@@ -8,12 +8,13 @@ use pb::agent_message::Msg as AMsg;
 use pb::server_message::Msg as SMsg;
 use std::time::Duration;
 
-const YAML: &str = "version: 2
+const YAML: &str = "version: 3
 secrets:
   state_key: { file: state_key }
 fleet:
-  runners: { home: { hosts: 'host.id == \"test-host\"' } }
-  stacks: { state_key: state_key }
+  targets:
+    home: { driver: terraform, served_by: 'plugin.host == \"test-host\"' }
+  state: { key: state_key }
 ";
 
 /// `terraform_data.record` with the value `mail`, and what it says of it.
@@ -63,8 +64,8 @@ impl Stack {
     async fn assign(&self, revision: &str, tf: &str, destroy: bool) {
         let bundle = bundle_files(&[
             ("buckle.yaml", YAML),
-            ("stacks/dns/stack.yaml", "name: dns\nrunner: home\n"),
-            ("stacks/dns/main.tf", tf),
+            ("terraform/dns/unit.yaml", ""),
+            ("terraform/dns/main.tf", tf),
         ]);
         let digest = self.harness.fleet.add_revision(revision, bundle);
         let SMsg::Assign(mut assign) = assign(revision, &digest) else {

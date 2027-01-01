@@ -110,7 +110,7 @@ fn operator(by: Option<&str>) -> Html {
 }
 
 fn action_key(module: &str, action: &str) -> Html {
-    html! { <span class="action-entry__key mono" title="module/action">{ format!("{module}/{action}") }</span> }
+    html! { <span class="action-entry__key mono" title="unit/action">{ format!("{module}/{action}") }</span> }
 }
 
 fn when(at: DateTime<Utc>, now: DateTime<Utc>) -> Html {

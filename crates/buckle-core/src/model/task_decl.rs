@@ -1,4 +1,4 @@
-//! A task declaration as written in `module.yaml`: a map with exactly one
+//! A task declaration as written in a host unit: a map with exactly one
 //! non-reserved key naming the kind, plus the reserved common fields.
 
 use super::RemovalPolicy;
@@ -48,7 +48,7 @@ pub struct TaskDecl {
     pub id: Option<String>,
     pub name: Option<String>,
     pub when: Option<crate::Filter>,
-    /// Handlers (in this module, or `module:handler`) to run if the task changes something.
+    /// Handlers (in this unit, or `UNIT:HANDLER` of another host unit) to run if the task changes something.
     pub notify: Vec<String>,
     pub tags: Vec<String>,
     /// Overrides the kind's default removal policy.
@@ -56,6 +56,37 @@ pub struct TaskDecl {
     pub retry: RetryPolicy,
     /// Task ids this task must run after; absent means after the previous task.
     pub after: Option<Vec<String>>,
+}
+
+/// A task's `removal` is written as a unit's: `remove` or `keep`.
+mod removal {
+    use super::RemovalPolicy;
+    use crate::model::UnitRemoval;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn word(policy: RemovalPolicy) -> UnitRemoval {
+        match policy {
+            RemovalPolicy::Cleanup => UnitRemoval::Remove,
+            RemovalPolicy::Leave => UnitRemoval::Keep,
+        }
+    }
+
+    pub fn serialize<S: Serializer>(v: &Option<RemovalPolicy>, s: S) -> Result<S::Ok, S::Error> {
+        v.map(word).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RemovalPolicy>, D::Error> {
+        Ok(match Option::<UnitRemoval>::deserialize(d)? {
+            None => None,
+            Some(UnitRemoval::Remove) => Some(RemovalPolicy::Cleanup),
+            Some(UnitRemoval::Keep) => Some(RemovalPolicy::Leave),
+            Some(UnitRemoval::Purge) => {
+                return Err(serde::de::Error::custom(
+                    "a task's `removal` is `remove` or `keep`",
+                ));
+            }
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,7 +101,7 @@ struct Reserved {
     notify: Vec<String>,
     #[serde(default)]
     tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, with = "removal")]
     removal: Option<RemovalPolicy>,
     #[serde(default)]
     retry: RetryPolicy,
@@ -144,7 +175,7 @@ impl Serialize for TaskDecl {
             map.serialize_entry("tags", &self.tags)?;
         }
         if let Some(removal) = &self.removal {
-            map.serialize_entry("removal", removal)?;
+            map.serialize_entry("removal", &removal::word(*removal))?;
         }
         if self.retry != RetryPolicy::default() {
             map.serialize_entry("retry", &self.retry)?;
@@ -191,10 +222,10 @@ mod tests {
     #[test]
     fn serialises_back_to_the_same_shape() {
         let decl: TaskDecl =
-            serde_yaml::from_str("systemd.unit: { name: nomad }\nremoval: leave\n").unwrap();
+            serde_yaml::from_str("systemd.unit: { name: nomad }\nremoval: keep\n").unwrap();
         let yaml = serde_yaml::to_string(&decl).unwrap();
         assert!(yaml.contains("systemd.unit:"));
-        assert!(yaml.contains("removal: leave"));
+        assert!(yaml.contains("removal: keep"));
         assert!(!yaml.contains("retry"), "defaults are omitted");
     }
 }

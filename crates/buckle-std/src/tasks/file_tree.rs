@@ -17,11 +17,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use tracing::instrument;
 
-/// Copies every file under a directory of the module's `files/` to `dest`.
+/// Copies every file under a directory of the unit's folder to `dest`.
 ///
 /// ```yaml
 /// - file.tree:
-///     src: compose                  # a directory under the module's files/
+///     src: compose                  # a directory under the unit's folder
 ///     dest: /opt/compose
 ///     mode: "0640"                  # files; owner and group apply to directories too
 ///     dir_mode: "0750"
@@ -33,9 +33,9 @@ use tracing::instrument;
 /// ```
 ///
 /// The tree is one resource keyed by `dest`, and its plan shows a diff per
-/// file. Buckle owns the files it writes: a file dropped from the module is
+/// file. Buckle owns the files it writes: a file dropped from the unit is
 /// deleted on the next apply (or left in place, and reported, if it was
-/// edited by hand since), and a hand-edited file that is still in the module
+/// edited by hand since), and a hand-edited file that is still in the unit
 /// is reported as drift and overwritten. Directories Buckle created are
 /// removed once empty. A file already on the host with the same content is
 /// adopted rather than owned, so neither of those ever deletes it.
@@ -51,7 +51,7 @@ use tracing::instrument;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
-    /// Source directory, relative to the module's `files/` directory (`.` for all of it).
+    /// Source directory, relative to the unit's folder (`.` for all of it).
     pub src: String,
     /// Absolute destination directory on the host (created if missing).
     pub dest: PathBuf,
@@ -160,7 +160,7 @@ impl Manifest {
 /// Why a path is deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reason {
-    /// Buckle wrote it and the module no longer has it.
+    /// Buckle wrote it and the unit no longer has it.
     Dropped,
     /// `purge`: it is not in the tree.
     Purged,
@@ -189,7 +189,7 @@ enum Op {
         dir: bool,
         reason: Reason,
     },
-    /// A file Buckle wrote, dropped from the module but edited by hand since: left in place.
+    /// A file Buckle wrote, dropped from the unit but edited by hand since: left in place.
     Forget,
 }
 
@@ -279,12 +279,12 @@ impl FileTree {
             let is_file = !src.as_os_str().is_empty() && cx.source.read(&src).await?.is_some();
             return Err(error::user(
                 if is_file {
-                    format!("The module path '{}' is a file, not a directory.", spec.src)
+                    format!("The unit path '{}' is a file, not a directory.", spec.src)
                 } else {
-                    format!("The module directory '{}' has no files.", spec.src)
+                    format!("The unit directory '{}' has no files.", spec.src)
                 },
                 &[
-                    "Point `src` at a directory under the module's files/ directory.",
+                    "Point `src` at a directory in the unit's folder.",
                     "Use file.copy or file.template for a single file.",
                 ],
             ));
@@ -333,7 +333,7 @@ impl FileTree {
         if wants.is_empty() {
             return Err(error::user(
                 format!(
-                    "Every file in the module directory '{}' is excluded.",
+                    "Every file in the unit directory '{}' is excluded.",
                     spec.src
                 ),
                 &["Narrow the `exclude` patterns."],
@@ -546,7 +546,7 @@ impl FileTree {
                 .is_some_and(|e| e.digest == Digest::of(&bytes));
             if intact || spec.purge {
                 deleted += 1;
-                out.note(&a, "/dev/null", "deleted: no longer in the module");
+                out.note(&a, "/dev/null", "deleted: no longer in the unit");
                 ops.push(Op::Delete {
                     path: path.clone(),
                     dir: false,
@@ -557,7 +557,7 @@ impl FileTree {
                 out.note(
                     &a,
                     "/dev/null",
-                    "no longer in the module, but changed outside Buckle since it was written: left in place",
+                    "no longer in the unit, but changed outside Buckle since it was written: left in place",
                 );
                 ops.push(Op::Forget);
             }
@@ -666,7 +666,8 @@ impl Task for FileTree {
     type Spec = Spec;
     const KIND: &'static str = "file.tree";
     const PLATFORMS: Platforms = Platforms::ALL;
-    const DESCRIPTION: &'static str = "Copy a directory of files (optionally templated) from the module's files/ directory to the host.";
+    const DESCRIPTION: &'static str =
+        "Copy a directory of files (optionally templated) from the unit's folder to the host.";
 
     fn key(spec: &Spec) -> String {
         spec.dest.display().to_string()

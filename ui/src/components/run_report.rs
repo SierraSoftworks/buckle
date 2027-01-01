@@ -98,7 +98,7 @@ pub fn run_report(props: &RunReportProps) -> Html {
         html! { <p class="muted">{ if props.workloads {
             "Nothing was selected for this cluster: the run had no workloads to apply."
         } else {
-            "Nothing was selected for this host: the run had no modules to apply."
+            "Nothing was selected for this host: the run had no units to apply."
         } }</p> }
     } else if modules.is_empty() && removals.is_empty() {
         html! { <p class="muted" data-testid="run-no-problems">{ "Nothing failed or needs attention in this run." }</p> }
@@ -138,11 +138,11 @@ pub fn run_report(props: &RunReportProps) -> Html {
 
     html! {
         <div class="run" data-run={r.id.clone()} data-state={run_label(r.state).replace(' ', "-")}>
-            { summary(r, now, props.in_rollout, if props.workloads { "workloads" } else { "modules" }) }
+            { summary(r, now, props.in_rollout, if props.workloads { "workloads" } else { "units" }) }
             <ErrorBlock error={r.error.clone()} context={AttrValue::from("The run")} />
             if !r.modules.is_empty() {
                 <div class="run__toolbar">
-                    <div class="chips" role="group" aria-label="Filter modules">
+                    <div class="chips" role="group" aria-label="Filter units">
                         <yewi::Button size={yewi::Size::Small} pressed={Some(*problems_only)} on_click={toggle_problems}>
                             { "Problems only" }<span class="chip__count">{ problems }</span>
                         </yewi::Button>

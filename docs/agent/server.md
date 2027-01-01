@@ -162,32 +162,35 @@ and the fleet stays on the last valid one.
 
 #### In-cluster executors
 
-An executor running inside a cluster (a Nomad job, a Kubernetes Deployment) authenticates with
-the token its scheduler gives it rather than a per-host token, so nothing is kept in the
-container. With `workload_identity` in `agents.auth`, an agent whose Hello carries a workload
-identity is accepted when exactly one cluster's [`trust`](../modules/fleet.md#clusters) does:
+An agent that serves a cluster from inside it, its executor (a Nomad job, a Kubernetes Deployment),
+authenticates with the token its scheduler gives it rather than a per-host token, so nothing is kept
+in the container. With `workload_identity` in `agents.auth`, an agent whose Hello carries a workload
+identity is accepted when one of the fleet's [issuers](../units/fleet.md#issuers) signed it and
+exactly one cluster's `served_by` takes what it says:
 
-- the token is signed (RS, PS, ES or EdDSA) by a key from `trust.jwks_url`, `trust.keys`, or a
-  key set learned from the executor, and carries `aud: buckle`, a live `exp` and `trust.issuer`;
-- it names one of `trust.subjects`: `namespace/job` from a Nomad identity's `nomad_namespace` and
-  `nomad_job_id` claims, else `sub`.
+- the token is signed (RS, PS, ES or EdDSA) by a key from the issuer's `jwks` or `keys`, or a
+  key set learned from the executor, and carries `aud: buckle`, a live `exp` and the issuer's
+  `issuer`;
+- `plugin.issuer` is the issuer's name, and `plugin.subject` is `namespace/job` from a Nomad
+  identity's `nomad_namespace` and `nomad_job_id` claims, else `sub`.
 
 The host (its configured `host_id`) is enrolled active on first contact and bound to the cluster:
-it takes the [lease](../modules/fleet.md#stewards) of that cluster and its scoped targets only
-(over any outside host, as soon as it connects), runs no modules of its own, and gets no host
+it takes the [lease](../units/fleet.md#stewards) of that cluster and its scoped targets only
+(over any outside host, as soon as it connects), runs no units of its own, and gets no host
 secrets. Each session issues it a fresh per-host token for its other calls.
-A server that cannot reach the cluster pins `trust.keys`; the executor relays the key set it
+A server that cannot reach the cluster pins the issuer's `keys`; the executor relays the key set it
 reads inside the cluster (`workload_identity.jwks_url`), which the server keeps under kv
-`trust/<cluster>/jwks` once the token verified against a key it already trusted and the relayed
-set holds that same key, so it follows key rotation without a relay ever adding trust.
+`trust/<cluster>/<issuer>/<digest of the issuer's declaration>/jwks` once the token verified against
+a key it already trusted and the relayed set holds that same key. So it follows key rotation, for
+that cluster and that issuer only, and a changed declaration starts from its own `keys` again.
 
 **Add a cluster** on the Hosts page (or `GET /api/v1/targets/{id}/executor`) renders a Nomad
 executor: a `buckle-executor` job running `ghcr.io/sierrasoftworks/buckle` with a `buckle`
 workload identity and the Task API, the ACL policy attached to the job, the two commands that
-install them (`nomad acl policy apply -job …`, `nomad job run …`), and the cluster's `trust`.
-Re-run the job with a newer image tag to upgrade it. Workloads declaring `namespaces` or
-`policies` need a management token, which the executor's policy does not grant. For a Kubernetes
-cluster it renders a `buckle-system` namespace with a `buckle-executor` ServiceAccount and
+install them (`nomad acl policy apply -job …`, `nomad job run …`), and the `fleet.issuers` entry and
+`served_by` it goes by. Re-run the job with a newer image tag to upgrade it. Units that list a
+namespace or a policy need a management token, which the executor's policy does not grant. For a
+Kubernetes cluster it renders a `buckle-system` namespace with a `buckle-executor` ServiceAccount and
 Deployment (the agent config in a ConfigMap, a projected token with audience `buckle`), a
 ClusterRoleBinding to `cluster-admin`, and the `kubectl apply` commands; the server reads the
 ServiceAccount keys from the API server's `/openid/v1/jwks`.
@@ -249,7 +252,7 @@ the browser never sees a token. Omitting `oidc` turns sign-in off for local deve
 ### secrets
 
 Where the server may read the fleet secrets `buckle.yaml` references. See
-[Secrets](../modules/secrets.md).
+[Secrets](../units/secrets.md).
 
 | Key | Description |
 |---|---|
@@ -266,7 +269,7 @@ Where the server may read the fleet secrets `buckle.yaml` references. See
 | `otlp_headers` | Extra OTLP headers, such as an API key. Values are redacted in logs. |
 | `trace_url_template` | A link to one trace in your tracing UI, containing `{trace_id}`. The UI links every rollout and run to its trace. |
 
-A rollout is one trace, from the server's `rollout.run` span down through every agent's module,
+A rollout is one trace, from the server's `rollout.run` span down through every agent's unit,
 task and health check spans. The server also exports two gauges: `buckle.rollout.hosts` (by
 rollout, phase and state) and `buckle.agent.connected`.
 
@@ -275,7 +278,7 @@ rollout, phase and state) and `buckle.agent.connected`.
 The server issues short-lived JWTs that agents exchange for cluster credentials, so no Nomad or
 Kubernetes token is stored anywhere. It signs; it holds nothing that can reach a cluster. The same
 tokens serve any other service that trusts the issuer, through
-[`fleet.identities`](../modules/fleet.md#identities).
+[`fleet.identities`](../units/fleet.md#identities).
 
 | Key | Default | Description |
 |---|---|---|
@@ -284,11 +287,11 @@ tokens serve any other service that trusts the issuer, through
 
 **Issue.** An agent calls `IssueIdentity { target, purpose }`. The server grants it only for a
 cluster target declared in a revision the host may fetch, with `identity: buckle_jwt`, and only
-when the host matches the target's `executors` selector (purposes `read`, `deploy`, `acl` and
-`node`) or its `nodes` selector (`drain`, for its own node). `executors` is a
-[trust selector](../modules/fleet.md#trust), so nothing the agent reports about itself earns a
+when the host matches the target's `served_by` selector (purposes `read`, `deploy`, `acl` and
+`node`) or is one of its `hosts` (`drain`, for its own node). `served_by` is a
+[trust selector](../units/fleet.md#trust), so nothing the agent reports about itself earns a
 grant, and `acl` and `node` are never issued for a scoped target. `IssueIdentity { audience }` instead names a
-`fleet.identities` entry, granted when the host matches its `hosts`. Grants and refusals are
+`fleet.identities` entry, granted when the host matches its `allow`. Grants and refusals are
 audited (`identity.issued`, `identity.denied`).
 
 | Claim | Value |
@@ -297,7 +300,7 @@ audited (`identity.issued`, `identity.denied`).
 | `sub`, `host` | The requesting host, e.g. `pi-1`. |
 | `aud` | The cluster target, e.g. `home-nomad`, or the identity's audience. |
 | `tags` | The host's verified Tailscale tags (`[]` when it did not connect over Tailscale). |
-| `labels` | The host's [reserved labels](../modules/fleet.md#trust), as set on the server, e.g. `{"zone": "home"}`. |
+| `labels` | The host's [reserved labels](../units/fleet.md#trust), as set on the server, e.g. `{"zone": "home"}`. |
 | `target`, `cluster` | Cluster tokens only: the target, and the cluster it is on (differs for a scoped target). |
 | `purpose` | Cluster tokens only: `read`, `deploy`, `node`, `acl` or `drain`. |
 | `rollout` | Cluster tokens only: the rollout the credential serves, when any. |
@@ -386,11 +389,11 @@ kubectl create clusterrolebinding buckle-read --clusterrole=view --group=buckle:
 
 #### Node operations
 
-A [`cluster.node`](../modules/tasks/commands.md#cluster-node) task reaches the server as
-`NodeOperation { cluster, op }`. The server checks the host against the cluster's `nodes`, picks
-a join's pool from [`pools`](../modules/fleet.md#node-pools) and hands the operation to the
+A [`cluster.node`](../units/tasks/commands.md#cluster-node) task reaches the server as
+`NodeOperation { cluster, op }`. The server checks the host against the cluster's `hosts`, picks
+a join's pool from [`pools`](../units/fleet.md#node-pools) and hands the operation to the
 cluster's steward, which acts with a `node` credential. No host holds one. A rollout draining a
-node around a disruptive run ([`maintenance`](../modules/fleet.md#node-maintenance)) asks the
+node around a disruptive run ([`maintenance`](../units/fleet.md#node-maintenance)) asks the
 same steward with the same credential, so it needs nothing more.
 
 - **Nomad**: bind `node` to a policy with `node { policy = "write" }`, which covers eligibility,
@@ -408,12 +411,12 @@ same steward with the same credential, so it needs nothing more.
   `nodes`, `list` and `delete` `pods` (a drain past its deadline), `create` `pods/eviction`, and
   a Role in `kube-system` that may `create` `secrets` (bootstrap tokens).
 - **`drain`**: the older purpose that handed a node's own host `node:write` through
-  `command.run`. Once a fleet's modules use `cluster.node`, delete its binding rule and policy;
+  `command.run`. Once a fleet's units use `cluster.node`, delete its binding rule and policy;
   the server keeps issuing it until then.
 
 #### Scoped targets
 
-A [scoped target](../modules/fleet.md#scoped-targets) is only as narrow as the policy the cluster
+A [scoped target](../units/fleet.md#scoped-targets) is only as narrow as the policy the cluster
 binds to it. Its tokens have the target as `aud` and `target`, and the cluster as `cluster`.
 
 - **Nomad**: list every target in `BoundAudiences`, map the claim in (`"ClaimMappings": {
@@ -452,7 +455,7 @@ An executor on a cluster node finds the API server and its CA in the node's kube
 
 ### stacks
 
-Where the state of the fleet's [stacks](../modules/stacks.md#state) is kept. Without `stacks.state`
+Where the state of the fleet's [stacks](../units/terraform.md#state) is kept. Without `stacks.state`
 the server runs none: a state cannot be made again, so where it goes is never a guess.
 
 | Key | Default | Description |
@@ -462,7 +465,7 @@ the server runs none: a state cannot be made again, so where it goes is never a 
 | `state.access_key_id`, `state.secret_access_key` | **required** for `s3` | A key that may list, read and write the bucket. It never needs to delete. |
 | `state.prefix` | | Goes before every object's name, for a bucket shared with something else. |
 | `state.path_style` | `true` | `false` puts the bucket in the host name instead of the path. |
-| `identity.issuer` | **required** in `identity` | The `iss` of [stacks' tokens](../modules/stacks.md#signing-in-to-a-cloud): the public https address that serves what `publish` holds. |
+| `identity.issuer` | **required** in `identity` | The `iss` of [stacks' tokens](../units/terraform.md#signing-in-to-a-cloud): the public https address that serves what `publish` holds. |
 | `identity.publish` | **required** in `identity` | The bucket the public keys go to, with the keys of `state` other than `store`. The access key only needs to write. |
 
 - **The lock is the server's**, not the bucket's, so any S3 service will do. Point only one Buckle
@@ -510,7 +513,7 @@ notifications:
 **Items.** Registrations waiting, agents offline for 10 minutes, unexpected agent versions,
 failing health checks (informational ones included), held health, failing cluster workloads, the
 live rollout's failed, held or stale-plan hosts, a paused rollout, a schedule whose latest run was
-skipped, a refused identity (for a day, or until a grant), a suspended module or workload past
+skipped, a refused identity (for a day, or until a grant), a suspended unit past
 its review date, and a webhook failing for 5 minutes.
 Each has a stable `id` (`host/pi-1/offline`), a `kind`, a `tone` (`danger`, `warn`, `info`), a
 `subject` (`{ kind: host|cluster|rollout|schedule|webhook, id }`), a `summary`, and `since` when
@@ -555,10 +558,10 @@ session cookie or behind the same ACLs. Useful endpoints:
 | `POST /api/v1/rollouts/{id}/phases/{phase}/expedite` | End the bake of every baking host in one phase (admin, CSRF-protected, audited). |
 | `POST /api/v1/targets/{id}/steward` | Moves a cluster's lease to the host in the body (`{"host": …, "note": …}`), which must qualify now (admin, CSRF-protected, audited). |
 | `POST /api/v1/targets/{id}/drift` | Asks a host, a cluster's steward or a stack's runner to check for drift now; a body of `{"workload": …}` checks one placement (admin, CSRF-protected, audited). Needs agents that announce `check_drift`. |
-| `POST /api/v1/units/suspend`, `POST /api/v1/units/resume` | Suspends or resumes a module on hosts or a workload on clusters, by `target` or `selector`, with a required `note` ([suspending](../operations/hosts.md#suspending-a-module-or-a-workload); admin, CSRF-protected, audited). Needs agents that announce `unit_pause`. |
-| `GET /api/v1/units/paused` | The suspended modules and workloads, with their notes and review dates; one target's are `paused_units` of `GET /api/v1/hosts/{id}`. |
-| `GET /api/v1/stacks`, `GET /api/v1/stacks/{name}` | The Terraform [stacks](../modules/stacks.md) with their runners; one stack's outputs, what reads them, its resources and the runs that changed its state. |
-| `POST /api/v1/stacks/{name}/unlock` | Takes a stack's lock away from a run that will not give it back ([unlocking](../modules/stacks.md#unlocking-by-hand); admin, CSRF-protected, audited). |
+| `POST /api/v1/units/suspend`, `POST /api/v1/units/resume` | Suspends or resumes a unit on hosts or clusters, by `target` or `selector`, with a required `note` ([suspending](../operations/hosts.md#suspending-a-unit); admin, CSRF-protected, audited). Needs agents that announce `unit_pause`. |
+| `GET /api/v1/units/paused` | The suspended units, with their notes and review dates; one target's are `paused_units` of `GET /api/v1/hosts/{id}`. |
+| `GET /api/v1/stacks`, `GET /api/v1/stacks/{name}` | The Terraform [stacks](../units/terraform.md) with their targets; one stack's outputs, what reads them, its resources and the runs that changed its state. |
+| `POST /api/v1/stacks/{name}/unlock` | Takes a stack's lock away from a run that will not give it back ([unlocking](../units/terraform.md#unlocking-by-hand); admin, CSRF-protected, audited). |
 | `GET /api/v1/catalog` | The task kinds, fact providers and health checks this server knows, with their JSON schemas. |
 | `GET /api/v1/events` | Server-sent events for live updates. |
 | `POST /api/v1/webhooks/source` | Git push notifications. |

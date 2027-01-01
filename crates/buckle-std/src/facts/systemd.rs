@@ -14,7 +14,7 @@ use std::time::Duration;
 /// `units` (every loaded unit as `{name, load, active, sub}` from `systemctl
 /// list-units --all`), and the flat lists `active` and `failed` holding unit
 /// names, because selectors cannot look inside a list of objects
-/// (`host.facts.systemd.active contains "nomad.service"`). `null` when
+/// (`target.facts.systemd.active contains "nomad.service"`). `null` when
 /// systemctl is not installed; a host where it fails (a container without
 /// systemd) records `null` with a warning. Refreshed every minute.
 pub struct SystemdFacts;

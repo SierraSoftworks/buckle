@@ -10,7 +10,7 @@ use buckle_api::{HostRolloutState, PhaseState, RolloutState};
 use buckle_integration::{World, phase, rollout_host};
 
 /// Canary (approval required, a window long enough to watch) then the rest.
-const CANARY_THEN_REST: &str = "    - { name: canary, select: 'host.groups contains \"canary\"', parallel: 1, approval: required, bake: 5s }\n    - { name: rest, select: 'true', parallel: 2, approval: auto, bake: 1s }\n";
+const CANARY_THEN_REST: &str = "    - { name: canary, select: 'target.groups contains \"canary\"', parallel: 1, approval: required, bake: 5s }\n    - { name: rest, select: 'true', parallel: 2, approval: auto, bake: 1s }\n";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn canary_approval_applies_only_the_canary_then_the_rollout_advances_and_stragglers_converge()

@@ -12,9 +12,8 @@ use buckle_api::{
     StackReader, StackReaderKind, StackRollout, StackRunner, StackState, StackStateRef,
     StackSummary,
 };
-use buckle_core::Filter;
 use buckle_core::engine::Revision;
-use buckle_core::model::Need;
+use buckle_core::model::{Driver, Need};
 use buckle_core::stacks::{OutputRef, StackOutput};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -66,7 +65,10 @@ pub fn list(db: &Db<'_>, revision: Option<&Revision>) -> buckle_core::Result<Sta
         .map(|(revision, name, declared)| StackRunner {
             name: name.clone(),
             description: declared.description.clone(),
-            selector: declared.hosts.raw().to_owned(),
+            selector: declared
+                .served_by
+                .as_ref()
+                .map_or_else(String::new, |f| f.raw().to_owned()),
             parallel: declared.parallel,
             applying: stacks
                 .iter()
@@ -77,7 +79,7 @@ pub fn list(db: &Db<'_>, revision: Option<&Revision>) -> buckle_core::Result<Sta
                 })
                 .map(|s| s.name.clone())
                 .collect(),
-            hosts: runner_hosts(&declared.hosts, &revision.fleet, &hosts)
+            hosts: runner_hosts(declared.served_by.as_ref(), &revision.fleet, &hosts)
                 .map(|(host, facts)| RunnerHost {
                     id: host.id.clone(),
                     opentofu: facts
@@ -145,8 +147,8 @@ fn summary(
 ) -> buckle_core::Result<StackSummary> {
     let name = stack_name(&row).to_owned();
     let info = row.stack.clone().unwrap_or_default();
-    let selector = Filter::new(&info.runner_hosts).ok();
-    let waiting = revision.zip(selector).and_then(|(revision, selector)| {
+    let waiting = revision.and_then(|revision| {
+        let selector = crate::fleet::stored_trust(&info.runner_hosts, &revision.fleet)?;
         without_runner(&info.runner, &selector, &revision.fleet, hosts, lacks)
     });
     let applied: Option<AppliedStack> = db
@@ -303,10 +305,7 @@ fn readers(
                 .or_default()
                 .push(reader.clone());
         }
-        if needs
-            .iter()
-            .any(|n| matches!(n, Need::Stack(s) if s == name))
-        {
+        if needs.iter().any(|n| n.on(Driver::Terraform) == Some(name)) {
             needed_by.insert(reader);
         }
     }

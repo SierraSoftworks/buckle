@@ -4,7 +4,6 @@ mod commands;
 #[cfg(test)]
 mod docs;
 mod http;
-mod migrate;
 mod render;
 mod telemetry;
 

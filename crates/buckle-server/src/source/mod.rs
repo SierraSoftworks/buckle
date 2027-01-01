@@ -303,7 +303,7 @@ fn validate_tree(cache: &RevisionCache, record: &mut RevisionRecord) -> Result<O
     let revision =
         match buckle_core::engine::loader::load_dir(&dir, RevisionId::new(record.id.clone())) {
             Err(e) => {
-                record.errors = vec![error_text(&e)];
+                record.errors = buckle_core::engine::loader::problems(&e);
                 return Ok(none());
             }
             Ok(r) => r,
@@ -361,17 +361,6 @@ pub fn summary(
         module_count: record.module_count,
         workload_count: record.workload_count.unwrap_or(0),
     }
-}
-
-fn error_text(e: &buckle_core::Error) -> String {
-    let mut text = e.description().to_string();
-    let mut cause: Option<&dyn std::error::Error> = std::error::Error::source(e);
-    while let Some(c) = cause {
-        text.push_str(": ");
-        text.push_str(&c.to_string());
-        cause = c.source();
-    }
-    text
 }
 
 fn io_error(e: std::io::Error) -> buckle_core::Error {
@@ -465,13 +454,11 @@ mod tests {
         let cache = Arc::new(RevisionCache::new(data.path()));
         let builder = RevisionBuilder::new(store.clone(), cache.clone(), EventBus::default());
         let tree = data.path().join("tree");
-        std::fs::create_dir_all(tree.join("modules/a")).unwrap();
-        std::fs::write(tree.join("buckle.yaml"), "version: 2\n").unwrap();
-        std::fs::write(
-            tree.join("modules/a/module.yaml"),
-            "name: a\ntasks: {{{ broken",
-        )
-        .unwrap();
+        std::fs::create_dir_all(tree.join("host/a")).unwrap();
+        std::fs::write(tree.join("buckle.yaml"), "version: 3\n").unwrap();
+        std::fs::write(tree.join("host/a/unit.yaml"), "spec:\n  tasks: {{{ broken").unwrap();
+        std::fs::create_dir_all(tree.join("host/b")).unwrap();
+        std::fs::write(tree.join("host/b/unit.yaml"), "bogus: 1\n").unwrap();
         let rec = builder
             .build(
                 CommitInfo {
@@ -487,8 +474,13 @@ mod tests {
             .unwrap();
         assert_eq!(rec.status, RevisionStatus::Rejected);
         assert!(
-            rec.errors[0].contains("modules/a/module.yaml"),
+            rec.errors[0].contains("host/a/unit.yaml"),
             "{:?}",
+            rec.errors
+        );
+        assert!(
+            rec.errors.len() == 2 && rec.errors[1].starts_with("host/b/unit.yaml"),
+            "each problem is its own entry: {:?}",
             rec.errors
         );
         assert!(rec.tarball_digest.is_none());
@@ -510,7 +502,7 @@ mod tests {
     ) {
         let dir = cache.dir(id);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("buckle.yaml"), "version: 2\n").unwrap();
+        std::fs::write(dir.join("buckle.yaml"), "version: 3\n").unwrap();
         let rec = RevisionRecord {
             id: id.into(),
             commit: id.into(),
@@ -561,18 +553,15 @@ mod tests {
         for (id, on_disk) in [("counted", true), ("gone", false)] {
             if on_disk {
                 let dir = cache.dir(id);
-                std::fs::create_dir_all(dir.join("workloads/paste/files")).unwrap();
-                std::fs::write(dir.join("buckle.yaml"), "version: 2\n").unwrap();
+                std::fs::create_dir_all(dir.join("nomad/paste")).unwrap();
+                std::fs::write(dir.join("buckle.yaml"), "version: 3\n").unwrap();
                 std::fs::write(
-                    dir.join("workloads/paste/workload.yaml"),
-                    "name: paste\nresources: [paste.nomad.hcl]\n",
+                    dir.join("nomad/paste/unit.yaml"),
+                    "spec:\n  resources: [paste.nomad.hcl]\n",
                 )
                 .unwrap();
-                std::fs::write(
-                    dir.join("workloads/paste/files/paste.nomad.hcl"),
-                    "job \"paste\" {}",
-                )
-                .unwrap();
+                std::fs::write(dir.join("nomad/paste/paste.nomad.hcl"), "job \"paste\" {}")
+                    .unwrap();
             }
             let rec = RevisionRecord {
                 id: id.into(),

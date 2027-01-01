@@ -133,7 +133,7 @@ fn executor(fake: &FakeNomad) -> Executor {
     Executor::new(Arc::new(Issuing), Arc::new(Fake(fake.clone())))
 }
 
-const FLEET: &str = "version: 2\nfleet:\n  clusters:\n    home-nomad: { kind: nomad }\nsecrets:\n  DB: { env: DB }\n";
+const FLEET: &str = "version: 3\nfleet:\n  targets:\n    home-nomad: { driver: nomad }\nsecrets:\n  DB: { env: DB }\n";
 
 fn job_spec(id: &str) -> String {
     serde_json::json!({
@@ -143,17 +143,14 @@ fn job_spec(id: &str) -> String {
     .to_string()
 }
 
-/// A workload `name` with a job, plus the extra `yaml` keys.
+/// A unit `name` with a job, plus the extra `yaml` after its `spec`.
 fn workload_files(name: &str, yaml: &str) -> Vec<(String, String)> {
     vec![
         (
-            format!("workloads/{name}/workload.yaml"),
-            format!("name: {name}\nresources: [{name}.nomad.hcl]\n{yaml}"),
+            format!("nomad/{name}/unit.yaml"),
+            format!("spec:\n  resources: [{name}.nomad.hcl]\n{yaml}"),
         ),
-        (
-            format!("workloads/{name}/files/{name}.nomad.hcl"),
-            job_spec(name),
-        ),
+        (format!("nomad/{name}/{name}.nomad.hcl"), job_spec(name)),
     ]
 }
 
@@ -206,7 +203,7 @@ fn assignment(revision: Arc<Revision>, identity: ClusterIdentity, key: u8) -> As
 
 fn paste() -> Vec<(String, String)> {
     let mut files = workload_files("paste", "");
-    files[0].1 = "name: paste\nnamespace: apps\nresources:\n  - secret: nomad/jobs/paste\n    items:\n      DATABASE_URL: 'postgres://paste:{{ secrets.DB }}@db/paste'\n  - paste.nomad.hcl\n".to_owned();
+    files[0].1 = "spec:\n  namespace: apps\n  resources:\n    - secret: nomad/jobs/paste\n      items:\n        DATABASE_URL: 'postgres://paste:{{ secrets.DB }}@db/paste'\n    - paste.nomad.hcl\n".to_owned();
     files
 }
 
@@ -414,12 +411,9 @@ async fn a_workload_that_cannot_be_planned_is_indeterminate_and_keeps_its_object
 #[tokio::test]
 async fn workloads_apply_after_the_workloads_they_need() {
     let fake = FakeNomad::new();
-    let mut files = workload_files("a-web", "needs: [z-db, 'module:nomad']\n");
+    let mut files = workload_files("a-web", "needs: [nomad/z-db, host/nomad]\n");
     files.extend(workload_files("z-db", ""));
-    files.push((
-        "modules/nomad/module.yaml".into(),
-        "name: nomad\ntasks: []\n".into(),
-    ));
+    files.push(("host/nomad/unit.yaml".into(), "spec:\n  tasks: []\n".into()));
     let a = assignment(revision("r1", &files), ClusterIdentity::Local, 7);
     let planned = executor(&fake).plan(&a, None, None).await.unwrap();
     let order: Vec<&str> = planned
@@ -465,9 +459,9 @@ async fn submitted_alongside(
 
 #[rstest]
 #[case::independent("", "", "default", true)]
-#[case::needed("needs: [z-db]\n", "", "default", false)]
+#[case::needed("needs: [nomad/z-db]\n", "", "default", false)]
 // a-web creates the namespace z-db's job lands in.
-#[case::namespace_created_earlier("namespace: apps\n", "namespace: apps\n", "apps", false)]
+#[case::namespace_created_earlier("  namespace: apps\n", "  namespace: apps\n", "apps", false)]
 #[tokio::test(start_paused = true)]
 async fn workloads_deploy_concurrently_unless_one_waits_for_another(
     #[case] web: &str,
@@ -499,10 +493,11 @@ async fn concurrent_workloads_share_the_index_variable() {
     let fake = FakeNomad::new();
     let files: Vec<(String, String)> = (0..12)
         .flat_map(|i| {
-            workload_files(
-                &format!("w{i}"),
-                &format!("variables:\n  nomad/jobs/w{i}:\n    A: '{i}'\n"),
-            )
+            let mut files = workload_files(&format!("w{i}"), "");
+            files[0].1 = format!(
+                "spec:\n  resources:\n    - {{ secret: nomad/jobs/w{i}, items: {{ A: '{i}' }} }}\n    - w{i}.nomad.hcl\n"
+            );
+            files
         })
         .collect();
     let a = assignment(revision("r1", &files), ClusterIdentity::Local, 7);
@@ -520,7 +515,7 @@ async fn concurrent_workloads_share_the_index_variable() {
 async fn a_workload_needing_a_failed_one_does_not_start() {
     let fake = FakeNomad::new();
     fake.deployment_outcome("failed");
-    let mut files = workload_files("a-web", "needs: [z-db]\n");
+    let mut files = workload_files("a-web", "needs: [nomad/z-db]\n");
     files.extend(workload_files("z-db", ""));
     let outcome = apply(
         &executor(&fake),
@@ -539,19 +534,19 @@ async fn resources_apply_in_list_order_and_every_job_is_health_checked() {
     let ex = executor(&fake);
     let files = vec![
         (
-            "workloads/shop/workload.yaml".to_owned(),
-            "name: shop\nresources:\n  - shop.volume.hcl\n  - shop-api.nomad.hcl\n  - { file: shop-worker.job.hcl, ignore: ['TaskGroups[*].Count'] }\n".to_owned(),
+            "nomad/shop/unit.yaml".to_owned(),
+            "spec:\n  resources:\n    - shop.volume.hcl\n    - shop-api.nomad.hcl\n    - { file: shop-worker.job.hcl, ignore: ['TaskGroups[*].Count'] }\n".to_owned(),
         ),
         (
-            "workloads/shop/files/shop.volume.hcl".to_owned(),
+            "nomad/shop/shop.volume.hcl".to_owned(),
             "name = \"shop\"\ntype = \"host\"\nplugin_id = \"mkdir\"\n".to_owned(),
         ),
         (
-            "workloads/shop/files/shop-api.nomad.hcl".to_owned(),
+            "nomad/shop/shop-api.nomad.hcl".to_owned(),
             job_spec("shop-api"),
         ),
         (
-            "workloads/shop/files/shop-worker.job.hcl".to_owned(),
+            "nomad/shop/shop-worker.job.hcl".to_owned(),
             job_spec("shop-worker"),
         ),
     ];
@@ -602,18 +597,18 @@ async fn a_config_writes_its_files_as_plain_items_of_the_variable_a_secret_share
     let ex = executor(&fake);
     let files = vec![
         (
-            "workloads/app/workload.yaml".to_owned(),
-            "name: app\nvars: { level: debug }\nresources:\n  - { secret: nomad/jobs/app, items: { token: '{{ secrets.DB }}' } }\n  - { config: nomad/jobs/app, files: [config.yaml, extra.toml.j2], items: { mode: fast } }\n  - app.nomad.hcl\n".to_owned(),
+            "nomad/app/unit.yaml".to_owned(),
+            "vars: { level: debug }\nspec:\n  resources:\n    - { secret: nomad/jobs/app, items: { token: '{{ secrets.DB }}' } }\n    - { config: nomad/jobs/app, files: [config.yaml, extra.toml.j2], items: { mode: fast } }\n    - app.nomad.hcl\n".to_owned(),
         ),
         (
-            "workloads/app/files/config.yaml".to_owned(),
+            "nomad/app/config.yaml".to_owned(),
             "port: 8080\ntemplate: '{{ not rendered }}'\n".to_owned(),
         ),
         (
-            "workloads/app/files/extra.toml.j2".to_owned(),
+            "nomad/app/extra.toml.j2".to_owned(),
             "level = \"{{ vars.level }}\"\n".to_owned(),
         ),
-        ("workloads/app/files/app.nomad.hcl".to_owned(), job_spec("app")),
+        ("nomad/app/app.nomad.hcl".to_owned(), job_spec("app")),
     ];
     let a = assignment(revision("r1", &files), ClusterIdentity::Local, 7);
     let planned = ex.plan(&a, None, None).await.unwrap();
@@ -738,17 +733,14 @@ spec:
 fn grafana(version: &str) -> Vec<(String, String)> {
     vec![
         (
-            "workloads/grafana/workload.yaml".into(),
+            "kubernetes/grafana/unit.yaml".into(),
             format!(
-                "name: grafana\nnamespace: monitoring\nvars: {{ version: \"{version}\" }}\nresources:\n  - secret: grafana\n    items:\n      GF_DATABASE_PASSWORD: '{{{{ secrets.DB }}}}'\n  - {{ config: grafana, files: [grafana.ini] }}\n  - grafana.yaml.j2\n"
+                "vars: {{ version: \"{version}\" }}\nspec:\n  namespace: monitoring\n  resources:\n    - secret: grafana\n      items:\n        GF_DATABASE_PASSWORD: '{{{{ secrets.DB }}}}'\n    - {{ config: grafana, files: [grafana.ini] }}\n    - grafana.yaml.j2\n"
             ),
         ),
+        ("kubernetes/grafana/grafana.yaml.j2".into(), GRAFANA.into()),
         (
-            "workloads/grafana/files/grafana.yaml.j2".into(),
-            GRAFANA.into(),
-        ),
-        (
-            "workloads/grafana/files/grafana.ini".into(),
+            "kubernetes/grafana/grafana.ini".into(),
             "[server]\nhttp_port = 3000\n".into(),
         ),
     ]
@@ -869,24 +861,16 @@ async fn a_removed_kubernetes_workload_is_planned_as_a_removal() {
 }
 
 #[tokio::test]
-async fn a_nomad_workload_on_a_kubernetes_cluster_is_indeterminate() {
+async fn a_target_is_given_only_its_own_drivers_units() {
     let fake = buckle_kube::testing::FakeKube::new();
     let ex = Executor::new(Arc::new(Issuing), Arc::new(KubeFake(fake)));
-    let plan = ex
-        .plan(
-            &kube_assignment(revision("r1", &paste()), ClusterIdentity::Local),
-            None,
-            None,
-        )
-        .await
-        .unwrap()
-        .plan;
-    assert_eq!(plan.indeterminate.len(), 1);
-    assert!(
-        plan.indeterminate[0].reason.contains("Nomad resources"),
-        "{}",
-        plan.indeterminate[0].reason
-    );
+    let mut files = paste();
+    files.extend(grafana("11.3.1"));
+    let a = kube_assignment(revision("r1", &files), ClusterIdentity::Local);
+    let plan = ex.plan(&a, None, None).await.unwrap().plan;
+    let planned: Vec<String> = plan.modules.iter().map(|m| m.module.to_string()).collect();
+    assert_eq!(planned, ["grafana"]);
+    assert!(plan.indeterminate.is_empty(), "{:?}", plan.indeterminate);
 }
 
 #[test]
@@ -934,11 +918,9 @@ async fn run_action_on(
 fn with_backfill() -> Vec<(String, String)> {
     let mut files = workload_files(
         "paste",
-        "vars: { task: backfill }\nactions:\n  backfill: { dispatch: { job: paste, meta: { task: '{{ vars.task }}' }, payload: hello }, confirm: true }\n",
+        "  actions:\n    backfill: { dispatch: { job: paste, meta: { task: '{{ vars.task }}' }, payload: hello }, confirm: true }\nvars: { task: backfill }\n",
     );
-    files[0].1 = files[0]
-        .1
-        .replace("name: paste\n", "name: paste\nnamespace: apps\n");
+    files[0].1 = files[0].1.replace("spec:\n", "spec:\n  namespace: apps\n");
     files
 }
 
@@ -1212,15 +1194,14 @@ async fn a_scoped_target_applies_inside_the_namespaces_its_cluster_hands_it() {
     let fake = FakeNomad::new();
     let ex = executor(&fake);
     let mut files = paste();
-    files[0].1.push_str("when: 'cluster.id == \"public\"'\n");
+    files[0].1.push_str("when: 'target.id == \"public\"'\n");
     files.extend([
         (
-            "workloads/platform/workload.yaml".to_owned(),
-            "name: platform\nwhen: 'cluster.id == \"nomad\"'\nresources: [apps.namespace.hcl]\n"
-                .to_owned(),
+            "nomad/platform/unit.yaml".to_owned(),
+            "when: 'target.id == \"nomad\"'\nspec:\n  resources: [apps.namespace.hcl]\n".to_owned(),
         ),
         (
-            "workloads/platform/files/apps.namespace.hcl".to_owned(),
+            "nomad/platform/apps.namespace.hcl".to_owned(),
             "name = \"apps\"".to_owned(),
         ),
     ]);

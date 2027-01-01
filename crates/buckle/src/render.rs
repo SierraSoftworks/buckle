@@ -31,7 +31,7 @@ pub fn render_plan(plan: &Plan, revision: &str, facts: Option<&serde_json::Value
     let total = selected.len() + plan.skipped.len();
     let _ = writeln!(
         out,
-        "selected  {}    ({} of {total} modules)",
+        "selected  {}    ({} of {total} units)",
         if selected.is_empty() {
             "(none)".to_owned()
         } else {
@@ -104,10 +104,10 @@ pub fn render_plan(plan: &Plan, revision: &str, facts: Option<&serde_json::Value
         for removal in &plan.removals {
             let mut details = vec![removal.summary.clone()];
             details.push(format!(
-                "policy {}",
+                "removal: {}",
                 match removal.policy {
-                    RemovalPolicy::Cleanup => "cleanup",
-                    RemovalPolicy::Leave => "leave",
+                    RemovalPolicy::Cleanup => "remove",
+                    RemovalPolicy::Leave => "keep",
                 }
             ));
             if let Some(rev) = &removal.introduced_in {
@@ -135,7 +135,7 @@ pub fn render_plan(plan: &Plan, revision: &str, facts: Option<&serde_json::Value
             !plan
                 .indeterminate
                 .iter()
-                .any(|i| w.starts_with(&format!("module '{}' ", i.module)))
+                .any(|i| w.starts_with(&format!("unit '{}' ", i.module)))
         })
         .collect();
     if !other_warnings.is_empty() {
@@ -150,7 +150,7 @@ pub fn render_plan(plan: &Plan, revision: &str, facts: Option<&serde_json::Value
     out.push('\n');
     let _ = writeln!(
         out,
-        "summary  {changed_modules} modules changed · {} changes · {} removals · {} deferred · plan digest {}",
+        "summary  {changed_modules} units changed · {} changes · {} removals · {} deferred · plan digest {}",
         plan.changes(),
         plan.removals.len(),
         plan.deferred.len(),
@@ -336,6 +336,20 @@ fn module_header(module: &ModuleOutcome) -> String {
     format!("{}  {}", module.module, parts.join(" · "))
 }
 
+/// How an apply ends that had nothing to change; `failed` are the units that
+/// could not be planned.
+pub fn nothing_applied<'a>(failed: impl Iterator<Item = &'a str>) -> String {
+    let failed: Vec<&str> = failed.collect();
+    if failed.is_empty() {
+        "nothing to do".to_owned()
+    } else {
+        format!(
+            "nothing applied: {} could not be planned",
+            failed.join(", ")
+        )
+    }
+}
+
 /// The outcome of an apply as a tree: each module with its state, each step
 /// on one line with a glyph, its summary and duration, an error block under
 /// whatever failed, the removals, and a closing summary of the counts.
@@ -470,7 +484,7 @@ pub fn summary_line(outcome: &ApplyOutcome) -> String {
     );
     let mut parts = vec![result.to_owned()];
     if !modules.is_empty() {
-        parts.push(format!("modules: {}", join_counts(&modules)));
+        parts.push(format!("units: {}", join_counts(&modules)));
     }
     if !steps.is_empty() {
         parts.push(format!("steps: {}", join_counts(&steps)));
@@ -684,7 +698,7 @@ fn status_word(status: ModuleStatus) -> &'static str {
 pub fn render_health(report: &HealthReport, waived: &[String]) -> String {
     let mut out = String::new();
     if report.results.is_empty() {
-        out.push_str("no health checks declared for the selected modules\n");
+        out.push_str("no health checks declared for the selected units\n");
         return out;
     }
     for r in &report.results {
@@ -810,7 +824,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("selected  nomad profiler    (2 of 2 modules)"),
+            text.contains("selected  nomad profiler    (2 of 2 units)"),
             "{text}"
         );
         assert!(text.contains("nomad    needs: docker"), "{text}");
@@ -834,7 +848,7 @@ mod tests {
         );
         assert!(
             text.contains(&format!(
-                "summary  1 modules changed · 1 changes · 1 removals · 1 deferred · plan digest {}",
+                "summary  1 units changed · 1 changes · 1 removals · 1 deferred · plan digest {}",
                 plan.digest.short()
             )),
             "{text}"
@@ -1061,7 +1075,7 @@ mod tests {
         );
         let summary = text.lines().last().unwrap();
         assert!(
-            summary.contains("modules: 1 applied, 1 FAILED, 1 not started"),
+            summary.contains("units: 1 applied, 1 FAILED, 1 not started"),
             "{summary}"
         );
         assert!(
@@ -1190,7 +1204,7 @@ mod tests {
             ]);
         let mut plan = plan;
         plan.warnings = vec![
-            "module 'nomad' could not be planned: dump; it will not be applied".into(),
+            "unit 'nomad' could not be planned: dump; it will not be applied".into(),
             "something else".into(),
         ];
         let text = render_plan(&plan, "w", None);

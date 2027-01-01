@@ -11,7 +11,7 @@ use std::time::Duration;
 ///
 /// Keys: `accounts`, a list of `{name, uid, gid, home, shell}`, and `names`,
 /// the account names as a flat list for selectors
-/// (`host.facts.users.names contains "deploy"`). Refreshed every ten minutes.
+/// (`target.facts.users.names contains "deploy"`). Refreshed every ten minutes.
 pub struct UsersFacts;
 
 #[async_trait]

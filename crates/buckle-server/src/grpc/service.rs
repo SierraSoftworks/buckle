@@ -129,17 +129,17 @@ struct Authenticated {
 }
 
 /// What a token says the server knows about `record`'s host: its verified
-/// tags and the reserved labels of its trust context.
+/// tags and its reserved labels.
 fn attributes_of(
     record: &crate::store::HostRecord,
-    trusted: &buckle_core::selectors::HostContext,
+    trusted: &buckle_core::selectors::PluginIdentity,
 ) -> crate::identity::Attributes {
     crate::identity::Attributes {
         tags: record.verified_tags.clone().unwrap_or_default(),
         labels: record
             .labels
             .iter()
-            .filter(|(k, _)| trusted.host.labels.contains_key(*k))
+            .filter(|(k, _)| trusted.labels.contains_key(*k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
     }
@@ -426,8 +426,8 @@ impl FleetService {
             return Err(Status::permission_denied(reason));
         }
         let trusted = crate::fleet::trust_context(&record, &loaded.fleet);
-        if !trusted.matches(&decl.hosts) {
-            let reason = format!("{host} is not one of the hosts of the identity {name}");
+        if !trusted.matches(&decl.allow) {
+            let reason = format!("{host} is not one of those the identity {name} allows");
             self.audit_entry(denied(reason.clone())).await;
             return Err(Status::permission_denied(reason));
         }
@@ -631,7 +631,7 @@ impl FleetService {
     }
 
     /// An executor inside a cluster, by its workload identity: the cluster
-    /// whose `trust` accepts the token speaks for the host, which is enrolled
+    /// that accepts the token speaks for the host, which is enrolled
     /// (active) on first contact and bound to that cluster. Each session
     /// issues a fresh per-host token for the agent's other calls.
     async fn authenticate_workload(&self, hello: &Hello) -> Result<Authenticated, (String, bool)> {
@@ -648,24 +648,14 @@ impl FleetService {
                 false,
             ));
         }
+        let revision = crate::views::reference_revision(&self.store, &self.revisions).await;
         let candidates = self
             .store
-            .call(|db| {
-                let mut out = Vec::new();
-                for row in db.hosts().clusters()? {
-                    let Some(info) = &row.cluster else { continue };
-                    let Some(trust) = info.spec.trust.as_deref().cloned() else {
-                        continue;
-                    };
-                    if info.spec.cluster.is_some() {
-                        continue;
-                    }
-                    out.push(crate::workload::Candidate {
-                        learned: db.kv().get(&crate::workload::learned_key(&row.id))?,
-                        cluster: row.id.clone(),
-                        kind: info.spec.kind,
-                        trust,
-                    });
+            .call(move |db| {
+                let clusters = db.hosts().clusters()?;
+                let mut out = crate::workload::candidates(revision.as_deref(), &clusters);
+                for c in &mut out {
+                    c.learned = db.kv().get(&crate::workload::learned_key(c))?;
                 }
                 Ok(out)
             })
@@ -678,7 +668,13 @@ impl FleetService {
             .await
             .map_err(|reason| (reason, false))?;
         let id = hello.host_id.clone();
-        let method = format!("{}{}", crate::store::WORKLOAD_AUTH_PREFIX, verified.cluster);
+        let method = format!(
+            "{}{}|{}|{}",
+            crate::store::WORKLOAD_AUTH_PREFIX,
+            verified.cluster,
+            verified.issuer,
+            verified.subject
+        );
         let issued = auth::new_token();
         let issued_hash = auth::hash_token(&issued);
         let now = self.now();
@@ -687,12 +683,15 @@ impl FleetService {
         let outcome = self
             .store
             .transaction(move |db| {
-                if let Some(keys) = &learn {
-                    db.kv().set(&crate::workload::learned_key(&cluster), keys)?;
+                if let Some((key, keys)) = &learn {
+                    db.kv().set(key, keys)?;
                 }
                 match db.hosts().target(&id)? {
-                    Some(h) if h.auth_method.as_deref() != Some(method.as_str()) => Ok(Err(h.id)),
+                    Some(h) if h.executor_of() != Some(cluster.as_str()) => Ok(Err(h.id)),
                     Some(h) => {
+                        if h.auth_method.as_deref() != Some(method.as_str()) {
+                            db.hosts().set_auth_method(&h.id, &method)?;
+                        }
                         db.hosts().set_token_hash(&h.id, &issued_hash)?;
                         Ok(Ok((h.status, false)))
                     }
@@ -1975,7 +1974,7 @@ fn rollback_message(host: &str, lr: &buckle_proto::v1::LocalRollback) -> String 
         )
     } else {
         format!(
-            "{host} rolled module(s) {} back to {}",
+            "{host} rolled unit(s) {} back to {}",
             lr.modules.join(", "),
             lr.to_revision
         )
@@ -2554,7 +2553,16 @@ impl Fleet for FleetService {
             self.audit_entry(denied(reason.clone())).await;
             return Err(Status::not_found(reason));
         };
-        if let Err(reason) = trust.authorise(&ctx, &trusted, purpose) {
+        // One inside a cluster speaks for that cluster and its parts only.
+        let elsewhere = record
+            .executor_of()
+            .filter(|own| *own != trust.target && *own != trust.cluster)
+            .map(|own| format!("{host} is the executor inside {own}"));
+        let refused = match elsewhere {
+            Some(reason) => Err(reason),
+            None => trust.authorise(&ctx, &trusted, purpose),
+        };
+        if let Err(reason) = refused {
             self.audit_entry(denied(reason.clone())).await;
             return Err(Status::permission_denied(reason));
         }

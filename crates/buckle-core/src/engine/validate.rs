@@ -5,8 +5,8 @@
 
 use super::{Revision, graph::Graph};
 use crate::facts::Facts;
-use crate::model::{Need, TaskDecl};
-use crate::selectors::{HostContext, HostIdentity, selector_namespaces};
+use crate::model::{Driver, TaskDecl, UnitId};
+use crate::selectors::{HostContext, HostIdentity, SelectorUse, selector_problems};
 use crate::stacks::OutputRef;
 use crate::template::Templater;
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ pub struct ValidationIssue {
     /// The module the issue belongs to, when it is module-scoped.
     #[serde(default)]
     pub module: Option<String>,
-    /// Where in the configuration: `buckle.yaml vars[1]`, `modules/nomad/module.yaml tasks[3]`, …
+    /// Where in the configuration: `buckle.yaml vars[1]`, `host/nomad/unit.yaml spec.tasks[3]`, …
     pub location: String,
     pub message: String,
 }
@@ -140,7 +140,170 @@ pub fn secret_references(text: &str) -> BTreeSet<String> {
 }
 
 fn module_file(module: &str) -> String {
-    format!("modules/{module}/module.yaml")
+    UnitId::new(Driver::Host, module).file()
+}
+
+/// Checks the text of a revision: the secrets it references are declared,
+/// its templates compile and read names that exist, and so do its selectors.
+pub(super) struct Texts<'a> {
+    secrets: BTreeSet<&'a str>,
+    groups: BTreeSet<&'a str>,
+    pub templater: Templater,
+}
+
+impl<'a> Texts<'a> {
+    pub fn new(revision: &'a Revision) -> Self {
+        Self {
+            secrets: revision.fleet.secrets.keys().map(String::as_str).collect(),
+            groups: revision
+                .fleet
+                .fleet
+                .groups
+                .keys()
+                .map(String::as_str)
+                .collect(),
+            templater: Templater::new(),
+        }
+    }
+
+    pub fn secrets(
+        &self,
+        report: &mut ValidationReport,
+        owner: Option<&str>,
+        at: &str,
+        text: &str,
+    ) {
+        for name in secret_references(text) {
+            if !self.secrets.contains(name.as_str()) {
+                report.error(
+                    owner,
+                    at,
+                    format!("references the secret '{name}', which buckle.yaml does not declare under `secrets`"),
+                );
+            }
+        }
+    }
+
+    pub fn template(
+        &self,
+        report: &mut ValidationReport,
+        owner: Option<&str>,
+        at: &str,
+        text: &str,
+    ) {
+        if !Templater::needs_render(text) {
+            return;
+        }
+        if let Err(e) = self.templater.check(text) {
+            report.error(
+                owner,
+                at,
+                format!("template does not compile: {}", e.message()),
+            );
+        }
+        for problem in self.templater.unknown_names(text) {
+            report.error(owner, at, problem);
+        }
+    }
+
+    /// The groups that the selector `raw` names and the fleet does not
+    /// declare: nothing is in one.
+    fn groups(&self, raw: &str) -> Vec<String> {
+        GROUP_REF
+            .captures_iter(raw)
+            .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+            .map(|m| m.as_str())
+            .filter(|g| {
+                !self
+                    .groups
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(g))
+            })
+            .map(|g| {
+                format!(
+                    "reads the group '{g}', which `fleet.groups` in buckle.yaml does not declare"
+                )
+            })
+            .collect()
+    }
+
+    /// A selector that chooses what something applies to.
+    pub fn selector(
+        &self,
+        report: &mut ValidationReport,
+        owner: Option<&str>,
+        at: &str,
+        raw: &str,
+    ) {
+        self.secrets(report, owner, at, raw);
+        for problem in selector_problems(raw, SelectorUse::Select) {
+            report.error(owner, at, problem);
+        }
+        for problem in self.groups(raw) {
+            report.error(owner, at, problem);
+        }
+    }
+}
+
+/// The literal of `target.groups contains "x"` and of `"x" in target.groups`.
+static GROUP_REF: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)target\.groups\s+contains(?:_cs)?\s+["']([^"']+)["']|["']([^"']+)["']\s+in(?:_cs)?\s+target\.groups"#,
+    )
+    .expect("static regex compiles")
+});
+
+/// What `spec` gets wrong by the kind's own `schema`: a key it does not
+/// take, or one that it needs and is not there. A spec in a short form (a
+/// text, a list) is read on the host alone.
+fn spec_problems(schema: &schemars::Schema, spec: &serde_yaml::Value) -> Vec<String> {
+    let (Some(fields), Some(map)) = (
+        schema.get("properties").and_then(|p| p.as_object()),
+        spec.as_mapping(),
+    ) else {
+        return Vec::new();
+    };
+    let given: Vec<&str> = map.keys().filter_map(|k| k.as_str()).collect();
+    let mut out: Vec<String> = Vec::new();
+    if schema.get("additionalProperties") == Some(&serde_json::Value::Bool(false))
+        || schema.get("unevaluatedProperties") == Some(&serde_json::Value::Bool(false))
+    {
+        out.extend(given.iter().filter(|k| !fields.contains_key(**k)).map(|k| {
+            let takes: Vec<&str> = fields.keys().map(String::as_str).collect();
+            format!("does not take `{k}`; it takes {}", takes.join(", "))
+        }));
+    }
+    let required = schema.get("required").and_then(|r| r.as_array());
+    out.extend(
+        required
+            .into_iter()
+            .flatten()
+            .filter_map(|k| k.as_str())
+            .filter(|k| !given.contains(k))
+            .map(|k| format!("needs `{k}`")),
+    );
+    out
+}
+
+/// Why the file that the task `decl` names cannot be there, when its name
+/// is known before the host is.
+fn missing_file(module: &super::LoadedModule, decl: &TaskDecl) -> Option<String> {
+    if !["file.copy", "file.template", "file.tree"].contains(&decl.kind.as_str()) {
+        return None;
+    }
+    let src = decl.spec.get("src")?.as_str()?;
+    if Templater::needs_render(src) || module.source.has(src.as_ref()) != Some(false) {
+        return None;
+    }
+    let beside = format!("files/{src}");
+    let hint = match module.source.has(beside.as_ref()) {
+        Some(true) => format!("; `{beside}` is, so move it beside unit.yaml"),
+        _ => String::new(),
+    };
+    Some(format!(
+        "names the file '{src}', which is not in {}/{hint}",
+        module.config.path()
+    ))
 }
 
 /// Collects every string scalar in a YAML value.
@@ -157,56 +320,38 @@ pub(super) fn yaml_strings<'a>(value: &'a serde_yaml::Value, out: &mut Vec<&'a s
     }
 }
 
-/// Static validation of a revision (design §03, §04, §05, §06): unique module
-/// names, `needs` resolve and form a DAG, task and health kinds exist, handler
+/// Every string in `value` as the templater reads it, one per line: what to
+/// search for the names a template may mention. YAML would escape the quotes
+/// in `units['terraform/dns']`.
+pub fn template_text(value: &impl serde::Serialize) -> String {
+    let value = serde_yaml::to_value(value).unwrap_or_default();
+    let mut strings = Vec::new();
+    yaml_strings(&value, &mut strings);
+    strings.join("\n")
+}
+
+/// Static validation of a revision (design §03, §04, §05, §06): `needs`
+/// resolve and form a DAG, task and health kinds exist, handler
 /// references resolve, every referenced secret is declared, templates compile.
 pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
     let mut report = ValidationReport::default();
-    let templater = Templater::new();
-    let declared_secrets: BTreeSet<&str> =
-        revision.fleet.secrets.keys().map(String::as_str).collect();
-
-    let check_secrets = |report: &mut ValidationReport,
-                         module: Option<&str>,
-                         location: &str,
-                         text: &str| {
-        for name in secret_references(text) {
-            if !declared_secrets.contains(name.as_str()) {
-                report.error(
-                    module,
-                    location,
-                    format!("references the secret '{name}', which buckle.yaml does not declare under `secrets`"),
-                );
-            }
-        }
-    };
-    let check_template =
-        |report: &mut ValidationReport, module: Option<&str>, location: &str, text: &str| {
-            if Templater::needs_render(text)
-                && let Err(e) = templater.check(text)
-            {
-                report.error(
-                    module,
-                    location,
-                    format!("template does not compile: {}", e.message()),
-                );
-            }
-        };
+    let texts = Texts::new(revision);
 
     super::trust::validate_trust(&mut report, &revision.fleet);
 
     // Fleet-level text.
     for (name, selector) in &revision.fleet.fleet.groups {
         let location = format!("buckle.yaml fleet.groups.{name}");
-        check_secrets(&mut report, None, &location, selector.raw());
-        if let Some(problem) = super::targets::mixed_namespaces(selector.raw()) {
-            report.warning(None, &location, problem);
-        }
+        texts.selector(&mut report, None, &location, selector.raw());
+    }
+    for (i, phase) in revision.fleet.rollout.phases.iter().enumerate() {
+        let location = format!("buckle.yaml rollout.phases[{i}].select");
+        texts.selector(&mut report, None, &location, phase.select.raw());
     }
     for (i, overlay) in revision.fleet.vars.iter().enumerate() {
         let location = format!("buckle.yaml vars[{i}]");
         if let Some(when) = &overlay.when {
-            check_secrets(&mut report, None, &location, when.raw());
+            texts.selector(&mut report, None, &location, when.raw());
         }
         if overlay.file.is_none() && overlay.values.is_empty() {
             report.warning(
@@ -220,8 +365,8 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
             yaml_strings(v, &mut strings);
             for s in strings {
                 let loc = format!("{location}.values.{k}");
-                check_secrets(&mut report, None, &loc, s);
-                check_template(&mut report, None, &loc, s);
+                texts.secrets(&mut report, None, &loc, s);
+                texts.template(&mut report, None, &loc, s);
             }
         }
     }
@@ -230,8 +375,8 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
         yaml_strings(content, &mut strings);
         let location = path.display().to_string();
         for s in strings {
-            check_secrets(&mut report, None, &location, s);
-            check_template(&mut report, None, &location, s);
+            texts.secrets(&mut report, None, &location, s);
+            texts.template(&mut report, None, &location, s);
         }
     }
 
@@ -242,11 +387,9 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
             report.error(None, &location, problem);
         }
         if let Some(select) = &schedule.select {
-            check_secrets(&mut report, None, &location, select.raw());
+            texts.selector(&mut report, None, &location, select.raw());
         }
-        let Some((owner, workload)) = schedule.target() else {
-            continue;
-        };
+        let owner = &schedule.unit;
         let action = schedule.action.as_str();
         if crate::model::reserved_action(action) {
             report.error(
@@ -256,8 +399,11 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
             );
             continue;
         }
-        let confirm = if workload {
-            revision.workload(owner).map(|w| {
+        let workload = revision
+            .workload(&owner.id)
+            .filter(|w| w.config.path() == *owner);
+        let confirm = if owner.driver.cluster().is_some() {
+            workload.map(|w| {
                 w.config
                     .implicit_actions()
                     .iter()
@@ -276,20 +422,19 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
             revision
                 .modules
                 .iter()
-                .find(|m| m.config.name == owner)
+                .find(|m| m.config.path() == *owner)
                 .map(|m| m.config.actions.get(action).map(|d| d.confirm))
         };
-        let noun = if workload { "workload" } else { "module" };
         match confirm {
             None => report.error(
                 None,
                 &location,
-                format!("runs an action of the {noun} '{owner}', which does not exist"),
+                format!("runs an action of `{owner}`, which does not exist"),
             ),
             Some(None) => report.error(
                 None,
                 &location,
-                format!("runs the action '{action}', which the {noun} '{owner}' does not declare"),
+                format!("runs the action '{action}', which `{owner}` does not declare"),
             ),
             Some(Some(true)) if schedule.note.trim().is_empty() => report.error(
                 None,
@@ -300,50 +445,26 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
         }
     }
 
-    for name in &revision.unloaded {
-        report.warning(
-            Some(name),
-            format!("modules/{name}"),
-            "the directory has no module.yaml: nothing is planned for it, and resources Buckle recorded for a module of this name are kept rather than removed",
-        );
-    }
-
-    // Module names and graph.
-    let mut seen: HashMap<&str, usize> = HashMap::new();
-    for m in &revision.modules {
-        *seen.entry(m.config.name.as_str()).or_default() += 1;
-    }
-    for (name, count) in &seen {
-        if *count > 1 {
-            report.error(
-                Some(name),
-                module_file(name),
-                format!(
-                    "the module name '{name}' is used {count} times; module names must be unique"
-                ),
-            );
-        }
-    }
-    // `workload:` edges are the cluster layer's to check (`validate_targets`).
+    // Edges that leave the host are checked in `validate_targets`.
     let mut graph = Graph::new();
     for m in &revision.modules {
         graph.add(&m.config.name, &m.config.module_needs());
-        for need in m.config.needs() {
-            let Need::Module(need) = need else {
+        for need in &m.config.needs {
+            let Some(need) = need.on(Driver::Host) else {
                 continue;
             };
-            if !seen.contains_key(need.as_str()) {
+            if revision.module(need).is_none() {
                 report.error(
                     Some(&m.config.name),
                     module_file(&m.config.name),
-                    format!("needs the module '{need}', which does not exist"),
+                    format!("needs `host/{need}`, which does not exist"),
                 );
             }
             if need == m.config.name {
                 report.error(
                     Some(&m.config.name),
                     module_file(&m.config.name),
-                    "a module cannot need itself",
+                    "a unit cannot need itself",
                 );
             }
         }
@@ -351,8 +472,15 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
     if let Some(cycle) = graph.find_cycle() {
         report.error(
             None,
-            "modules",
-            format!("the module `needs` form a cycle: {}", cycle.join(" -> ")),
+            "needs",
+            format!(
+                "the `needs` of host units form a cycle: {}",
+                cycle
+                    .iter()
+                    .map(|id| format!("host/{id}"))
+                    .collect::<Vec<_>>()
+                    .join(" -> ")
+            ),
         );
     }
 
@@ -372,9 +500,15 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
         let file = module_file(name);
         if let Some(when) = &m.config.when {
             let location = format!("{file} when");
-            check_secrets(&mut report, Some(name), &location, when.raw());
-            if let Some(problem) = host_selector_problem(when.raw()) {
-                report.error(Some(name), &location, problem);
+            texts.selector(&mut report, Some(name), &location, when.raw());
+        }
+        for (key, value) in &m.config.labels {
+            if !(value.is_string() || value.is_bool() || value.is_number()) {
+                report.error(
+                    Some(name),
+                    format!("{file} labels.{key}"),
+                    "a label must be a string, number or boolean",
+                );
             }
         }
         for (k, v) in &m.config.vars {
@@ -382,15 +516,15 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
             yaml_strings(v, &mut strings);
             for s in strings {
                 let loc = format!("{file} vars.{k}");
-                check_secrets(&mut report, Some(name), &loc, s);
-                check_template(&mut report, Some(name), &loc, s);
+                texts.secrets(&mut report, Some(name), &loc, s);
+                texts.template(&mut report, Some(name), &loc, s);
             }
         }
         for provider in &m.config.facts.provides {
             if !crate::facts::registry().contains_key(provider.as_str()) {
                 report.warning(
                     Some(name),
-                    format!("{file} facts.provides"),
+                    format!("{file} spec.facts.provides"),
                     format!("the fact provider '{provider}' is not built into this Buckle"),
                 );
             }
@@ -399,27 +533,32 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
             if let Some(problem) = after_unsupported(decl) {
                 report.error(Some(name), location, problem);
             }
-            if crate::task::registry().get(decl.kind.as_str()).is_none() {
-                report.error(
+            match crate::task::registry().get(decl.kind.as_str()) {
+                None => report.error(
                     Some(name),
                     location,
                     format!("'{}' is not a task kind this Buckle knows about", decl.kind),
-                );
+                ),
+                Some(kind) => {
+                    for problem in spec_problems(&kind.schema(), &decl.spec) {
+                        report.error(Some(name), location, problem);
+                    }
+                }
+            }
+            if let Some(problem) = missing_file(m, decl) {
+                report.error(Some(name), location, problem);
             }
             let mut strings = Vec::new();
             yaml_strings(&decl.spec, &mut strings);
             for s in strings {
-                check_secrets(report, Some(name), location, s);
-                check_template(report, Some(name), location, s);
+                texts.secrets(report, Some(name), location, s);
+                texts.template(report, Some(name), location, s);
             }
             if let Some(problem) = cluster_node_problem(decl, &revision.fleet) {
                 report.error(Some(name), location, problem);
             }
             if let Some(when) = &decl.when {
-                check_secrets(report, Some(name), location, when.raw());
-                if let Some(problem) = host_selector_problem(when.raw()) {
-                    report.error(Some(name), location, format!("`when` {problem}"));
-                }
+                texts.selector(report, Some(name), &format!("{location} when"), when.raw());
             }
             for notify in &decl.notify {
                 let (target_module, handler) = match notify.split_once(':') {
@@ -427,18 +566,18 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
                     None => (name, notify.as_str()),
                 };
                 match handler_names.get(target_module) {
-                    None => report.error(Some(name), location, format!("notifies '{notify}', but there is no module '{target_module}'")),
+                    None => report.error(Some(name), location, format!("notifies 'host/{notify}', but there is no unit `host/{target_module}`")),
                     Some(handlers) if !handlers.contains(handler) => report.error(
                         Some(name),
                         location,
-                        format!("notifies '{notify}', but module '{target_module}' declares no handler '{handler}'"),
+                        format!("notifies '{handler}', but `host/{target_module}` declares no such handler"),
                     ),
                     Some(_) => {}
                 }
             }
         };
         for (i, decl) in m.config.tasks.iter().enumerate() {
-            let location = format!("{file} tasks[{i}] ({})", decl.kind);
+            let location = format!("{file} spec.tasks[{i}] ({})", decl.kind);
             check_decl(&mut report, decl, &location);
             if let Some(problem) = command_run_without_id(decl) {
                 report.error(Some(name), &location, problem);
@@ -450,14 +589,14 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
             }
         }
         for (hname, decl) in &m.config.handlers {
-            let location = format!("{file} handlers.{hname} ({})", decl.kind);
+            let location = format!("{file} spec.handlers.{hname} ({})", decl.kind);
             check_decl(&mut report, decl, &location);
             if let Some(problem) = cluster_node_maintenance_problem(decl, &revision.fleet) {
                 report.error(Some(name), &location, problem);
             }
         }
         for (aname, action) in &m.config.actions {
-            let location = format!("{file} actions.{aname} ({})", action.task.kind);
+            let location = format!("{file} spec.actions.{aname} ({})", action.task.kind);
             check_decl(&mut report, &action.task, &location);
             if crate::model::reserved_action(aname)
                 && ![crate::model::SUSPEND_ACTION, crate::model::RESUME_ACTION]
@@ -483,56 +622,55 @@ pub fn validate(revision: &Revision) -> crate::Result<ValidationReport> {
         }
         for (i, h) in m.config.health.iter().enumerate() {
             let location = format!("{file} health[{i}] ({})", h.display_name());
-            if crate::health::registry()
-                .get(h.check.kind.as_str())
-                .is_none()
-            {
-                report.error(
+            match crate::health::registry().get(h.check.kind.as_str()) {
+                None => report.error(
                     Some(name),
                     &location,
                     format!(
                         "'{}' is not a health check kind this Buckle knows about",
                         h.check.kind
                     ),
-                );
+                ),
+                Some(kind) => {
+                    for problem in spec_problems(&kind.schema(), &h.check.spec) {
+                        report.error(Some(name), &location, problem);
+                    }
+                }
+            }
+            if h.check.kind == "filter"
+                && let Some(expr) = h.check.spec.get("expr").and_then(|e| e.as_str())
+                && !Templater::needs_render(expr)
+            {
+                let location = format!("{location} expr");
+                match crate::Filter::new(expr) {
+                    Ok(_) => texts.selector(&mut report, Some(name), &location, expr),
+                    Err(e) => report.error(
+                        Some(name),
+                        &location,
+                        format!(
+                            "is not a valid selector: {}",
+                            crate::model::brief(&e.to_string())
+                        ),
+                    ),
+                }
             }
             let mut strings = Vec::new();
             yaml_strings(&h.check.spec, &mut strings);
             for s in strings {
-                check_secrets(&mut report, Some(name), &location, s);
-                check_template(&mut report, Some(name), &location, s);
+                texts.secrets(&mut report, Some(name), &location, s);
+                texts.template(&mut report, Some(name), &location, s);
             }
         }
         for (path, source) in &m.templates {
-            let location = format!("modules/{name}/files/{}", path.display());
-            check_secrets(&mut report, Some(name), &location, source);
-            if let Err(e) = templater.check(source) {
-                report.error(
-                    Some(name),
-                    &location,
-                    format!("template does not compile: {}", e.message()),
-                );
-            }
+            let location = format!("host/{name}/{}", path.display());
+            texts.secrets(&mut report, Some(name), &location, source);
+            texts.template(&mut report, Some(name), &location, source);
         }
     }
 
     report.merge(super::targets::validate_targets(revision));
 
     Ok(report)
-}
-
-/// The problem with a selector that must be evaluated against hosts (a
-/// module's or task's `when`) naming `cluster.*` or `stack.*`, if it does: on
-/// a host that namespace is null, so the module could never be selected.
-fn host_selector_problem(raw: &str) -> Option<String> {
-    let namespaces = selector_namespaces(raw);
-    if namespaces.cluster {
-        Some("selects on `cluster.*`, but a module is evaluated against hosts and `cluster.*` is null there; a workload (workloads/NAME/workload.yaml) is what runs on a cluster".to_owned())
-    } else if namespaces.stack {
-        Some("selects on `stack.*`, but a module is evaluated against hosts and `stack.*` is null there; a stack's runner (`fleet.runners`) is what chooses its hosts".to_owned())
-    } else {
-        None
-    }
 }
 
 /// What a dry planning pass decided for one host (`buckle validate --facts`).
@@ -582,24 +720,16 @@ pub async fn validate_host(
         Ok(dry) => {
             for (module, message, is_error) in &dry.problems {
                 if *is_error {
-                    report.error(
-                        Some(module),
-                        &location,
-                        format!("module '{module}': {message}"),
-                    );
+                    report.error(Some(module), &location, format!("host/{module}: {message}"));
                 } else {
-                    report.warning(
-                        Some(module),
-                        &location,
-                        format!("module '{module}': {message}"),
-                    );
+                    report.warning(Some(module), &location, format!("host/{module}: {message}"));
                 }
             }
             for i in &dry.summary.indeterminate {
                 report.warning(
                     Some(&i.module),
                     &location,
-                    format!("module '{}' is indeterminate: {}", i.module, i.reason),
+                    format!("host/{} is indeterminate: {}", i.module, i.reason),
                 );
             }
             Ok((report, Some(dry.summary)))
@@ -615,7 +745,7 @@ pub async fn validate_host(
 /// order. Rather than silently ignoring it, it is rejected.
 pub fn after_unsupported(decl: &TaskDecl) -> Option<String> {
     decl.after.as_ref().map(|_| {
-        "sets `after:`, which this Buckle does not support: the tasks of a module run one at a time in the order they are written; remove `after:` and order the tasks instead".to_owned()
+        "sets `after:`, which this Buckle does not support: the tasks of a unit run one at a time in the order they are written; remove `after:` and order the tasks instead".to_owned()
     })
 }
 
@@ -653,7 +783,7 @@ pub fn cluster_node_problem(decl: &TaskDecl, fleet: &crate::model::FleetConfig) 
         }),
         None if fleet.fleet.clusters.is_empty() => None,
         None => Some(format!(
-            "names the cluster '{cluster}', which fleet.clusters does not declare"
+            "names the cluster '{cluster}', which fleet.targets does not declare"
         )),
     }
 }
@@ -718,36 +848,25 @@ pub fn host_context(
     with_groups(revision, HostContext::new(host).with_facts(facts.clone()))
 }
 
-/// The selector context for a cluster target: `cluster.id`, `cluster.kind`,
-/// `cluster.labels.*` and the fleet's groups, of which only those written
-/// over `cluster.*` (or over neither namespace) can match.
+/// The selector context for a cluster target: `target.*` and the fleet's
+/// groups evaluated for it.
 pub fn cluster_context(
     revision: &Revision,
     identity: HostIdentity,
     kind: crate::model::ClusterKind,
 ) -> HostContext {
-    with_groups(revision, HostContext::for_cluster(identity, kind))
+    with_groups(revision, HostContext::for_cluster(identity, kind.into()))
 }
 
-/// The selector context of a workload placement: the cluster `cluster`
-/// describes (`cluster.*`) hosting `workload` (`workload.name`,
-/// `workload.labels.*`, `workload.tags`), with the fleet's groups evaluated
-/// for the placement (`cluster.*` groups match as they do for the cluster;
-/// `workload.*` groups may match too; `host.*` groups never do).
+/// The selector context of a placement: the cluster `cluster` describes
+/// (`target.*`) holding `workload` (`unit.*`), with the fleet's groups
+/// evaluated for the placement.
 pub fn placement_context(
     revision: &Revision,
     cluster: &HostContext,
     workload: &crate::model::WorkloadConfig,
 ) -> HostContext {
-    with_groups(
-        revision,
-        HostContext::for_workload(
-            cluster,
-            &workload.name,
-            workload.selector_labels(),
-            &workload.tags,
-        ),
-    )
+    with_groups(revision, cluster.for_placement(workload.scope()))
 }
 
 /// `ctx` with the fleet's groups evaluated in declaration order, so a group
@@ -797,9 +916,7 @@ pub fn secret_names_for_host(revision: &Revision, ctx: &HostContext) -> BTreeSet
     let mut names = BTreeSet::new();
     for module in possible_modules(revision, ctx) {
         let cfg = &module.config;
-        if let Ok(yaml) = serde_yaml::to_string(cfg) {
-            names.extend(secret_references(&yaml));
-        }
+        names.extend(secret_references(&template_text(cfg)));
         for (_, template) in &module.templates {
             names.extend(secret_references(template));
         }
@@ -811,14 +928,11 @@ pub fn secret_names_for_host(revision: &Revision, ctx: &HostContext) -> BTreeSet
         {
             continue;
         }
-        if let Ok(yaml) = serde_yaml::to_string(&overlay.values) {
-            names.extend(secret_references(&yaml));
-        }
+        names.extend(secret_references(&template_text(&overlay.values)));
         if let Some(file) = &overlay.file
             && let Some(value) = revision.var_files.get(file)
-            && let Ok(yaml) = serde_yaml::to_string(value)
         {
-            names.extend(secret_references(&yaml));
+            names.extend(secret_references(&template_text(value)));
         }
     }
     names.retain(|n| revision.fleet.secrets.contains_key(n));
@@ -833,8 +947,7 @@ fn possible_modules<'a>(
     revision.modules.iter().filter(|module| {
         let cfg = &module.config;
         cfg.when.as_ref().is_none_or(|when| {
-            ctx.in_module(&cfg.name, &cfg.tags).matches(when)
-                || reads_unknown_facts(when.raw(), &ctx.facts)
+            ctx.in_unit(cfg.scope()).matches(when) || reads_unknown_facts(when.raw(), &ctx.facts)
         })
     })
 }
@@ -871,9 +984,7 @@ pub fn secret_names_for_cluster(
 ) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for workload in super::targets::selected_workloads(revision, ctx) {
-        if let Ok(yaml) = serde_yaml::to_string(&workload.config) {
-            names.extend(secret_references(&yaml));
-        }
+        names.extend(secret_references(&template_text(&workload.config)));
         for (_, template) in &workload.templates {
             names.extend(secret_references(template));
         }
@@ -884,14 +995,11 @@ pub fn secret_names_for_cluster(
         {
             continue;
         }
-        if let Ok(yaml) = serde_yaml::to_string(&overlay.values) {
-            names.extend(secret_references(&yaml));
-        }
+        names.extend(secret_references(&template_text(&overlay.values)));
         if let Some(file) = &overlay.file
             && let Some(value) = revision.var_files.get(file)
-            && let Ok(yaml) = serde_yaml::to_string(value)
         {
-            names.extend(secret_references(&yaml));
+            names.extend(secret_references(&template_text(value)));
         }
     }
     names.extend(identity.map(str::to_owned));
@@ -915,35 +1023,58 @@ mod secret_scope_tests {
         write(
             repo.path(),
             "buckle.yaml",
-            "version: 2\nfleet:\n  groups:\n    home: 'host.labels.site == \"home\"'\nvars:\n  - when: 'host.groups contains \"home\"'\n    values: { token: '{{ secrets.HOME_TOKEN }}' }\nsecrets:\n  ADMIN: { env: FLEET_ADMIN }\n  TS: { env: FLEET_TS }\n  CLOUD: { env: FLEET_CLOUD }\n  HOME_TOKEN: { env: FLEET_HOME }\n  BACKUP: { env: FLEET_BACKUP }\n",
+            "version: 3\nfleet:\n  groups:\n    home: 'target.labels.site == \"home\"'\nvars:\n  - when: 'target.groups contains \"home\"'\n    values: { token: '{{ secrets.HOME_TOKEN }}' }\nsecrets:\n  ADMIN: { env: FLEET_ADMIN }\n  TS: { env: FLEET_TS }\n  CLOUD: { env: FLEET_CLOUD }\n  HOME_TOKEN: { env: FLEET_HOME }\n  BACKUP: { env: FLEET_BACKUP }\n",
         );
         write(
             repo.path(),
-            "modules/users/module.yaml",
-            "name: users\nwhen: 'host.facts.os.family == \"debian\"'\ntasks:\n  - user.account: { name: a, password: '{{ secrets.ADMIN }}' }\n",
+            "host/users/unit.yaml",
+            "when: 'target.facts.os.family == \"debian\"'\nspec:\n  tasks:\n    - user.account: { name: a, password: '{{ secrets.ADMIN }}' }\n",
         );
         write(
             repo.path(),
-            "modules/tailscale/module.yaml",
-            "name: tailscale\nwhen: 'host.facts.os.family == \"debian\"'\ntasks:\n  - command.run: { run: [tailscale, up], env: { TS_AUTHKEY: '{{ secrets.TS }}' } }\n",
+            "host/tailscale/unit.yaml",
+            "when: 'target.facts.os.family == \"debian\"'\nspec:\n  tasks:\n    - command.run: { run: [tailscale, up], env: { TS_AUTHKEY: '{{ secrets.TS }}' } }\n",
         );
         write(
             repo.path(),
-            "modules/cloud/module.yaml",
-            "name: cloud\nwhen: 'host.facts.cloud.provider == \"oci\"'\ntasks:\n  - file.template: { src: c.j2, dest: /etc/c }\n",
+            "host/cloud/unit.yaml",
+            "when: 'target.facts.cloud.provider == \"oci\"'\nspec:\n  tasks:\n    - file.template: { src: c.j2, dest: /etc/c }\n",
         );
+        write(repo.path(), "host/cloud/c.j2", "{{ secrets.CLOUD }}\n");
         write(
             repo.path(),
-            "modules/cloud/files/c.j2",
-            "{{ secrets.CLOUD }}\n",
-        );
-        write(
-            repo.path(),
-            "modules/backup/module.yaml",
-            "name: backup\nwhen: 'host.labels.backup == true'\ntasks:\n  - command.run: { run: [rustic], env: { KEY: '{{ secrets.BACKUP }}' } }\n",
+            "host/backup/unit.yaml",
+            "when: 'target.labels.backup == true'\nspec:\n  tasks:\n    - command.run: { run: [rustic], env: { KEY: '{{ secrets.BACKUP }}' } }\n",
         );
         let rev = super::super::loader::load_dir(repo.path(), RevisionId::new("r")).unwrap();
         (repo, rev)
+    }
+
+    /// A name in quotes is found in a unit's own keys as in a template file,
+    /// however YAML would quote the string around it.
+    #[test]
+    fn names_in_quotes_are_found_in_a_units_keys() {
+        let config = crate::model::ModuleConfig::parse(
+            "web",
+            r#"spec:
+  tasks:
+    - command.run:
+        run: [echo, "{{ units['terraform/dns'].outputs.zone }}"]
+        env: { A: "{{ secrets['TOKEN'] }}" }
+"#,
+        )
+        .unwrap();
+        let text = template_text(&config);
+        assert_eq!(
+            secret_references(&text).into_iter().collect::<Vec<_>>(),
+            ["TOKEN"]
+        );
+        let reads = crate::stacks::output_references(&text);
+        assert!(
+            reads
+                .into_iter()
+                .eq([crate::stacks::OutputRef::new("dns", "zone")])
+        );
     }
 
     fn host(site: &str) -> HostIdentity {
@@ -966,22 +1097,22 @@ mod secret_scope_tests {
         write(
             repo.path(),
             "buckle.yaml",
-            "version: 2\nfleet:\n  clusters:\n    home-nomad: { kind: nomad, labels: { site: home } }\nvars:\n  - when: 'cluster.labels.site == \"home\"'\n    values: { region: '{{ secrets.REGION }}' }\n  - when: 'host.labels.site == \"home\"'\n    values: { token: '{{ secrets.HOST_ONLY }}' }\nsecrets:\n  DB: { env: A }\n  K8S: { env: B }\n  TOKEN: { env: C }\n  REGION: { env: D }\n  HOST_ONLY: { env: E }\n  ADMIN: { env: F }\n",
+            "version: 3\nfleet:\n  targets:\n    home-nomad: { driver: nomad, labels: { site: home } }\nvars:\n  - when: 'target.labels.site == \"home\"'\n    values: { region: '{{ secrets.REGION }}' }\n  - when: 'target.driver == \"host\"'\n    values: { token: '{{ secrets.HOST_ONLY }}' }\nsecrets:\n  DB: { env: A }\n  K8S: { env: B }\n  TOKEN: { env: C }\n  REGION: { env: D }\n  HOST_ONLY: { env: E }\n  ADMIN: { env: F }\n",
         );
         write(
             repo.path(),
-            "workloads/atuin/workload.yaml",
-            "name: atuin\nwhen: 'cluster.kind == \"nomad\"'\nresources:\n  - { secret: nomad/jobs/atuin, items: { DB: '{{ secrets.DB }}' } }\n",
+            "nomad/atuin/unit.yaml",
+            "when: 'target.driver == \"nomad\"'\nspec:\n  resources:\n    - { secret: nomad/jobs/atuin, items: { DB: '{{ secrets.DB }}' } }\n",
         );
         write(
             repo.path(),
-            "workloads/grafana/workload.yaml",
-            "name: grafana\nwhen: 'cluster.kind == \"kubernetes\"'\nsecrets:\n  admin: { password: '{{ secrets.K8S }}' }\n",
+            "kubernetes/grafana/unit.yaml",
+            "spec:\n  resources: [{ secret: admin, items: { password: '{{ secrets.K8S }}' } }]\n",
         );
         write(
             repo.path(),
-            "modules/users/module.yaml",
-            "name: users\ntasks:\n  - user.account: { name: a, password: '{{ secrets.ADMIN }}' }\n",
+            "host/users/unit.yaml",
+            "spec:\n  tasks:\n    - user.account: { name: a, password: '{{ secrets.ADMIN }}' }\n",
         );
         let rev = super::super::loader::load_dir(repo.path(), RevisionId::new("r")).unwrap();
         let ctx = cluster_context(
@@ -1043,20 +1174,20 @@ mod secret_scope_tests {
     fn unknown_facts_are_detected_per_top_level_fact() {
         let facts = serde_json::json!({ "os": { "family": "debian" }, "cloud": null });
         assert!(!reads_unknown_facts(
-            "host.facts.os.family == \"debian\"",
+            "target.facts.os.family == \"debian\"",
             &facts
         ));
         assert!(!reads_unknown_facts(
-            "host.facts.cloud.provider == \"oci\"",
+            "target.facts.cloud.provider == \"oci\"",
             &facts
         ));
-        assert!(reads_unknown_facts("host.facts.tailscale.online", &facts));
+        assert!(reads_unknown_facts("target.facts.tailscale.online", &facts));
         assert!(reads_unknown_facts(
-            "host.facts.os.id == \"x\"",
+            "target.facts.os.id == \"x\"",
             &serde_json::Value::Null
         ));
         assert!(!reads_unknown_facts(
-            "host.labels.role == \"x\"",
+            "target.labels.role == \"x\"",
             &serde_json::Value::Null
         ));
     }
@@ -1067,7 +1198,7 @@ mod cluster_node_tests {
     use super::*;
     use rstest::rstest;
 
-    const FLEET: &str = "version: 2\nfleet:\n  clusters:\n    nomad: { kind: nomad, nodes: 'true' }\n    public: { kind: nomad, cluster: nomad, scope: { namespaces: [edge] } }\n";
+    const FLEET: &str = "version: 3\nfleet:\n  targets:\n    nomad: { driver: nomad, served_by: 'true', hosts: 'true' }\n    public: { driver: nomad, spec: { cluster: nomad, namespaces: [edge] } }\n";
 
     #[rstest]
     #[case::the_cluster(FLEET, "cluster.node: { cluster: nomad, op: undrain }", None)]
@@ -1087,7 +1218,7 @@ mod cluster_node_tests {
         None
     )]
     #[case::clusters_made_through_the_api(
-        "version: 2\n",
+        "version: 3\n",
         "cluster.node: { cluster: lab, op: undrain }",
         None
     )]
@@ -1109,12 +1240,12 @@ mod cluster_node_tests {
         }
     }
 
-    const MAINTAINED: &str = "version: 2\nfleet:\n  clusters:\n    k3s: { kind: kubernetes, nodes: 'true', maintenance: { drain: disruptive, deadline: 10m } }\n    plain: { kind: nomad, nodes: 'true' }\n";
+    const MAINTAINED: &str = "version: 3\nfleet:\n  targets:\n    k3s: { driver: kubernetes, served_by: 'true', hosts: 'true', spec: { maintenance: { drain: disruptive, deadline: 10m } } }\n    plain: { driver: nomad, served_by: 'true', hosts: 'true' }\n";
 
     fn revision_errors(module: &str) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("buckle.yaml"), MAINTAINED).unwrap();
-        let path = dir.path().join("modules/k3s/module.yaml");
+        let path = dir.path().join("host/k3s/unit.yaml");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, module).unwrap();
         let rev =
@@ -1134,23 +1265,23 @@ mod cluster_node_tests {
     /// the middle of the run. An action, run on demand, may.
     #[rstest]
     #[case::undrain_task(
-        "name: k3s\ndisrupts: node\ntasks:\n  - cluster.node: { cluster: k3s, op: undrain }\n",
+        "spec:\n  disrupts: node\n  tasks:\n    - cluster.node: { cluster: k3s, op: undrain }\n",
         Some("tasks[0]")
     )]
     #[case::drain_handler(
-        "name: k3s\nhandlers:\n  drain: { cluster.node: { cluster: k3s, op: drain } }\n",
+        "spec:\n  handlers:\n    drain: { cluster.node: { cluster: k3s, op: drain } }\n",
         Some("handlers.drain")
     )]
     #[case::an_action(
-        "name: k3s\nactions:\n  undrain: { cluster.node: { cluster: k3s, op: undrain } }\n",
+        "spec:\n  actions:\n    undrain: { cluster.node: { cluster: k3s, op: undrain } }\n",
         None
     )]
     #[case::a_cluster_without_maintenance(
-        "name: k3s\ntasks:\n  - cluster.node: { cluster: plain, op: undrain }\n",
+        "spec:\n  tasks:\n    - cluster.node: { cluster: plain, op: undrain }\n",
         None
     )]
     #[case::a_join(
-        "name: k3s\ntasks:\n  - cluster.node: { cluster: k3s, op: join, dest: /etc/k3s/token }\n",
+        "spec:\n  tasks:\n    - cluster.node: { cluster: k3s, op: join, dest: /etc/k3s/token }\n",
         None
     )]
     fn a_node_task_does_not_fight_the_rollouts_drain(

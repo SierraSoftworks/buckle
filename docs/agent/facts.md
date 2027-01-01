@@ -1,7 +1,7 @@
 # Facts
 
 Facts are what the agent discovers about its host. Each provider is mounted at
-`host.facts.<provider>` and refreshed on its own schedule; selectors, templates and health checks
+`target.facts.<provider>` and refreshed on its own schedule; selectors, templates and health checks
 read them. `buckle facts` prints them all.
 
 ```sh
@@ -20,12 +20,12 @@ $ buckle facts --provider os
 
 Facts are flattened into dotted keys for expressions, so a list can be tested with `contains` but
 not indexed. That is why providers also expose flat keys such as
-`host.facts.hardware.disk.root.free_percent` beside their lists.
+`target.facts.hardware.disk.root.free_percent` beside their lists.
 
 A provider never fails a run. One that errors keeps its last good value and is marked stale; one
-that has never produced a value is *unavailable*, and any module whose `when` reads it is left
+that has never produced a value is *unavailable*, and any unit whose `when` reads it is left
 alone (neither applied nor removed) until it reports. A provider that answers with `null` (no
-cloud, no Tailscale) is a normal value: `host.facts.cloud.provider == "oci"` is simply false.
+cloud, no Tailscale) is a normal value: `target.facts.cloud.provider == "oci"` is simply false.
 
 ## os
 
@@ -35,7 +35,7 @@ cloud, no Tailscale) is a normal value: `host.facts.cloud.provider == "oci"` is 
 |---|---|---|
 | `family` | `debian` | One of `debian`, `rhel`, `alpine`, `arch`, `macos`, `windows`, `unknown`. |
 | `id` | `ubuntu` | The distribution's `ID`. |
-| `codename` | `noble` | Handy for apt suites: `'{{ host.facts.os.codename }}'`. |
+| `codename` | `noble` | Handy for apt suites: `'{{ target.facts.os.codename }}'`. |
 | `version` | `24.04` | |
 | `pretty_name` | `Ubuntu 24.04.5 LTS` | |
 | `kernel` | `6.8.0-48-generic` | |
@@ -49,7 +49,7 @@ cloud, no Tailscale) is a normal value: `host.facts.cloud.provider == "oci"` is 
 | `arch` | `aarch64` | As `uname -m` reports it: `x86_64`, `aarch64`, `armv7l`. |
 | `model` | `Raspberry Pi 5 Model B Rev 1.0` | The device tree's `model` on ARM boards, else DMI `product_name` (`NUC8i5BEH`, `Virtual Machine`); `null` where neither exists. |
 | `vendor` | `Raspberry Pi` | DMI `sys_vendor`, or `Raspberry Pi` when the model says so. |
-| `raspberry_pi.version` | `5` | The board generation parsed from `model`: `4`, `5`, `400`, `0` for the Zero family. `raspberry_pi` is `null` on anything that is not a Pi, so `host.facts.hardware.raspberry_pi.version != null` selects every Pi. |
+| `raspberry_pi.version` | `5` | The board generation parsed from `model`: `4`, `5`, `400`, `0` for the Zero family. `raspberry_pi` is `null` on anything that is not a Pi, so `target.facts.hardware.raspberry_pi.version != null` selects every Pi. |
 | `raspberry_pi.model`, `.compute_module`, `.revision` | `Model B`, `false`, `1.0` | The rest of the name, whether it is a Compute Module, and the board revision. |
 | `cpus` | `4` | |
 | `mem.total_mb` | `8192` | |
@@ -76,11 +76,11 @@ cloud, no Tailscale) is a normal value: `host.facts.cloud.provider == "oci"` is 
 |---|---|
 | `hostname` | The node's MagicDNS name. |
 | `ips` | Its tailnet addresses. |
-| `tags` | ACL tags, for `host.facts.tailscale.tags contains "tag:server"`. For an agent connected over Tailscale the server replaces these with the tags its own tailnet lookup returns (and audits a mismatch as `host.tags_mismatch`), which is what makes them usable in [trust selectors](../modules/fleet.md#trust). |
+| `tags` | ACL tags, for `target.facts.tailscale.tags contains "tag:server"`. For an agent connected over Tailscale the server replaces these with the tags its own tailnet lookup returns (and audits a mismatch as `host.tags_mismatch`), which is what makes them usable in [trust selectors](../units/fleet.md#trust). |
 | `online`, `backend_state`, `tailnet` | |
 
-`null` when Tailscale is not installed. A module that installs Tailscale should declare
-`facts: { provides: [tailscale] }`, so modules that read these facts are planned after it.
+`null` when Tailscale is not installed. A unit that installs Tailscale should declare
+`facts: { provides: [tailscale] }`, so units that read these facts are planned after it.
 
 ## cloud
 
@@ -100,7 +100,7 @@ Read from the link-local metadata service with a two second timeout per probe; `
 | Key | Notes |
 |---|---|
 | `accounts[]` | `name`, `uid`, `gid`, `home`, `shell`. |
-| `names` | Every account name, flat: `host.facts.users.names contains "deploy"`. |
+| `names` | Every account name, flat: `target.facts.users.names contains "deploy"`. |
 
 ## systemd
 
@@ -110,7 +110,7 @@ Read from the link-local metadata service with a two second timeout per probe; `
 |---|---|
 | `version` | |
 | `units[]` | `name`, `load`, `active`, `sub`. |
-| `active`, `failed` | Unit names, flat: `host.facts.systemd.failed contains "nomad.service"`. |
+| `active`, `failed` | Unit names, flat: `target.facts.systemd.failed contains "nomad.service"`. |
 
 `null` without systemd.
 
@@ -131,8 +131,8 @@ the `PATH`.
 
 <KindReference registry="facts" kind="opentofu" />
 
-`version` and `path` of the OpenTofu the host would run [stacks](../modules/stacks.md) with, or
-`null` when it has none. The server gives a stack only to hosts of its runner with a version it can
+`version` and `path` of the OpenTofu the host would run [stacks](../units/terraform.md) with, or
+`null` when it has none. The server gives a stack only to hosts that serve its target with a version it can
 use.
 
 ## script
@@ -140,7 +140,7 @@ use.
 <KindReference registry="facts" kind="script" />
 
 Every executable in `<state_dir>/facts.d/` runs (with a 10 second timeout) and its JSON output is
-mounted at `host.facts.script.<name>`, named after the file. A script that fails contributes `null`
+mounted at `target.facts.script.<name>`, named after the file. A script that fails contributes `null`
 and a warning.
 
 ```sh
@@ -150,5 +150,5 @@ echo '{"row": "b", "unit": 12}'
 ```
 
 ```yaml
-when: 'host.facts.script.rack.row == "b"'
+when: 'target.facts.script.rack.row == "b"'
 ```

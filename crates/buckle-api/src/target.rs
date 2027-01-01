@@ -120,10 +120,10 @@ impl ClusterScope {
     }
 }
 
-/// What makes a target a cluster: the same fields as a `fleet.clusters`
+/// What makes a target a cluster: the same fields as a `fleet.targets`
 /// entry in `buckle.yaml`, so a declared cluster and one created through
 /// `POST /api/v1/targets` are described alike. Selectors are selector text
-/// over `host.*`.
+/// over `target.*`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterSpec {
     pub kind: ClusterKind,
@@ -137,11 +137,12 @@ pub struct ClusterSpec {
     /// links beside each workload. Absent: `api`, when it is an HTTP URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<String>,
-    /// Which hosts are members of the cluster.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Which hosts are members of the cluster (`hosts` in buckle.yaml).
+    #[serde(default, alias = "hosts", skip_serializing_if = "Option::is_none")]
     pub nodes: Option<String>,
-    /// Which hosts may speak for the cluster. Absent: `nodes`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Which plugins may speak for the cluster, a selector over `plugin.*`.
+    /// Absent: only one inside it, by `trust` (`served_by` in buckle.yaml).
+    #[serde(default, alias = "served_by", skip_serializing_if = "Option::is_none")]
     pub executors: Option<String>,
     /// How an executor authenticates: `buckle_jwt` (default), `local`,
     /// `workload` or `secret://NAME`.
@@ -236,11 +237,6 @@ impl ClusterSpec {
         "buckle_jwt".to_owned()
     }
 
-    /// The selector choosing executors: `executors`, else `nodes`.
-    pub fn executors(&self) -> Option<&str> {
-        self.executors.as_deref().or(self.nodes.as_deref())
-    }
-
     /// The base URL of the cluster's web UI: `ui`, else an HTTP `api`.
     pub fn ui_base(&self) -> Option<&str> {
         self.ui
@@ -319,7 +315,7 @@ pub struct WorkloadView {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
-    /// `needs` as written (`postgresql`, `module:nomad`).
+    /// `needs` as written (`nomad/postgresql`, `host/nomad`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
     /// The kinds of its resources, in order (`job`, `volume`, `secret`).
@@ -365,12 +361,12 @@ mod tests {
     #[test]
     fn a_cluster_spec_defaults_its_identity_and_scope() {
         let spec: ClusterSpec = serde_json::from_value(json!({
-            "kind": "nomad", "nodes": "host.groups contains \"nomad\""
+            "kind": "nomad", "executors": "plugin.host == \"nas\""
         }))
         .unwrap();
         assert_eq!(spec.identity, "buckle_jwt");
         assert!(spec.scope.is_empty());
-        assert_eq!(spec.executors(), Some("host.groups contains \"nomad\""));
+        assert_eq!(spec.executors.as_deref(), Some("plugin.host == \"nas\""));
         let text = serde_json::to_value(&spec).unwrap();
         assert_eq!(text.get("scope"), None);
         assert_eq!(text["identity"], "buckle_jwt");

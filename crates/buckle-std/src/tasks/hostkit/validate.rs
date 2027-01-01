@@ -72,7 +72,7 @@ fn scratch_path(cx: &Cx, dest: &Path, digest: &Digest) -> PathBuf {
 pub enum Content<'a> {
     /// A template render (possibly sensitive), written through the file sink.
     Rendered(&'a Rendered),
-    /// Bytes from the module or the host (never sensitive).
+    /// Bytes from the unit or the host (never sensitive).
     Bytes(&'a [u8]),
 }
 
@@ -143,7 +143,7 @@ pub async fn check(
                     dest.display()
                 ),
                 &[
-                    "Install it in an earlier task of the same module (for example the package that ships it).",
+                    "Install it in an earlier task of the same unit (for example the package that ships it).",
                     "Or drop the `validate` entry if the check is not wanted.",
                 ],
             )),

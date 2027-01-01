@@ -310,7 +310,5 @@ mod tests {
         // The old spelling still works but is not advertised.
         assert!(!cli.commands.iter().any(|c| c.path.starts_with("install")));
         assert!(cli.global.iter().any(|a| a.flag == "--verbose"));
-        let migrate = cli.commands.iter().find(|c| c.path == "migrate").unwrap();
-        assert!(migrate.args.iter().any(|a| a.flag == "<V1_DIR>"));
     }
 }

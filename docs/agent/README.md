@@ -7,7 +7,7 @@ Every role Buckle plays is a subcommand of the one `buckle` binary.
 | [`plan`](./local.md#plan) | See what applying a configuration directory, or the agent's revision, would change on this host. |
 | [`apply`](./local.md#apply) | Apply a configuration directory to this host, or have its agent put drift right. |
 | [`status`](./local.md#status) | Show the last apply on this host, step by step, and what its agent is doing. |
-| [`health`](./local.md#health) | Run the health checks of the modules applied to this host. |
+| [`health`](./local.md#health) | Run the health checks of the units applied to this host. |
 | [`facts`](./local.md#facts) | Print what Buckle knows about this host. |
 | [`validate`](./local.md#validate) | Check a configuration directory, optionally dry-planning fixture hosts. |
 | [`agent`](./agent.md#agent) | Run the long-lived agent. |
@@ -15,7 +15,6 @@ Every role Buckle plays is a subcommand of the one `buckle` binary.
 | [`server`](./server.md#server) | Run the fleet server and web UI. |
 | [`catalog`](./maintenance.md#catalog) | List the task kinds, fact providers and health checks this binary knows. |
 | [`update`](./maintenance.md#update) | Replace this binary with another release. |
-| [`migrate`](./maintenance.md#migrate) | Convert a Buckle 1.x package directory into a v2 repository. |
 
 The option tables on these pages are generated from the binary itself, so they always match the
 release this site was built from.

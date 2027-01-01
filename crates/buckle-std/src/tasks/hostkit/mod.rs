@@ -100,29 +100,29 @@ pub fn require_absolute(path: &Path, field: &str) -> Result<()> {
     }
 }
 
-/// Reads a file from the module's `files/` directory, failing with advice when it is missing.
+/// Reads a file from the unit's folder, failing with advice when it is missing.
 pub async fn read_module_file(cx: &Cx, rel: &str) -> Result<Vec<u8>> {
     cx.source.read(Path::new(rel)).await?.ok_or_else(|| {
         error::user(
-            format!("The module file '{rel}' does not exist."),
-            &["Create the file under the module's files/ directory, or fix the `src` path."],
+            format!("The unit file '{rel}' does not exist."),
+            &["Create the file in the unit's folder, or fix the `src` path."],
         )
     })
 }
 
-/// Reads a module file that must be UTF-8 text.
+/// Reads a unit file that must be UTF-8 text.
 pub async fn read_module_text(cx: &Cx, rel: &str) -> Result<String> {
     let bytes = read_module_file(cx, rel).await?;
     String::from_utf8(bytes).map_err(|_| {
         error::user(
-            format!("The module file '{rel}' is not valid UTF-8 text."),
+            format!("The unit file '{rel}' is not valid UTF-8 text."),
             &["Use file.copy for binary files; templates must be text."],
         )
     })
 }
 
 /// A redacted preview of content that did not pass through a secret-aware render
-/// (module files and host files). Binary content previews as `binary`.
+/// (unit files and host files). Binary content previews as `binary`.
 pub fn text_preview(bytes: &[u8]) -> Redacted<String> {
     match std::str::from_utf8(bytes) {
         Ok(text) => Redacted::plain(truncate_preview(text.to_owned(), bytes.len())),
@@ -310,9 +310,7 @@ pub async fn require_tool(cx: &Cx, tool: &str, hint: &str) -> Result<()> {
     }
     Err(error::user(
         format!("`{tool}` is not installed on this host; {hint}"),
-        &[
-            "Install the tool (for example with an apt.package task that runs earlier in the module).",
-        ],
+        &["Install the tool (for example with an apt.package task that runs earlier in the unit)."],
     ))
 }
 
@@ -454,7 +452,7 @@ pub async fn remove_recorded_file(cx: &Cx, record: &ResourceRecord) -> Result<Ap
 /// `Task::LOCKS` is static, so the executor cannot lock on a path; editors
 /// (`file.line`, `file.block`, `ssh.authorized_key`) instead hold this
 /// in-process lock, keyed by the path, from reading the file to writing it
-/// back. Two modules editing `/etc/ssh/sshd_config` therefore never lose each
+/// back. Two units editing `/etc/ssh/sshd_config` therefore never lose each
 /// other's line, while edits of different files still run in parallel.
 pub async fn lock_path(path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
     use std::collections::HashMap;

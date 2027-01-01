@@ -220,13 +220,26 @@ impl GithubRelease {
             if (200..300).contains(&response.status) {
                 return parse(response.body);
             }
-            last = Some((tag, response.status));
+            // Anything else says nothing about the release.
+            if response.status != 404 {
+                return Err(error::user(
+                    format!(
+                        "GitHub did not say whether {} has a release tagged '{tag}' (HTTP {}).",
+                        spec.repo, response.status
+                    ),
+                    &[
+                        "Without a token GitHub takes 60 requests an hour from one address, which others may share: name a variable that holds one in `token_env`.",
+                        "With one, check that it may read the repository.",
+                    ],
+                ));
+            }
+            last = Some(tag);
         }
-        let (tag, status) = last.unwrap_or_default();
         Err(error::user(
             format!(
-                "GitHub has no release of {} tagged '{tag}' (HTTP {status}).",
-                spec.repo
+                "GitHub has no release of {} tagged '{}'.",
+                spec.repo,
+                last.unwrap_or_default()
             ),
             &["Check the version against the repository's releases page."],
         ))
@@ -1085,6 +1098,28 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.description().contains("`other` is not in"));
+    }
+
+    /// A refusal is not taken for a release that does not exist.
+    #[rstest::rstest]
+    #[case::no_such_release(404, "has no release", 2)]
+    #[case::rate_limited(403, "HTTP 403", 1)]
+    #[tokio::test]
+    async fn a_release_that_is_not_found_is_told_from_a_refusal(
+        #[case] status: u16,
+        #[case] says: &str,
+        #[case] asked: usize,
+    ) {
+        let answer = move |_: &_| HttpResponse {
+            status,
+            headers: vec![],
+            body: vec![],
+        };
+        let sys = host("x86_64", None).on_http(&format!("{API}/tags/"), answer);
+        let spec = s(json!({"version": "1.2.4"}));
+        let err = GithubRelease.plan(&cx(&sys), &spec).await.unwrap_err();
+        assert!(err.to_string().contains(says), "{err}");
+        assert_eq!(sys.http_requests().len(), asked);
     }
 
     #[tokio::test]

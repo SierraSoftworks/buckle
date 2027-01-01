@@ -102,7 +102,7 @@ const CONFLICT_RETRIES: usize = 3;
 /// A namespace a workload's `namespace` names, created when missing.
 pub fn namespace(name: &str) -> ManifestSpec {
     ManifestSpec::new(
-        "workload.yaml namespace",
+        "unit.yaml spec.namespace",
         json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}}),
     )
 }

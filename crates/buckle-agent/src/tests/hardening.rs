@@ -291,8 +291,8 @@ fn local_rollbacks_from_older_agents_become_durable_reports() {
 fn bundle_with_module(yaml: &str, module_yaml: &str) -> Vec<u8> {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("buckle.yaml"), yaml).expect("write");
-    std::fs::create_dir_all(dir.path().join("modules/m")).expect("mkdir");
-    std::fs::write(dir.path().join("modules/m/module.yaml"), module_yaml).expect("write");
+    std::fs::create_dir_all(dir.path().join("host/m")).expect("mkdir");
+    std::fs::write(dir.path().join("host/m/unit.yaml"), module_yaml).expect("write");
     crate::bundle::pack_dir(dir.path()).expect("pack")
 }
 
@@ -368,7 +368,7 @@ async fn a_required_check_failing_past_settle_during_bake_rolls_its_module_back(
     assert!(fake.calls().iter().any(|c| matches!(
         c,
         Call::Plan { revision, select: Some(s), .. }
-            if revision.0 == "stable1" && s == "module.name == \"m\""
+            if revision.0 == "stable1" && s == "unit.id == \"m\""
     )));
     assert!(
         fake.applies()
@@ -449,7 +449,7 @@ async fn bake_checks_run_at_their_own_intervals_until_the_deadline() {
         ..Default::default()
     })
     .await;
-    let module = "name: m\nhealth:\n  - name: fast\n    http: { url: 'http://127.0.0.1/a' }\n    interval: 10s\n  - name: slow\n    http: { url: 'http://127.0.0.1/b' }\n    interval: 60s\n";
+    let module = "health:\n  - name: fast\n    http: { url: 'http://127.0.0.1/a' }\n    interval: 10s\n  - name: slow\n    http: { url: 'http://127.0.0.1/b' }\n    interval: 60s\n";
     let digest = h
         .fleet
         .add_revision("rev1", bundle_with_module(FLEET_YAML, module));
@@ -784,7 +784,7 @@ async fn an_apply_re_plans_with_the_select_of_the_approved_plan() {
     // A server that echoes it is followed.
     session
         .send(pb::server_message::Msg::Apply(pb::Apply {
-            select: "module.name == \"m\"".into(),
+            select: "unit.id == \"m\"".into(),
             ..apply("rev1", plan.digest.as_str())
         }))
         .await;
@@ -802,7 +802,7 @@ async fn an_apply_re_plans_with_the_select_of_the_approved_plan() {
         vec![
             Some(select.to_owned()),
             Some(select.to_owned()),
-            Some("module.name == \"m\"".to_owned())
+            Some("unit.id == \"m\"".to_owned())
         ]
     );
     h.stop().await.expect("clean exit");
@@ -1367,7 +1367,7 @@ async fn a_pending_host_caches_the_stable_revision_only_once_it_is_active() {
     h.stop().await.expect("clean exit");
 }
 
-const CLUSTER_FLEET: &str = "version: 2\nfleet:\n  clusters:\n    home-nomad: { kind: nomad }\n";
+const CLUSTER_FLEET: &str = "version: 3\nfleet:\n  targets:\n    home-nomad: { driver: nomad }\n";
 
 fn targeted_assign(revision: &str, digest: &str) -> pb::server_message::Msg {
     pb::server_message::Msg::Assign(pb::Assign {
@@ -1405,10 +1405,10 @@ async fn an_executor_plans_applies_and_checks_a_cluster_target_beside_its_host()
         crate::tests::bundle_files(&[
             ("buckle.yaml", CLUSTER_FLEET),
             (
-                "workloads/paste/workload.yaml",
-                "name: paste\nresources: [paste.nomad.hcl]\n",
+                "nomad/paste/unit.yaml",
+                "spec:\n  resources: [paste.nomad.hcl]\n",
             ),
-            ("workloads/paste/files/paste.nomad.hcl", job),
+            ("nomad/paste/paste.nomad.hcl", job),
         ]),
     );
 

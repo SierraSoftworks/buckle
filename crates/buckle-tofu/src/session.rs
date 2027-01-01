@@ -103,7 +103,7 @@ impl Session {
         inputs: &StackInputs,
     ) -> buckle_core::Result<Session> {
         let name = &stack.config.name;
-        let root = PathBuf::from("stacks").join(name);
+        let root = PathBuf::from(stack.config.path().to_string());
         let mut session = Self::prepare(settings, root.clone(), revision).await?;
         session.stack = Some(name.clone());
         session.timeouts = stack.config.timeouts.clone();

@@ -164,7 +164,7 @@ fn suspended(
     let due = units.iter().filter(|p| review_due(p, now)).count();
     let mut subtitle = format!(
         "{} left alone by rollouts, drift correction and actions until resumed",
-        count(total, "module or workload", "modules and workloads")
+        count(total, "unit", "units")
     );
     if due > 0 {
         subtitle.push_str(&format!(" · {due} due a review"));
@@ -193,7 +193,7 @@ fn suspended(
                                         <span class="cell-sub muted">{ "workload" }</span>
                                     } else {
                                         <RouteLink to={Route::Host { id: p.target.clone() }} classes={classes!("mono", "strong")}>{ p.unit.clone() }</RouteLink>
-                                        <span class="cell-sub muted">{ "module" }</span>
+                                        <span class="cell-sub muted">{ "unit" }</span>
                                     }
                                 </td>
                                 <td>

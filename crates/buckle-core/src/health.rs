@@ -201,7 +201,7 @@ pub fn lookup(kind: &str) -> crate::Result<&'static dyn DynHealthCheck> {
                 "'{kind}' is not a health check kind this Buckle knows about. Known kinds: {}.",
                 known.join(", ")
             ),
-            &["Check the spelling of the check kind in module.yaml."],
+            &["Check the spelling of the check kind in unit.yaml."],
         )
     })
 }

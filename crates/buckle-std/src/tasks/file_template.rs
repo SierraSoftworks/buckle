@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tracing::instrument;
 
-/// Renders a template from the module's `files/` directory and writes the result to `dest`.
+/// Renders a template from the unit's folder and writes the result to `dest`.
 ///
 /// ```yaml
 /// - file.template:
@@ -48,7 +48,7 @@ use tracing::instrument;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
-    /// Template path, relative to the module's `files/` directory.
+    /// Template path, relative to the unit's folder.
     pub src: String,
     /// Absolute destination path on the host.
     pub dest: PathBuf,
@@ -174,7 +174,8 @@ impl Task for FileTemplate {
     type Spec = Spec;
     const KIND: &'static str = "file.template";
     const PLATFORMS: Platforms = Platforms::ALL;
-    const DESCRIPTION: &'static str = "Render a template from the module's files/ directory (secret-aware) and write it to the host.";
+    const DESCRIPTION: &'static str =
+        "Render a template from the unit's folder (secret-aware) and write it to the host.";
 
     fn key(spec: &Spec) -> String {
         spec.dest.display().to_string()

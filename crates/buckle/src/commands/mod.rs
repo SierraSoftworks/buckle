@@ -2,7 +2,6 @@
 //! this crate only parses arguments and wires dependencies together.
 
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
 
 pub mod agent;
 pub mod catalog;
@@ -39,10 +38,10 @@ pub enum Command {
     /// Apply a configuration directory to this host, or have the agent on
     /// this host apply the revision it is on again (to put drift right).
     Apply(local::ApplyArgs),
-    /// Show the last apply on this host (every module and step with its state
+    /// Show the last apply on this host (every unit and step with its state
     /// and any errors) and, where an agent runs, what that agent is doing.
     Status(local::StatusArgs),
-    /// Run the health checks of the modules applied to this host.
+    /// Run the health checks of the units applied to this host.
     Health(local::HealthArgs),
     /// Print the facts collected about this host as JSON.
     Facts(local::FactsArgs),
@@ -64,8 +63,6 @@ pub enum Command {
     Catalog(catalog::CatalogArgs),
     /// Update this binary to the latest release.
     Update(UpdateArgs),
-    /// Convert a Buckle 1.x package directory into a v2 module tree.
-    Migrate(MigrateArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -73,19 +70,6 @@ pub struct UpdateArgs {
     /// Install this release instead of the latest one.
     #[arg(long = "to", value_name = "VERSION")]
     pub to_version: Option<String>,
-}
-
-#[derive(clap::Args, Debug)]
-pub struct MigrateArgs {
-    /// The Buckle 1.x configuration directory (the one you gave `--config`).
-    #[arg(value_name = "V1_DIR")]
-    pub v1_dir: PathBuf,
-    /// Where to write the v2 repository. Must be new or empty, unless `--force` is given.
-    #[arg(value_name = "OUT_DIR")]
-    pub out_dir: PathBuf,
-    /// Replace buckle.yaml, vars/, modules/, facts.d/ and secrets.d/ in OUT_DIR.
-    #[arg(long)]
-    pub force: bool,
 }
 
 pub async fn run(cli: Cli) -> buckle_core::Result<i32> {
@@ -103,7 +87,6 @@ pub async fn run(cli: Cli) -> buckle_core::Result<i32> {
         Command::Install(args) => install::run(args).await,
         Command::Catalog(args) => catalog::run(args),
         Command::Update(args) => update::run(args).await,
-        Command::Migrate(args) => crate::migrate::run(args),
     }
 }
 
@@ -136,6 +119,7 @@ pub fn shutdown_token() -> tokio_util::sync::CancellationToken {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn cli_definition_is_consistent() {
@@ -161,7 +145,7 @@ mod tests {
             "--no-wait",
             "--socket",
             "/tmp/agent.sock",
-            "--module",
+            "--unit",
             "docker",
         ]);
         let Command::Health(health) = cli.command else {

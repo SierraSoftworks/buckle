@@ -17,7 +17,7 @@ use super::workloads::{cluster_details, placement_chip};
 use crate::api;
 use crate::app::{Route, use_auth};
 use crate::components::{
-    Empty, ErrorState, Loading, PageHead, Panel, Pill, Refresh, RouteLink, WorkloadActions,
+    Empty, ErrorState, Loading, PageHead, Panel, Pill, Refresh, RouteLink, WorkloadActions, need,
     use_actions, use_drift_check, use_unit_changes, use_unit_pause, use_workload_rollout,
 };
 use crate::hooks::{use_fetch, use_live_value};
@@ -123,14 +123,7 @@ pub fn workload_page(props: &Props) -> Html {
         Callback::from(move |_| check.emit((checkable.clone(), Some(name.clone()))))
     });
     let needed_by = w.needed_by(&all);
-    let link = |n: &str| match n.strip_prefix("module:") {
-        Some(m) => {
-            html! { <Badge mono=true title="a module on the cluster's nodes">{ m.to_owned() }</Badge> }
-        }
-        None => {
-            html! { <RouteLink to={Route::Workload { name: n.to_owned() }} classes={classes!("mono")}>{ n.to_owned() }</RouteLink> }
-        }
-    };
+    let link = |n: &str| html! { <RouteLink to={Route::Workload { name: n.to_owned() }} classes={classes!("mono")}>{ n.to_owned() }</RouteLink> };
     let in_rollout: Vec<_> = rollout
         .as_ref()
         .map(|d| {
@@ -161,7 +154,7 @@ pub fn workload_page(props: &Props) -> Html {
                     <dt>{ "Runs on" }</dt>
                     <dd><span class="chips">{ for w.placements.iter().map(|p| placement_chip(&w.name, &p.cluster, p.row.state)) }</span></dd>
                     <dt>{ "Needs" }</dt>
-                    <dd>if w.needs.is_empty() { <span class="muted">{ "nothing" }</span> } else { <span class="chips">{ for w.needs.iter().map(|n| link(n)) }</span> }</dd>
+                    <dd>if w.needs.is_empty() { <span class="muted">{ "nothing" }</span> } else { <span class="chips">{ for w.needs.iter().map(|n| need(n)) }</span> }</dd>
                     <dt>{ "Needed by" }</dt>
                     <dd>if needed_by.is_empty() { <span class="muted">{ "nothing" }</span> } else { <span class="chips">{ for needed_by.iter().map(|n| link(n)) }</span> }</dd>
                     if let Some((_, v)) = views.first() {

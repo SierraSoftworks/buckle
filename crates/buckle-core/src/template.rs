@@ -95,7 +95,7 @@ impl Templater {
     }
 
     /// The dotted variable paths a template reads from its context
-    /// (`vars.nomad_version`, `host.facts.arch`, `secrets.token`), so the
+    /// (`vars.nomad_version`, `target.facts.arch`, `secrets.token`), so the
     /// engine can resolve vars lazily and detect reference cycles.
     pub fn referenced_paths(&self, source: &str) -> crate::Result<Vec<String>> {
         use crate::error::HumanizableResult;
@@ -103,6 +103,42 @@ impl Templater {
         let mut paths: Vec<String> = template.undeclared_variables(true).into_iter().collect();
         paths.sort();
         Ok(paths)
+    }
+
+    /// What `source` reads that a template has no value for, in words that
+    /// follow the file's name: a name 2.x used, or an attribute `target` and
+    /// `unit` do not have.
+    pub fn unknown_names(&self, source: &str) -> Vec<String> {
+        if !Self::needs_render(source) {
+            return Vec::new();
+        }
+        // One that does not compile is reported as that.
+        let paths = self.referenced_paths(source).unwrap_or_default();
+        paths
+            .iter()
+            .filter_map(|path| {
+                let root = path.split('.').next().unwrap_or(path);
+                if root == "stacks" {
+                    return Some(format!(
+                        "reads `{path}`; an output is now `units['terraform/NAME'].outputs.KEY`"
+                    ));
+                }
+                if ["host", "cluster", "workload", "stack", "module"].contains(&root) {
+                    return Some(match crate::selectors::renamed(path) {
+                        Some(new) => format!("reads `{path}`, which is now `{new}`"),
+                        None => format!("reads `{path}`, which is now `target` or `unit`"),
+                    });
+                }
+                let attribute = path.split('.').nth(1)?;
+                let known: &[&str] = match root {
+                    "target" => &["id", "driver", "labels", "groups", "facts"],
+                    "unit" => &["id", "path", "driver", "labels"],
+                    _ => return None,
+                };
+                (!known.contains(&attribute))
+                    .then(|| format!("reads `{path}`, which does not exist"))
+            })
+            .collect()
     }
 
     /// Renders with secrets forbidden. For task spec fields.
@@ -166,7 +202,7 @@ impl Templater {
                 touched: view.touched.clone(),
             })
         });
-        // The JSON context (host, vars, module, task) plus the secrets object.
+        // The JSON context (target, unit, vars, task) plus the secrets object.
         let mut map: std::collections::BTreeMap<String, Value> = match ctx.template_json() {
             serde_json::Value::Object(obj) => obj
                 .into_iter()
@@ -175,7 +211,7 @@ impl Templater {
             _ => Default::default(),
         };
         map.insert("secrets".into(), Value::from_object(view));
-        map.insert("stacks".into(), Value::from_object(stacks));
+        map.insert("units".into(), Value::from_object(stacks));
         if let Some(token) = token {
             map.insert("identity".into(), Value::from_pairs([("token", token)]));
         }
@@ -198,9 +234,9 @@ impl Templater {
                 if let Some(output) = unpublished.first() {
                     crate::error::wrap_user(
                         err,
-                        format!("The template reads `{output}`, which the stack has not published."),
+                        format!("The template reads `{output}`, which the unit has not published."),
                         &[
-                            "A stack publishes its outputs when it applies: roll it out first, or check that its .tf files declare the output.",
+                            "A unit publishes its outputs when it applies: roll it out first, or check that its .tf files declare the output.",
                         ],
                     )
                 } else if !missing.is_empty() {
@@ -222,7 +258,7 @@ impl Templater {
                         ),
                         &[
                             "Declare the secret under `secrets:` in buckle.yaml and check that the server (or, in local mode, this host) can resolve its value.",
-                            "In server mode a host receives only the secrets the modules selected for it reference; if the server's view of this host's facts is stale, the agent fetches the missing ones before planning.",
+                            "In server mode a host receives only the secrets the units selected for it reference; if the server's view of this host's facts is stale, the agent fetches the missing ones before planning.",
                         ],
                     )
                 } else if mode == RenderMode::Plain && touched.load(std::sync::atomic::Ordering::Relaxed) {
@@ -241,7 +277,7 @@ impl Templater {
     }
 }
 
-/// Opens a fact placeholder: `«fact:host.facts.os.codename»`.
+/// Opens a fact placeholder: `«fact:target.facts.os.codename»`.
 pub const FACT_TOKEN_PREFIX: &str = "\u{ab}fact:";
 const TOKEN_OPEN: char = '\u{ab}';
 const TOKEN_CLOSE: char = '\u{bb}';
@@ -253,7 +289,7 @@ const TOKEN_CLOSE: char = '\u{bb}';
 /// A traced render is rendered a second time with every expression's
 /// output bracketed by markers (text that is never used itself), which says
 /// where in the rendered text the expressions' output lies. The host's
-/// values (`host.id`, `host.facts.net.fqdn`, …) found inside those spans
+/// values (`target.id`, `target.facts.net.fqdn`, …) found inside those spans
 /// become `«fact:PATH»` placeholders in a display copy of the text, so the
 /// fleet view shows a placeholder exactly where a template put a host value
 /// and nowhere else: literal text that happens to equal one stays text.
@@ -262,7 +298,7 @@ pub struct Emitted {
     trace: std::sync::Mutex<Trace>,
     /// The host's `(value, path)` leaves worth a placeholder, longest value
     /// first (`seer.lan` is taken whole before `seer`) and, among equal
-    /// values, the shortest path (`host.id` over `host.facts.os.hostname`).
+    /// values, the shortest path (`target.id` over `target.facts.os.hostname`).
     leaves: std::sync::OnceLock<Vec<(String, String)>>,
 }
 
@@ -312,7 +348,7 @@ impl Emitted {
         }
     }
 
-    /// The paths (`host.facts.net.fqdn`) of the host values the traced
+    /// The paths (`target.facts.net.fqdn`) of the host values the traced
     /// renders' expressions emitted, in path order.
     pub fn paths(&self) -> Vec<String> {
         self.trace
@@ -642,7 +678,7 @@ fn shown(groups: &[Vec<Line<'_>>], renders: &[Lines<'_>]) -> Option<String> {
     changed.then_some(out)
 }
 
-/// The `stacks` template variable: `stacks.NAME.outputs.KEY`.
+/// The `units` template variable: `units['terraform/NAME'].outputs.KEY`.
 #[derive(Debug, Clone)]
 struct StacksView {
     /// Its store holds the outputs, and the values of sensitive ones.
@@ -655,7 +691,7 @@ impl Object for StacksView {
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
         let view = StackView {
             stacks: self.clone(),
-            stack: key.as_str()?.to_owned(),
+            stack: key.as_str()?.strip_prefix("terraform/")?.to_owned(),
         };
         Some(Value::from_pairs([("outputs", Value::from_object(view))]))
     }
@@ -900,7 +936,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case("{{ vars.name }}-{{ host.facts.arch }}", "nomad-aarch64")]
+    #[case("{{ vars.name }}-{{ target.facts.arch }}", "nomad-aarch64")]
     #[case("{% for p in vars.ports %}{{ p }} {% endfor %}", "80 443 ")]
     #[case(
         "{% for k, v in vars.attrs | items %}{{ k }}={{ v }};{% endfor %}",
@@ -1025,10 +1061,10 @@ mod tests {
         ctx.secrets = Arc::new(secrets.with_outputs(outputs));
         let t = Templater::new();
 
-        let zone = "{{ stacks['grey-site'].outputs.zones['example.com'] }}";
+        let zone = "{{ units['terraform/grey-site'].outputs.zones['example.com'] }}";
         assert_eq!(t.render_plain(zone, &ctx).unwrap(), "z1");
 
-        let token = "{{ stacks['grey-site'].outputs.token }}";
+        let token = "{{ units['terraform/grey-site'].outputs.token }}";
         assert!(t.render_plain(token, &ctx).is_err());
         let redacted = t.render_redacted(token, &ctx).unwrap();
         assert!(!redacted.to_string().contains("hunter2"));
@@ -1039,11 +1075,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::never_applied("{{ stacks.dns.outputs.zone }}")]
-    #[case::part_of_one("{{ stacks.dns.outputs.zone.id }}")]
+    #[case::never_applied("{{ units['terraform/dns'].outputs.zone }}")]
+    #[case::part_of_one("{{ units['terraform/dns'].outputs.zone.id }}")]
     fn an_unpublished_output_is_named_in_the_error(#[case] tpl: &str) {
         let err = Templater::new().render_plain(tpl, &ctx()).unwrap_err();
-        assert!(err.message().contains("stacks.dns.outputs.zone"), "{err}");
+        assert!(
+            err.message()
+                .contains("units['terraform/dns'].outputs.zone"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1057,9 +1097,9 @@ mod tests {
     fn referenced_paths_lists_dotted_reads() {
         let t = Templater::new();
         let paths = t
-            .referenced_paths("{{ vars.a }}-{{ host.facts.arch }}{% if vars.b.c %}x{% endif %}")
+            .referenced_paths("{{ vars.a }}-{{ target.facts.arch }}{% if vars.b.c %}x{% endif %}")
             .unwrap();
-        assert_eq!(paths, vec!["host.facts.arch", "vars.a", "vars.b.c"]);
+        assert_eq!(paths, vec!["target.facts.arch", "vars.a", "vars.b.c"]);
         assert!(t.check("{{ unclosed").is_err());
         assert!(t.check("{{ fine }}").is_ok());
     }
@@ -1094,21 +1134,21 @@ mod tests {
     #[rstest]
     #[case::literal_text_is_not_traced("[global]\nrepo = \"/backup\"\n", &[])]
     #[case::expressions_are(
-        "[global]\nrepo = \"/backup\"\nhost = \"{{ host.facts.net.fqdn }}\"\n",
+        "[global]\nrepo = \"/backup\"\nhost = \"{{ target.facts.net.fqdn }}\"\n",
         // `seer.lan` is taken whole, not as the host's id and `.lan`.
-        &["host.facts.net.fqdn"]
+        &["target.facts.net.fqdn"]
     )]
     #[case::through_variables(
-        "{% set d = host.id ~ '-data' %}path = {{ d }}",
-        &["host.id"]
+        "{% set d = target.id ~ '-data' %}path = {{ d }}",
+        &["target.id"]
     )]
-    #[case::through_includes("{% include 'part.j2' %}", &["host.facts.disks[0].mount"])]
+    #[case::through_includes("{% include 'part.j2' %}", &["target.facts.disks[0].mount"])]
     fn traced_renders_record_the_host_values_expressions_emit(
         #[case] source: &str,
         #[case] expected: &[&str],
     ) {
         let mut t = Templater::new();
-        t.add_template("part.j2", "mount {{ host.facts.disks[0].mount }}")
+        t.add_template("part.j2", "mount {{ target.facts.disks[0].mount }}")
             .unwrap();
         let (ctx, _) = traced();
         t.render_plain(source, &ctx).unwrap();
@@ -1125,11 +1165,11 @@ mod tests {
         let (ctx, emitted) = traced();
         let text = t
             .render_redacted(
-                "[global]\nrepo = \"/backup\"\nhost = \"{{ host.id }}\"\nname = seer\n",
+                "[global]\nrepo = \"/backup\"\nhost = \"{{ target.id }}\"\nname = seer\n",
                 &ctx,
             )
             .unwrap();
-        assert_eq!(emitted.paths(), ["host.id"]);
+        assert_eq!(emitted.paths(), ["target.id"]);
         let created = Planned::change(Diff::Create {
             summary: "c".into(),
             preview: Some(text.clone()),
@@ -1137,7 +1177,7 @@ mod tests {
         assert_eq!(
             emitted.display(&created).as_deref(),
             Some(
-                "[global]\nrepo = \"/backup\"\nhost = \"\u{ab}fact:host.id\u{bb}\"\nname = seer\n"
+                "[global]\nrepo = \"/backup\"\nhost = \"\u{ab}fact:target.id\u{bb}\"\nname = seer\n"
             )
         );
         let old = Redacted::plain(
@@ -1147,7 +1187,7 @@ mod tests {
         let shown = emitted.display(&updated).unwrap();
         assert_eq!(
             shown,
-            "--- current\n+++ planned\n@@ -1,4 +1,4 @@\n [global]\n repo = \"/backup\"\n-host = \"old\"\n+host = \"\u{ab}fact:host.id\u{bb}\"\n name = seer\n"
+            "--- current\n+++ planned\n@@ -1,4 +1,4 @@\n [global]\n repo = \"/backup\"\n-host = \"old\"\n+host = \"\u{ab}fact:target.id\u{bb}\"\n name = seer\n"
         );
         // A diff of something else (or no text at all) has no display.
         let other = Redacted::plain("seer\n".to_owned());
@@ -1166,10 +1206,10 @@ mod tests {
         let t = Templater::new();
         let (ctx, emitted) = traced();
         let a = t
-            .render_redacted("host = \"{{ host.id }}\"\n", &ctx)
+            .render_redacted("host = \"{{ target.id }}\"\n", &ctx)
             .unwrap();
         let b = t
-            .render_redacted("y\nid = \"{{ host.id }}\"\n", &ctx)
+            .render_redacted("y\nid = \"{{ target.id }}\"\n", &ctx)
             .unwrap();
         let unified = Redacted::plain(format!(
             "--- a\n+++ a\n@@ -1 +1 @@\n-x\n+{a}--- b\n+++ b\n@@ -1,2 +1,2 @@\n y\n-x\n+{}",
@@ -1182,7 +1222,7 @@ mod tests {
         assert_eq!(
             emitted.display(&planned).as_deref(),
             Some(
-                "--- a\n+++ a\n@@ -1 +1 @@\n-x\n+host = \"\u{ab}fact:host.id\u{bb}\"\n--- b\n+++ b\n@@ -1,2 +1,2 @@\n y\n-x\n+id = \"\u{ab}fact:host.id\u{bb}\""
+                "--- a\n+++ a\n@@ -1 +1 @@\n-x\n+host = \"\u{ab}fact:target.id\u{bb}\"\n--- b\n+++ b\n@@ -1,2 +1,2 @@\n y\n-x\n+id = \"\u{ab}fact:target.id\u{bb}\""
             )
         );
     }
@@ -1194,7 +1234,7 @@ mod tests {
         let t = Templater::new();
         let (ctx, emitted) = traced();
         let text = t
-            .render_redacted("host = \"{{ host.id }}\"\nx\n", &ctx)
+            .render_redacted("host = \"{{ target.id }}\"\nx\n", &ctx)
             .unwrap();
         let cut = format!(
             "{}... (truncated, 99 bytes in total)\n",
@@ -1206,7 +1246,7 @@ mod tests {
         });
         assert_eq!(
             emitted.display(&planned).as_deref(),
-            Some("host = \"\u{ab}fact:host.id\u{bb}\"\n... (truncated, 99 bytes in total)\n")
+            Some("host = \"\u{ab}fact:target.id\u{bb}\"\n... (truncated, 99 bytes in total)\n")
         );
     }
 
@@ -1219,13 +1259,13 @@ mod tests {
         let (ctx, emitted) = traced();
         let out = t
             .render_plain(
-                "{% set x %}{{ host.id }}{% endset %}{{ x | length }}-{{ host.id }}",
+                "{% set x %}{{ target.id }}{% endset %}{{ x | length }}-{{ target.id }}",
                 &ctx,
             )
             .unwrap();
         assert_eq!(out, "4-seer");
         assert!(emitted.paths().is_empty());
-        let plain = t.render_plain("{{ host.id }}", &ctx).unwrap();
+        let plain = t.render_plain("{{ target.id }}", &ctx).unwrap();
         assert!(!plain.contains(MARK_OPEN) && !plain.contains(MARK_CLOSE));
     }
 
@@ -1245,7 +1285,7 @@ mod tests {
     fn renders_that_reveal_secrets_or_are_untraced_record_nothing() {
         let t = Templater::new();
         let (ctx, emitted) = traced();
-        t.render_sensitive("{{ host.facts.net.fqdn }}", &ctx)
+        t.render_sensitive("{{ target.facts.net.fqdn }}", &ctx)
             .unwrap();
         assert!(emitted.paths().is_empty());
 
@@ -1253,7 +1293,7 @@ mod tests {
             emitted: None,
             ..ctx
         };
-        t.render_plain("{{ host.facts.net.fqdn }}", &untraced)
+        t.render_plain("{{ target.facts.net.fqdn }}", &untraced)
             .unwrap();
         assert_eq!(untraced.emitted_paths(), None);
         assert!(emitted.paths().is_empty());

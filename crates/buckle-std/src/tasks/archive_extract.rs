@@ -18,7 +18,7 @@ use tracing::instrument;
 ///
 /// ```yaml
 /// - archive.extract:
-///     src: https://example.com/tool-1.2.3-linux-amd64.tar.gz   # URL, absolute host path, or module file
+///     src: https://example.com/tool-1.2.3-linux-amd64.tar.gz   # URL, absolute host path, or unit file
 ///     dest: /opt/tool
 ///     strip_components: 1              # drop the archive's top-level directory
 ///     include: ["tool", "LICENSE"]     # optional; exact names, `*` globs, or directory prefixes
@@ -30,7 +30,7 @@ use tracing::instrument;
 ///
 /// `src` is fetched over HTTP(S) when it starts with `http://` or `https://`,
 /// read from the host when it is an absolute path, and otherwise read from the
-/// module's `files/` directory. The archive format is detected from its
+/// unit's `files/` directory. The archive format is detected from its
 /// content, so unusual file names are fine.
 ///
 /// Without `creates`, the plan compares every file in the archive with `dest`
@@ -54,7 +54,7 @@ use tracing::instrument;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
-    /// URL, absolute host path, or path relative to the module's `files/` directory.
+    /// URL, absolute host path, or path relative to the unit's folder.
     pub src: String,
     /// Absolute directory to extract into (created if missing).
     pub dest: PathBuf,
@@ -545,7 +545,8 @@ impl Task for ArchiveExtract {
     type Spec = Spec;
     const KIND: &'static str = "archive.extract";
     const PLATFORMS: Platforms = Platforms::ALL;
-    const DESCRIPTION: &'static str = "Extract a tar, tar.gz or zip archive from a URL, host path or module file into a directory.";
+    const DESCRIPTION: &'static str =
+        "Extract a tar, tar.gz or zip archive from a URL, host path or unit file into a directory.";
 
     fn key(spec: &Spec) -> String {
         spec.dest.display().to_string()

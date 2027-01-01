@@ -389,6 +389,10 @@ pub struct HostRuntime {
     pub planned: Option<BTreeSet<String>>,
     #[serde(default)]
     pub destructive: bool,
+    /// The strictest `approval` among the units the plan changes: the
+    /// stricter of it and the phase's holds.
+    #[serde(default)]
+    pub unit_approval: ApprovalPolicy,
     /// Outstanding RunHealth request (baseline).
     #[serde(default)]
     pub request_id: Option<String>,
@@ -604,7 +608,7 @@ pub struct StackRow {
     /// How long an apply (which plans again first) may take before the
     /// server gives up on the runner. OpenTofu is interrupted sooner.
     pub apply_seconds: u64,
-    /// Its runner (`fleet.runners`).
+    /// Its runner (a host of its target's `served_by`).
     #[serde(default)]
     pub runner: String,
     /// The hosts the runner selects, as selector text.
@@ -629,7 +633,11 @@ impl StackRow {
             first,
             apply_seconds: apply.as_secs(),
             runner: config.runner.clone(),
-            hosts: runner.map_or_else(String::new, |r| r.hosts.raw().to_owned()),
+            hosts: runner.map_or_else(String::new, |r| {
+                r.served_by
+                    .as_ref()
+                    .map_or_else(String::new, |f| f.raw().to_owned())
+            }),
             inputs: None,
         }
     }
@@ -647,7 +655,7 @@ pub struct AppliedStack {
 }
 
 /// A host's node of a cluster that drains it around disruptive runs
-/// (`maintenance` in `fleet.clusters`).
+/// (`maintenance` in `fleet.targets`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeHold {
     pub cluster: String,

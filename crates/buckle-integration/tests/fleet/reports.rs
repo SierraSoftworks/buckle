@@ -24,7 +24,7 @@ fn v2() -> Fleet {
     )
     .module(
         "app",
-        "name: app\ntasks:\n  - file.copy: { src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }\n  - command.run: { run: [slow-step] }\n  - command.run: { run: [break-app] }\n  - command.run: { run: [after-step] }\n",
+        "spec:\n  tasks:\n    - file.copy: { src: app.conf, dest: /etc/app/app.conf, mode: \"0644\" }\n    - command.run: { run: [slow-step] }\n    - command.run: { run: [break-app] }\n    - command.run: { run: [after-step] }\n",
     )
     .file("app", "app.conf", common::app_conf(2))
 }

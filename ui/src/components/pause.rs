@@ -160,7 +160,7 @@ pub fn use_unit_pause(on_done: Callback<()>) -> UnitPause {
         let (verb, what) = match (resume, a.workload) {
             (false, false) => (
                 "Suspend",
-                "Rollouts, drift correction and actions leave the module alone on this host until it is resumed, and its checks read paused and gate nothing. Its '@suspend' hook runs first, when the module declares one.",
+                "Rollouts, drift correction and actions leave the unit alone on this host until it is resumed, and its checks read paused and gate nothing. Its '@suspend' hook runs first, when the unit declares one.",
             ),
             (false, true) => (
                 "Suspend",
@@ -168,7 +168,7 @@ pub fn use_unit_pause(on_done: Callback<()>) -> UnitPause {
             ),
             (true, false) => (
                 "Resume",
-                "Its '@resume' hook runs first, when the module declares one, and the pause lifts once it has succeeded. The host's next drift pass then brings the module to the applied revision.",
+                "Its '@resume' hook runs first, when the unit declares one, and the pause lifts once it has succeeded. The host's next drift pass then brings the unit to the applied revision.",
             ),
             (true, true) => (
                 "Resume",
@@ -182,7 +182,7 @@ pub fn use_unit_pause(on_done: Callback<()>) -> UnitPause {
                 busy={*busy} error={(*error).clone()} on_confirm={confirm} on_cancel={cancel}>
                 <p>
                     <Badge mono=true>{ a.unit.clone() }</Badge>{ " " }
-                    <Badge>{ if a.workload { "workload" } else { "module" } }</Badge>
+                    <Badge>{ if a.workload { "workload" } else { "unit" } }</Badge>
                 </p>
                 if let Some(p) = &a.paused {
                     <p data-testid="pause-note">

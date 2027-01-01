@@ -197,28 +197,18 @@ impl Driver for NomadDriver {
             let name = w.config.name.clone();
             let mut after: BTreeSet<String> = w
                 .config
-                .needs()
-                .into_iter()
-                .filter_map(|n| match n {
-                    buckle_core::model::Need::Workload(dep) if selected.contains(&dep) => Some(dep),
-                    _ => None,
-                })
+                .needs
+                .iter()
+                .filter_map(|n| n.on(w.config.kind.into()))
+                .filter(|dep| selected.contains(*dep))
+                .map(str::to_owned)
                 .collect();
             after.extend(landing.iter().cloned());
             let emitted = std::sync::Arc::new(buckle_core::template::Emitted::default());
-            let compiled = if w.config.uses_kubernetes_keys() {
-                Err(buckle_core::error::user(
-                    format!(
-                        "The workload {name} uses Kubernetes keys, but {} is a Nomad cluster.",
-                        a.target
-                    ),
-                    &["Narrow the workload's `when` to `cluster.kind == \"kubernetes\"`."],
-                ))
-            } else {
-                // The workload's renders are traced, so the fleet view marks
-                // only the cluster values its templates emitted.
-                compile(&a.revision, w, &ctx.clone().with_emitted(emitted.clone())).await
-            };
+            // The workload's renders are traced, so the fleet view marks
+            // only the cluster values its templates emitted.
+            let compiled =
+                compile(&a.revision, w, &ctx.clone().with_emitted(emitted.clone())).await;
             let planned = match compiled {
                 Ok(mut workload) => {
                     if let Some(ns) = w.config.namespace.as_deref()
@@ -264,7 +254,7 @@ impl Driver for NomadDriver {
                     }
                     modules.push(module_plan(
                         &name,
-                        &w.config.needs,
+                        needs_of(w),
                         emitted.paths(),
                         plan.steps
                             .iter()
@@ -1042,7 +1032,6 @@ async fn implicit_namespaces(
         if let Some(ns) = w.config.namespace.as_deref()
             && !ns.is_empty()
             && ns != "default"
-            && !w.config.uses_kubernetes_keys()
         {
             wanted.insert(ns.to_owned());
         }
@@ -1066,12 +1055,12 @@ async fn implicit_namespaces(
 fn implicit_namespace(ns: &str) -> EntitySpec {
     EntitySpec::new(
         EntityKind::Namespace,
-        "workload.yaml namespace",
+        "unit.yaml spec.namespace",
         format!("name = {}\n", serde_json::Value::String(ns.to_owned())),
     )
 }
 
-/// `workload.yaml`'s Nomad keys with its files read, its `.j2` files and
+/// `unit.yaml`'s Nomad keys with its files read, its `.j2` files and
 /// vars rendered and its variable items rendered (with secret values, kept
 /// sensitive).
 async fn compile(
@@ -1244,7 +1233,7 @@ async fn compile(
                         cfg.name,
                         entry.describe()
                     ),
-                    &["Narrow the workload's `when` to `cluster.kind == \"kubernetes\"`."],
+                    &["Move the unit to `kubernetes/`."],
                 ));
             }
         };

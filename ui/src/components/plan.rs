@@ -153,7 +153,7 @@ pub fn notes_head(title: &str, aside: &str, modules: usize) -> Html {
     html! { <>
         <h4 class="plan-module__name">{ title.to_string() }</h4>
         if !aside.is_empty() { <span class="muted">{ aside.to_string() }</span> }
-        <span class="plan-module__aside muted">{ count(modules, "module", "modules") }</span>
+        <span class="plan-module__aside muted">{ count(modules, "unit", "units") }</span>
     </> }
 }
 
@@ -238,10 +238,10 @@ pub fn body(plan: &PlanView) -> Html {
     </> }
 }
 
-pub const DEFERRED_NOTE: &str = "Deferred modules marked above were planned ahead of the modules they wait on, with facts those have yet to produce shown as «fact:…». If a deferred module's real plan does anything else, the agent leaves it alone and the host asks for approval again.";
+pub const DEFERRED_NOTE: &str = "Deferred units marked above were planned ahead of the units they wait on, with facts those have yet to produce shown as «fact:…». If a deferred unit's real plan does anything else, the agent leaves it alone and the host asks for approval again.";
 
 /// The badge on a deferred module previewed ahead of its providers.
-const DEFERRED_BADGE: &str = "Planned ahead of the modules it waits on; applied only if its real plan keeps these resources and actions.";
+const DEFERRED_BADGE: &str = "Planned ahead of the units it waits on; applied only if its real plan keeps these resources and actions.";
 pub const INDETERMINATE_NOTE: &str = "not applied; their resources are never removed";
 pub const HELD_NOTE: &str = "not applied at this revision; left alone";
 

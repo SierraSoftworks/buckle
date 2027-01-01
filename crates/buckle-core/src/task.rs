@@ -35,6 +35,11 @@ pub trait Source: Send + Sync {
 
     /// Lists files under `path` (relative), recursively, as relative paths.
     async fn list(&self, path: &Path) -> crate::Result<Vec<PathBuf>>;
+
+    /// Whether `path` is there, for a source that can say without reading.
+    fn has(&self, _path: &Path) -> Option<bool> {
+        None
+    }
 }
 
 /// A [`Source`] over a directory on disk.
@@ -61,7 +66,7 @@ impl DirSource {
                     "The source path '{}' must be relative and may not contain '..'.",
                     path.display()
                 ),
-                &["Reference files relative to the module's files/ directory."],
+                &["Reference files relative to the unit's folder."],
             ));
         }
         Ok(self.root.join(path))
@@ -105,6 +110,10 @@ impl Source for DirSource {
         out.sort();
         Ok(out)
     }
+
+    fn has(&self, path: &Path) -> Option<bool> {
+        Some(self.resolve(path).is_ok_and(|p| p.exists()))
+    }
 }
 
 /// A [`Source`] with no files, for contexts that have no module behind them
@@ -129,7 +138,7 @@ impl Source for EmptySource {
 /// the identity itself for the `fleet.identities` entry `target` names.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CredentialRequest {
-    /// The cluster target, as `fleet.clusters` names it; for the purpose
+    /// The cluster target, as `fleet.targets` names it; for the purpose
     /// `audience`, the name of a `fleet.identities` entry.
     pub target: String,
     /// `read`, `deploy`, `drain` or `audience`.
@@ -175,7 +184,7 @@ impl std::fmt::Display for NodeOp {
     }
 }
 
-/// A node operation on `target` (a cluster, as `fleet.clusters` names it).
+/// A node operation on `target` (a cluster, as `fleet.targets` names it).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NodeRequest {
     pub target: String,
@@ -761,7 +770,7 @@ pub fn lookup(kind: &str) -> crate::Result<&'static dyn DynTask> {
                 known.join(", ")
             ),
             &[
-                "Check the spelling of the task kind in module.yaml.",
+                "Check the spelling of the task kind in unit.yaml.",
                 "Run `buckle catalog` to list the available kinds.",
             ],
         )

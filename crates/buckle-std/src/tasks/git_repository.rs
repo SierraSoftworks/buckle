@@ -458,7 +458,7 @@ impl Task for GitRepository {
             }
             match stale_submodules(cx, spec).await? {
                 0 => {}
-                n => changes.push(format!("update {n} submodule(s)")),
+                n => changes.push(format!("update {n} subunit(s)")),
             }
         }
         if moves_head && !local.dirty.is_empty() {

@@ -245,7 +245,7 @@ pub async fn fleet(
 /// a module and a workload share a name.
 /// The selector sees a target as the stable revision's phases do: a host as
 /// itself, a cluster's workload action as that workload's placement
-/// (`workload.*` beside `cluster.*`), so `workload.labels.tier == "web"`
+/// (`unit.*` beside `target.*`), so `unit.labels.tier == "web"`
 /// picks the clusters running such a workload, offering its actions only.
 /// A target whose module (or workload) is suspended is set apart: actions
 /// leave it alone until it is resumed.
@@ -428,7 +428,7 @@ pub async fn start_rollout(
         ));
     }
     if !found.suspended.is_empty() {
-        tracing::info!(module = %body.module, action = %body.action, suspended = ?found.suspended, "the action leaves out the targets its module is suspended on");
+        tracing::info!(module = %body.module, action = %body.action, suspended = ?found.suspended, "the action leaves out the targets its unit is suspended on");
     }
     let found = found.action;
     if found.action.confirm && body.note.trim().is_empty() {

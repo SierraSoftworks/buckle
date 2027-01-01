@@ -118,7 +118,7 @@ mod tests {
         let cache = RevisionCache::new(data.path());
         let dir = cache.dir("abc");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("buckle.yaml"), "version: 2\n").unwrap();
+        std::fs::write(dir.join("buckle.yaml"), "version: 3\n").unwrap();
         let plain = cache.load("abc").await.unwrap();
         let odd = cache.load("a/b.c").await.unwrap();
         assert!(Arc::ptr_eq(&plain, &odd), "one tree, one cache entry");

@@ -16,7 +16,7 @@ use std::time::Duration;
 /// sku, id, name, zone}`, where `sku` is the VM size. Anywhere else, and
 /// whenever the metadata service is unreachable or returns something
 /// unexpected, the fact is `null`: a broken IMDS must never fail a run, so
-/// select with `host.facts.cloud.provider == "oci"`. Refreshed hourly.
+/// select with `target.facts.cloud.provider == "oci"`. Refreshed hourly.
 pub struct CloudFacts;
 
 const IMDS_TIMEOUT: Duration = Duration::from_secs(2);

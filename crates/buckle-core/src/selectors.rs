@@ -1,27 +1,22 @@
 //! The filt-rs context for a target: everything a `when:` selector, a group
-//! definition or a phase selector may reference, as flat dotted keys.
+//! definition or a phase selector may reference, as flat dotted keys. They
+//! are the same for every driver:
 //!
-//! * on a host: `host.id`, `host.labels.<k>`, `host.groups` (tuple),
-//!   `host.facts.<path.to.leaf>` (facts tree, leaves only; objects are null)
-//! * on a cluster target: `cluster.id`, `cluster.kind`, `cluster.labels.<k>`,
-//!   `cluster.groups`, `cluster.facts.<path>`, the same way
-//! * on a workload placement (one workload on one cluster): `workload.name`,
-//!   `workload.labels.<k>`, `workload.tags` and `workload.groups`, beside the
-//!   hosting cluster's `cluster.*`
-//! * on a Terraform stack: `stack.name`, `stack.runner`, `stack.labels.<k>`,
-//!   `stack.tags` and `stack.groups`
+//! * `target.id`, `target.driver`, `target.labels.<k>`, `target.groups`
+//!   (tuple) and `target.facts.<path.to.leaf>` (facts tree, leaves only;
+//!   objects are null)
+//! * `unit.id`, `unit.path` (`nomad/grafana`), `unit.driver` and
+//!   `unit.labels.<k>`, where there is a unit: in the unit itself, and for a
+//!   placement in groups and phases. A host is rolled out as a whole, so
+//!   they are null there.
 //! * `vars.<name>` (scalars and lists)
 //! * `secrets.<name>` (a redacting secret value), `secrets.<name>.present`, `secrets.<name>.fingerprint`
-//! * `module.name`, `module.tags`, `task.kind`, `task.id`, `task.tags` when evaluating inside a module/task
+//! * `task.kind`, `task.id`, `task.tags` when evaluating inside a task
 //!
-//! The namespaces are disjoint: `host.*` is null on a cluster and
-//! `cluster.*` is null on a host, and a selector applies only to the targets
-//! whose namespace it names ([`HostContext::applies`]), so `!(host.labels.x)`
-//! never leaks onto a cluster. A placement reads both `cluster.*` (its
-//! cluster) and `workload.*`; `host.*` is null there too. A stack reads
-//! `stack.*` alone: which host of its runner runs it is not its identity.
+//! What decides trust (who may serve a target, hold a secret or a token)
+//! reads `plugin.*` alone: see [`PluginIdentity`].
 
-use crate::model::ClusterKind;
+use crate::model::{Driver, UnitId};
 use crate::secrets::SecretStore;
 use crate::{FilterValue, Filterable};
 use indexmap::IndexMap;
@@ -43,33 +38,18 @@ pub enum TargetKind {
 }
 
 impl TargetKind {
-    /// The selector namespace of this kind of target.
-    pub fn namespace(self) -> &'static str {
-        match self {
-            TargetKind::Host => "host",
-            TargetKind::Cluster => "cluster",
-            TargetKind::Workload => "workload",
-            TargetKind::Stack => "stack",
-        }
-    }
-
-    /// The namespace the target's identity (id, labels, groups, facts) is
-    /// read through: a placement's identity is its cluster's.
-    pub fn identity_namespace(self) -> &'static str {
-        match self {
-            TargetKind::Host => "host",
-            TargetKind::Cluster | TargetKind::Workload => "cluster",
-            TargetKind::Stack => "stack",
-        }
-    }
-
     /// Whether the target lives on a cluster (a cluster row or a placement).
     pub fn on_cluster(self) -> bool {
         matches!(self, TargetKind::Cluster | TargetKind::Workload)
     }
 
     pub fn as_str(self) -> &'static str {
-        self.namespace()
+        match self {
+            TargetKind::Host => "host",
+            TargetKind::Cluster => "cluster",
+            TargetKind::Workload => "workload",
+            TargetKind::Stack => "stack",
+        }
     }
 }
 
@@ -79,110 +59,225 @@ impl std::fmt::Display for TargetKind {
     }
 }
 
-static HOST_NS: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)\bhost\.").expect("static regex compiles"));
-static CLUSTER_NS: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)\bcluster\.").expect("static regex compiles"));
-static WORKLOAD_NS: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)\bworkload\.").expect("static regex compiles"));
-static STACK_NS: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)\bstack\.").expect("static regex compiles"));
-
-/// Which target namespaces a selector names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Namespaces {
-    pub host: bool,
-    pub cluster: bool,
-    pub workload: bool,
-    pub stack: bool,
-}
-
-impl Namespaces {
-    /// Whether a selector naming these namespaces applies to a target of
-    /// `kind`: it names that kind's namespace, or names none (`true`,
-    /// `vars.x == 1`), so a selector written for another kind alone is
-    /// simply false here. A placement is also what `cluster.*` selects (every
-    /// placement on the matching clusters), and `host.*` alone never selects
-    /// one; a whole cluster is never selected by `workload.*`, and only
-    /// `stack.*` selects stacks. A selector
-    /// that names several (`host.x || workload.y`: a phase of hosts and
-    /// placements) is evaluated for each kind it names, the other
-    /// namespaces reading as null.
-    pub fn applies_to(self, kind: TargetKind) -> bool {
-        let none = !(self.host || self.cluster || self.workload || self.stack);
-        none || match kind {
-            TargetKind::Host => self.host,
-            TargetKind::Cluster => self.cluster,
-            TargetKind::Workload => self.cluster || self.workload,
-            TargetKind::Stack => self.stack,
-        }
-    }
-
-    /// Whether the selector names namespaces no one target reads together
-    /// (`host.*`, `cluster.*` with `workload.*`, and `stack.*` belong to
-    /// different targets): the other half is always null, so it selects
-    /// nothing it was meant to.
-    pub fn mixed(self) -> bool {
-        let on_cluster = self.cluster || self.workload;
-        [self.host, on_cluster, self.stack]
-            .into_iter()
-            .filter(|named| *named)
-            .count()
-            > 1
-    }
-}
-
-/// The target namespaces (`host.*`, `cluster.*`, `workload.*`, `stack.*`) a
-/// selector's text names.
-pub fn selector_namespaces(raw: &str) -> Namespaces {
-    Namespaces {
-        host: HOST_NS.is_match(raw),
-        cluster: CLUSTER_NS.is_match(raw),
-        workload: WORKLOAD_NS.is_match(raw),
-        stack: STACK_NS.is_match(raw),
-    }
-}
-
 /// The fact a host's verified tags are read through. For a host the server
 /// authenticated over the tailnet, the server puts the tags its own
 /// tailscaled reports here, in place of what the agent says.
 pub const VERIFIED_TAGS_FACT: &str = "tailscale.tags";
 
-static KEY_REF: LazyLock<regex::Regex> = LazyLock::new(|| {
+static QUOTED: LazyLock<regex::Regex> = LazyLock::new(|| {
+    // A raw string first (`r"…"`, `r#"…"#`, `r##"…"##`), whose text has no
+    // escapes; its `r` is no word of the selector.
     regex::Regex::new(
-        r"(?i)\b(?:host|cluster|workload|stack|vars|secrets|module|task)\.[A-Za-z0-9_/-]+(?:\.[A-Za-z0-9_/:-]+)*",
+        r###"(?s)\br##"(?P<raw2>.*?)"##|\br#"(?P<raw1>.*?)"#|\br"(?P<raw0>[^"]*)"|"(?P<double>(?:[^"\\]|\\.)*)"|'(?P<single>(?:[^'\\]|\\.)*)'"###,
     )
     .expect("static regex compiles")
 });
+static KEY_REF: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"\b[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_/:-]+)+")
+        .expect("static regex compiles")
+});
 
-/// The keys a trust selector reads that a trust decision does not know:
-/// everything but `host.id`, `host.groups`, the verified tags
-/// (`host.facts.tailscale.tags`) and the labels named in `reserved`. They
-/// read as null there, so a comparison with one is false and a negated one
-/// is true. Lowercased, in order of appearance, without repeats.
-pub fn untrusted_references(raw: &str, reserved: &[String]) -> Vec<String> {
-    let tags = format!("host.facts.{VERIFIED_TAGS_FACT}");
+/// The dotted keys a selector reads, lowercased, in order of appearance and
+/// without repeats.
+pub fn references(raw: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for m in KEY_REF.find_iter(raw) {
+    for m in KEY_REF.find_iter(&QUOTED.replace_all(raw, "\"\"")) {
         let key = m.as_str().to_ascii_lowercase();
-        let trusted = key == "host.id"
-            || key == "host.groups"
-            || key == tags
-            || key
-                .strip_prefix("host.labels.")
-                .is_some_and(|l| reserved.iter().any(|r| r.eq_ignore_ascii_case(l)));
-        if !trusted && !out.contains(&key) {
+        if !out.contains(&key) {
             out.push(key);
         }
     }
     out
 }
 
-/// Whether a selector reads `host.groups`.
-pub fn reads_groups(raw: &str) -> bool {
-    KEY_REF
-        .find_iter(raw)
-        .any(|m| m.as_str().eq_ignore_ascii_case("host.groups"))
+static WORD: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"[A-Za-z_0-9][A-Za-z0-9_.:/-]*(\s*\()?").expect("static regex compiles")
+});
+
+/// The words of a selector that stand alone where a key would (`groups` in
+/// `groups contains "x"`), which no context has.
+fn bare_words(raw: &str) -> Vec<String> {
+    const LANGUAGE: &[&str] = &[
+        "true",
+        "false",
+        "null",
+        "contains",
+        "in",
+        "startswith",
+        "endswith",
+        "like",
+        "matches",
+        "contains_cs",
+        "in_cs",
+        "startswith_cs",
+        "endswith_cs",
+        "like_cs",
+    ];
+    WORD.captures_iter(&QUOTED.replace_all(raw, "\"\""))
+        .filter(|c| c.get(1).is_none())
+        .map(|c| c[0].to_owned())
+        .filter(|w| !w.contains('.') && !w.starts_with(|c: char| c.is_ascii_digit()))
+        .filter(|w| !LANGUAGE.contains(&w.as_str()))
+        .collect()
+}
+
+/// The text literals of a selector, without their quotes.
+pub(crate) fn literals(raw: &str) -> Vec<String> {
+    QUOTED
+        .captures_iter(raw)
+        .filter_map(|c| c.iter().skip(1).flatten().next())
+        .map(|m| m.as_str().to_owned())
+        .collect()
+}
+
+/// Whether `served_by` lets in the job or service account `subject` of the
+/// fleet's `issuer`. It has to name both: one that would also take another
+/// subject, or the same subject of any issuer, was not written for this one
+/// (`plugin.host != "edge"`) and lets it in by accident.
+pub fn admits_workload(served_by: &crate::Filter, issuer: &str, subject: &str) -> bool {
+    takes(served_by, issuer, subject)
+        && !admits_anyone(served_by, issuer)
+        && !takes(served_by, NOBODY, subject)
+}
+
+/// Whether `served_by` takes subjects of `issuer` that nobody can have named
+/// in it, of each form that there is.
+pub(crate) fn admits_anyone(served_by: &crate::Filter, issuer: &str) -> bool {
+    [NOBODY, "\u{0}/\u{0}", "system:serviceaccount:\u{0}:\u{0}"]
+        .iter()
+        .any(|subject| takes(served_by, issuer, subject))
+}
+
+/// A name that no issuer, job or account has.
+const NOBODY: &str = "\u{0}";
+
+/// What `filter` itself says of `subject` of `issuer`.
+fn takes(filter: &crate::Filter, issuer: &str, subject: &str) -> bool {
+    let plugin = PluginIdentity {
+        issuer: Some(issuer.to_owned()),
+        subject: Some(subject.to_owned()),
+        ..Default::default()
+    };
+    filter.matches(&plugin).unwrap_or(false)
+}
+
+/// What a selector decides, and so what it may read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectorUse<'a> {
+    /// Which targets or placements something applies to.
+    Select,
+    /// Who may serve a target, or hold a secret or a token: only what the
+    /// server itself verified, with the label keys it reserves.
+    Trust { reserved: &'a [String] },
+}
+
+/// A selector over the tasks of a run (`--select`), refused when it reads a
+/// key that does not exist.
+pub fn task_selector(raw: &str) -> crate::Result<filt_rs::Filter> {
+    const ADVICE: &[&str] = &[
+        "Example: --select 'task.tags contains \"network\"', or --select 'unit.path == \"host/web\"'.",
+    ];
+    let filter = filt_rs::Filter::new(raw).map_err(|e| {
+        crate::error::wrap_user(
+            e,
+            format!("The selector '{raw}' is not a valid filt-rs expression."),
+            ADVICE,
+        )
+    })?;
+    match selector_problems(raw, SelectorUse::Select).as_slice() {
+        [] => Ok(filter),
+        problems => Err(crate::error::user(
+            format!("The selector '{raw}' {}.", problems.join("; ")),
+            ADVICE,
+        )),
+    }
+}
+
+/// Why each key that `raw` reads is not one it can, in words that follow
+/// the selector's name. Such a key is always null, so the selector would
+/// quietly match nothing, or everything once negated.
+pub fn selector_problems(raw: &str, used: SelectorUse<'_>) -> Vec<String> {
+    let bare = bare_words(raw).into_iter().map(|word| {
+        let example = match used {
+            SelectorUse::Select => "`target.groups` or `unit.labels.tier`",
+            SelectorUse::Trust { .. } => "`plugin.host` or `plugin.tags`",
+        };
+        format!("reads `{word}`, which does not exist: keys are written in full, as in {example}, and text goes in quotes")
+    });
+    references(raw)
+        .iter()
+        .filter_map(|key| {
+            if let Some(new) = renamed(key) {
+                let new = match used {
+                    SelectorUse::Select => new,
+                    SelectorUse::Trust { .. } => trusted_name(new),
+                };
+                return Some(format!("reads `{key}`, which is now `{new}`"));
+            }
+            let (namespace, rest) = key.split_once('.')?;
+            let known = match (used, namespace) {
+                (SelectorUse::Trust { reserved }, "plugin") => match rest.strip_prefix("labels.") {
+                    Some(label) => {
+                        if !reserved.iter().any(|r| r.eq_ignore_ascii_case(label)) {
+                            return Some(format!(
+                                "decides trust but reads `{key}`, a label its agent could set itself; add `{label}` to `fleet.labels.reserved`, so that only the server sets it"
+                            ));
+                        }
+                        true
+                    }
+                    None => ["host", "tags", "issuer", "subject"].contains(&rest),
+                },
+                (SelectorUse::Trust { .. }, _) => {
+                    return Some(format!(
+                        "decides trust but reads `{key}`; what the server can verify is `plugin.host`, `plugin.tags`, `plugin.issuer`, `plugin.subject` and the `plugin.labels` in `fleet.labels.reserved`"
+                    ));
+                }
+                (SelectorUse::Select, "plugin") => {
+                    return Some(format!(
+                        "reads `{key}`, which only `served_by`, `allow` and a pool's `when` can; select on `target.*` or `unit.*`"
+                    ));
+                }
+                (SelectorUse::Select, "target") => {
+                    ["id", "driver", "groups"].contains(&rest)
+                        || rest.starts_with("labels.")
+                        || rest.starts_with("facts.")
+                }
+                (SelectorUse::Select, "unit") => {
+                    ["id", "path", "driver"].contains(&rest) || rest.starts_with("labels.")
+                }
+                (SelectorUse::Select, "task") => ["kind", "id", "tags"].contains(&rest),
+                (SelectorUse::Select, "vars" | "secrets") => true,
+                (SelectorUse::Select, _) => false,
+            };
+            (!known).then(|| format!("reads `{key}`, which does not exist"))
+        })
+        .chain(bare)
+        .collect()
+}
+
+/// The 3.0 name of a key that 2.x selectors and templates read.
+pub fn renamed(key: &str) -> Option<String> {
+    let (namespace, rest) = key.split_once('.')?;
+    Some(match (namespace, rest) {
+        ("cluster", "kind") => "target.driver".to_owned(),
+        ("stack", "runner") => "target.id".to_owned(),
+        ("workload" | "stack", "groups") => "target.groups".to_owned(),
+        ("host" | "cluster", rest) => format!("target.{rest}"),
+        ("workload" | "stack" | "module", "name") => "unit.id".to_owned(),
+        ("workload" | "stack" | "module", "tags") => "unit.labels.…".to_owned(),
+        ("workload" | "stack" | "module", rest) => format!("unit.{rest}"),
+        _ => return None,
+    })
+}
+
+/// What a trust selector reads in place of `name`, the 3.0 name of a key.
+pub fn trusted_name(name: String) -> String {
+    match name.strip_prefix("target.") {
+        Some("id") => "plugin.host".to_owned(),
+        Some("groups") => "plugin.tags` or `plugin.labels".to_owned(),
+        Some(rest) => format!("plugin.{rest}"),
+        None => name,
+    }
 }
 
 /// Labels as reported by the agent and managed on the server: string keys to
@@ -222,8 +317,8 @@ pub fn typed_labels<'a>(pairs: impl IntoIterator<Item = (&'a String, &'a String)
 /// Variables after overlay resolution.
 pub type Vars = IndexMap<String, serde_json::Value>;
 
-/// Identity and attributes of the target being planned: a host, or a
-/// cluster target (whose id and labels live here too, read as `cluster.*`).
+/// Identity and attributes of the target being planned, read as `target.*`:
+/// a host, a cluster, or the `terraform` target a stack runs on.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HostIdentity {
     pub id: String,
@@ -232,55 +327,48 @@ pub struct HostIdentity {
 }
 
 /// The evaluation context for selectors and templates on one target.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct HostContext {
     pub host: HostIdentity,
-    /// Which namespace the identity is read through: `host.*`, or
-    /// `cluster.*` for a cluster and for a placement on it.
     pub target: TargetKind,
-    /// For a cluster target, its scheduler (`cluster.kind`).
-    pub cluster_kind: Option<ClusterKind>,
-    /// For a placement: the workload, read as `workload.*`.
-    pub workload: Option<WorkloadScope>,
-    /// For a stack: read as `stack.*`.
-    pub stack: Option<StackScope>,
+    /// The target's driver.
+    pub driver: Driver,
+    /// The unit in hand, read as `unit.*`: always there for a placement and
+    /// a stack, and on a host while one of its units is.
+    pub unit: Option<UnitScope>,
     pub groups: Vec<String>,
-    /// The facts tree as collected by fact providers, mounted at `host.facts`.
+    /// The facts tree as collected by fact providers, mounted at `target.facts`.
     pub facts: Arc<serde_json::Value>,
     pub vars: Vars,
     pub secrets: Arc<SecretStore>,
-    pub module: Option<ModuleScope>,
     pub task: Option<TaskScope>,
     /// Collects what templates rendered in this context emit (see
     /// [`crate::template::Emitted`]); `None` leaves renders untraced.
     pub emitted: Option<Arc<crate::template::Emitted>>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ModuleScope {
-    pub name: String,
-    pub tags: Vec<String>,
+impl Default for HostContext {
+    fn default() -> Self {
+        Self {
+            host: HostIdentity::default(),
+            target: TargetKind::Host,
+            driver: Driver::Host,
+            unit: None,
+            groups: Vec::new(),
+            facts: Default::default(),
+            vars: Vars::new(),
+            secrets: Default::default(),
+            task: None,
+            emitted: None,
+        }
+    }
 }
 
-/// The workload of a placement, as `workload.*` reads it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct WorkloadScope {
-    pub name: String,
-    #[serde(default)]
+/// A unit, as `unit.*` reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnitScope {
+    pub path: UnitId,
     pub labels: Labels,
-    #[serde(default)]
-    pub tags: Vec<String>,
-}
-
-/// A Terraform stack, as `stack.*` reads it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct StackScope {
-    pub name: String,
-    pub runner: String,
-    #[serde(default)]
-    pub labels: Labels,
-    #[serde(default)]
-    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -295,13 +383,10 @@ impl std::fmt::Debug for HostContext {
         f.debug_struct("HostContext")
             .field("host", &self.host)
             .field("target", &self.target)
-            .field("cluster_kind", &self.cluster_kind)
-            .field("workload", &self.workload)
-            .field("stack", &self.stack)
+            .field("unit", &self.unit)
             .field("groups", &self.groups)
             .field("vars", &self.vars.keys().collect::<Vec<_>>())
             .field("secrets", &self.secrets.names().collect::<Vec<_>>())
-            .field("module", &self.module)
             .field("task", &self.task)
             .finish()
     }
@@ -315,26 +400,6 @@ impl HostContext {
         }
     }
 
-    /// The context a trust decision is evaluated in: the host's id, its
-    /// verified tags (`None` when the server did not authenticate it over
-    /// the tailnet) and its server-set reserved labels. Nothing an agent
-    /// reports is in it, so every other key reads as null.
-    pub fn trusted(id: &str, tags: Option<&[String]>, reserved: Labels) -> Self {
-        let facts = match tags {
-            Some(tags) => {
-                let mut tree = serde_json::Value::Null;
-                set_path(&mut tree, VERIFIED_TAGS_FACT, serde_json::json!(tags));
-                tree
-            }
-            None => serde_json::Value::Null,
-        };
-        Self::new(HostIdentity {
-            id: id.to_owned(),
-            labels: reserved,
-        })
-        .with_facts(facts)
-    }
-
     /// This context with the host's verified tags in place of whatever the
     /// facts tree says they are.
     pub fn with_verified_tags(mut self, tags: &[String]) -> Self {
@@ -346,53 +411,33 @@ impl HostContext {
         self
     }
 
-    /// The context of a cluster target: `identity` is read as `cluster.id`
-    /// and `cluster.labels.*`, and `host.*` is null.
-    pub fn for_cluster(identity: HostIdentity, kind: ClusterKind) -> Self {
+    /// The context of a cluster target.
+    pub fn for_cluster(identity: HostIdentity, driver: Driver) -> Self {
         Self {
             host: identity,
             target: TargetKind::Cluster,
-            cluster_kind: Some(kind),
+            driver,
             ..Default::default()
         }
     }
 
-    /// The context of a placement of the workload `name` on the cluster
-    /// `cluster` describes: `cluster.*` still reads the cluster, and
-    /// `workload.*` the workload. Groups are the cluster's until
-    /// re-evaluated for the placement.
-    pub fn for_workload(
-        cluster: &HostContext,
-        name: &str,
-        labels: Labels,
-        tags: &[String],
-    ) -> Self {
-        let mut c = cluster.clone();
+    /// The context of a placement of `unit` on the cluster this describes.
+    /// Groups are the cluster's until re-evaluated for the placement.
+    pub fn for_placement(&self, unit: UnitScope) -> Self {
+        let mut c = self.in_unit(unit);
         c.target = TargetKind::Workload;
-        c.workload = Some(WorkloadScope {
-            name: name.to_owned(),
-            labels,
-            tags: tags.to_vec(),
-        });
-        c.module = None;
-        c.task = None;
         c
     }
 
-    /// The context of a Terraform stack: `stack.*` is all it reads of a
-    /// target.
-    pub fn for_stack(stack: StackScope) -> Self {
+    /// The context of the stack `unit` on its `terraform` target.
+    pub fn for_stack(target: HostIdentity, unit: UnitScope) -> Self {
         Self {
+            host: target,
             target: TargetKind::Stack,
-            stack: Some(stack),
+            driver: Driver::Terraform,
+            unit: Some(unit),
             ..Default::default()
         }
-    }
-
-    /// Whether `filter` applies to this kind of target at all (see
-    /// [`Namespaces::applies_to`]).
-    pub fn applies(&self, filter: &crate::Filter) -> bool {
-        selector_namespaces(filter.raw()).applies_to(self.target)
     }
 
     pub fn with_facts(mut self, facts: impl Into<Arc<serde_json::Value>>) -> Self {
@@ -416,13 +461,10 @@ impl HostContext {
         self
     }
 
-    /// A copy scoped to a module (for module-level `when` and templates).
-    pub fn in_module(&self, name: &str, tags: &[String]) -> Self {
+    /// A copy scoped to a unit (for its `when` and templates).
+    pub fn in_unit(&self, unit: UnitScope) -> Self {
         let mut c = self.clone();
-        c.module = Some(ModuleScope {
-            name: name.to_owned(),
-            tags: tags.to_vec(),
-        });
+        c.unit = Some(unit);
         c.task = None;
         c
     }
@@ -446,8 +488,7 @@ impl HostContext {
     }
 
     /// The target's string values by template path, as the fleet view names
-    /// them: `host.id`, `host.labels.site`, `host.facts.net.ipv4[0]` (always
-    /// under `host`, which is how the server reads every target's context).
+    /// them: `target.id`, `target.labels.site`, `target.facts.net.ipv4[0]`.
     pub fn host_leaves(&self) -> Vec<(String, String)> {
         let host = serde_json::json!({
             "id": self.host.id,
@@ -455,11 +496,11 @@ impl HostContext {
             "facts": self.facts,
         });
         let mut out = Vec::new();
-        flatten_leaves("host", &host, &mut out);
+        flatten_leaves("target", &host, &mut out);
         out
     }
 
-    /// A copy scoped to a task within the current module.
+    /// A copy scoped to a task within the current unit.
     pub fn in_task(&self, kind: &str, id: &str, tags: &[String]) -> Self {
         let mut c = self.clone();
         c.task = Some(TaskScope {
@@ -478,14 +519,9 @@ impl HostContext {
     }
 
     /// Evaluates a selector against this target, reporting evaluation
-    /// errors. A selector written for the other kind of target alone (a
-    /// `host.*` selector on a cluster, a `cluster.*` one on a host) is
-    /// `false` without being evaluated. The error text names the filter,
-    /// never the values it compared.
+    /// errors. The error text names the filter, never the values it
+    /// compared.
     pub fn try_matches(&self, filter: &crate::Filter) -> Result<bool, String> {
-        if !self.applies(filter) {
-            return Ok(false);
-        }
         filter.matches(self).map_err(|e| {
             format!(
                 "the selector `{}` could not be evaluated: {e}",
@@ -494,121 +530,32 @@ impl HostContext {
         })
     }
 
-    /// The template context (`host`, `cluster` or `stack`, `workload` on a
-    /// placement, `vars`, `module`, `task`) as JSON. Secrets and stack
-    /// outputs are added by the templater as special objects, never as JSON.
+    /// The template context (`target`, `unit`, `vars`, `task`) as JSON.
+    /// Secrets and units' outputs are added by the templater as special
+    /// objects, never as JSON.
     pub fn template_json(&self) -> serde_json::Value {
-        let mut root = serde_json::Map::new();
-        if let Some(stack) = &self.stack {
-            let mut scope = serde_json::to_value(stack).unwrap_or_default();
-            scope["groups"] = serde_json::json!(self.groups);
-            root.insert("stack".into(), scope);
-        } else {
-            root.insert(
-                self.target.identity_namespace().into(),
-                self.identity_json(),
-            );
-        }
-        if let Some(w) = &self.workload {
-            let mut workload = serde_json::Map::new();
-            workload.insert("name".into(), serde_json::Value::String(w.name.clone()));
-            workload.insert(
-                "labels".into(),
-                serde_json::Value::Object(w.labels.clone().into_iter().collect()),
-            );
-            workload.insert(
-                "tags".into(),
-                serde_json::Value::Array(
-                    w.tags
-                        .iter()
-                        .cloned()
-                        .map(serde_json::Value::String)
-                        .collect(),
-                ),
-            );
-            workload.insert(
-                "groups".into(),
-                serde_json::Value::Array(
-                    self.groups
-                        .iter()
-                        .cloned()
-                        .map(serde_json::Value::String)
-                        .collect(),
-                ),
-            );
-            root.insert("workload".into(), serde_json::Value::Object(workload));
-        }
-        root.insert(
-            "vars".into(),
-            serde_json::Value::Object(self.vars.clone().into_iter().collect()),
-        );
-        if let Some(m) = &self.module {
-            root.insert("module".into(), serde_json::to_value(m).unwrap_or_default());
+        let mut root = serde_json::json!({
+            "target": {
+                "id": self.host.id,
+                "driver": self.driver.as_str(),
+                "labels": self.host.labels,
+                "groups": self.groups,
+                "facts": self.facts,
+            },
+            "vars": self.vars,
+        });
+        if let Some(u) = &self.unit {
+            root["unit"] = serde_json::json!({
+                "id": u.path.id,
+                "path": u.path.to_string(),
+                "driver": u.path.driver.as_str(),
+                "labels": u.labels,
+            });
         }
         if let Some(t) = &self.task {
-            root.insert("task".into(), serde_json::to_value(t).unwrap_or_default());
+            root["task"] = serde_json::to_value(t).unwrap_or_default();
         }
-        serde_json::Value::Object(root)
-    }
-}
-
-impl HostContext {
-    /// What a selector reads of a workload or a stack: its name, tags,
-    /// labels and groups. `key` is in lower case.
-    fn unit_value<'a>(
-        &'a self,
-        key: &str,
-        name: &'a str,
-        labels: &'a Labels,
-        tags: &'a [String],
-    ) -> FilterValue<'a> {
-        let tuple = |items: &'a [String]| {
-            FilterValue::Tuple(
-                items
-                    .iter()
-                    .map(|t| FilterValue::String(t.as_str().into()))
-                    .collect(),
-            )
-        };
-        match key {
-            "name" => name.into(),
-            "tags" => tuple(tags),
-            "groups" => tuple(&self.groups),
-            _ => key
-                .strip_prefix("labels.")
-                .and_then(|label| {
-                    labels
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(label))
-                        .map(|(_, v)| json_to_filter_value(v))
-                })
-                .unwrap_or(FilterValue::Null),
-        }
-    }
-
-    /// The host's or cluster's own part of the template context.
-    fn identity_json(&self) -> serde_json::Value {
-        let mut host = serde_json::Map::new();
-        host.insert("id".into(), serde_json::Value::String(self.host.id.clone()));
-        if let Some(kind) = self.cluster_kind {
-            host.insert("kind".into(), serde_json::Value::String(kind.to_string()));
-        }
-        host.insert(
-            "labels".into(),
-            serde_json::Value::Object(self.host.labels.clone().into_iter().collect()),
-        );
-        host.insert(
-            "groups".into(),
-            serde_json::Value::Array(
-                self.groups
-                    .iter()
-                    .cloned()
-                    .map(serde_json::Value::String)
-                    .collect(),
-            ),
-        );
-        host.insert("facts".into(), self.facts.as_ref().clone());
-        serde_json::Value::Object(host)
+        root
     }
 }
 
@@ -707,67 +654,52 @@ fn says(root: &serde_json::Value, path: &str, value: &serde_json::Value) -> bool
     current == value
 }
 
+/// The value of the label `name`, whatever its case.
+fn label<'a>(labels: &'a Labels, name: &str) -> FilterValue<'a> {
+    labels
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map_or(FilterValue::Null, |(_, v)| json_to_filter_value(v))
+}
+
+fn tuple(items: &[String]) -> FilterValue<'_> {
+    FilterValue::Tuple(
+        items
+            .iter()
+            .map(|t| FilterValue::String(t.as_str().into()))
+            .collect(),
+    )
+}
+
 impl Filterable for HostContext {
     fn get(&self, key: &str) -> FilterValue<'_> {
         let lower = key.to_ascii_lowercase();
-        // The identity is read through the namespace of the target's kind
-        // only (a placement's through its cluster's); the other namespaces
-        // are null here.
-        let identity = lower
-            .strip_prefix("host.")
-            .filter(|_| self.target == TargetKind::Host)
-            .or_else(|| {
-                lower
-                    .strip_prefix("cluster.")
-                    .filter(|_| self.target.on_cluster())
-            });
-        if let Some(rest) = identity {
+        if let Some(rest) = lower.strip_prefix("target.") {
             return match rest {
                 "id" => self.host.id.as_str().into(),
-                "kind" => match self.cluster_kind {
-                    Some(kind) => kind.as_str().into(),
-                    None => FilterValue::Null,
+                "driver" => self.driver.as_str().into(),
+                "groups" => tuple(&self.groups),
+                _ => match rest.split_once('.') {
+                    Some(("labels", name)) => label(&self.host.labels, name),
+                    // Facts are matched case-insensitively segment by segment.
+                    Some(("facts", fact)) => lookup_path_ci(&self.facts, fact)
+                        .map_or(FilterValue::Null, json_to_filter_value),
+                    _ => FilterValue::Null,
                 },
-                "groups" => FilterValue::Tuple(
-                    self.groups
-                        .iter()
-                        .map(|g| FilterValue::String(g.as_str().into()))
-                        .collect(),
-                ),
-                _ => {
-                    if let Some(label) = rest.strip_prefix("labels.") {
-                        self.host
-                            .labels
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(label))
-                            .map(|(_, v)| json_to_filter_value(v))
-                            .unwrap_or(FilterValue::Null)
-                    } else if let Some(fact) = rest.strip_prefix("facts.") {
-                        // Facts are matched case-insensitively segment by segment.
-                        lookup_path_ci(&self.facts, fact)
-                            .map(json_to_filter_value)
-                            .unwrap_or(FilterValue::Null)
-                    } else {
-                        FilterValue::Null
-                    }
-                }
             };
         }
-        if let Some(rest) = lower.strip_prefix("workload.") {
-            return match &self.workload {
-                Some(w) => self.unit_value(rest, &w.name, &w.labels, &w.tags),
-                None => FilterValue::Null,
+        if let Some(rest) = lower.strip_prefix("unit.") {
+            let Some(unit) = &self.unit else {
+                return FilterValue::Null;
             };
-        }
-        if let Some(rest) = lower.strip_prefix("stack.") {
-            return match &self.stack {
-                Some(s) if rest == "runner" => s.runner.as_str().into(),
-                Some(s) => self.unit_value(rest, &s.name, &s.labels, &s.tags),
-                None => FilterValue::Null,
+            return match rest {
+                "id" => unit.path.id.as_str().into(),
+                "path" => FilterValue::String(unit.path.to_string().into()),
+                "driver" => unit.path.driver.as_str().into(),
+                _ => rest
+                    .strip_prefix("labels.")
+                    .map_or(FilterValue::Null, |name| label(&unit.labels, name)),
             };
-        }
-        if lower.starts_with("host.") || lower.starts_with("cluster.") {
-            return FilterValue::Null;
         }
         if let Some(var) = lower.strip_prefix("vars.") {
             return self
@@ -805,32 +737,78 @@ impl Filterable for HostContext {
                 _ => FilterValue::Null,
             };
         }
-        if let Some(rest) = lower.strip_prefix("module.") {
-            return match (&self.module, rest) {
-                (Some(m), "name") => m.name.as_str().into(),
-                (Some(m), "tags") => FilterValue::Tuple(
-                    m.tags
-                        .iter()
-                        .map(|t| FilterValue::String(t.as_str().into()))
-                        .collect(),
-                ),
-                _ => FilterValue::Null,
-            };
-        }
         if let Some(rest) = lower.strip_prefix("task.") {
             return match (&self.task, rest) {
                 (Some(t), "kind") => t.kind.as_str().into(),
                 (Some(t), "id") => t.id.as_str().into(),
-                (Some(t), "tags") => FilterValue::Tuple(
-                    t.tags
-                        .iter()
-                        .map(|x| FilterValue::String(x.as_str().into()))
-                        .collect(),
-                ),
+                (Some(t), "tags") => tuple(&t.tags),
                 _ => FilterValue::Null,
             };
         }
         FilterValue::Null
+    }
+}
+
+/// Who a plugin is, as far as the server itself could verify: what
+/// `served_by`, `allow` and a pool's `when` are evaluated against. Nothing
+/// the plugin says about itself is in it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PluginIdentity {
+    /// The enrolled host it runs on as its agent (`plugin.host`).
+    pub host: Option<String>,
+    /// The tailnet tags the server verified (`plugin.tags`).
+    pub tags: Option<Vec<String>>,
+    /// The host's reserved labels, which only the server sets
+    /// (`plugin.labels.*`).
+    pub labels: Labels,
+    /// The entry of `fleet.issuers` whose token it presented
+    /// (`plugin.issuer`), and whom the token names (`plugin.subject`).
+    pub issuer: Option<String>,
+    pub subject: Option<String>,
+}
+
+impl PluginIdentity {
+    /// Whether `filter` lets this plugin in. One that cannot be evaluated
+    /// does not. A plugin known by its token alone has to be meant
+    /// ([`admits_workload`]), unless `filter` is for everyone (`true`).
+    pub fn matches(&self, filter: &crate::Filter) -> bool {
+        match (&self.issuer, &self.subject) {
+            (Some(issuer), Some(subject)) if !references(filter.raw()).is_empty() => {
+                admits_workload(filter, issuer, subject)
+            }
+            _ => filter.matches(self).unwrap_or(false),
+        }
+    }
+}
+
+impl std::fmt::Display for PluginIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.host, &self.issuer, &self.subject) {
+            (Some(host), ..) => f.write_str(host),
+            (None, Some(issuer), Some(subject)) => write!(f, "{subject} ({issuer})"),
+            (None, Some(issuer), None) => write!(f, "a plugin known to {issuer}"),
+            (None, None, _) => f.write_str("an unknown plugin"),
+        }
+    }
+}
+
+impl Filterable for PluginIdentity {
+    fn get(&self, key: &str) -> FilterValue<'_> {
+        let lower = key.to_ascii_lowercase();
+        let text = |v: &'_ Option<String>| {
+            v.clone()
+                .map_or(FilterValue::Null, |v| FilterValue::String(v.into()))
+        };
+        match lower.strip_prefix("plugin.") {
+            Some("host") => text(&self.host),
+            Some("issuer") => text(&self.issuer),
+            Some("subject") => text(&self.subject),
+            Some("tags") => self.tags.as_deref().map_or(FilterValue::Null, tuple),
+            Some(rest) => rest
+                .strip_prefix("labels.")
+                .map_or(FilterValue::Null, |name| label(&self.labels, name)),
+            None => FilterValue::Null,
+        }
     }
 }
 
@@ -871,6 +849,16 @@ mod tests {
     use crate::secrets::{InstallKey, Secret, SecretStore};
     use rstest::rstest;
 
+    fn unit(path: &str, labels: &[(&str, &str)]) -> UnitScope {
+        UnitScope {
+            path: path.parse().unwrap(),
+            labels: labels
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).into()))
+                .collect(),
+        }
+    }
+
     fn ctx() -> HostContext {
         let mut labels = Labels::new();
         labels.insert("role".into(), "worker".into());
@@ -899,39 +887,109 @@ mod tests {
         }))
         .with_vars(vars)
         .with_secrets(Arc::new(secrets))
-        .in_module("nomad", &["config".into()])
+        .in_unit(unit("host/nomad", &[("tier", "config")]))
         .in_task("file.template", "nomad.hcl", &["network".into()])
     }
 
     #[rstest]
-    #[case::id(r#"host.id == "pi-1""#, &[])]
-    #[case::verified_tags(r#"host.facts.tailscale.tags contains "tag:z2""#, &[])]
-    #[case::reserved_label(r#"host.labels.Zone == "home""#, &[])]
-    #[case::groups(r#"host.groups contains "z2""#, &[])]
-    #[case::other_label(r#"host.labels.role == "steward""#, &["host.labels.role"])]
-    #[case::other_fact(r#"host.facts.os.family == "debian""#, &["host.facts.os.family"])]
-    #[case::other_tailscale_fact(r#"host.facts.tailscale.hostname == "x""#, &["host.facts.tailscale.hostname"])]
-    #[case::vars_and_secrets(r#"vars.zone == "x" || secrets.k.present"#, &["vars.zone", "secrets.k.present"])]
-    #[case::mixed(r#"host.id == "a" && !(host.labels.role == "edge")"#, &["host.labels.role"])]
-    fn trust_selectors_know_only_trusted_keys(#[case] expr: &str, #[case] untrusted: &[&str]) {
-        assert_eq!(untrusted_references(expr, &["zone".to_owned()]), untrusted);
+    #[case::host(r#"plugin.host == "boundary""#, true)]
+    #[case::tag(r#"plugin.tags contains "tag:z2""#, true)]
+    #[case::reserved_label(r#"plugin.labels.Zone == "home""#, true)]
+    #[case::no_token(r#"plugin.issuer == "nomad""#, false)]
+    #[case::its_own_word(r#"target.labels.zone == "home""#, false)]
+    fn a_plugin_is_known_by_what_the_server_verified(#[case] expr: &str, #[case] expected: bool) {
+        let agent = PluginIdentity {
+            host: Some("boundary".into()),
+            tags: Some(vec!["tag:z2".into()]),
+            labels: [("zone".to_owned(), "home".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        assert_eq!(agent.matches(&Filter::new(expr).unwrap()), expected);
+        let executor = PluginIdentity {
+            issuer: Some("nomad".into()),
+            subject: Some("default/buckle-agent".into()),
+            ..Default::default()
+        };
+        let named = r#"plugin.issuer == "nomad" && plugin.subject == "default/buckle-agent""#;
+        assert!(executor.matches(&Filter::new(named).unwrap()));
+        assert!(!agent.matches(&Filter::new(named).unwrap()));
     }
 
     #[rstest]
-    #[case::tag(r#"host.facts.tailscale.tags contains "tag:z2""#, true)]
-    #[case::reserved(r#"host.labels.zone == "home""#, true)]
-    #[case::id(r#"host.id == "pi-1""#, true)]
-    #[case::unreported_fact(r#"host.facts.os.family == "debian""#, false)]
-    #[case::unreserved_label(r#"host.labels.role == "steward""#, false)]
-    fn a_trusted_context_holds_only_what_the_server_verified(
-        #[case] expr: &str,
-        #[case] expected: bool,
+    #[case::fine(
+        r#"target.groups contains "home" && !(unit.labels.tier == "host.id")"#,
+        None
+    )]
+    #[case::old_host("host.labels.role == \"x\"", Some("now `target.labels.role`"))]
+    #[case::old_kind("cluster.kind == \"nomad\"", Some("now `target.driver`"))]
+    #[case::old_name("workload.name == \"a\"", Some("now `unit.id`"))]
+    #[case::a_typo("target.label.x == 1", Some("does not exist"))]
+    #[case::a_bare_word("!(groups contains \"x\") && 1 < 2", Some("reads `groups`"))]
+    #[case::words_of_the_language(
+        "!(target.groups contains \"x\") && target.id in [\"a b\"] && target.facts.n > 1.5 && true",
+        None
+    )]
+    #[case::raw_strings(
+        r##"target.id matches r"^pi-\d+$" || target.id == r#"a "b" c"#"##,
+        None
+    )]
+    #[case::trust_only("plugin.host == \"a\"", Some("only `served_by`"))]
+    fn a_selector_says_which_of_its_names_are_wrong(
+        #[case] raw: &str,
+        #[case] problem: Option<&str>,
     ) {
-        let labels: Labels = [("zone".to_owned(), serde_json::json!("home"))]
-            .into_iter()
-            .collect();
-        let ctx = HostContext::trusted("pi-1", Some(&["tag:z2".to_owned()]), labels);
-        assert_eq!(ctx.matches(&Filter::new(expr).unwrap()), expected);
+        let found = selector_problems(raw, SelectorUse::Select);
+        match problem {
+            None => assert_eq!(found, Vec::<String>::new()),
+            Some(text) => assert!(found[0].contains(text), "{found:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::fine(r#"plugin.host == "a" || plugin.labels.Zone == "home""#, None)]
+    #[case::a_bare_word("zone != \"public\"", Some("reads `zone`"))]
+    #[case::unreserved("plugin.labels.role == \"x\"", Some("fleet.labels.reserved"))]
+    #[case::a_target("target.labels.zone == \"x\"", Some("decides trust"))]
+    #[case::old("host.id == \"a\"", Some("plugin.host"))]
+    fn a_trust_selector_reads_only_what_is_verified(
+        #[case] raw: &str,
+        #[case] problem: Option<&str>,
+    ) {
+        let reserved = ["zone".to_owned()];
+        let found = selector_problems(
+            raw,
+            SelectorUse::Trust {
+                reserved: &reserved,
+            },
+        );
+        match problem {
+            None => assert_eq!(found, Vec::<String>::new()),
+            Some(text) => assert!(found[0].contains(text), "{found:?}"),
+        }
+    }
+
+    /// A plugin known by its token alone is let in where it is named, not
+    /// where a selector about hosts happens to hold for it.
+    #[rstest]
+    #[case::named("plugin.issuer == \"k3s\" && plugin.subject == \"ns/job\"", true)]
+    #[case::beside_a_host(
+        "plugin.host == \"a\" || (plugin.issuer == \"k3s\" && plugin.subject == \"ns/job\")",
+        true
+    )]
+    #[case::a_namespace("plugin.issuer == \"k3s\" && plugin.subject like \"ns/*\"", true)]
+    #[case::for_everyone("true", true)]
+    #[case::not_a_host("plugin.host != \"edge\"", false)]
+    #[case::the_whole_issuer("plugin.issuer == \"k3s\"", false)]
+    #[case::any_issuer("plugin.subject == \"ns/job\"", false)]
+    #[case::any_subject("plugin.issuer == \"k3s\" && plugin.subject like \"*/*\"", false)]
+    fn a_job_is_let_in_only_by_name(#[case] filter: &str, #[case] admitted: bool) {
+        let job = PluginIdentity {
+            issuer: Some("k3s".into()),
+            subject: Some("ns/job".into()),
+            ..Default::default()
+        };
+        let filter = crate::Filter::new(filter).unwrap();
+        assert_eq!(job.matches(&filter), admitted);
     }
 
     #[test]
@@ -948,29 +1006,29 @@ mod tests {
         .with_verified_tags(&["tag:z0".to_owned()]);
         let has = |tag: &str| {
             ctx.matches(
-                &Filter::new(format!(r#"host.facts.tailscale.tags contains "{tag}""#)).unwrap(),
+                &Filter::new(format!(r#"target.facts.tailscale.tags contains "{tag}""#)).unwrap(),
             )
         };
         assert!(has("tag:z0"));
         assert!(!has("tag:z2"));
-        assert!(ctx.matches(&Filter::new(r#"host.facts.tailscale.hostname == "pi-1""#).unwrap()));
+        assert!(ctx.matches(&Filter::new(r#"target.facts.tailscale.hostname == "pi-1""#).unwrap()));
     }
 
     #[rstest]
-    #[case(r#"host.id == "pi-1""#, true)]
-    #[case(r#"host.labels.role == "worker""#, true)]
-    #[case(r#"host.labels.Role == "WORKER""#, true)]
-    #[case(r#"host.labels.canary == true"#, true)]
-    #[case(r#"host.labels.missing == true"#, false)]
-    #[case(r#"host.groups contains "home""#, true)]
-    #[case(r#"host.groups contains "cloud""#, false)]
+    #[case(r#"target.id == "pi-1""#, true)]
+    #[case(r#"target.labels.role == "worker""#, true)]
+    #[case(r#"target.labels.Role == "WORKER""#, true)]
+    #[case(r#"target.labels.canary == true"#, true)]
+    #[case(r#"target.labels.missing == true"#, false)]
+    #[case(r#"target.groups contains "home""#, true)]
+    #[case(r#"target.groups contains "cloud""#, false)]
     #[case(
-        r#"host.facts.os.family == "debian" && host.facts.arch in ["x86_64", "aarch64"]"#,
+        r#"target.facts.os.family == "debian" && target.facts.arch in ["x86_64", "aarch64"]"#,
         true
     )]
-    #[case(r#"host.facts.mem.total_mb >= 4096"#, true)]
-    #[case(r#"host.facts.tailscale.hostname == "x""#, false)]
-    #[case(r#"host.facts.disks.0.free_percent > 10"#, true)]
+    #[case(r#"target.facts.mem.total_mb >= 4096"#, true)]
+    #[case(r#"target.facts.tailscale.hostname == "x""#, false)]
+    #[case(r#"target.facts.disks.0.free_percent > 10"#, true)]
     #[case(r#"vars.swap_mb == 1024"#, true)]
     #[case(r#"vars.ports contains 443"#, true)]
     #[case(r#"vars.nomad.datacenter == "dc1""#, true)]
@@ -978,12 +1036,12 @@ mod tests {
     #[case(r#"secrets.other.present"#, false)]
     #[case(r#"secrets.db_password == "hunter2""#, true)]
     #[case(r#"secrets.db_password == "wrong""#, false)]
-    #[case(r#"module.name == "nomad" && module.tags contains "config""#, true)]
+    #[case(r#"unit.path == "host/nomad" && unit.labels.tier == "config""#, true)]
     #[case(
         r#"task.kind == "file.template" && task.tags contains "network""#,
         true
     )]
-    #[case(r#"host.facts.os == "debian""#, false)]
+    #[case(r#"target.facts.os == "debian""#, false)]
     fn selectors_resolve_against_the_host_context(#[case] expr: &str, #[case] expected: bool) {
         let filter = Filter::new(expr).expect("filter parses");
         assert_eq!(ctx().matches(&filter), expected, "{expr}");
@@ -997,26 +1055,25 @@ mod tests {
                 id: "home-nomad".into(),
                 labels,
             },
-            ClusterKind::Nomad,
+            Driver::Nomad,
         )
         .with_groups(vec!["home-cluster".into()])
         .with_facts(serde_json::json!({"version": "1.9.3", "nodes": 3}))
     }
 
     #[rstest]
-    #[case(r#"cluster.id == "home-nomad""#, true)]
-    #[case(r#"cluster.kind == "nomad""#, true)]
-    #[case(r#"cluster.kind in ["nomad", "kubernetes"]"#, true)]
-    #[case(r#"cluster.labels.cluster == "home""#, true)]
-    #[case(r#"cluster.groups contains "home-cluster""#, true)]
-    #[case(r#"cluster.facts.nodes >= 3"#, true)]
-    #[case(r#"cluster.labels.missing == true"#, false)]
-    #[case(r#"host.id == "home-nomad""#, false)]
-    #[case(r#"host.groups contains "home-cluster""#, false)]
-    #[case(r#"!(host.labels.canary == true)"#, false)]
+    #[case(r#"target.id == "home-nomad""#, true)]
+    #[case(r#"target.driver == "nomad""#, true)]
+    #[case(r#"target.driver in ["nomad", "kubernetes"]"#, true)]
+    #[case(r#"target.labels.cluster == "home""#, true)]
+    #[case(r#"target.groups contains "home-cluster""#, true)]
+    #[case(r#"target.facts.nodes >= 3"#, true)]
+    #[case(r#"target.labels.missing == true"#, false)]
+    #[case(r#"!(target.labels.canary == true)"#, true)]
+    #[case(r#"unit.id == "paste""#, false)]
     #[case(r#"true"#, true)]
     #[case(
-        r#"host.groups contains "home" || cluster.labels.cluster == "home""#,
+        r#"target.groups contains "home" || target.labels.cluster == "home""#,
         true
     )]
     fn cluster_selectors_resolve_against_a_cluster_context(
@@ -1027,90 +1084,29 @@ mod tests {
         assert_eq!(cluster_ctx().matches(&filter), expected, "{expr}");
     }
 
-    /// A phase may hold hosts and placements: each reads its own half of
-    /// the selector, and a selector for hosts alone never takes a placement.
+    /// A phase may hold hosts and placements alike.
     #[rstest]
-    #[case(r#"workload.labels.tier == "staging""#, true)]
-    #[case(r#"cluster.kind == "nomad""#, true)]
+    #[case(r#"unit.labels.tier == "staging""#, true)]
+    #[case(r#"unit.path == "nomad/paste" && target.driver == "nomad""#, true)]
     #[case(
-        r#"host.labels.canary == true || (cluster.kind == "nomad" && workload.labels.tier == "staging")"#,
-        true
-    )]
-    #[case(
-        r#"host.groups contains "cloud" || workload.labels.tier == "app""#,
+        r#"target.groups contains "cloud" || unit.labels.tier == "app""#,
         false
     )]
-    #[case(r#"host.labels.canary == true"#, false)]
-    #[case(r#"!(host.labels.canary == true)"#, false)]
+    #[case(r#"target.labels.cluster == "home""#, true)]
     fn selectors_resolve_against_a_placement(#[case] expr: &str, #[case] expected: bool) {
-        let mut labels = Labels::new();
-        labels.insert("tier".into(), "staging".into());
-        let placement = HostContext::for_workload(&cluster_ctx(), "paste", labels, &[]);
+        let placement = cluster_ctx().for_placement(unit("nomad/paste", &[("tier", "staging")]));
         let filter = Filter::new(expr).expect("filter parses");
         assert_eq!(placement.matches(&filter), expected, "{expr}");
-    }
-
-    #[rstest]
-    #[case(r#"cluster.kind == "nomad""#, false)]
-    #[case(r#"!(cluster.labels.canary == true)"#, false)]
-    #[case(r#"cluster.id == "pi-1""#, false)]
-    #[case(r#"host.id == "pi-1" || cluster.kind == "nomad""#, true)]
-    #[case(r#"true"#, true)]
-    #[case(r#"vars.swap_mb == 1024"#, true)]
-    fn cluster_selectors_never_match_a_host(#[case] expr: &str, #[case] expected: bool) {
-        let filter = Filter::new(expr).expect("filter parses");
-        assert_eq!(ctx().matches(&filter), expected, "{expr}");
-    }
-
-    #[rstest]
-    #[case("host.labels.x == 1", true, false, false)]
-    #[case("cluster.kind == \"nomad\"", false, true, false)]
-    #[case("HOST.id == \"a\" && Cluster.id == \"b\"", true, true, false)]
-    #[case("vars.a == 1", false, false, false)]
-    #[case("host.facts.fqdn == \"cluster.local\"", true, true, false)]
-    #[case("workload.labels.tier == \"canary\"", false, false, true)]
-    #[case(
-        "cluster.kind == \"nomad\" && workload.name == \"grafana\"",
-        false,
-        true,
-        true
-    )]
-    #[case(
-        "host.labels.a == 1 && workload.tags contains \"db\"",
-        true,
-        false,
-        true
-    )]
-    #[case(
-        "host.labels.a == 1 || stack.labels.tier == \"infra\"",
-        true,
-        false,
-        false
-    )]
-    fn selector_namespaces_are_read_from_the_text(
-        #[case] raw: &str,
-        #[case] host: bool,
-        #[case] cluster: bool,
-        #[case] workload: bool,
-    ) {
-        assert_eq!(
-            selector_namespaces(raw),
-            Namespaces {
-                host,
-                cluster,
-                workload,
-                stack: raw.contains("stack."),
-            }
-        );
+        assert_eq!(placement.template_json()["unit"]["path"], "nomad/paste");
     }
 
     #[test]
-    fn a_cluster_context_templates_under_cluster() {
+    fn a_cluster_reads_like_any_target_in_a_template() {
         let json = cluster_ctx().template_json();
-        assert_eq!(json["cluster"]["id"], "home-nomad");
-        assert_eq!(json["cluster"]["kind"], "nomad");
-        assert_eq!(json["cluster"]["labels"]["cluster"], "home");
-        assert!(json.get("host").is_none());
+        assert_eq!(json["target"]["id"], "home-nomad");
+        assert_eq!(json["target"]["driver"], "nomad");
+        assert_eq!(json["target"]["labels"]["cluster"], "home");
+        assert!(json.get("unit").is_none());
     }
 
     #[test]
@@ -1129,10 +1125,10 @@ mod tests {
     #[test]
     fn template_json_contains_host_vars_and_scopes_but_no_secrets() {
         let json = ctx().template_json();
-        assert_eq!(json["host"]["id"], "pi-1");
-        assert_eq!(json["host"]["facts"]["arch"], "aarch64");
+        assert_eq!(json["target"]["id"], "pi-1");
+        assert_eq!(json["target"]["facts"]["arch"], "aarch64");
         assert_eq!(json["vars"]["swap_mb"], 1024);
-        assert_eq!(json["module"]["name"], "nomad");
+        assert_eq!(json["unit"]["path"], "host/nomad");
         assert_eq!(json["task"]["id"], "nomad.hcl");
         assert!(json.get("secrets").is_none());
         assert!(!json.to_string().contains("hunter2"));

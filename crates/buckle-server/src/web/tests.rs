@@ -491,7 +491,7 @@ async fn reserved_labels_are_set_on_the_server_and_required_of_new_hosts() {
     revision(
         &e,
         "r1",
-        "version: 2\nfleet:\n  labels:\n    reserved: [zone]\n",
+        "version: 3\nfleet:\n  labels:\n    reserved: [zone]\n",
     )
     .await;
     add_host(&e.store, "pi-1", HostStatus::Pending).await;
@@ -615,8 +615,8 @@ async fn a_cluster_summary_names_its_executor_and_tallies_its_workloads() {
     // The workloads go in before the revision is announced: the controller
     // loads it (for the cluster's lease) as soon as it is valid.
     let dir = e.state.revisions.dir("r1");
-    for (name, needs) in [("postgresql", ""), ("atuin", "needs: [postgresql]\n")] {
-        let w = dir.join(format!("workloads/{name}/files"));
+    for (name, needs) in [("postgresql", ""), ("atuin", "needs: [nomad/postgresql]\n")] {
+        let w = dir.join(format!("nomad/{name}"));
         std::fs::create_dir_all(&w).unwrap();
         std::fs::write(
             w.join(format!("{name}.nomad.hcl")),
@@ -624,17 +624,15 @@ async fn a_cluster_summary_names_its_executor_and_tallies_its_workloads() {
         )
         .unwrap();
         std::fs::write(
-            dir.join(format!("workloads/{name}/workload.yaml")),
-            format!(
-                "name: {name}\ndescription: the {name} job\n{needs}resources: [{name}.nomad.hcl]\n"
-            ),
+            dir.join(format!("nomad/{name}/unit.yaml")),
+            format!("description: the {name} job\n{needs}spec:\n  resources: [{name}.nomad.hcl]\n"),
         )
         .unwrap();
     }
     revision(
         &e,
         "r1",
-        "version: 2\nfleet:\n  labels:\n    reserved: [role]\n  clusters:\n    home-nomad:\n      kind: nomad\n      ui: https://nomad.example:4646/\n      executors: 'host.labels.role == \"nomad\"'\n",
+        "version: 3\nfleet:\n  labels:\n    reserved: [role]\n  targets:\n    home-nomad: { driver: nomad, served_by: 'plugin.labels.role == \"nomad\"', spec: { ui: 'https://nomad.example:4646/' } }\n",
     )
     .await;
     // Agents able to speak for it: active and matching its executors.
@@ -771,7 +769,7 @@ async fn a_cluster_summary_names_its_executor_and_tallies_its_workloads() {
     )
     .await;
     let atuin = detail.workloads.iter().find(|w| w.name == "atuin").unwrap();
-    assert_eq!(atuin.needs, vec!["postgresql"]);
+    assert_eq!(atuin.needs, vec!["nomad/postgresql"]);
     assert_eq!(atuin.resources, vec!["job"]);
     assert_eq!(detail.executors, vec!["seer"]);
     assert_eq!(detail.summary.cluster_status, Some(status));
@@ -807,7 +805,7 @@ async fn cluster_targets_are_declared_or_created_and_listed_beside_hosts() {
     revision(
         &e,
         "r1",
-        "version: 2\nfleet:\n  groups:\n    home: 'cluster.labels.site == \"home\"'\n  clusters:\n    home-nomad:\n      kind: nomad\n      nodes: 'host.labels.nomad == true'\n      labels: { site: home }\n",
+        "version: 3\nfleet:\n  groups:\n    home: 'target.labels.site == \"home\"'\n  targets:\n    home-nomad: { driver: nomad, labels: { site: home }, served_by: 'plugin.labels.nomad == true', hosts: 'target.labels.nomad == true' }\n",
     )
     .await;
     let app = test::init_service(app(e.state.clone())).await;
@@ -884,8 +882,8 @@ async fn cluster_targets_are_declared_or_created_and_listed_beside_hosts() {
         description: String::new(),
         api: Some("https://10.0.0.1:6443".into()),
         ui: None,
-        nodes: Some("host.labels.k3s == true".into()),
-        executors: None,
+        nodes: Some("target.labels.k3s == true".into()),
+        executors: Some("plugin.host == \"pi-1\"".into()),
         identity: "local".into(),
         cluster: None,
         scope: Default::default(),
@@ -906,7 +904,7 @@ async fn cluster_targets_are_declared_or_created_and_listed_beside_hosts() {
             id: "lab-k3s".into(),
             kind: buckle_api::TargetKind::Cluster,
             cluster: Some(buckle_api::ClusterSpec {
-                nodes: Some("cluster.kind == \"nomad\"".into()),
+                nodes: Some("plugin.host == \"pi-1\"".into()),
                 ..spec.clone()
             }),
             labels: Default::default(),
@@ -958,7 +956,7 @@ async fn cluster_targets_are_declared_or_created_and_listed_beside_hosts() {
             .insert_header((auth::CSRF_HEADER, token.clone()))
             .set_json(buckle_api::HostPatch {
                 cluster: Some(buckle_api::ClusterSpec {
-                    executors: Some("host.labels.k3s_server == true".into()),
+                    executors: Some("plugin.host startswith \"k3s-\"".into()),
                     ..spec.clone()
                 }),
                 ..Default::default()
@@ -974,7 +972,7 @@ async fn cluster_targets_are_declared_or_created_and_listed_beside_hosts() {
             .as_ref()
             .and_then(|c| c.spec.executors.clone())
             .as_deref(),
-        Some("host.labels.k3s_server == true")
+        Some("plugin.host startswith \"k3s-\"")
     );
     let paused = test::call_service(
         &app,
@@ -1257,7 +1255,7 @@ async fn sse_streams_controller_events() {
     // A valid revision with no hosts: starting it completes immediately.
     let dir = e.state.revisions.dir("r1");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("buckle.yaml"), "version: 2\n").unwrap();
+    std::fs::write(dir.join("buckle.yaml"), "version: 3\n").unwrap();
     let rec = crate::store::RevisionRecord {
         id: "r1".into(),
         commit: "r1".into(),
@@ -2365,7 +2363,7 @@ async fn rejecting_a_rollout_awaiting_approval_aborts_it_with_the_reason_audited
     revision(
         &e,
         "r1",
-        "version: 2\nrollout:\n  phases:\n    - { name: canary, select: 'true', approval: required }\n",
+        "version: 3\nrollout:\n  phases:\n    - { name: canary, select: 'true', approval: required }\n",
     )
     .await;
     fake_agent(&e, "pi-1", "plan-a");
@@ -2689,21 +2687,21 @@ async fn each_phase_names_the_required_checks_of_the_modules_its_hosts_apply() {
     for (name, yaml) in [
         (
             "common",
-            "name: common\nhealth:\n  - name: unit\n    systemd: { unit: common }\n",
+            "health:\n  - name: unit\n    systemd: { unit: common }\n",
         ),
         (
             "web",
-            "name: web\nwhen: 'host.labels.tier == \"web\"'\nhealth:\n  - name: api\n    http: { url: 'http://127.0.0.1/health' }\n  - name: metrics\n    required: false\n    tcp: { port: 9100 }\n",
+            "when: 'target.labels.tier == \"web\"'\nhealth:\n  - name: api\n    http: { url: 'http://127.0.0.1/health' }\n  - name: metrics\n    required: false\n    tcp: { port: 9100 }\n",
         ),
         (
             "canary",
-            "name: canary\nwhen: 'host.labels.tier == \"canary\"'\nhealth:\n  - name: probe\n    http: { url: 'http://127.0.0.1/probe' }\n",
+            "when: 'target.labels.tier == \"canary\"'\nhealth:\n  - name: probe\n    http: { url: 'http://127.0.0.1/probe' }\n",
         ),
     ] {
-        std::fs::create_dir_all(dir.join("modules").join(name)).unwrap();
-        std::fs::write(dir.join("modules").join(name).join("module.yaml"), yaml).unwrap();
+        std::fs::create_dir_all(dir.join("host").join(name)).unwrap();
+        std::fs::write(dir.join("host").join(name).join("unit.yaml"), yaml).unwrap();
     }
-    std::fs::write(dir.join("buckle.yaml"), "version: 2\n").unwrap();
+    std::fs::write(dir.join("buckle.yaml"), "version: 3\n").unwrap();
     for (id, tier) in [("pi-1", "canary"), ("pi-2", "web")] {
         add_host(&e.store, id, HostStatus::Active).await;
         let (id, tier) = (id.to_owned(), tier.to_owned());
@@ -3206,7 +3204,7 @@ async fn admins_can_validate_a_rejected_revision_again() {
     .await;
     let dir = e.state.revisions.dir("r1");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("buckle.yaml"), "version: 2\n").unwrap();
+    std::fs::write(dir.join("buckle.yaml"), "version: 3\n").unwrap();
     let rec = crate::store::RevisionRecord {
         id: "r1".into(),
         commit: "r1".into(),
@@ -3256,14 +3254,14 @@ async fn admins_run_the_actions_a_host_offers_with_notes_audited() {
     .await;
     // The tree is complete before the revision is recorded: the controller
     // may load (and cache) it as soon as it is.
-    let module = e.state.revisions.dir("r1").join("modules/web");
+    let module = e.state.revisions.dir("r1").join("host/web");
     std::fs::create_dir_all(&module).unwrap();
     std::fs::write(
-        module.join("module.yaml"),
-        "name: web\nactions:\n  restart: { systemd.restart: { name: nginx }, name: Restart nginx }\n  drain: { command.run: { run: [\"true\"] }, confirm: true }\n",
+        module.join("unit.yaml"),
+        "spec:\n  actions:\n    restart: { systemd.restart: { name: nginx }, name: Restart nginx }\n    drain: { command.run: { run: [\"true\"] }, confirm: true }\n",
     )
     .unwrap();
-    revision(&e, "r1", "version: 2\n").await;
+    revision(&e, "r1", "version: 3\n").await;
     for host in ["pi-1", "pi-2"] {
         add_host(&e.store, host, HostStatus::Active).await;
         let h = host.to_owned();
@@ -3404,14 +3402,14 @@ async fn admins_start_action_rollouts_over_the_targets_a_selector_matches() {
     .await;
     // The tree is complete before the revision is recorded: the controller
     // may load (and cache) it as soon as it is.
-    let module = e.state.revisions.dir("r1").join("modules/web");
+    let module = e.state.revisions.dir("r1").join("host/web");
     std::fs::create_dir_all(&module).unwrap();
     std::fs::write(
-        module.join("module.yaml"),
-        "name: web\nactions:\n  drain: { command.run: { run: [\"true\"] }, confirm: true }\n",
+        module.join("unit.yaml"),
+        "spec:\n  actions:\n    drain: { command.run: { run: [\"true\"] }, confirm: true }\n",
     )
     .unwrap();
-    revision(&e, "r1", "version: 2\n").await;
+    revision(&e, "r1", "version: 3\n").await;
     for (host, role) in [("pi-1", "web"), ("pi-2", "web"), ("pi-3", "db")] {
         add_host(&e.store, host, HostStatus::Active).await;
         let (h, role) = (host.to_owned(), role.to_owned());
@@ -3429,11 +3427,11 @@ async fn admins_start_action_rollouts_over_the_targets_a_selector_matches() {
     let app = test::init_service(app(e.state.clone())).await;
     let (cookie, token) = csrf(&app).await;
 
-    let selector = "host.labels.role == \"web\"";
+    let selector = "target.labels.role == \"web\"";
     let listed = test::call_service(
         &app,
         test::TestRequest::get()
-            .uri("/api/v1/actions?selector=host.labels.role%20%3D%3D%20%22web%22")
+            .uri("/api/v1/actions?selector=target.labels.role%20%3D%3D%20%22web%22")
             .to_request(),
     )
     .await;
@@ -3494,7 +3492,7 @@ async fn task_action_blocks_are_offered_as_workload_actions() {
     // The tree is complete before the revision is recorded: the controller
     // may load (and cache) it as soon as it is.
     let dir = e.state.revisions.dir("r1");
-    let w = dir.join("workloads/otelcol/files");
+    let w = dir.join("nomad/otelcol");
     std::fs::create_dir_all(&w).unwrap();
     std::fs::write(
         w.join("otelcol.nomad.hcl"),
@@ -3513,14 +3511,14 @@ async fn task_action_blocks_are_offered_as_workload_actions() {
     )
     .unwrap();
     std::fs::write(
-        dir.join("workloads/otelcol/workload.yaml"),
-        "name: otelcol\nresources: [otelcol.nomad.hcl]\n",
+        dir.join("nomad/otelcol/unit.yaml"),
+        "spec:\n  resources: [otelcol.nomad.hcl]\n",
     )
     .unwrap();
     revision(
         &e,
         "r1",
-        "version: 2\nfleet:\n  clusters:\n    home-nomad:\n      kind: nomad\n      nodes: 'host.labels.nomad == true'\n",
+        "version: 3\nfleet:\n  targets:\n    home-nomad: { driver: nomad, served_by: 'plugin.labels.nomad == true', hosts: 'target.labels.nomad == true' }\n",
     )
     .await;
     e.store
@@ -3573,7 +3571,7 @@ async fn workload_selectors_pick_the_placements_offering_an_action() {
     // may load (and cache) it as soon as it is.
     let dir = e.state.revisions.dir("r1");
     for (name, tier) in [("grafana", "web"), ("postgres", "db")] {
-        let w = dir.join(format!("workloads/{name}/files"));
+        let w = dir.join(format!("nomad/{name}"));
         std::fs::create_dir_all(&w).unwrap();
         std::fs::write(
             w.join(format!("{name}.nomad.hcl")),
@@ -3581,15 +3579,15 @@ async fn workload_selectors_pick_the_placements_offering_an_action() {
         )
         .unwrap();
         std::fs::write(
-            dir.join(format!("workloads/{name}/workload.yaml")),
-            format!("name: {name}\nlabels: {{ tier: {tier} }}\nresources: [{name}.nomad.hcl]\n"),
+            dir.join(format!("nomad/{name}/unit.yaml")),
+            format!("labels: {{ tier: {tier} }}\nspec:\n  resources: [{name}.nomad.hcl]\n"),
         )
         .unwrap();
     }
     revision(
         &e,
         "r1",
-        "version: 2\nfleet:\n  clusters:\n    home-nomad:\n      kind: nomad\n      nodes: 'host.labels.nomad == true'\n",
+        "version: 3\nfleet:\n  targets:\n    home-nomad: { driver: nomad, served_by: 'plugin.labels.nomad == true', hosts: 'target.labels.nomad == true' }\n",
     )
     .await;
     e.store
@@ -3625,16 +3623,16 @@ async fn workload_selectors_pick_the_placements_offering_an_action() {
                 .collect::<std::collections::BTreeMap<_, _>>()
         }
     };
-    let web = listed("workload.labels.tier == \"web\"").await;
+    let web = listed("unit.labels.tier == \"web\"").await;
     assert_eq!(web.keys().collect::<Vec<_>>(), vec!["grafana"]);
     assert_eq!(web["grafana"], vec!["home-nomad"]);
-    let cluster = listed("cluster.id == \"home-nomad\"").await;
+    let cluster = listed("target.id == \"home-nomad\"").await;
     assert_eq!(
         cluster.keys().collect::<Vec<_>>(),
         vec!["grafana", "postgres"],
         "a cluster.* selector picks every placement"
     );
-    assert!(listed("host.labels.nomad == true").await.is_empty());
+    assert!(listed("target.labels.nomad == true").await.is_empty());
 }
 
 /// Each schedule's occurrence starts an action rollout tagged with it (its
@@ -3665,11 +3663,11 @@ async fn schedules_start_action_rollouts_and_keep_their_history() {
     )
     .await;
     let dir = e.state.revisions.dir("r1");
-    std::fs::create_dir_all(dir.join("modules/web")).unwrap();
+    std::fs::create_dir_all(dir.join("host/web")).unwrap();
     std::fs::create_dir_all(dir.join("schedules")).unwrap();
     std::fs::write(
-        dir.join("modules/web/module.yaml"),
-        "name: web\nactions:\n  drain: { command.run: { run: [\"true\"] }, name: Drain }\n",
+        dir.join("host/web/unit.yaml"),
+        "spec:\n  actions:\n    drain: { command.run: { run: [\"true\"] }, name: Drain }\n",
     )
     .unwrap();
     // a at 03:00, unattended; b and c both at 04:00, b first by name.
@@ -3681,7 +3679,7 @@ async fn schedules_start_action_rollouts_and_keep_their_history() {
         std::fs::write(
             dir.join(format!("schedules/{name}.yaml")),
             format!(
-                "cron: '{cron}'\nmodule: web\naction: drain\nselect: 'host.labels.role == \"web\"'\napproval: {approval}\n"
+                "cron: '{cron}'\nunit: host/web\naction: drain\nselect: 'target.labels.role == \"web\"'\napproval: {approval}\n"
             ),
         )
         .unwrap();
@@ -3689,7 +3687,7 @@ async fn schedules_start_action_rollouts_and_keep_their_history() {
     revision(
         &e,
         "r1",
-        "version: 2\nrollout:\n  phases:\n    - { name: all, select: 'true', approval: required }\n",
+        "version: 3\nrollout:\n  phases:\n    - { name: all, select: 'true', approval: required }\n",
     )
     .await;
     for (host, role) in [("pi-1", "web"), ("pi-2", "web"), ("pi-3", "db")] {
@@ -3796,14 +3794,14 @@ async fn admins_suspend_and_resume_units_by_target_or_selector() {
         |_| {},
     )
     .await;
-    let module = e.state.revisions.dir("r1").join("modules/web");
+    let module = e.state.revisions.dir("r1").join("host/web");
     std::fs::create_dir_all(&module).unwrap();
     std::fs::write(
-        module.join("module.yaml"),
-        "name: web\nactions:\n  '@suspend': { command.run: { run: [\"true\"] } }\n  drain: { command.run: { run: [\"true\"] } }\n",
+        module.join("unit.yaml"),
+        "spec:\n  actions:\n    '@suspend': { command.run: { run: [\"true\"] } }\n    drain: { command.run: { run: [\"true\"] } }\n",
     )
     .unwrap();
-    revision(&e, "r1", "version: 2\n").await;
+    revision(&e, "r1", "version: 3\n").await;
     let mut sessions = Vec::new();
     for host in ["pi-1", "pi-2", "old"] {
         add_host(&e.store, host, HostStatus::Active).await;
@@ -3875,6 +3873,14 @@ async fn admins_suspend_and_resume_units_by_target_or_selector() {
             StatusCode::NOT_FOUND,
         ),
         (
+            "one it does not run, by its path",
+            buckle_api::UnitsRequest {
+                unit: Some("host/db".into()),
+                ..web(Some("pi-1"), None, "why")
+            },
+            StatusCode::NOT_FOUND,
+        ),
+        (
             "an agent that cannot hold it",
             web(Some("old"), None, "why"),
             StatusCode::CONFLICT,
@@ -3884,8 +3890,11 @@ async fn admins_suspend_and_resume_units_by_target_or_selector() {
         assert_eq!(resp.status(), status, "{what}");
     }
 
-    let resp =
-        test::call_service(&app, post("suspend", web(None, Some("true"), "kernel CVE"))).await;
+    let by_path = buckle_api::UnitsRequest {
+        unit: Some("host/web".into()),
+        ..web(None, Some("true"), "kernel CVE")
+    };
+    let resp = test::call_service(&app, post("suspend", by_path)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let done: buckle_api::UnitsResponse = test::read_body_json(resp).await;
     let outcome: Vec<(&str, bool, bool)> = done
@@ -3941,7 +3950,7 @@ async fn admins_suspend_and_resume_units_by_target_or_selector() {
         .set_json(buckle_api::StartActionRollout {
             module: "web".into(),
             action: "drain".into(),
-            selector: Some("host.id != \"old\"".into()),
+            selector: Some("target.id != \"old\"".into()),
             ..Default::default()
         })
         .to_request();
@@ -4044,22 +4053,18 @@ async fn env_with_stacks() -> Env {
         ("dns", ""),
         (
             "site",
-            "vars:\n  zone: '{{ stacks.dns.outputs.zone }}'\n  url: '{{ stacks.dns.outputs.url }}'\n",
+            "vars:\n  zone: \"{{ units['terraform/dns'].outputs.zone }}\"\n  url: \"{{ units['terraform/dns'].outputs.url }}\"\n",
         ),
     ] {
-        let stack = dir.join("stacks").join(name);
+        let stack = dir.join("terraform").join(name);
         std::fs::create_dir_all(&stack).unwrap();
         std::fs::write(stack.join("main.tf"), "").unwrap();
-        std::fs::write(
-            stack.join("stack.yaml"),
-            format!("name: {name}\nrunner: home\n{vars}"),
-        )
-        .unwrap();
+        std::fs::write(stack.join("unit.yaml"), vars).unwrap();
     }
     revision(
         &e,
         "r1",
-        "version: 2\nfleet:\n  runners:\n    home: { hosts: 'host.id == \"pi\"', parallel: 2 }\n",
+        "version: 3\nfleet:\n  targets:\n    home: { driver: terraform, served_by: 'plugin.host == \"pi\"', spec: { parallel: 2 } }\n",
     )
     .await;
     e

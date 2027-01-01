@@ -188,7 +188,7 @@ pub struct Step {
     pub always_runs: bool,
     #[serde(default)]
     pub removal: RemovalPolicy,
-    /// The host values (`host.facts.net.fqdn`) the task's templates emitted
+    /// The host values (`target.facts.net.fqdn`) the task's templates emitted
     /// through expressions, so the fleet view marks only those as fact
     /// placeholders; `None` when the task's renders were not traced. Not
     /// part of the plan's digests.
@@ -360,7 +360,7 @@ pub struct Deferred {
 /// A module whose selection or plan could not be determined on this host: its
 /// `when` could not be evaluated or reads facts a provider failed to collect,
 /// its vars or fields could not be rendered, its directory has no
-/// `module.yaml`, or it needs such a module. An indeterminate module is never
+/// `unit.yaml`, or it needs such a module. An indeterminate module is never
 /// applied and its recorded resources are never treated as orphans, so an
 /// uncertain selection cannot remove anything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -640,6 +640,28 @@ impl Plan {
         self.changes() == 0 && self.removals.is_empty()
     }
 
+    /// The units that are selected but could not be planned. Applying the
+    /// plan fails for each, so a plan without changes that has any is not
+    /// a host in its desired state.
+    pub fn failed(&self) -> impl Iterator<Item = &str> {
+        self.indeterminate
+            .iter()
+            .filter(|i| i.plan_error)
+            .map(|i| i.module.as_str())
+    }
+
+    /// The exit code of a command that only plans: 1 when a unit could not
+    /// be planned, 2 when something would change, 0 when nothing would.
+    pub fn exit_code(&self) -> i32 {
+        if self.failed().next().is_some() {
+            1
+        } else if self.is_empty() {
+            0
+        } else {
+            2
+        }
+    }
+
     /// Whether any step (a deferred module's preview included) deletes
     /// something or any removal will run.
     pub fn is_destructive(&self) -> bool {
@@ -781,7 +803,7 @@ mod tests {
     fn traced_facts_do_not_split_the_digests() {
         let untraced = one_step(update("u", "-a\n+seer"));
         let mut traced = untraced.clone();
-        traced.modules[0].steps[0].facts = Some(vec!["host.id".into()]);
+        traced.modules[0].steps[0].facts = Some(vec!["target.id".into()]);
         traced.deferred.push(Deferred {
             module: "d".into(),
             waiting_on: vec![],
@@ -793,8 +815,8 @@ mod tests {
             preview: Some(untraced.modules[0].clone()),
             ..traced.deferred[0].clone()
         });
-        traced.modules[0].steps[0].facts = Some(vec!["host.facts.fqdn".into()]);
-        traced.modules[0].steps[0].display = Some("-a\n+\u{ab}fact:host.id\u{bb}".into());
+        traced.modules[0].steps[0].facts = Some(vec!["target.facts.fqdn".into()]);
+        traced.modules[0].steps[0].display = Some("-a\n+\u{ab}fact:target.id\u{bb}".into());
         assert_eq!(traced.compute_digest(), deferred.compute_digest());
         assert_eq!(traced.intent_digest(), deferred.intent_digest());
     }

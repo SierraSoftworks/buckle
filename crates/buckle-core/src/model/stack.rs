@@ -1,86 +1,50 @@
-//! `stacks/<name>/stack.yaml`: a Terraform root module Buckle plans and
-//! applies as one unit, and `fleet.runners`: the hosts that may run them.
-//! The `.tf` files beside `stack.yaml` stay an ordinary root module; the
-//! file only says where the stack runs, what it needs and what it is given.
-//! A stack's identity is read as `stack.*`, never `host.*` or `cluster.*`.
+//! Units of the `terraform` driver, and the targets they run on. A unit is
+//! an ordinary root module with a `unit.yaml` beside its `.tf` files, which
+//! says what it needs and what it is given.
 
-use super::{ApprovalPolicy, HealthDecl, Layer, Need};
+use super::{ApprovalPolicy, DriftPolicy, HealthDecl, Need};
 use crate::Filter;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// `stack.yaml`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `terraform/ID/unit.yaml`.
+#[derive(Debug, Clone, Serialize)]
 pub struct StackConfig {
+    /// The unit's id.
     pub name: String,
-    #[serde(default)]
     pub description: String,
-    /// The runner (`fleet.runners`) that plans and applies the stack.
-    pub runner: String,
-    /// Stacks (bare or `stack:NAME`), workloads, modules and groups that
-    /// must apply before this one. The stacks whose outputs it reads are
-    /// needed without being listed.
-    #[serde(default)]
-    pub needs: Vec<String>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    /// Read as `stack.labels.*` in phase selectors and groups: scalars, kept
-    /// in the repository only.
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub labels: IndexMap<String, serde_yaml::Value>,
+    /// Selects the one target the stack runs on. Absent: the fleet's only
+    /// `terraform` target.
+    pub when: Option<Filter>,
+    /// The target `when` selects; empty when it does not select exactly one.
+    pub runner: String,
+    /// Units and groups that must apply before this one. The units whose
+    /// outputs it reads are needed without being listed.
+    pub needs: Vec<Need>,
     /// The root module's input variables, by name.
-    #[serde(default)]
     pub vars: IndexMap<String, serde_yaml::Value>,
     /// Environment of the OpenTofu process (provider credentials), over the
-    /// runner's.
-    #[serde(default)]
+    /// target's.
     pub env: IndexMap<String, String>,
     /// The token the server signs for each run, for a cloud that trusts it
     /// in place of a stored credential.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<StackIdentity>,
     /// When a plan waits for an operator; the stricter of this and the
     /// phase's `approval` holds.
-    #[serde(default)]
     pub approval: StackApproval,
-    /// Checks run by the runner once the stack has applied.
-    #[serde(default)]
+    /// Checks run by the plugin once the stack has applied.
     pub health: Vec<HealthDecl>,
     /// How long a rollout watches the stack after a run that changed it
     /// (else one health reading).
-    #[serde(default, with = "humantime_serde")]
+    #[serde(with = "humantime_serde")]
     pub bake: Option<Duration>,
-    #[serde(default)]
     pub timeouts: StackTimeouts,
-    #[serde(default)]
     pub watch: StackWatch,
-    #[serde(default)]
+    pub drift: Option<DriftPolicy>,
     pub removal: StackRemoval,
-}
-
-impl StackConfig {
-    pub fn parse(yaml: &str) -> crate::Result<Self> {
-        use crate::error::HumanizableResult;
-        serde_yaml::from_str(yaml).to_human_error()
-    }
-
-    /// The `needs` edges as written, parsed.
-    pub fn needs(&self) -> Vec<Need> {
-        self.needs
-            .iter()
-            .map(|n| Need::parse(n, Layer::Stack))
-            .collect()
-    }
-
-    /// The labels as selector values (`stack.labels.*`).
-    pub fn selector_labels(&self) -> crate::selectors::Labels {
-        self.labels
-            .iter()
-            .filter_map(|(k, v)| Some((k.clone(), serde_json::to_value(v).ok()?)))
-            .collect()
-    }
 }
 
 /// `identity`: a token that says which stack runs, read as
@@ -92,14 +56,14 @@ pub struct StackIdentity {
     pub audience: String,
 }
 
-/// `fleet.stacks`: what holds for every stack.
+/// `fleet.state`: how the state drivers keep on the server is protected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StacksSection {
-    /// The declared secret every stack's state and plans are encrypted with,
-    /// by the runner: the server and the bucket hold ciphertext only. State
+pub struct StateSection {
+    /// The declared secret every unit's state and plans are encrypted with,
+    /// by the plugin: the server and the bucket hold ciphertext only. State
     /// cannot be read again without it.
-    pub state_key: String,
+    pub key: String,
 }
 
 /// When a stack's plan needs an operator. There is no `auto`: Terraform
@@ -117,12 +81,11 @@ pub enum StackApproval {
 impl StackApproval {
     /// The policy that holds in a phase whose own is `phase`: the stricter.
     pub fn in_phase(self, phase: ApprovalPolicy) -> ApprovalPolicy {
-        match (self, phase) {
-            (StackApproval::Required, _) | (_, ApprovalPolicy::Required) => {
-                ApprovalPolicy::Required
-            }
-            _ => ApprovalPolicy::IfDestructive,
-        }
+        let own = match self {
+            StackApproval::IfDestructive => ApprovalPolicy::IfDestructive,
+            StackApproval::Required => ApprovalPolicy::Required,
+        };
+        own.stricter(phase)
     }
 }
 
@@ -173,49 +136,33 @@ impl Default for StackWatch {
     }
 }
 
-/// One entry of `fleet.runners`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A `terraform` target: where stacks run.
+#[derive(Debug, Clone)]
 pub struct RunnerDecl {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    /// Read as `target.labels.*`.
+    pub labels: IndexMap<String, serde_yaml::Value>,
     /// Which hosts may run the stacks, and so receive their credentials: a
-    /// trust selector (it reads `host.id`, verified tags and reserved labels
-    /// only).
-    pub hosts: Filter,
+    /// trust selector. `None`: none may.
+    pub served_by: Option<Filter>,
+    /// What every stack on the target waits for; a host unit (the one that
+    /// installs OpenTofu, say) is waited for where the target's plugin runs.
+    pub needs: Vec<Need>,
     /// How many stacks run at once.
-    #[serde(default = "RunnerDecl::default_parallel")]
     pub parallel: u32,
-    /// What every stack on the runner waits for, written as a module writes
-    /// its `needs`: the module that installs OpenTofu, say.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub needs: Vec<String>,
-    /// Environment every stack on the runner gets.
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    /// Environment every stack on the target gets.
     pub env: IndexMap<String, String>,
-}
-
-impl RunnerDecl {
-    fn default_parallel() -> u32 {
-        1
-    }
-
-    pub fn needs(&self) -> Vec<Need> {
-        self.needs
-            .iter()
-            .map(|n| Need::parse(n, Layer::Module))
-            .collect()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Driver;
     use rstest::rstest;
 
     #[test]
     fn a_minimal_stack_is_cautious() {
-        let stack = StackConfig::parse("name: dns\nrunner: home\n").unwrap();
+        let stack = StackConfig::parse("s", "").unwrap();
         assert_eq!(stack.approval, StackApproval::IfDestructive);
         assert_eq!(stack.removal, StackRemoval::Keep);
         assert_eq!(stack.watch.drift, Duration::from_secs(86400));
@@ -224,43 +171,43 @@ mod tests {
     #[test]
     fn a_full_stack_parses() {
         let stack = StackConfig::parse(
-            r#"
-name: site
-runner: home
-labels: { tier: infra }
-needs: [dns, 'workload:grey', 'module:opentofu']
-vars: { zone_id: '{{ stacks.dns.outputs.zone_id }}', records: [a, b] }
-env: { ARM_OIDC_TOKEN: '{{ identity.token }}' }
-identity: { audience: 'api://AzureADTokenExchange' }
+            "s",
+            r#"labels: { tier: infra }
+needs: [terraform/dns, 'nomad/grey', 'host/opentofu']
+vars: { zone_id: "{{ units['terraform/dns'].outputs.zone_id }}", records: [a, b] }
 approval: required
-removal: destroy
-timeouts: { apply: 2h }
-watch: { drift: 6h }
+removal: purge
+drift: { every: 6h }
 health:
   - http: { url: 'https://example.com' }
+spec:
+  env: { ARM_OIDC_TOKEN: '{{ identity.token }}' }
+  identity: { audience: 'api://AzureADTokenExchange' }
+  timeouts: { apply: 2h }
 "#,
         )
         .unwrap();
         assert_eq!(
-            stack.needs(),
+            stack.needs,
             vec![
-                Need::Stack("dns".into()),
-                Need::Workload("grey".into()),
-                Need::Module("opentofu".into())
+                Need::unit(Driver::Terraform, "dns"),
+                Need::unit(Driver::Nomad, "grey"),
+                Need::unit(Driver::Host, "opentofu")
             ]
         );
         assert_eq!(stack.timeouts.apply, Duration::from_secs(7200));
         assert_eq!(stack.timeouts.plan, StackTimeouts::default().plan);
-        assert_eq!(stack.selector_labels()["tier"], "infra");
+        assert_eq!(stack.watch.drift, Duration::from_secs(6 * 3600));
     }
 
     #[rstest]
-    #[case::no_runner("name: dns\n")]
-    #[case::auto_approval("name: dns\nrunner: home\napproval: auto\n")]
-    #[case::no_audience("name: dns\nrunner: home\nidentity: {}\n")]
-    #[case::unknown_key("name: dns\nrunner: home\nwhen: 'true'\n")]
+    #[case::a_runner("runner: home\n")]
+    #[case::auto_approval("approval: auto\n")]
+    #[case::no_audience("spec:\n  identity: {}\n")]
+    #[case::unclear_removal("removal: remove\n")]
+    #[case::several_targets("parallel: 2\n")]
     fn a_stack_is_rejected(#[case] yaml: &str) {
-        assert!(StackConfig::parse(yaml).is_err());
+        assert!(StackConfig::parse("s", yaml).is_err());
     }
 
     #[rstest]

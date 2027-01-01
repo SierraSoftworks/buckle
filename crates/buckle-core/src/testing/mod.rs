@@ -715,7 +715,10 @@ impl CxBuilder {
         Cx {
             mode: self.mode,
             system: Arc::new(self.system),
-            host: Arc::new(self.host.in_module(&self.module, &[])),
+            host: Arc::new(self.host.in_unit(crate::selectors::UnitScope {
+                path: crate::model::UnitId::new(crate::model::Driver::Host, &self.module),
+                labels: Default::default(),
+            })),
             templater: Arc::new(crate::template::Templater::new()),
             source: Arc::new(self.source),
             module: self.module,

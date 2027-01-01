@@ -737,14 +737,23 @@ async fn target_executor(state: Data, _: Administrative, path: web::Path<String>
         .read(move |db| db.hosts().target(&lookup))
         .await?
         .ok_or_else(|| ApiError::not_found(format!("No target '{id}'.")))?;
-    let spec = record.cluster.map(|c| c.spec).ok_or_else(|| {
+    let ClusterInfo { spec, declared } = record.cluster.ok_or_else(|| {
         ApiError::bad_request(format!(
             "'{id}' is a host; only a cluster has an executor job."
         ))
     })?;
-    let rendered =
-        crate::executor_job::render(&id, &spec, state.joins.settings(), &state.server_version)
-            .map_err(ApiError::bad_request)?;
+    let revision = match declared {
+        true => crate::views::reference_revision(&state.store, &state.revisions).await,
+        false => None,
+    };
+    let rendered = crate::executor_job::render(
+        &id,
+        &spec,
+        revision.as_ref().map(|r| &r.fleet),
+        state.joins.settings(),
+        &state.server_version,
+    )
+    .map_err(ApiError::bad_request)?;
     Ok(HttpResponse::Ok().json(rendered))
 }
 
@@ -1023,12 +1032,23 @@ async fn cluster_view(
     let selector = summary
         .cluster
         .as_ref()
-        .and_then(|c| c.spec.executors())
-        .and_then(|s| buckle_core::Filter::new(s).ok());
+        .and_then(|c| c.spec.executors.as_deref())
+        .and_then(|s| crate::fleet::stored_trust(s, &revision.fleet));
+    let stored = summary.cluster.as_ref().map(|c| c.spec.clone());
     let fleet = revision.fleet.clone();
     let Ok((Some(record), executors)) = state
         .store
         .read(move |db| {
+            // An executor inside a cluster goes by that cluster's own spec,
+            // also for a part of it.
+            let stored = match &parent {
+                Some(cluster) => db
+                    .hosts()
+                    .target(cluster)?
+                    .and_then(|c| c.cluster)
+                    .map(|c| c.spec),
+                None => stored,
+            };
             let mut able = Vec::new();
             for h in db.hosts().list()? {
                 if h.status != HostStatus::Active {
@@ -1036,7 +1056,10 @@ async fn cluster_view(
                 }
                 let speaks = match h.executor_of() {
                     // An in-cluster executor speaks for its own cluster only.
-                    Some(c) => c == id || parent.as_deref() == Some(c),
+                    Some(c) => {
+                        (c == id || parent.as_deref() == Some(c))
+                            && crate::workload::still_admitted(&h, &fleet, stored.as_ref())
+                    }
                     None => match &selector {
                         Some(f) => crate::fleet::trust_context(&h, &fleet).matches(f),
                         None => false,
@@ -1458,9 +1481,18 @@ async fn units_action(
             "Send a note saying why: it is shown with the unit and kept in the audit log.",
         ));
     }
-    if unit.is_none() && !body.workload {
+    // A unit by its path says itself what it runs on.
+    let path = unit.and_then(|u| u.parse::<buckle_core::model::UnitId>().ok());
+    let (unit, workload) = match &path {
+        Some(path) => (
+            Some(path.id.as_str()),
+            path.driver != buckle_core::model::Driver::Host,
+        ),
+        None => (unit, body.workload),
+    };
+    if unit.is_none() && !workload {
         return Err(ApiError::bad_request(
-            "Name the module in `unit`: a host is paused as a whole with POST /hosts/{id}/pause.",
+            "Name the unit in `unit`: a host is paused as a whole with POST /hosts/{id}/pause.",
         ));
     }
     let single = target.zip(unit);
@@ -1473,7 +1505,7 @@ async fn units_action(
                 &state.revisions,
                 target,
                 selector.as_ref(),
-                body.workload,
+                workload,
                 unit,
             )
             .await?;

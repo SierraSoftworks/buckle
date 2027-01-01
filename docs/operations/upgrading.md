@@ -4,6 +4,66 @@ Upgrade the server first, then the agents. Releases are on
 [GitHub](https://github.com/SierraSoftworks/buckle/releases), with notes on anything that needs
 attention.
 
+## From 2.x to 3.0
+
+Buckle 3 reads only the new [repository layout](../units/README.md), and Buckle 2 only the old one.
+The repository moves by hand, in one commit.
+
+### What changes
+
+| In 2.x | In 3.0 |
+|---|---|
+| `modules/ID/module.yaml` | [`host/ID/unit.yaml`](../units/host.md), with `tasks`, `handlers` and `actions` under `spec` |
+| `workloads/ID/workload.yaml` | [`nomad/ID/unit.yaml` or `kubernetes/ID/unit.yaml`](../units/clusters.md) |
+| `stacks/ID/stack.yaml` | [`terraform/ID/unit.yaml`](../units/terraform.md) |
+| `files/` of a module or a workload | beside `unit.yaml`; a stack's files were there already |
+| `tags: [edge]` | `labels: { edge: true }`, read as `unit.labels.edge` |
+| `terraform/X/`, shared by stacks | `terraform/_shared/X/`, read as `../_shared/X` |
+| `fleet.clusters`, `fleet.runners` | [`fleet.targets`](../units/fleet.md#targets): `executors` is `served_by`, `nodes` is `hosts` |
+| `fleet.stacks.state_key` | `fleet.state.key` |
+| `trust` of a cluster | an entry of [`fleet.issuers`](../units/fleet.md#issuers), named in `served_by` |
+| `hosts` of a secret or an identity | `allow`, over [`plugin.*`](../units/fleet.md#trust) |
+| `host.*`, `cluster.*` / `module.*`, `workload.*` | [`target.*` / `unit.*`](../units/expressions.md#one-namespace-for-every-driver) |
+| `stacks.NAME.outputs.KEY` | `units['terraform/NAME'].outputs.KEY`, in double quotes: `"{{ units['terraform/dns'].outputs.zone_id }}"` |
+| `needs: [docker]`, `workload:web`, `stack:dns` | [`needs: [host/docker]`](../units/README.md#needs), `nomad/web`, `terraform/dns` |
+| `removal: { policy: leave }`, or `cleanup`, `stop`, `destroy` | [`removal: keep`](../units/README.md#removal), or `remove`, `remove`, `purge` |
+
+### The order
+
+1. **Hold other merges**, Renovate's included, from the upgrade until the moved repository is in.
+   Finish the removals you have under way first.
+2. **Upgrade the server**, then **the agents**, then **merge the moved repository**, in one sitting.
+   Nothing rolls out in between, and what runs keeps running, but an upgraded agent cannot read the
+   old commit, so drift and health go unchecked until the new one is merged. A server that runs on
+   its own fleet closes the rollout that upgraded it.
+3. **See the first plan before it applies**: `approval: required` on the first phase of that commit.
+4. **Going back** ends with the move: Buckle does not roll back to a commit in the old layout.
+
+### Moving the repository
+
+1. **List the work**: `buckle validate` of 3.0, run on the 2.x repository, names every file to move
+   and every key and name to change, with its line.
+2. **Move** the folders with `git mv`, and make the changes. Repeat until `validate` passes.
+3. **Search** the repository for the old folder names in what Buckle does not read: CI, Renovate's
+   file patterns, the README.
+4. **Change nothing else** in that commit, comments inside deployed files included, and **remove no
+   unit**: a `nomad`, `kubernetes` or `terraform` unit would stay where it runs, since the server
+   cannot read the old commit to tell that it was there, and a host would undo its own at once.
+5. **Check** the plan of its first rollout, waiting for approval: no changes. What Buckle stamps on
+   jobs and objects, and what it remembers of each unit, keeps its name, so only a `terraform` unit
+   is planned again, to an empty plan. `buckle plan --config .` on a host shows less: it lacks the
+   labels, secrets and outputs that the server holds.
+
+### What the server holds itself
+
+- **Clusters added on the Hosts page** keep their selectors as they were typed. Write those anew
+  (`target.*` and `plugin.*`): until then they match nothing, and the server's log names them.
+- **Keys learned from an executor** are learned again. Where an issuer gives `keys`, put the
+  cluster's current ones in the moved repository, and for a cluster added on the Hosts page in its
+  `trust` before the upgrade.
+- **An executor inside a cluster** is refused between the upgrade and the merge, since who may serve
+  the cluster is written in the repository. It connects by itself once that is read.
+
 ## The server
 
 1. **Back up `data_dir`.** It holds the database, Git clone, revisions and generated certificate.
@@ -56,7 +116,7 @@ its deployment.
 
 ### As a workload of its own fleet
 
-The server can run as a [workload](../modules/workloads.md) of a cluster it manages: its version is
+The server can run as a [workload](../units/clusters.md) of a cluster it manages: its version is
 then a line in Git, and an upgrade is a commit that rolls out like any other.
 
 - **It knows its placement.** Buckle stamps the jobs it applies with their target and workload, and

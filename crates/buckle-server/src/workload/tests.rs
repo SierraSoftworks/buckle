@@ -59,7 +59,8 @@ pub(crate) fn mint(key: &Key, kid: &str, claims: &serde_json::Value) -> String {
 fn pinned(cluster: &str, keys: &[&Key]) -> Candidate {
     Candidate {
         cluster: cluster.into(),
-        kind: ClusterKind::Nomad,
+        issuer: "nomad".into(),
+        accepts: Accepts::Subjects(vec!["default/buckle-executor".into()]),
         trust: ClusterTrust {
             keys: Some(jwks(keys)),
             ..Default::default()
@@ -108,7 +109,7 @@ async fn tokens_the_cluster_did_not_mean_for_its_executor_are_refused(
 async fn an_issuer_and_subjects_narrow_what_is_accepted() {
     let mut c = pinned("home-nomad", &[&CLUSTER]);
     c.trust.issuer = Some("https://other".into());
-    c.trust.subjects = vec!["ops/runner".into()];
+    c.accepts = Accepts::Subjects(vec!["ops/runner".into()]);
     let token = mint(&CLUSTER, "k1", &nomad_claims("buckle-executor"));
     let err = WorkloadTrust::default()
         .verify(&[c.clone()], &token, None)
@@ -163,7 +164,8 @@ async fn keys_are_fetched_from_the_clusters_jwks_url() {
         .await;
     let c = Candidate {
         cluster: "home-nomad".into(),
-        kind: ClusterKind::Nomad,
+        issuer: "nomad".into(),
+        accepts: Accepts::Subjects(vec!["default/buckle-executor".into()]),
         trust: ClusterTrust {
             jwks_url: Some(format!("{}/.well-known/jwks.json", server.uri())),
             ..Default::default()
@@ -197,12 +199,14 @@ async fn a_relayed_key_set_is_learned_only_when_it_holds_the_trusted_key() {
     );
 
     let rotated = jwks(&[&CLUSTER, &ROTATED]);
-    let learned = trust
+    let (key, learned) = trust
         .verify(std::slice::from_ref(&c), &token, Some(&rotated))
         .await
         .unwrap()
         .learn
         .expect("the rotated set is learned");
+
+    assert_eq!(key, learned_key(&c));
 
     // After rotation the cluster signs with the new key the pinned set lacks.
     let after = mint(&ROTATED, "k2", &nomad_claims("buckle-executor"));
@@ -218,6 +222,52 @@ async fn a_relayed_key_set_is_learned_only_when_it_holds_the_trusted_key() {
     };
     let again = trust.verify(&[c], &after, Some(&learned)).await.unwrap();
     assert_eq!(again.learn, None, "nothing new to learn");
+}
+
+/// What one cluster's executor relays says nothing for another of the same
+/// issuer, nor once the issuer is declared with other keys.
+#[test]
+fn learned_keys_are_for_one_cluster_and_one_declaration() {
+    let home = pinned("home", &[&CLUSTER]);
+    let keys = [
+        learned_key(&home),
+        learned_key(&pinned("edge", &[&CLUSTER])),
+        learned_key(&pinned("home", &[&ROTATED])),
+    ];
+    assert_eq!(keys[0], learned_key(&home));
+    assert!(keys[0] != keys[1] && keys[0] != keys[2], "{keys:?}");
+}
+
+/// A cluster's executor is let go of once `served_by` or the issuers no
+/// longer take it, without waiting for it to reconnect.
+#[rstest::rstest]
+#[case::as_it_enrolled(
+    "plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"",
+    "nomad",
+    true
+)]
+#[case::another_job(
+    "plugin.issuer == \"nomad\" && plugin.subject == \"default/other\"",
+    "nomad",
+    false
+)]
+#[case::hosts_only("plugin.host == \"a\"", "nomad", false)]
+#[case::the_issuer_left(
+    "plugin.issuer == \"nomad\" && plugin.subject == \"default/buckle\"",
+    "k3s",
+    false
+)]
+fn an_executor_serves_only_while_the_repository_takes_it(
+    #[case] served_by: &str,
+    #[case] issuer: &str,
+    #[case] serves: bool,
+) {
+    let fleet = buckle_core::model::FleetConfig::parse(&format!(
+        "version: 3\nfleet:\n  targets:\n    home: {{ driver: nomad, served_by: '{served_by}' }}\n  issuers: {{ {issuer}: {{ jwks: 'http://a' }} }}\n"
+    ))
+    .unwrap();
+    let job = ("nomad", "default/buckle");
+    assert_eq!(takes("home", job, &fleet, None), serves);
 }
 
 #[tokio::test]
@@ -236,10 +286,10 @@ async fn a_token_two_clusters_accept_is_refused() {
 
 #[test]
 fn kubernetes_tokens_are_named_by_their_subject() {
-    let claims = serde_json::json!({ "sub": "system:serviceaccount:buckle-system:buckle-executor", "nomad_job_id": "x" });
+    let claims = serde_json::json!({ "sub": "system:serviceaccount:buckle-system:buckle-executor", "kubernetes.io": {} });
     let claims = claims.as_object().unwrap();
     assert_eq!(
-        subject(ClusterKind::Kubernetes, claims).as_deref(),
+        subject(claims).as_deref(),
         Some("system:serviceaccount:buckle-system:buckle-executor")
     );
 }

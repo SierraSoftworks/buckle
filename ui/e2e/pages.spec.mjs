@@ -21,7 +21,7 @@ describe("every page renders in demo mode", () => {
     await page.locator(".overview__rollout .yi-panel__actions").getByTestId("rollout-controls").getByRole("button", { name: "Pause" }).waitFor();
     const card = page.locator(".overview__rollout .commit");
     assert.equal((await card.locator(".commit__rollout").textContent()).trim(), "#42");
-    assert.match(await card.locator(".commit__meta").textContent(), /\d+ modules.*\d+ workloads/);
+    assert.match(await card.locator(".commit__meta").textContent(), /\d+ host units.*\d+ workloads/);
     const line = card.locator(".rollout-line");
     assert.match(await line.textContent(), /rolling.*in home.*\d+\/\d+ done/);
     assert.match(await line.getByTestId("tally").textContent(), /~\d+/);
@@ -405,18 +405,18 @@ describe("every page renders in demo mode", () => {
   test("a host shows facts, its modules with health and blueprint, drift and runs", async () => {
     const { page, close } = await open("/hosts/hz-3");
     assert.equal(await heading(page), "hz-3");
-    for (const panel of ["Summary", "Labels", "Modules", "Drift", "Recent runs", "Facts"]) {
+    for (const panel of ["Summary", "Labels", "Units", "Drift", "Recent runs", "Facts"]) {
       await page.getByRole("heading", { name: panel, exact: true }).waitFor();
     }
     const titles = await page.locator(".yi-panel__title").allTextContents();
-    assert.ok(titles.indexOf("Drift") < titles.indexOf("Modules"), "drift reads before the modules");
+    assert.ok(titles.indexOf("Drift") < titles.indexOf("Units"), "drift reads before the modules");
     // A module with drift starts open, tagging each resource for cleanup or not.
-    const swappiness = page.locator("#modules .run-step[data-resource='sysctl.param[vm.swappiness]']");
+    const swappiness = page.locator("#units .run-step[data-resource='sysctl.param[vm.swappiness]']");
     await swappiness.waitFor();
-    assert.match(await swappiness.textContent(), /forget only/);
+    assert.match(await swappiness.textContent(), /keep/);
     // Each check reads once, with a mark per recent rollout.
-    const nomad = page.locator('#modules tr[data-module="nomad"]');
-    if ((await page.locator('#modules tr[data-detail-of="nomad"]').count()) === 0) await nomad.click();
+    const nomad = page.locator('#units tr[data-module="nomad"]');
+    if ((await page.locator('#units tr[data-detail-of="nomad"]').count()) === 0) await nomad.click();
     const api = page.locator('.checks__item[data-check="nomad/api"]');
     assert.equal(await api.count(), 1);
     assert.equal(await api.locator(".check-history__epoch").count(), 3);
@@ -465,7 +465,7 @@ describe("every page renders in demo mode", () => {
     assert.equal(await heading(page), "Rollouts");
     const rejected = page.locator(".gitlog__item--rejected");
     await rejected.waitFor();
-    assert.match(await rejected.textContent(), /unknown field `tag`/);
+    assert.match(await rejected.textContent(), /unknown field `task`/);
     // A rejected commit offers nothing to do; an older valid one offers a rollback.
     await page.getByRole("button", { name: "Rollback…", exact: true }).first().waitFor();
     // A valid commit carries a check; the commit card itself opens its rollout.

@@ -53,11 +53,11 @@ The agent holds one gRPC stream open to the server and reconnects with backoff (
   that changed in between reports a stale plan instead of running something nobody reviewed;
 - runs health checks when the rollout asks (baseline before apply, during bake, before the next
   phase) and on every drift pass;
-- keeps the fleet's stable revision cached, so it can roll a module back without the server;
+- keeps the fleet's stable revision cached, so it can roll a unit back without the server;
 - speaks for the clusters the server leases to it, each in a lane of its own beside the host's
   work: it plans and applies their workloads and, while it holds the lease, watches them (health
   when the cluster changes, drift every interval, reachability) until the server releases it. See
-  [Stewards](../modules/fleet.md#stewards).
+  [Stewards](../units/fleet.md#stewards).
 
 Results are durable: the agent writes each report to disk before sending it and re-sends it until
 the server acknowledges it, so a dropped connection or a server restart never loses a result.
@@ -65,12 +65,12 @@ the server acknowledges it, so a dropped connection or a server restart never lo
 ### Watching a local directory
 
 With `source`, the agent applies the directory once a change has settled for two seconds, and
-resolves secrets itself (see [Secrets](../modules/secrets.md#local-mode)).
+resolves secrets itself (see [Secrets](../units/secrets.md#local-mode)).
 
 ### Drift
 
 Once on start, as soon as its first session is established, and then every `drift.interval`, the
-agent re-plans the revision it applied and runs its modules' health checks, so what changed while
+agent re-plans the revision it applied and runs its units' health checks, so what changed while
 it was down (a reboot, say) is corrected straight away. A non-empty plan is drift: something changed under Buckle. With `drift.correct: true` the
 agent applies the correction and reports it; otherwise it only reports, and the host shows as
 drifted in the UI. Unattended drift correction never removes anything.
@@ -122,12 +122,12 @@ local:
 | `state_dir` | `/var/lib/buckle` | Resource records, cached facts, revisions and secrets (`C:\ProgramData\buckle` on Windows). Mode 0700. |
 | `drift.interval` | `15m` | How often to re-plan the applied revision and run health checks (also once on start). |
 | `drift.correct` | `true` | Apply drift corrections; `false` only reports them. |
-| `vars` | `{}` | Host-specific variable overrides: the last, highest-precedence [vars](../modules/fleet.md#vars) layer. |
+| `vars` | `{}` | Host-specific variable overrides: the last, highest-precedence [vars](../units/fleet.md#vars) layer. |
 | `telemetry.otlp_endpoint` | | Where to export traces, metrics and logs. `--otel-endpoint` and `OTEL_EXPORTER_OTLP_*` take precedence. |
 | `telemetry.otlp_headers` | `{}` | Extra OTLP headers, such as an API key. |
 | `local.socket` | `/run/buckle/agent.sock` | The Unix socket [`buckle plan`, `apply`, `health` and `status`](./local.md#on-a-host-with-an-agent) reach the agent on (`/var/run/buckle/agent.sock` on macOS; not served on Windows yet). Created with mode 0600, owned by root. |
 | `local.group` | | A group whose members may use the socket too (mode 0660). When the group does not exist the agent logs a warning and does not serve the socket. |
-| `workload_identity.token_file` | | For an [executor inside a cluster](./server.md#in-cluster-executors): the workload identity token file, read on every connect (Nomad: `secrets/nomad_buckle.jwt` from `identity { name = "buckle", aud = ["buckle"], file = true }`). Needs `host_id`. |
+| `workload_identity.token_file` | | For an [agent inside a cluster](./server.md#in-cluster-executors): the workload identity token file, read on every connect (Nomad: `secrets/nomad_buckle.jwt` from `identity { name = "buckle", aud = ["buckle"], file = true }`). Needs `host_id`. |
 | `workload_identity.jwks_url` | | The cluster's key set as the executor reaches it (Nomad: `/.well-known/jwks.json`), relayed to a server that cannot reach the cluster. |
 
 Unknown keys are rejected, so a misspelt key fails at start-up instead of being ignored.

@@ -1105,7 +1105,7 @@ async fn heartbeats_report_liveness() {
 #[tokio::test]
 async fn local_mode_applies_on_directory_change() {
     let source = tempfile::tempdir().expect("tempdir");
-    std::fs::write(source.path().join("buckle.yaml"), "version: 2\n").expect("write");
+    std::fs::write(source.path().join("buckle.yaml"), "version: 3\n").expect("write");
     let state = tempfile::tempdir().expect("tempdir");
     let config: AgentConfig = serde_yaml::from_str(&format!(
         "source: {}\nhost_id: local-host\nstate_dir: {}\n",
@@ -1147,12 +1147,8 @@ async fn local_mode_applies_on_directory_change() {
     .expect("applied at start");
     assert_eq!(applied_ids(&runner.calls()), vec![first.clone()]);
 
-    std::fs::create_dir_all(source.path().join("modules/motd")).expect("mkdir");
-    std::fs::write(
-        source.path().join("modules/motd/module.yaml"),
-        "name: motd\n",
-    )
-    .expect("write");
+    std::fs::create_dir_all(source.path().join("host/motd")).expect("mkdir");
+    std::fs::write(source.path().join("host/motd/unit.yaml"), "").expect("write");
     let second = crate::bundle::tree_digest(source.path()).expect("digest");
     assert_ne!(first, second);
     tokio::time::timeout(
@@ -1235,10 +1231,10 @@ fn bundle_with_secret_module() -> Vec<u8> {
         format!("{FLEET_YAML}secrets:\n  db: {{ file: /secrets/db }}\n  other: {{ file: /secrets/other }}\n"),
     )
     .expect("write");
-    std::fs::create_dir_all(dir.path().join("modules/accounts")).expect("mkdir");
+    std::fs::create_dir_all(dir.path().join("host/accounts")).expect("mkdir");
     std::fs::write(
-        dir.path().join("modules/accounts/module.yaml"),
-        "name: accounts\nwhen: 'host.facts.os.family == \"debian\"'\ntasks:\n  - user.account: { name: alice, password: '{{ secrets.db }}' }\n",
+        dir.path().join("host/accounts/unit.yaml"),
+        "when: 'target.facts.os.family == \"debian\"'\nspec:\n  tasks:\n    - user.account: { name: alice, password: '{{ secrets.db }}' }\n",
     )
     .expect("write");
     crate::bundle::pack_dir(dir.path()).expect("pack")

@@ -242,7 +242,7 @@ describe("actions", () => {
     await page.getByRole("status").filter({ hasText: "Reboot started on lab-3" }).waitFor();
 
     // Each module's row offers its own actions, unqualified.
-    const nomad = page.locator("#modules").getByTestId("actions-nomad");
+    const nomad = page.locator("#units").getByTestId("actions-nomad");
     await nomad.getByRole("button", { name: "Restart Nomad" }).click();
     await page.getByRole("status").filter({ hasText: "Restart Nomad started on lab-3" }).waitFor();
     await close();
@@ -253,7 +253,7 @@ describe("action rollouts", () => {
   test("Run action… on Hosts picks a module action and its hosts, and opens the rollout it starts", async () => {
     const { page, close } = await open("/hosts");
     await act(page.getByTestId("hosts-actions"), "Run action…");
-    const dialog = page.getByRole("alertdialog", { name: "Run a module action across hosts" });
+    const dialog = page.getByRole("alertdialog", { name: "Run a unit's action across hosts" });
     const action = dialog.getByRole("combobox", { name: "Action" });
     await eventually(async () => assert.ok((await action.locator("option").count()) > 0));
     // Workloads' actions run from the Workloads pages instead.

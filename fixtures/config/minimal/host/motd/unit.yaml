@@ -1,0 +1,9 @@
+description: Writes the message of the day.
+health:
+  - file: { path: /etc/motd, exists: true }
+spec:
+  tasks:
+    - file.template:
+        src: motd.j2
+        dest: /etc/motd
+        mode: "0644"

@@ -4,8 +4,8 @@
 //! The crate is organised around a few contracts that the rest of Buckle
 //! builds on:
 //!
-//! * [`model`] — the on-disk configuration (`buckle.yaml`, `module.yaml`,
-//!   `workload.yaml`, `stack.yaml`).
+//! * [`model`] — the on-disk configuration (`buckle.yaml` and each
+//!   unit's `unit.yaml`).
 //! * [`task::Task`], [`facts::FactProvider`], [`health::HealthCheck`] — the
 //!   pluggable kinds, registered with [`register_task!`], [`register_facts!`]
 //!   and [`register_health!`].

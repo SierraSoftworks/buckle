@@ -37,7 +37,7 @@ impl Offer {
     pub fn title(self, workload: bool) -> &'static str {
         match (self, workload) {
             (Offer::Suspend, false) => {
-                "Leave this module alone on this host: rollouts, drift correction and actions pass it by"
+                "Leave this unit alone on this host: rollouts, drift correction and actions pass it by"
             }
             (Offer::Suspend, true) => {
                 "Stop this workload on this cluster and leave it alone: rollouts, drift correction and actions pass it by"

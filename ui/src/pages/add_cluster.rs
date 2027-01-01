@@ -20,7 +20,7 @@ pub struct AddClusterProps {
 /// Where the executor runs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Executor {
-    /// A host of the fleet (its `executors` selector), with a Buckle token.
+    /// A host of the fleet (its `served_by` selector), with a Buckle token.
     Hosts,
     /// A job inside the cluster, with its workload identity.
     Inside,
@@ -215,12 +215,12 @@ pub fn add_cluster(props: &AddClusterProps) -> Html {
         ClusterKind::Nomad => (
             "home-nomad",
             "http://10.0.0.1:4646",
-            r#"host.groups contains "nomad-servers""#,
+            r#"plugin.tags contains "tag:nomad-server""#,
         ),
         ClusterKind::Kubernetes => (
             "lab-k3s",
             "https://10.0.0.1:6443",
-            r#"host.labels.role == "k3s-server""#,
+            r#"plugin.host == "k3s-1""#,
         ),
     };
 
@@ -269,7 +269,7 @@ pub fn add_cluster(props: &AddClusterProps) -> Html {
                                         </div>
                 </yewi::Field>
                                     if *executor == Executor::Hosts {
-                                        <yewi::Field label="Executors" hint={html! { { "A selector over host.* choosing the hosts that may speak for it." } }}>
+                                        <yewi::Field label="Served by" hint={html! { { "A selector over plugin.* (host, tags, reserved labels) choosing the hosts that may speak for it." } }}>
                     <yewi::TextInput mono=true placeholder={executors_hint} value={(*selector).clone()} on_input={text(&selector)} />
                 </yewi::Field>
                                     } else {

@@ -298,7 +298,7 @@ mod tests {
         let sys = host();
         let cx = cx(&sys);
         let s: Spec = spec(
-            json!({"unit": "nomad.service", "name": "limits.conf", "content": "[Service]\nEnvironment=HOST={{ host.id }}\n"}),
+            json!({"unit": "nomad.service", "name": "limits.conf", "content": "[Service]\nEnvironment=HOST={{ target.id }}\n"}),
         );
         SystemdDropin.apply(&cx, &s, &Planned::NoOp).await.unwrap();
         assert_eq!(

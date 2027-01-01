@@ -29,7 +29,7 @@ features:
         failure budgets, automatic pause and one-click rollback.
 ---
 
-Buckle configures a fleet of servers from a Git repository of declarative modules. Each module
+Buckle configures a fleet of servers from a Git repository of declarative units. Each unit
 describes the packages, files, services and health checks a host should have; Buckle works out what
 needs to change, shows you the plan, and applies it one phase of your fleet at a time, watching
 health as it goes.
@@ -37,28 +37,27 @@ health as it goes.
 ## Example
 
 ```yaml
-# modules/nomad/module.yaml
-name: nomad
-when: 'host.groups contains "nomad" && host.facts.os.family == "debian"'
-needs: [tailscale, docker]
-
-tasks:
-  - apt.repository:
-      name: hashicorp
-      uri: https://apt.releases.hashicorp.com
-      suites: ['{{ host.facts.os.codename }}']
-      components: [main]
-      signed_by: { url: https://apt.releases.hashicorp.com/gpg }
-  - apt.package: { name: nomad }
-  - file.template: { src: nomad.hcl.j2, dest: /etc/nomad.d/nomad.hcl, mode: "0640" }
-    notify: [nomad]
-  - systemd.unit: { name: nomad, enabled: true, active: true }
-
-handlers:
-  nomad: { systemd.restart: { name: nomad } }
+# host/nomad/unit.yaml
+when: 'target.groups contains "nomad" && target.facts.os.family == "debian"'
+needs: [host/tailscale, host/docker]
 
 health:
   - http: { url: 'http://127.0.0.1:4646/v1/agent/health' }
+spec:
+  tasks:
+    - apt.repository:
+        name: hashicorp
+        uri: https://apt.releases.hashicorp.com
+        suites: ['{{ target.facts.os.codename }}']
+        components: [main]
+        signed_by: { url: https://apt.releases.hashicorp.com/gpg }
+    - apt.package: { name: nomad }
+    - file.template: { src: nomad.hcl.j2, dest: /etc/nomad.d/nomad.hcl, mode: "0640" }
+      notify: [nomad]
+    - systemd.unit: { name: nomad, enabled: true, active: true }
+
+  handlers:
+    nomad: { systemd.restart: { name: nomad } }
 ```
 
 ```sh

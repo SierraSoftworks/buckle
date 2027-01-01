@@ -1,4 +1,4 @@
-// Runs: a host's run module by module and step by step in its Modules
+// Runs: a host's run module by module and step by step in its Units
 // card, errors as blocks (message, causes, advice) rather than dumps, the
 // rollout drawer's view of a host's run, and the live updates that move a
 // run on.
@@ -10,9 +10,9 @@ const TEMPLATE = "file.template[/etc/nomad.d/nomad.hcl]";
 const step = (scope, id) => scope.locator(`.run-step[data-step="${id}"]`);
 const module = (scope, name) => scope.locator(`.run-module[data-module="${name}"]`);
 
-// On the host page the run lives in the Modules card: a row per module
+// On the host page the run lives in the Units card: a row per module
 // with what the run did to it, opened to its steps.
-const card = (page) => page.locator("#modules");
+const card = (page) => page.locator("#units");
 const row = (scope, name) => scope.locator(`tr[data-module="${name}"]`);
 const detail = (scope, name) => scope.locator(`tr[data-detail-of="${name}"]`);
 const ran = (scope, name) => row(scope, name).getByTestId("workload-run");

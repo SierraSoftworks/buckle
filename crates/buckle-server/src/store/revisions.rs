@@ -21,7 +21,7 @@ pub struct RevisionRecord {
     pub status: RevisionStatus,
     pub errors: Vec<String>,
     pub module_count: u32,
-    /// Workloads under `workloads/`; `None` until counted.
+    /// Units of a cluster driver; `None` until counted.
     pub workload_count: Option<u32>,
     /// `git` or `path`.
     pub source: String,

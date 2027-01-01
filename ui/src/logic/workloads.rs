@@ -6,6 +6,7 @@ use buckle_api::{ActionInfo, HostDetail, RunReport};
 use chrono::{DateTime, Utc};
 
 use super::clusters::{WorkloadRow, WorkloadState, workload_rows};
+use super::units::need_unit;
 
 /// One workload on one cluster.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,7 +62,11 @@ impl FleetWorkload {
     /// The workloads that list this one in `needs`.
     pub fn needed_by<'a>(&self, all: &'a [FleetWorkload]) -> Vec<&'a str> {
         all.iter()
-            .filter(|w| w.needs.contains(&self.name))
+            .filter(|w| {
+                w.needs.iter().any(|n| {
+                    matches!(need_unit(n), Some(("nomad" | "kubernetes", id)) if id == self.name)
+                })
+            })
             .map(|w| w.name.as_str())
             .collect()
     }
@@ -222,7 +227,7 @@ mod tests {
             (
                 cluster(
                     "home",
-                    &[("postgresql", &[]), ("paste", &["postgresql"])],
+                    &[("postgresql", &[]), ("paste", &["nomad/postgresql"])],
                     &[],
                 ),
                 None,

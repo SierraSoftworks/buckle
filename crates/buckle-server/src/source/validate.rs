@@ -1,6 +1,6 @@
 //! Validation of a loaded revision beyond what loading itself checks:
-//! module graph, rollout phase names, secret references, template syntax and
-//! the cluster layer (`fleet.clusters`, workloads, cross-layer `needs`).
+//! the host units' graph, rollout phase names, secret references, template
+//! syntax and the targets with their units.
 
 use crate::secrets::ServerSecrets;
 use buckle_core::engine::Revision;
@@ -9,15 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Every problem found; empty means valid.
 pub fn validate(revision: &Revision) -> Vec<String> {
     let mut errors = Vec::new();
-    let mut names = BTreeSet::new();
-    for m in &revision.modules {
-        if !names.insert(m.config.name.clone()) {
-            errors.push(format!(
-                "Module '{}' is defined more than once.",
-                m.config.name
-            ));
-        }
-    }
     let graph: BTreeMap<&str, Vec<String>> = revision
         .modules
         .iter()
@@ -27,15 +18,19 @@ pub fn validate(revision: &Revision) -> Vec<String> {
         for n in needs.iter() {
             if !graph.contains_key(n.as_str()) {
                 errors.push(format!(
-                    "Module '{module}' needs '{n}', which does not exist."
+                    "host/{module} needs `host/{n}`, which does not exist."
                 ));
             }
         }
     }
     if let Some(cycle) = find_cycle(&graph) {
         errors.push(format!(
-            "The module graph has a cycle: {}.",
-            cycle.join(" → ")
+            "The units' `needs` form a cycle: {}.",
+            cycle
+                .iter()
+                .map(|m| format!("host/{m}"))
+                .collect::<Vec<_>>()
+                .join(" → ")
         ));
     }
     let mut phases = BTreeSet::new();
@@ -55,15 +50,15 @@ pub fn validate(revision: &Revision) -> Vec<String> {
     }
     let declared: BTreeSet<&str> = revision.fleet.secrets.keys().map(String::as_str).collect();
     for m in &revision.modules {
-        let mut text = serde_yaml::to_string(&m.config).unwrap_or_default();
+        let mut text = buckle_core::engine::template_text(&m.config);
         for (_, t) in &m.templates {
             text.push_str(t);
         }
         for name in ServerSecrets::references(&text) {
             if !declared.contains(name.as_str()) {
                 errors.push(format!(
-                    "Module '{}' references secrets.{name}, which buckle.yaml does not declare.",
-                    m.config.name
+                    "{} reads secrets.{name}, which buckle.yaml does not declare.",
+                    m.config.path()
                 ));
             }
         }
@@ -71,8 +66,8 @@ pub fn validate(revision: &Revision) -> Vec<String> {
         for (path, source) in &m.templates {
             if let Err(e) = env.template_from_str(source) {
                 errors.push(format!(
-                    "The template {}/files/{} does not parse: {e}",
-                    m.config.name,
+                    "The template {}/{} does not parse: {e}",
+                    m.config.path(),
                     path.display()
                 ));
             }
@@ -146,16 +141,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case(&[("buckle.yaml", "version: 2\n"), ("modules/a/module.yaml", "name: a\nneeds: [b]\n"), ("modules/b/module.yaml", "name: b\nneeds: [a]\n")], "cycle")]
-    #[case(&[("buckle.yaml", "version: 2\n"), ("modules/a/module.yaml", "name: a\nneeds: [zzz]\n")], "does not exist")]
-    #[case(&[("buckle.yaml", "version: 2\n"), ("modules/a/module.yaml", "name: a\n"), ("modules/a/files/x.j2", "{{ secrets.nope }}")], "does not declare")]
-    #[case(&[("buckle.yaml", "version: 2\n"), ("modules/a/module.yaml", "name: a\n"), ("modules/a/files/x.j2", "{% if %}")], "does not parse")]
-    #[case(&[("buckle.yaml", "version: 2\nrollout:\n  phases:\n    - { name: canary, select: 'true' }\n    - { name: Canary, select: 'true' }\n")], "more than once")]
-    #[case(&[("buckle.yaml", "version: 2\nrollout:\n  phases:\n    - { name: stragglers, select: 'true' }\n")], "reserved")]
-    #[case(&[("buckle.yaml", "version: 2\n"), ("modules/a/module.yaml", "name: a\n"), ("modules/a/files/x.j2", "{{ secrets[\"nope\"] }}")], "does not declare")]
-    #[case(&[("buckle.yaml", "version: 2\n"), ("modules/a/module.yaml", "name: a\nneeds: ['workload:nope']\n")], "needs the workload 'nope'")]
-    #[case(&[("buckle.yaml", "version: 2\n"), ("workloads/w/workload.yaml", "name: w\nwhen: 'host.labels.x == 1'\nresources: [w.nomad.hcl]\n"), ("workloads/w/files/w.nomad.hcl", "")], "selects on `host.*`")]
-    #[case(&[("buckle.yaml", "version: 2\nfleet:\n  clusters:\n    c:\n      kind: nomad\n      nodes: 'true'\n      identity: secret://NOPE\n")], "does not declare the secret 'NOPE'")]
+    #[case(&[("buckle.yaml", "version: 3\n"), ("host/a/unit.yaml", "needs: [host/b]\n"), ("host/b/unit.yaml", "needs: [host/a]\n")], "cycle")]
+    #[case(&[("buckle.yaml", "version: 3\n"), ("host/a/unit.yaml", "needs: [host/zzz]\n")], "does not exist")]
+    #[case(&[("buckle.yaml", "version: 3\n"), ("host/a/unit.yaml", ""), ("host/a/x.j2", "{{ secrets.nope }}")], "does not declare")]
+    #[case(&[("buckle.yaml", "version: 3\n"), ("host/a/unit.yaml", ""), ("host/a/x.j2", "{% if %}")], "does not parse")]
+    #[case(&[("buckle.yaml", "version: 3\nrollout:\n  phases:\n    - { name: canary, select: 'true' }\n    - { name: Canary, select: 'true' }\n")], "more than once")]
+    #[case(&[("buckle.yaml", "version: 3\nrollout:\n  phases:\n    - { name: stragglers, select: 'true' }\n")], "reserved")]
+    #[case(&[("buckle.yaml", "version: 3\n"), ("host/a/unit.yaml", ""), ("host/a/x.j2", "{{ secrets[\"nope\"] }}")], "does not declare")]
+    #[case(&[("buckle.yaml", "version: 3\n"), ("host/a/unit.yaml", "needs: ['nomad/nope']\n")], "needs `nomad/nope`, which does not exist")]
+    #[case(&[("buckle.yaml", "version: 3\nfleet:\n  targets:\n    c: { driver: nomad, served_by: 'true', hosts: 'true', spec: { identity: 'secret://NOPE' } }\n")], "names the secret 'NOPE'")]
     fn invalid_revisions_are_reported(#[case] files: &[(&str, &str)], #[case] needle: &str) {
         let errors = validate(&load(files));
         assert!(errors.iter().any(|e| e.contains(needle)), "{errors:?}");
@@ -166,19 +160,16 @@ mod tests {
         let rev = load(&[
             (
                 "buckle.yaml",
-                "version: 2\nfleet:\n  clusters:\n    c: { kind: nomad, nodes: 'host.labels.nomad == true' }\nsecrets:\n  tok: { env: TOK }\n",
+                "version: 3\nfleet:\n  targets:\n    c: { driver: nomad, served_by: 'plugin.labels.nomad == true', hosts: 'target.labels.nomad == true' }\nsecrets:\n  tok: { env: TOK }\n",
             ),
+            ("host/a/unit.yaml", "needs: [host/b, 'nomad/w']\n"),
+            ("host/b/unit.yaml", ""),
+            ("host/a/x.j2", "{{ secrets.tok }}"),
             (
-                "modules/a/module.yaml",
-                "name: a\nneeds: [b, 'workload:w']\n",
+                "nomad/w/unit.yaml",
+                "needs: ['host/b']\nspec:\n  resources: [w.nomad.hcl]\n",
             ),
-            ("modules/b/module.yaml", "name: b\n"),
-            ("modules/a/files/x.j2", "{{ secrets.tok }}"),
-            (
-                "workloads/w/workload.yaml",
-                "name: w\nneeds: ['module:b']\nresources: [w.nomad.hcl]\n",
-            ),
-            ("workloads/w/files/w.nomad.hcl", "job {}"),
+            ("nomad/w/w.nomad.hcl", "job {}"),
         ]);
         assert_eq!(validate(&rev), Vec::<String>::new());
     }

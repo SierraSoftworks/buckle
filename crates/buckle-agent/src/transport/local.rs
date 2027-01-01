@@ -393,7 +393,7 @@ mod tests {
         std::fs::write(
             source.path().join("buckle.yaml"),
             format!(
-                "version: 2\nsecrets:\n  db: {{ file: {} }}\n  gone: {{ file: {} }}\n",
+                "version: 3\nsecrets:\n  db: {{ file: {} }}\n  gone: {{ file: {} }}\n",
                 path.display(),
                 vault.path().join("missing").display()
             ),

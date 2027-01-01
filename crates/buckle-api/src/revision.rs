@@ -22,7 +22,7 @@ pub struct RevisionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_id: Option<String>,
     pub module_count: u32,
-    /// Workloads under `workloads/`; 0 from servers that predate it.
+    /// Units of a cluster driver; 0 from servers that predate it.
     #[serde(default)]
     pub workload_count: u32,
 }

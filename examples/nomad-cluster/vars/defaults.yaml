@@ -1,4 +1,4 @@
-# Base layer: applies to every host. Module `vars:` are each module's own
+# Base layer: applies to every host. Unit `vars:` are each unit's own
 # defaults and sit below this file; anything set here overrides them.
 fleet_domain: example.com
 tailnet: example.ts.net

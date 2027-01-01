@@ -121,7 +121,7 @@ describe("the rollout pipeline", () => {
     const atuin = await says("atuin", /on home-nomad.*Applied by pi-1.*server 1\/2 healthy/s);
     assert.match(await atuin.getByRole("link", { name: "Open workload" }).getAttribute("href"), /^\/workloads\/atuin\?cluster=home-nomad/);
     await says("grey", /Left the configuration: this removes it/);
-    await says("grafana", /needs module:nomad: waiting for lab-1, lab-3/);
+    await says("grafana", /needs host\/nomad: waiting for lab-1, lab-3/);
     await close();
   });
 });
@@ -165,11 +165,11 @@ describe("what a rollout changes", () => {
     const client = change("file.template[/etc/nomad.d/client.hcl]");
     assert.equal(await client.locator(".diff").count(), 0);
     await client.getByRole("button", { name: /^Diff of/ }).click();
-    const fact = client.locator('.fact[data-fact="host.id"]').first();
+    const fact = client.locator('.fact[data-fact="target.id"]').first();
     await fact.hover();
     const tip = page.getByRole("tooltip");
     await tip.waitFor();
-    assert.match(await tip.textContent(), /host\.id.*pi-1/s);
+    assert.match(await tip.textContent(), /target\.id.*pi-1/s);
     // What it waits on, and how much of its limit is in use.
     assert.match(await pane.getByTestId("area-foot").textContent(), /Runs after tailscale, docker/);
     assert.match(await pane.getByTestId("area-limit").textContent(), /in flight.*held by a failure/);

@@ -326,7 +326,7 @@ pub fn cluster_page(props: &Props) -> Html {
             },
         ),
         (
-            "Nodes",
+            "Hosts",
             match spec.as_ref().and_then(|s| s.nodes.clone()) {
                 Some(n) => html! { <code class="mono small">{ n }</code> },
                 None => match spec.as_ref().and_then(|s| s.cluster.clone()) {
@@ -397,12 +397,12 @@ pub fn cluster_page(props: &Props) -> Html {
         <div class="cluster-executors" data-testid="cluster-executors">
             <h3 class="subhead">{ "Can run its operations" }</h3>
             if d.executors.is_empty() {
-                <p class="muted small">{ match spec.as_ref().and_then(|s| s.executors().map(str::to_owned)) {
+                <p class="muted small">{ match spec.as_ref().and_then(|s| s.executors.clone()) {
                     Some(sel) => html! { <>{ "No active agent matches " }<code class="mono">{ sel }</code>{ ": nothing can apply its workloads or run its actions." }</> },
-                    None => html! { "It declares no executors selector: nothing can apply its workloads or run its actions." },
+                    None => html! { "It declares no served_by selector: nothing can apply its workloads or run its actions." },
                 } }</p>
             } else {
-                <p class="muted small">{ "The agents its executors selector matches. One holds its lease at a time: it watches the cluster and runs its workloads and actions." }</p>
+                <p class="muted small">{ "The agents its served_by selector matches. One holds its lease at a time: it watches the cluster and runs its workloads and actions." }</p>
                 <ul class="cluster-executors__list">
                     { for d.executors.iter().map(|e| {
                         let host = by_id.get(e.as_str()).copied();

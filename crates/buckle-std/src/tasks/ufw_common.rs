@@ -463,7 +463,7 @@ pub(crate) async fn read_status(cx: &Cx, numbered: bool) -> Result<Status> {
 }
 
 /// Whether ufw is installed. A missing ufw is treated by tasks as "not yet
-/// installed" so that a module can install it before configuring it.
+/// installed" so that a unit can install it before configuring it.
 pub(crate) async fn installed(cx: &Cx) -> Result<bool> {
     Ok(cx.system.which("ufw").await?.is_some())
 }

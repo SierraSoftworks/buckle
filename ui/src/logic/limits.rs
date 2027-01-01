@@ -86,7 +86,7 @@ fn line(l: &RolloutLimit) -> LimitLine {
         }
     });
     let layer = match l.kind {
-        RolloutLimitKind::Module => "module",
+        RolloutLimitKind::Module => "unit",
         RolloutLimitKind::Workload => "workload",
         RolloutLimitKind::Runner => "runner",
     };
@@ -145,7 +145,7 @@ mod tests {
             queued: 2,
             ..limit("nomad")
         });
-        assert_eq!((l.layer, l.places, l.in_flight), ("module", Some(1), 1));
+        assert_eq!((l.layer, l.places, l.in_flight), ("unit", Some(1), 1));
         assert!(l.usage.contains("1 of 1") && l.usage.contains("2 queued"));
         assert!(l.failures.is_none() && !l.stopped());
     }

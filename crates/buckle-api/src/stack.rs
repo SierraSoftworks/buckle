@@ -1,5 +1,5 @@
 //! Terraform stacks: targets with no host or cluster of their own. A runner
-//! (a host `fleet.runners` selects) plans and applies one, and the server
+//! (a host its target's `served_by` selects) plans and applies one, and the server
 //! keeps its state.
 
 use crate::{DriftItem, HealthSummary, RolloutHost};
@@ -23,13 +23,11 @@ pub enum StackRemoval {
 pub struct StackInfo {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
-    /// The runner (`fleet.runners`) it names.
+    /// The terraform target it runs on.
     pub runner: String,
-    /// The runner's `hosts`, as selector text.
+    /// That target's `served_by`, as selector text.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub runner_hosts: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
     #[serde(default)]
     pub removal: StackRemoval,
     /// How often its runner looks for drift.

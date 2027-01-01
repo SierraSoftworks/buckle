@@ -82,7 +82,7 @@ pub enum Segment<'a> {
         fingerprint: &'a str,
     },
     /// `«fact:PATH»`: a host value that varies across the fleet
-    /// (`host.id`, `host.facts.os.codename`), in a fleet-wide plan.
+    /// (`target.id`, `target.facts.os.codename`), in a fleet-wide plan.
     Fact {
         raw: &'a str,
         path: &'a str,
@@ -221,12 +221,12 @@ mod tests {
     #[test]
     fn fact_tokens_are_split_out_alongside_secrets() {
         assert_eq!(
-            segments("name = «fact:host.id» key = «secret:k@1»"),
+            segments("name = «fact:target.id» key = «secret:k@1»"),
             vec![
                 Segment::Text("name = "),
                 Segment::Fact {
-                    raw: "«fact:host.id»",
-                    path: "host.id"
+                    raw: "«fact:target.id»",
+                    path: "target.id"
                 },
                 Segment::Text(" key = "),
                 Segment::Secret {

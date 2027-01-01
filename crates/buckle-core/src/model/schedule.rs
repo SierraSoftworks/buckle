@@ -5,11 +5,12 @@
 //! description: Upgrade the home hosts' packages every Sunday morning.
 //! cron: "0 4 * * SUN"
 //! timezone: Europe/London
-//! module: packages
+//! unit: host/packages
 //! action: upgrade-reboot
-//! select: 'host.groups contains "home"'
+//! select: 'target.groups contains "home"'
 //! ```
 
+use super::{Driver, UnitId};
 use crate::Filter;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -31,12 +32,9 @@ pub struct ScheduleDecl {
     /// The IANA time zone `cron` is read in.
     #[serde(default = "ScheduleDecl::default_timezone")]
     pub timezone: String,
-    /// The host module declaring the action.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub module: Option<String>,
-    /// The workload declaring the action, run on each of its placements.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workload: Option<String>,
+    /// The path of the unit offering the action, which runs on each of its
+    /// placements.
+    pub unit: UnitId,
     pub action: String,
     /// A filter over the targets offering the action; every one when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,8 +67,22 @@ pub enum ScheduleApproval {
 
 impl ScheduleDecl {
     pub fn parse(yaml: &str) -> crate::Result<Self> {
-        use crate::error::HumanizableResult;
-        serde_yaml::from_str(yaml).to_human_error()
+        serde_yaml::from_str(yaml).map_err(|e| {
+            let text = e.to_string();
+            let why = match ["module", "workload"]
+                .iter()
+                .any(|key| text.contains(&format!("unknown field `{key}`")))
+            {
+                true => {
+                    format!("{text}; write the unit's path, as in `unit: host/packages`")
+                }
+                false => text,
+            };
+            crate::error::user(
+                format!("The schedule is not valid: {why}."),
+                &["Fix the file and run `buckle validate` again."],
+            )
+        })
     }
 
     fn default_timezone() -> String {
@@ -79,16 +91,6 @@ impl ScheduleDecl {
 
     fn default_window() -> Duration {
         Duration::from_secs(3600)
-    }
-
-    /// The module (or workload) declaring the action, and whether it is a
-    /// workload.
-    pub fn target(&self) -> Option<(&str, bool)> {
-        match (&self.module, &self.workload) {
-            (Some(m), None) => Some((m, false)),
-            (None, Some(w)) => Some((w, true)),
-            _ => None,
-        }
     }
 
     /// `cron` and `timezone`, parsed.
@@ -107,8 +109,8 @@ impl ScheduleDecl {
     /// Problems with the declaration itself (not with what it names).
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.target().is_none() {
-            out.push("names exactly one of `module` (a host module's action) or `workload` (a workload's)".into());
+        if self.unit.driver == Driver::Terraform {
+            out.push("names a terraform unit, which offers no actions".into());
         }
         if let Err(e) = self.parsed() {
             out.push(e);
@@ -165,7 +167,7 @@ mod tests {
     #[test]
     fn occurrences_follow_the_time_zone() {
         let d = decl(
-            "cron: '0 4 * * SUN'\ntimezone: Europe/London\nmodule: packages\naction: upgrade\n",
+            "cron: '0 4 * * SUN'\ntimezone: Europe/London\nunit: host/packages\naction: upgrade\n",
         );
         let p = d.parsed().unwrap();
         // 2026-07-05 is a Sunday in BST (UTC+1); 2026-12-06 one in GMT.
@@ -185,24 +187,27 @@ mod tests {
 
     #[test]
     fn defaults_and_problems() {
-        let d = decl("cron: '@daily'\nworkload: grafana\naction: restart\n");
+        let d = decl("cron: '@daily'\nunit: nomad/grafana\naction: restart\n");
         assert_eq!(d.timezone, "UTC");
         assert_eq!(d.window, Duration::from_secs(3600));
         assert_eq!(d.approval, ScheduleApproval::Phases);
-        assert_eq!(d.target(), Some(("grafana", true)));
+        assert_eq!(d.unit, UnitId::new(Driver::Nomad, "grafana"));
         assert!(d.problems().is_empty(), "{:?}", d.problems());
 
         for bad in [
-            "cron: 'nope'\nmodule: m\naction: a\n",
-            "cron: '@daily'\ntimezone: Mars/Olympus\nmodule: m\naction: a\n",
-            "cron: '@daily'\naction: a\n",
-            "cron: '@daily'\nmodule: m\nworkload: w\naction: a\n",
+            "cron: 'nope'\nunit: host/m\naction: a\n",
+            "cron: '@daily'\ntimezone: Mars/Olympus\nunit: host/m\naction: a\n",
+            "cron: '@daily'\nunit: terraform/m\naction: a\n",
         ] {
             assert_eq!(decl(bad).problems().len(), 1, "{bad}");
         }
-        assert!(
-            serde_yaml::from_str::<ScheduleDecl>("cron: x\nmodule: m\naction: a\nbogus: 1\n")
-                .is_err()
-        );
+        for (bad, why) in [
+            ("cron: x\nunit: host/m\naction: a\nbogus: 1\n", "bogus"),
+            ("cron: x\naction: a\n", "`unit`"),
+            ("cron: x\nmodule: m\naction: a\n", "unit: host/packages"),
+        ] {
+            let err = ScheduleDecl::parse(bad).expect_err(bad);
+            assert!(err.message().contains(why), "{err}");
+        }
     }
 }

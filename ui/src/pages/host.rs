@@ -245,7 +245,7 @@ pub fn host_page(props: &Props) -> Html {
             action_items(
                 &crate::logic::pause::runnable(&d.actions, &d.paused_units),
                 &on_action,
-                Some("Module actions"),
+                Some("Unit actions"),
             )
         } else {
             Vec::new()
@@ -349,7 +349,7 @@ pub fn host_page(props: &Props) -> Html {
                         ("Groups", html! { <>{ for h.groups.iter().map(|g| html! { <Badge>{ g.clone() }</Badge> }) }</> }),
                         ("Verified tags", match &h.verified_tags {
                             Some(tags) if !tags.is_empty() => html! {
-                                <span data-testid="verified-tags" title="The ACL tags the server's own tailscaled verified for this host: what trust selectors read as host.facts.tailscale.tags">
+                                <span data-testid="verified-tags" title="The ACL tags the server's own tailscaled verified for this host: what trust selectors read as target.facts.tailscale.tags">
                                     { for tags.iter().map(|t| html! { <Badge mono=true>{ t.clone() }</Badge> }) }
                                 </span>
                             },
@@ -389,7 +389,7 @@ pub fn host_page(props: &Props) -> Html {
                 let newest = newest.clone();
                 Callback::from(move |run: String| {
                     picked.set((Some(&run) != newest.as_ref()).then_some(run));
-                    if let Some(el) = crate::util::window().document().and_then(|d| d.get_element_by_id("modules")) {
+                    if let Some(el) = crate::util::window().document().and_then(|d| d.get_element_by_id("units")) {
                         el.scroll_into_view();
                     }
                 })
@@ -761,7 +761,7 @@ pub(super) fn labels_editor(props: &LabelsProps) -> Html {
     let labels = html! {
             <div class="labels">
                 <div class="labels__edit">
-                    <h3 class="subhead">{ "Reported by the agent" }</h3>
+                    <h3 class="subhead">{ if props.aside.is_none() { "Reported by the agent" } else { "From buckle.yaml" } }</h3>
                     <p>{ for h.agent_labels.iter().map(|(k, v)| html! { <span class="label">{ format!("{k}={v}") }</span> }) }
                         if h.agent_labels.is_empty() { <span class="muted">{ "none" }</span> }</p>
                     if !h.reserved_labels.is_empty() {
