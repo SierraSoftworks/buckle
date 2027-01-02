@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".buckle.v3.Welcome",
             ".buckle.v3.Node",
             ".buckle.v3.Token",
+            ".buckle.v3.RenderedUnit",
         ])
         .compile_protos(&["proto/buckle/v3/plugin.proto"], &["proto"])?;
     println!("cargo:rerun-if-changed=proto/buckle/v3/plugin.proto");

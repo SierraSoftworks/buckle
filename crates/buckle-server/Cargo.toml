@@ -27,6 +27,7 @@ indexmap.workspace = true
 ipnet.workspace = true
 humantime-serde.workspace = true
 include_dir.workspace = true
+jsonschema.workspace = true
 jsonwebtoken.workspace = true
 notify.workspace = true
 pem.workspace = true

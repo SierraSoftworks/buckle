@@ -23,7 +23,7 @@
 //! scrubbed wherever they occur, which can be noisy but never leaks.
 
 use super::sinks::Witness;
-use super::{Redacted, SecretStore};
+use super::{Redacted, Secret, SecretStore};
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use base64::Engine as _;
 use std::fmt;
@@ -55,12 +55,24 @@ fn encodings(value: &str) -> Vec<String> {
         URL_SAFE_NO_PAD.encode(value),
     ];
     if let Ok(json) = serde_json::to_string(value) {
-        forms.push(json[1..json.len() - 1].to_owned());
+        let json = &json[1..json.len() - 1];
+        // As Go's encoder has it, which keeps these out of HTML.
+        let go = json.replace('&', "\\u0026");
+        forms.push(go.replace('<', "\\u003c").replace('>', "\\u003e"));
+        forms.push(json.to_owned());
     }
     forms.retain(|f| !f.is_empty());
     forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     forms.dedup();
     forms
+}
+
+/// A shorter line of a secret says little of it, and is found everywhere.
+const TELLING: usize = 6;
+
+/// The first or last line of a PEM block, which is no secret.
+fn is_frame(line: &str) -> bool {
+    line.starts_with("-----") && line.ends_with("-----")
 }
 
 /// A reusable scrubber for one [`SecretStore`]. Build it once per command
@@ -89,11 +101,26 @@ pub struct Redactor {
 impl Redactor {
     /// Collects the values and encodings of every secret in `store`.
     pub fn new(store: &SecretStore) -> Self {
+        Self::of(store.iter(), false)
+    }
+
+    /// For `secrets`, of which several may have one name. With `lines`, each
+    /// longer line of a secret that has several counts by itself, as a diff
+    /// shows it.
+    pub fn of<'a>(secrets: impl IntoIterator<Item = &'a Secret>, lines: bool) -> Self {
         let mut pairs: Vec<(String, String)> = Vec::new();
-        for secret in store.iter() {
+        for secret in secrets {
             let token = secret.token();
-            for form in encodings(secret.reveal(Witness::new())) {
+            let value = secret.reveal(Witness::new());
+            for form in encodings(value) {
                 pairs.push((form, token.clone()));
+            }
+            if lines && value.trim().contains('\n') {
+                let telling = value.lines().map(str::trim);
+                let telling = telling.filter(|line| line.len() >= TELLING && !is_frame(line));
+                for form in telling.flat_map(encodings) {
+                    pairs.push((form, token.clone()));
+                }
             }
         }
         // Longest first so that the fallback scan prefers the longest match,
@@ -317,6 +344,17 @@ mod tests {
         assert!(encodings(value).contains(&"p%40ss%20w%C3%B6rd%2F%22x%22".to_owned()));
         assert!(encodings(value).contains(&"p%40ss+w%C3%B6rd%2F%22x%22".to_owned()));
         assert!(encodings(value).contains(&r#"p@ss wörd/\"x\""#.to_owned()));
+    }
+
+    #[test]
+    fn a_line_of_a_longer_value_is_replaced() {
+        let key = "-----BEGIN KEY-----\nb64-one\nb64-two\n-----END KEY-----\n";
+        let store = store(&[("tls", key), ("odd", "a<b&c")]);
+        let [tls, odd] = ["tls", "odd"].map(|name| store.get(name).unwrap().token());
+        let shown = "+-----BEGIN KEY-----\n+b64-two\n+a\\u003cb\\u0026c";
+        let out = Redactor::of(store.iter(), true).redact(shown);
+        let expected = format!("+-----BEGIN KEY-----\n+{tls}\n+{odd}");
+        assert_eq!(out.get(), &expected);
     }
 
     #[test]

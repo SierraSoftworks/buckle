@@ -223,7 +223,7 @@ pub fn host_page(props: &Props) -> Html {
             pending: h.status == HostStatus::Pending,
             paused: h.status == HostStatus::Paused,
             approval_wanted: review.is_some(),
-            upgradable: h.connection != Connection::Offline,
+            upgradable: h.connection != Connection::Offline && !h.no_machine,
             behind: desired.as_deref().is_some_and(|v| {
                 !agents_behind(std::slice::from_ref(h), v)
                     .upgradable
@@ -287,7 +287,7 @@ pub fn host_page(props: &Props) -> Html {
                     <Badge title={format!("Its agent watches {} and applies its units.", c.id)}>{ format!("serves {}", c.id) }</Badge>
                 </RouteLink>
             }) }
-            <span class="muted">{ format!("{} · last seen {}", if offline { "agent offline" } else { "agent online" }, relative_opt(h.last_seen, now)) }</span>
+            <span class="muted">{ format!("{} {} · last seen {}", if h.no_machine { "plugin" } else { "agent" }, if offline { "offline" } else { "online" }, relative_opt(h.last_seen, now)) }</span>
         </div>
     };
 
@@ -338,7 +338,8 @@ pub fn host_page(props: &Props) -> Html {
                 <Panel title="Details" class="panel--sections">
                     { crate::components::ui::facts_list(vec![
                         ("Platform", html! { { format!("{} · {}", h.platform.clone().unwrap_or_default(), h.arch.clone().unwrap_or_default()) } }),
-                        ("Agent", agent_version(h.agent_version.as_deref(), h.upgrade.as_ref(), desired.as_deref(), now)),
+                        (if h.no_machine { "Plugin" } else { "Agent" },
+                            agent_version(h.agent_version.as_deref(), h.upgrade.as_ref(), desired.as_deref().filter(|_| !h.no_machine), now)),
                         ("Applied", match &h.applied_revision {
                             Some(r) => html! { <span class="mono" title={r.clone()}>{ commit(r) }</span> },
                             None => html! { <span class="muted">{ "nothing yet" }</span> },

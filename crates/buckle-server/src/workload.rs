@@ -100,6 +100,30 @@ pub fn takes(
     }
 }
 
+/// The plugin that serves cluster `target`, or where none does, the one to
+/// bring back: of those that may, as `fleet` has it, one that is connected and
+/// not active, or else the one heard from last.
+pub fn server_of(
+    db: &crate::store::Db<'_>,
+    target: &HostRecord,
+    steward: Option<&str>,
+    fleet: &FleetConfig,
+) -> buckle_core::Result<Option<HostRecord>> {
+    let spec = target.cluster.as_ref().map(|c| &c.spec);
+    let may = |h: &HostRecord| {
+        h.kind == buckle_api::TargetKind::Host && serves(h, &target.id, fleet, |_| spec.cloned())
+    };
+    if let Some(steward) = steward
+        && let Some(steward) = db.hosts().get(steward)?.filter(may)
+    {
+        return Ok(Some(steward));
+    }
+    let hosts = db.hosts().list()?.into_iter().filter(may);
+    let active = |h: &HostRecord| h.status == buckle_api::HostStatus::Active;
+    let online = |h: &HostRecord| h.connection != buckle_api::Connection::Offline;
+    Ok(hosts.max_by_key(|h| (online(h), active(h), h.last_seen)))
+}
+
 /// Whether the plugin on `host` may serve `target`: its `served_by` in
 /// `fleet` takes the plugin. `stored` has what the store says of a cluster,
 /// which decides for one that `fleet` does not declare.
@@ -123,7 +147,7 @@ pub fn serves(
     let Some(spec) = stored(target) else {
         return false;
     };
-    let driver = crate::targets::core_kind(spec.kind).into();
+    let driver = crate::targets::core_kind(&spec.kind).into();
     match host.issuer.as_deref() {
         None => {
             let executors = spec.executors.as_deref();
@@ -140,7 +164,7 @@ pub fn serves(
             host.offers(driver)
                 && issuer == own_issuer(cluster)
                 && host.workload().is_some_and(|(_, subject)| {
-                    trust.is_some_and(|(kind, t)| t.subjects(kind).iter().any(|s| s == subject))
+                    trust.is_some_and(|(kind, t)| t.subjects(&kind).iter().any(|s| s == subject))
                 })
         }
     }
@@ -235,7 +259,7 @@ pub fn issuers(revision: Option<&Revision>, clusters: &[HostRecord]) -> Vec<Issu
         let trust = spec.trust.as_ref().filter(|_| spec.cluster.is_none())?;
         Some(Issuer {
             name: own_issuer(&row.id),
-            subjects: Some(trust.subjects(spec.kind)),
+            subjects: Some(trust.subjects(&spec.kind)),
             trust: (**trust).clone(),
             learned: None,
         })

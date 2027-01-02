@@ -67,9 +67,10 @@ fn resource_row(r: &Resource, spec: Option<&ClusterSpec>, now: DateTime<Utc>) ->
 }
 
 /// What the cluster's own UI is called on a link into it.
-fn ui_name(spec: &ClusterSpec) -> &'static str {
-    match spec.kind {
+fn ui_name(spec: &ClusterSpec) -> &str {
+    match &spec.kind {
         buckle_api::ClusterKind::Nomad => "Nomad",
         buckle_api::ClusterKind::Kubernetes => "Kubernetes",
+        buckle_api::ClusterKind::Outside(driver) => driver.as_str(),
     }
 }

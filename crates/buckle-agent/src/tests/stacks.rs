@@ -151,6 +151,7 @@ async fn a_stack_is_planned_applied_and_watched() {
     // Leased, which comes with its work, it is looked at without being asked.
     stack.assign("r1", RECORD, false).await;
     let lease = pb::Lease {
+        units: Vec::new(),
         target: "stack:dns".into(),
         applied_revision: "r1".into(),
         watch: None,

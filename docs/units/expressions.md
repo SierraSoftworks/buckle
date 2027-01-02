@@ -37,7 +37,7 @@ double quotes inside them survive.
 | Key | Value |
 |---|---|
 | `target.id` | The name of the target: a host, a cluster or a `terraform` target. |
-| `target.driver` | `host`, `nomad`, `kubernetes` or `terraform`. |
+| `target.driver` | `host`, `nomad`, `kubernetes`, `terraform` or a [plugin's](./plugins.md). |
 | `target.labels.*` | Its labels. A host's are the agent's seed labels, overridden by those set in the UI, and typed like YAML scalars. A [reserved](./fleet.md#trust) label is only ever the server's. |
 | `target.groups` | The [groups](./fleet.md#groups) it belongs to (a list, for `contains`). |
 | `target.facts.*` | A host's [facts](../agent/facts.md), flattened to dotted keys. Lists can be tested with `contains` but not indexed. |

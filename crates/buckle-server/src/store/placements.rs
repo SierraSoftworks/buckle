@@ -13,7 +13,7 @@ use buckle_core::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A unit as it last applied on a target.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -33,10 +33,10 @@ pub struct PlacementRecord {
     pub at: Option<DateTime<Utc>>,
 }
 
-/// The unit is called ?2, whichever driver it is of: its path said this way
-/// is found through the key.
-pub(super) const CALLED: &str =
-    "unit IN ('host/' || ?2, 'nomad/' || ?2, 'kubernetes/' || ?2, 'terraform/' || ?2)";
+/// The unit on ?1 is called ?2, whichever driver it is of: its path said this
+/// way is found through the key. A target has one driver, so any of its units
+/// says what an outside one is called.
+pub(super) const CALLED: &str = "unit IN ('host/' || ?2, 'nomad/' || ?2, 'kubernetes/' || ?2, 'terraform/' || ?2, (SELECT substr(one.unit, 1, instr(one.unit, '/')) FROM placements one WHERE one.target = ?1 LIMIT 1) || ?2)";
 
 /// The unit was sent to the target once.
 const APPLIED: &str = "revision != ''";
@@ -99,6 +99,25 @@ impl<'c> Placements<'c> {
             &format!("WHERE target = ?1 AND {CALLED} AND {APPLIED} ORDER BY unit"),
             [target, name],
         )
+    }
+
+    /// The drivers of the units that are on each target.
+    pub fn drivers_by_target(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut query = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT DISTINCT target, substr(unit, 1, instr(unit, '/') - 1) FROM placements WHERE {APPLIED}"
+            ))
+            .map_err(db_error)?;
+        let rows = query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(db_error)?;
+        for row in rows {
+            let (target, driver) = row.map_err(db_error)?;
+            out.entry(target).or_default().insert(driver);
+        }
+        Ok(out)
     }
 
     /// How many units there are on `target`.
@@ -252,7 +271,7 @@ impl<'c> Placements<'c> {
                 Status::new(State::Off, "Suspended")
             } else if let Some(rank) = row_state {
                 Status::new(state_of(rank), row_message.unwrap_or_default())
-            } else if path.starts_with("terraform/") && self.cut_off(unit)? {
+            } else if self.cut_off(target, &path)? {
                 Status::new(State::NeedsYou, buckle_api::status::CUT_OFF)
             } else if let Some(checks) = failing.get_mut(unit) {
                 checks.sort_unstable();
@@ -287,8 +306,13 @@ impl<'c> Placements<'c> {
 
     /// Whether the unit's last apply was lost once it had begun, so that
     /// somebody has to unlock it.
-    fn cut_off(&self, unit: &str) -> Result<bool> {
-        let lock = super::Kv::new(self.conn).get(&crate::stacks::record(unit))?;
+    fn cut_off(&self, target: &str, path: &str) -> Result<bool> {
+        let unlocked = ["host/", "nomad/", "kubernetes/"];
+        if unlocked.iter().any(|driver| path.starts_with(driver)) {
+            return Ok(false);
+        }
+        let key = crate::stacks::key(path, target);
+        let lock = super::Kv::new(self.conn).get(&crate::stacks::record(&key))?;
         let lock = lock.and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok());
         Ok(lock.is_some_and(|lock| lock["unsure"] == true))
     }

@@ -450,6 +450,7 @@ pub fn record(stack: &StackDetail, like: &HostSummary, now: DateTime<Utc>) -> Ho
     let summary = HostSummary {
         id: stack_target(&s.name),
         kind: TargetKind::Stack,
+        no_machine: false,
         cluster: None::<ClusterInfo>,
         applied_revision: s.applied_revision.clone(),
         health: s.health,

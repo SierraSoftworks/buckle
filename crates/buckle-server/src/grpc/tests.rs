@@ -201,6 +201,7 @@ async fn server_signing(
         "2.3.0",
     ));
     let service = FleetService {
+        schemas_changed: Default::default(),
         store: store.clone(),
         sessions: sessions.clone(),
         controller,
@@ -2634,8 +2635,8 @@ async fn an_in_cluster_executor_gets_no_identity_for_another_cluster(#[case] ser
 #[rstest::rstest]
 #[case::not_accepted(vec![AgentAuth::Token], "buckle-executor", "home-nomad-executor", "add `workload_identity`")]
 #[case::another_job(vec![AgentAuth::WorkloadIdentity], "paste", "home-nomad-executor", "trusted subjects")]
-#[case::a_hosts_name(vec![AgentAuth::Token, AgentAuth::WorkloadIdentity], "buckle-executor", "pi-1", "its own host_id")]
-#[case::a_clusters_name(vec![AgentAuth::WorkloadIdentity], "buckle-executor", "home-nomad", "its own host_id")]
+#[case::a_hosts_name(vec![AgentAuth::Token, AgentAuth::WorkloadIdentity], "buckle-executor", "pi-1", "its own name (`BUCKLE_NAME`")]
+#[case::a_clusters_name(vec![AgentAuth::WorkloadIdentity], "buckle-executor", "home-nomad", "its own name (`BUCKLE_NAME`")]
 #[tokio::test]
 async fn workload_identities_are_refused_with_a_reason(
     #[case] auth: Vec<AgentAuth>,
@@ -2692,6 +2693,8 @@ fn plugin_hello(host: &str, job: &str, seconds: i64) -> AgentMessage {
     let mut hello = workload_hello(host, &mint(&CLUSTER, "k1", &claims));
     if let Some(agent_message::Msg::Hello(h)) = &mut hello.msg {
         h.drivers = vec![buckle_proto::v3::Driver {
+            unit_schema: String::new(),
+            target_schema: String::new(),
             name: "nomad".into(),
             version: "3.1".into(),
             traits: Some(buckle_proto::v3::Traits {

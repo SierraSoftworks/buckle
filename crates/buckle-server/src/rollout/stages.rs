@@ -415,7 +415,7 @@ impl<'a> Solver<'a> {
                 .pop()
                 .map(|(_, t)| t),
             Driver::Terraform => return self.stack(&unit.id),
-            Driver::Nomad | Driver::Kubernetes => self
+            Driver::Nomad | Driver::Kubernetes | Driver::Outside(_) => self
                 .clusters
                 .get(target)
                 .filter(|c| c.driver == unit.driver)
@@ -482,7 +482,7 @@ impl<'a> Solver<'a> {
                     near
                 }
             }
-            Driver::Nomad | Driver::Kubernetes => {
+            Driver::Nomad | Driver::Kubernetes | Driver::Outside(_) => {
                 let running: Vec<(&ClusterInput, Unit)> = self
                     .fleet
                     .clusters

@@ -19,6 +19,7 @@
 //! | `awaiting` | the active rollout has finished its home phase and is held at the cloud gate, awaiting approval (so it can be rejected) |
 //! | `empty` | an empty fleet with no rollouts, to see the empty states |
 //! | `stack=locked` | the host that applied the stack `dns` went offline and still holds its lock, so it can be unlocked |
+//! | `unit=locked` | the last apply of a unit that is not a host's was cut off, so it can be unlocked |
 //! | `runs=fail` | listing a host's runs fails, so the run picker says so |
 //!
 //! The choice is remembered for the tab (`sessionStorage`), so a reload or a

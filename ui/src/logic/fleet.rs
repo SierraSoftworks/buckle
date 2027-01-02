@@ -57,7 +57,7 @@ pub fn agents_behind<'a>(hosts: &'a [HostSummary], target: &str) -> Behind<'a> {
         let upgrading = h.upgrade.as_ref().is_some_and(|u| {
             u.state == UpgradeState::Requested && same_version(&u.version, target)
         });
-        if h.status == HostStatus::Pending || current || upgrading {
+        if h.status == HostStatus::Pending || h.no_machine || current || upgrading {
             continue;
         }
         match h.connection {
@@ -79,6 +79,7 @@ mod tests {
             standing: Default::default(),
             id: id.into(),
             kind: Default::default(),
+            no_machine: false,
             cluster: None,
             status: HostStatus::Active,
             connection: Connection::Online,

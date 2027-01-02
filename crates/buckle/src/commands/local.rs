@@ -13,7 +13,7 @@ use crate::render;
 use buckle_core::engine::{ApplyEvent, Engine, Inputs, Revision};
 use buckle_core::facts::Facts;
 use buckle_core::health::HealthScope;
-use buckle_core::model::RemovalPolicy;
+use buckle_core::model::{ClusterKind, RemovalPolicy};
 use buckle_core::plan::RevisionId;
 use buckle_core::secrets::providers::{EnvProvider, FileProvider};
 use buckle_core::secrets::{InstallKey, Resolver, SecretStore};
@@ -22,7 +22,7 @@ use buckle_core::state::{FileStateStore, StateStore};
 use buckle_core::system::{RealSystem, System};
 use buckle_core::task::{Cx, EmptySource, Mode};
 use clap::Args;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -731,6 +731,22 @@ pub(crate) async fn validate_to(
         report.warnings.len(),
         if report.warnings.len() == 1 { "" } else { "s" },
     );
+    let outside = revision
+        .workloads
+        .iter()
+        .filter_map(|w| match w.config.kind {
+            ClusterKind::Outside(driver) => Some(driver.as_str()),
+            _ => None,
+        });
+    let outside: BTreeSet<&str> = outside.collect();
+    if !outside.is_empty() {
+        let drivers: Vec<&str> = outside.into_iter().collect();
+        let _ = writeln!(
+            out,
+            "The `spec` of each unit under {}/ was not checked: the server does that, with the schema of the plugin.",
+            drivers.join("/, ")
+        );
+    }
     Ok(if report.is_ok() { 0 } else { 1 })
 }
 
@@ -1003,6 +1019,29 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 0, "{text}");
         assert!(text.contains("0 errors"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn validate_says_what_only_the_server_can_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = "version: 3\nfleet:\n  targets:\n    pad: { driver: notes, served_by: 'plugin.host == \"pi\"' }\n";
+        std::fs::write(dir.path().join("buckle.yaml"), yaml).unwrap();
+        std::fs::create_dir_all(dir.path().join("notes/hello")).unwrap();
+        std::fs::write(
+            dir.path().join("notes/hello/unit.yaml"),
+            "spec: { anything: 1 }\n",
+        )
+        .unwrap();
+        let args = ValidateArgs {
+            config: dir.path().to_path_buf(),
+            facts: Vec::new(),
+            labels: BTreeMap::new(),
+        };
+        let mut out = Vec::new();
+        let code = validate_to(args, &mut out).await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("under notes/ was not checked"), "{text}");
     }
 
     #[tokio::test]

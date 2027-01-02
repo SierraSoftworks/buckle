@@ -105,21 +105,21 @@ fn file_block(name: &str, contents: &str) -> Html {
 }
 
 /// Where the scheduler serves the keys it signs workload identities with.
-fn jwks_url(kind: ClusterKind, api: &str) -> String {
+fn jwks_url(kind: &ClusterKind, api: &str) -> String {
     let api = api.trim().trim_end_matches('/');
     match kind {
         ClusterKind::Nomad => format!("{api}/.well-known/jwks.json"),
-        ClusterKind::Kubernetes => format!("{api}/openid/v1/jwks"),
+        _ => format!("{api}/openid/v1/jwks"),
     }
 }
 
-fn executor_view(kind: ClusterKind, spec: &ExecutorSpec) -> Html {
+fn executor_view(kind: &ClusterKind, spec: &ExecutorSpec) -> Html {
     let intro = match kind {
         ClusterKind::Nomad => format!(
             "Run these with a Nomad management token. The agent enrols as {} once the job starts.",
             spec.host_id
         ),
-        ClusterKind::Kubernetes => format!(
+        _ => format!(
             "Run these with cluster-admin credentials. The agent enrols as {} once its pod starts.",
             spec.host_id
         ),
@@ -152,7 +152,7 @@ pub fn add_cluster(props: &AddClusterProps) -> Html {
         Callback::from(move |_: MouseEvent| on_close.emit(()))
     };
 
-    let draft = request(&id, *kind, &api_url, *executor, &selector, &jwks);
+    let draft = request(&id, (*kind).clone(), &api_url, *executor, &selector, &jwks);
     let create = {
         let (draft, busy, error, created, spec, executor) = (
             draft.clone(),
@@ -196,7 +196,7 @@ pub fn add_cluster(props: &AddClusterProps) -> Html {
         );
         Callback::from(move |_: MouseEvent| {
             if e == Executor::Inside && jwks.is_empty() && !api_url.trim().is_empty() {
-                jwks.set(jwks_url(*kind, &api_url));
+                jwks.set(jwks_url(&kind, &api_url));
             }
             executor.set(e);
         })
@@ -205,10 +205,10 @@ pub fn add_cluster(props: &AddClusterProps) -> Html {
         let (kind, jwks, api_url) = (kind.clone(), jwks.clone(), api_url.clone());
         Callback::from(move |_: MouseEvent| {
             // A key URL derived for the other scheduler follows the switch.
-            if !api_url.trim().is_empty() && *jwks == jwks_url(*kind, &api_url) {
-                jwks.set(jwks_url(k, &api_url));
+            if !api_url.trim().is_empty() && *jwks == jwks_url(&kind, &api_url) {
+                jwks.set(jwks_url(&k, &api_url));
             }
-            kind.set(k);
+            kind.set(k.clone());
         })
     };
     let (name_hint, api_hint, executors_hint) = match *kind {
@@ -217,7 +217,7 @@ pub fn add_cluster(props: &AddClusterProps) -> Html {
             "http://10.0.0.1:4646",
             r#"plugin.tags contains "tag:nomad-server""#,
         ),
-        ClusterKind::Kubernetes => (
+        _ => (
             "lab-k3s",
             "https://10.0.0.1:6443",
             r#"plugin.host == "k3s-1""#,
@@ -274,7 +274,7 @@ pub fn add_cluster(props: &AddClusterProps) -> Html {
                 </yewi::Field>
                                     } else {
                                         <yewi::Field label="Signing keys" hint={html! { { "Where the server reads the keys the cluster signs workload identities with." } }}>
-                    <yewi::TextInput mono=true placeholder={jwks_url(*kind, api_hint)} value={(*jwks).clone()} on_input={text(&jwks)} />
+                    <yewi::TextInput mono=true placeholder={jwks_url(&kind, api_hint)} value={(*jwks).clone()} on_input={text(&jwks)} />
                 </yewi::Field>
                                     }
                                     if let Some(p) = problem { <Note kind={NoteKind::Danger}>{ p }</Note> }
@@ -296,7 +296,7 @@ pub fn add_cluster(props: &AddClusterProps) -> Html {
                 (Executor::Inside, Some(Err(e))) => {
                     html! { <Note kind={NoteKind::Danger}>{ e.clone() }</Note> }
                 }
-                (Executor::Inside, Some(Ok(s))) => executor_view(*kind, s),
+                (Executor::Inside, Some(Ok(s))) => executor_view(&kind, s),
             };
             (
                 body,
@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn a_kubernetes_cluster_reads_its_service_account_keys() {
-        let jwks = jwks_url(ClusterKind::Kubernetes, "https://k:6443/");
+        let jwks = jwks_url(&ClusterKind::Kubernetes, "https://k:6443/");
         assert_eq!(jwks, "https://k:6443/openid/v1/jwks");
         let r = request(
             "lab",

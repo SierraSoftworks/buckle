@@ -51,10 +51,15 @@ pub fn key(unit: &str, target: &str) -> String {
 
 /// What people call the unit whose records go by `key`.
 pub(super) fn shown(key: &str) -> String {
-    match key.strip_prefix("_units/").and_then(|k| k.rsplit_once('/')) {
+    match placed(key) {
         Some((unit, target)) => format!("{unit} on {target}"),
         None => key.to_owned(),
     }
+}
+
+/// The unit's path and its target, for records that do not go by a stack.
+pub(super) fn placed(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix("_units/")?.rsplit_once('/')
 }
 
 /// Why a state could not be read or kept.
@@ -500,6 +505,25 @@ impl States {
         };
         self.remember(key, archived).await?;
         self.forget(key).await
+    }
+
+    /// Archives the state of each unit on `target`, which is being removed, so
+    /// that another of its name does not start from them. None may be locked.
+    pub async fn archive_target(&self, target: &str) -> Result<()> {
+        let id = target.to_owned();
+        let keys = self.store.read(move |db| super::on_target(db, &id)).await?;
+        for key in &keys {
+            if let Some(lock) = self.locked(key).await? {
+                return Err(StateError::blocked(
+                    format!("{} is locked by {}.", shown(key), lock.holder.host),
+                    &["Wait for its run to end, or unlock the unit on its page."],
+                ));
+            }
+        }
+        for key in &keys {
+            self.archive(key).await?;
+        }
+        Ok(())
     }
 
     /// Sends what the store has not confirmed yet; an error means some of it

@@ -13,8 +13,12 @@ mod fleet_plan;
 mod gaps;
 mod health_gating;
 mod local_rollback;
+mod outside;
+mod outside_access;
+mod outside_rollouts;
 mod phased;
 mod reports;
+mod sdk;
 mod secrets;
 #[cfg(unix)]
 mod stacks;

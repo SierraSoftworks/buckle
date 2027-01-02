@@ -116,7 +116,7 @@ but they join by enrolling and are not written here.
 fleet:
   targets:
     home:
-      driver: nomad                                 # nomad, kubernetes or terraform
+      driver: nomad                                 # nomad, kubernetes, terraform or a plugin's
       labels: { site: home }
       served_by: 'plugin.labels.role == "server"'   # which agents may plan and apply here
       needs: [host/nomad]                           # what every unit on it waits for
@@ -132,7 +132,7 @@ fleet:
 
 | Key | Description |
 |---|---|
-| `driver` | **Required.** `nomad`, `kubernetes` or `terraform`. |
+| `driver` | **Required.** `nomad`, `kubernetes`, `terraform`, or one that a [plugin](./plugins.md) brings. |
 | `description` | One line, shown in the UI. |
 | `labels` | Read as `target.labels.*`. A cluster's are seed labels, as an agent's are for a host: operators may add to them in the UI. |
 | `served_by` | **Required**, except on a [scoped target](#scoped-targets). Which agents may plan and apply on the target: a [trust selector](#trust). |
@@ -154,7 +154,7 @@ A cluster says which machines it runs on and whether it can take work. Both are 
 - **Ready** means that its API answers and, for Nomad, that it has a leader and a node that takes
   work. Until then its units wait, and say why. What is being removed does not.
   - After [`agents.disconnect_timeout`](../agent/server.md) the **rollout pauses**, so that no later
-    phase goes ahead. Resuming gives the cluster that long again, and skipping leaves the unit out.
+    phase goes ahead. It goes on by itself once the cluster is ready; skipping leaves the unit out.
     Under `on_failure: continue` the rollout goes on without it instead.
   - The first machines of a **new cluster** join the phase that waits for them when they enrol.
 

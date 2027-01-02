@@ -202,6 +202,9 @@ impl Notifier {
                     let facts = db.hosts().facts_or_null(&h.id)?;
                     let mut s = crate::views::host_summary(&h, &facts, fleet.as_deref());
                     crate::views::detail_summary(db, &h, &facts, fleet.as_deref(), &mut s)?;
+                    if s.is_only_plugin() {
+                        continue;
+                    }
                     if s.kind == TargetKind::Host {
                         checks.push((h.id.clone(), db.health().checks(&h.id, None)?));
                     }

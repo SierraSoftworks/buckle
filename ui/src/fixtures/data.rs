@@ -314,6 +314,7 @@ pub fn hosts(now: DateTime<Utc>) -> Vec<HostSummary> {
                 standing: Default::default(),
                 id: s.id.clone(),
                 kind: Default::default(),
+                no_machine: false,
                 cluster: None,
                 status: if pending {
                     HostStatus::Pending
@@ -791,6 +792,7 @@ pub fn active_rollout(now: DateTime<Utc>) -> RolloutDetail {
             hosts_failed: 1,
             current_phase: Some("home".into()),
             pause_reason: None,
+            until_ready: false,
             end_reason: None,
             waits_for: None,
             superseded_by: None,
@@ -1713,6 +1715,7 @@ fn finished(
                 1
             },
             current_phase: None,
+            until_ready: false,
             pause_reason: match state {
                 RolloutState::RolledBack => {
                     Some("pi-1 failed docker/daemon in canary (max_failures: 0).".into())
@@ -1763,6 +1766,7 @@ fn skipped(id: &str, rev: &str, message: &str, by: &str, at: DateTime<Utc>) -> R
             hosts_failed: 0,
             current_phase: None,
             pause_reason: None,
+            until_ready: false,
             end_reason: Some(format!("superseded by {by}")),
             waits_for: None,
             superseded_by: Some(by.into()),
@@ -2458,6 +2462,7 @@ pub fn clusters(now: DateTime<Utc>) -> Vec<HostSummary> {
                 standing: Default::default(),
                 id: id.into(),
                 kind: buckle_api::TargetKind::Cluster,
+                no_machine: false,
                 cluster: Some(buckle_api::ClusterInfo { spec, declared }),
                 status: HostStatus::Active,
                 connection: Connection::Offline,

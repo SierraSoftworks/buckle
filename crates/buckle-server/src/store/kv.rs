@@ -20,6 +20,9 @@ pub mod keys {
     /// Prefix of each cluster's last executor (the host agent speaking for
     /// it), `<prefix><cluster>`; a pick stays with it while it qualifies.
     pub const EXECUTOR_PREFIX: &str = "executor/";
+    /// Prefix of each removed outside unit whose state is still to be
+    /// archived, `<prefix><target> <unit>`, its value `[target, unit]`.
+    pub const LET_GO_PREFIX: &str = "controller.let_go.";
 }
 
 /// Repository over the `kv` table.

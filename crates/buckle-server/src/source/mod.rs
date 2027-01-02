@@ -9,6 +9,7 @@
 pub mod cache;
 pub mod git;
 pub mod path;
+pub mod schemas;
 pub mod tarball;
 pub mod validate;
 
@@ -105,6 +106,7 @@ impl RevisionBuilder {
         let cache = self.cache.clone();
         let id = commit.id.clone();
         let source = source.to_owned();
+        let schemas = self.store.read(schemas::Known::of).await?;
         let (record, outcome) = blocking("Building a revision", move || {
             let dir = cache.dir(&id);
             if dir != tree {
@@ -131,7 +133,7 @@ impl RevisionBuilder {
                 validated_by: None,
                 workload_count: None,
             };
-            let outcome = validate_tree(&cache, &mut record)?;
+            let outcome = validate_tree(&cache, &mut record, &schemas)?;
             Ok((record, outcome))
         })
         .await?;
@@ -154,6 +156,7 @@ impl RevisionBuilder {
             return Ok(record);
         }
         let cache = self.cache.clone();
+        let schemas = self.store.read(schemas::Known::of).await?;
         let (record, outcome) = blocking("Validating a revision", move || {
             if !cache.dir(&record.id).join("buckle.yaml").is_file() {
                 return Err(buckle_core::error::user(
@@ -161,7 +164,7 @@ impl RevisionBuilder {
                     &["Push a new commit to build the configuration again."],
                 ));
             }
-            let outcome = validate_tree(&cache, &mut record)?;
+            let outcome = validate_tree(&cache, &mut record, &schemas)?;
             Ok((record, outcome))
         })
         .await?;
@@ -191,6 +194,18 @@ impl RevisionBuilder {
             }
         }
         Ok(())
+    }
+
+    /// Validates the branch tip again if it was rejected: a plugin may allow now
+    /// what it did not when the commit came.
+    pub async fn revalidate_tip(&self) -> Result<()> {
+        let Some(tip) = self.tip().await? else {
+            return Ok(());
+        };
+        match self.revalidate(&tip, true).await {
+            Err(e) if !e.is(buckle_core::error::Kind::User) => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Counts the workloads of valid revisions stored before their count
@@ -280,6 +295,7 @@ pub const VALIDATOR: &str = env!("CARGO_PKG_VERSION");
 fn validate_tree(
     cache: &RevisionCache,
     record: &mut RevisionRecord,
+    schemas: &schemas::Known,
 ) -> Result<Option<buckle_core::engine::Revision>> {
     let dir = cache.dir(&record.id);
     record.validated_by = Some(VALIDATOR.to_owned());
@@ -296,7 +312,8 @@ fn validate_tree(
         };
     record.module_count = revision.modules.len() as u32;
     record.workload_count = Some(revision.workloads.len() as u32);
-    let errors = validate::validate(&revision);
+    let mut errors = validate::validate(&revision);
+    errors.extend(schemas::validate(&revision, schemas));
     if !errors.is_empty() {
         record.errors = errors;
         return Ok(None);

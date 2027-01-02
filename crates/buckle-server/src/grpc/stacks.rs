@@ -3,8 +3,8 @@
 //! where no Apply brought one.
 //!
 //! The server takes the lock of a run itself, before it sends the Apply, and
-//! ends it here once the run is over. Terraform is the one driver that needs
-//! any of this so far.
+//! ends it here once the run is over. Terraform needs all of this; a driver
+//! that does not come with Buckle may ask for the state, or the lock alone.
 
 use super::service::{FleetService, internal};
 use crate::identity::Issued;
@@ -15,7 +15,7 @@ use crate::store::NewAudit;
 use crate::workload::takes;
 use buckle_core::engine::{LoadedStack, Revision};
 use buckle_core::error::ErrorReport;
-use buckle_core::model::Driver;
+use buckle_core::model::{Driver, UnitId};
 use buckle_core::secrets::{Fingerprint, SecretStore};
 use buckle_core::selectors::PluginIdentity;
 use buckle_core::{Digest, stacks::of_target};
@@ -69,13 +69,15 @@ impl Served {
     }
 }
 
-/// The stack that `unit` is: only Terraform's units have a state.
-fn stack_of(unit: &str) -> Result<&str, Status> {
+/// The stack that `unit` is, where it is one.
+fn stack_of(unit: &str) -> Option<&str> {
     unit.strip_prefix("terraform/")
         .filter(|name| !name.is_empty())
-        .ok_or_else(|| {
-            Status::failed_precondition(format!("The driver of '{unit}' keeps no state."))
-        })
+}
+
+/// What only Terraform's units have.
+fn not_a_stack(unit: &str, has: &str) -> Status {
+    Status::failed_precondition(format!("The driver of '{unit}' has no {has}."))
 }
 
 /// What a plugin sent of a unit's outputs.
@@ -190,7 +192,7 @@ impl FleetService {
         target: &str,
         revision: &str,
     ) -> Result<Served, Status> {
-        let stack = stack_of(unit)?;
+        let stack = stack_of(unit).ok_or_else(|| not_a_stack(unit, "secrets or identity"))?;
         let (h, asked) = (host.to_owned(), revision.to_owned());
         let (record, stable) = self
             .store
@@ -251,6 +253,36 @@ impl FleetService {
         })
         .await;
         Err(Status::permission_denied(reason))
+    }
+
+    /// The revision at which `host` may work on the state of `unit`, which its
+    /// driver has to keep.
+    async fn stateful(
+        &self,
+        host: &str,
+        unit: &str,
+        target: &str,
+        revision: &str,
+    ) -> Result<Arc<Revision>, Status> {
+        if stack_of(unit).is_some() {
+            let served = self.served(host, unit, target, revision).await?;
+            return Ok(served.revision);
+        }
+        let named = UnitId::known(unit)
+            .ok_or_else(|| Status::not_found(format!("There is no unit '{unit}'.")))?;
+        let h = host.to_owned();
+        let plugin = self.store.read(move |db| db.hosts().get(&h)).await;
+        let plugin = plugin.map_err(internal)?;
+        if !plugin.is_some_and(|plugin| plugin.traits(named.driver).locks()) {
+            return Err(Status::failed_precondition(format!(
+                "The driver of '{unit}' did not say in Register that it keeps state or locks."
+            )));
+        }
+        let revision = self.or_stable(revision.to_owned()).await?;
+        self.entitled_to(host, &revision).await?;
+        self.must_serve(host, target, &revision).await?;
+        let loaded = self.revisions.load(&revision).await;
+        loaded.map_err(|_| Status::not_found("no such revision"))
     }
 
     /// All the secrets that the unit of `asked` uses.
@@ -328,7 +360,7 @@ impl FleetService {
     }
 
     /// What the server encrypts the states of `revision`'s units with.
-    async fn seal(&self, revision: &Revision) -> Result<Seal, Status> {
+    pub(super) async fn seal(&self, revision: &Revision) -> Result<Seal, Status> {
         let name = revision.state_key().map(str::to_owned);
         let names = name.iter().cloned().collect();
         let none = Default::default();
@@ -350,8 +382,8 @@ impl FleetService {
         let host = self.caller(&request).await?;
         let asked = request.into_inner();
         let states = self.states()?;
-        let served = self
-            .served(&host, &asked.unit, &asked.target, &asked.revision)
+        let revision = self
+            .stateful(&host, &asked.unit, &asked.target, &asked.revision)
             .await?;
         let key = key(&asked.unit, &asked.target);
         let Some((version, object)) = states.read(&key).await.map_err(refused)? else {
@@ -360,7 +392,7 @@ impl FleetService {
         let state = match Seal::is_on(&object) {
             false => object,
             true => {
-                let seal = self.seal(&served.revision).await?;
+                let seal = self.seal(&revision).await?;
                 tokio::task::spawn_blocking(move || seal.open(&key, &object))
                     .await
                     .map_err(|e| Status::internal(e.to_string()))?
@@ -380,7 +412,6 @@ impl FleetService {
         let host = self.caller(&request).await?;
         let mut parts = request.into_inner();
         let first = parts.message().await?.unwrap_or_default();
-        let stack = stack_of(&first.unit)?;
         let key = key(&first.unit, &first.target);
         let states = self.states()?;
         let run = first.run;
@@ -391,6 +422,8 @@ impl FleetService {
         let version = match first.what {
             None => return Err(Status::invalid_argument("Say what to keep.")),
             Some(What::Outputs(outputs)) => {
+                let stack = stack_of(&first.unit);
+                let stack = stack.ok_or_else(|| not_a_stack(&first.unit, "outputs"))?;
                 let outputs = published(outputs.outputs)
                     .map_err(|e| Status::invalid_argument(e.description()))?;
                 self.secrets
@@ -466,7 +499,6 @@ impl FleetService {
             return Err(Status::invalid_argument("Name the run."));
         }
         let states = self.states()?;
-        let stack = stack_of(unit)?;
         let key = key(unit, &scope.target);
         let by = Holder {
             host: host.clone(),
@@ -478,10 +510,10 @@ impl FleetService {
                 .await
                 .map_err(refused)?;
         } else if states.held_by(&key, &by).await.is_err() {
-            let served = self
-                .served(&host, unit, &scope.target, &asked.revision)
+            let revision = self
+                .stateful(&host, unit, &scope.target, &asked.revision)
                 .await?;
-            let revision = &served.revision.id.0;
+            let revision = &revision.id.0;
             states
                 .lock(&key, &by, IMPORT, revision, self.now())
                 .await
@@ -495,24 +527,60 @@ impl FleetService {
                 actor: host.clone(),
                 action: "stack.import".into(),
                 outcome: "ok".into(),
-                subject: Some(stack.to_owned()),
-                message: format!("{user} on {host} began to import a state into {stack}"),
+                subject: Some(stack_of(unit).unwrap_or(unit).to_owned()),
+                message: format!("{user} on {host} began to import a state into {unit}"),
                 detail: None,
                 trace_id: None,
             })
             .await;
         }
-        self.events.stack_changed(stack);
+        self.events.stack_changed(&key);
         let version = states.newest(&key).await.map_err(refused)?;
         Ok(Response::new(v3::Held { version }))
     }
 
-    /// The Apply that `run` names is over on `target` (as the controller calls
-    /// it), or was refused: its lock goes back, before anybody hears of it.
-    pub(super) async fn run_over(&self, host: &str, target: &str, run: &str) {
-        let (Some(stack), Some(states)) = (of_target(target), &self.stacks) else {
+    /// What the lock of `unit` on `target` (as the controller calls them) goes
+    /// by, where its driver may have one.
+    async fn lock_key(&self, target: &str, unit: &str) -> Option<String> {
+        if let Some(stack) = of_target(target) {
+            return Some(stack.to_owned());
+        }
+        if target.is_empty() || unit.is_empty() {
+            return None;
+        }
+        let id = target.to_owned();
+        let record = self.store.read(move |db| db.hosts().target(&id)).await;
+        let record = record.ok().flatten()?;
+        match crate::targets::core_kind(&record.cluster?.spec.kind).into() {
+            driver @ Driver::Outside(_) => Some(key(&format!("{driver}/{unit}"), target)),
+            _ => None,
+        }
+    }
+
+    /// A step of the run that holds the lock of `unit`: it has begun.
+    pub(super) async fn run_begins(&self, host: &str, target: &str, unit: &str) {
+        if of_target(target).is_some() {
+            return;
+        }
+        let (Some(key), Some(states)) = (self.lock_key(target, unit).await, &self.stacks) else {
             return;
         };
+        if let Ok(Some(lock)) = states.locked(&key).await
+            && lock.holder.host == host
+            && !lock.begun
+            && let Err(error) = states.begins(&key, &lock.holder).await
+        {
+            tracing::warn!(buckle.unit = %key, %error, "that a run had begun could not be kept");
+        }
+    }
+
+    /// The Apply that `run` names is over, or was refused: its lock goes back,
+    /// before anybody hears of it.
+    pub(super) async fn run_over(&self, host: &str, target: &str, unit: &str, run: &str) {
+        let (Some(stack), Some(states)) = (self.lock_key(target, unit).await, &self.stacks) else {
+            return;
+        };
+        let stack = stack.as_str();
         let by = Holder {
             host: host.to_owned(),
             run: run.to_owned(),
@@ -531,10 +599,11 @@ impl FleetService {
 
     /// The same where the plugin ended before the run did: what had begun
     /// leaves its unit locked until somebody has looked.
-    pub(super) async fn run_cut(&self, host: &str, target: &str, run: &str) {
-        let (Some(stack), Some(states)) = (of_target(target), &self.stacks) else {
+    pub(super) async fn run_cut(&self, host: &str, target: &str, unit: &str, run: &str) {
+        let (Some(stack), Some(states)) = (self.lock_key(target, unit).await, &self.stacks) else {
             return;
         };
+        let stack = stack.as_str();
         let by = Holder {
             host: host.to_owned(),
             run: run.to_owned(),

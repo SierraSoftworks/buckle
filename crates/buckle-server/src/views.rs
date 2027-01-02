@@ -125,6 +125,7 @@ pub fn host_summary(
     HostSummary {
         id: host.id.clone(),
         kind: host.kind,
+        no_machine: host.kind == buckle_api::TargetKind::Host && !host.has_machine(),
         cluster: host.cluster.clone(),
         status: host.status,
         standing: Default::default(),
@@ -268,13 +269,25 @@ pub fn cluster_status(
     }
     let steward = host.steward.clone().or(executor);
     let outdated_agent = outdated_agent(db, host, steward.as_deref(), fleet)?;
+    let away = match (steward.as_deref(), fleet) {
+        (steward, Some(fleet)) => crate::workload::server_of(db, host, steward, &fleet.fleet)?,
+        (Some(id), None) => db.hosts().get(id)?,
+        (None, None) => None,
+    };
+    let offline = |h: &HostRecord| h.connection == buckle_api::Connection::Offline;
+    let away = away.filter(|h| offline(h) || h.status != buckle_api::HostStatus::Active);
     Ok(Some(ClusterStatus {
+        away: away.map(|s| buckle_api::Away {
+            since: offline(&s).then(|| s.last_seen.unwrap_or(s.first_seen)),
+            name: s.id,
+        }),
         outdated_agent,
         executor: steward.clone(),
         steward,
         reachable: host.reachable,
         reachable_error: host.reachable_error.clone(),
         waiting: host.waiting.clone(),
+        needs_someone: host.needs_someone,
         machines: machines(db, host)?,
         watched_at: host.health_at,
         workloads,

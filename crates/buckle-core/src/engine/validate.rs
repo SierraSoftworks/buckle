@@ -320,6 +320,16 @@ pub(super) fn yaml_strings<'a>(value: &'a serde_yaml::Value, out: &mut Vec<&'a s
     }
 }
 
+/// Collects every string in a JSON value, the keys left out.
+pub(super) fn json_strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(s) => out.push(s),
+        serde_json::Value::Array(items) => items.iter().for_each(|v| json_strings(v, out)),
+        serde_json::Value::Object(map) => map.values().for_each(|v| json_strings(v, out)),
+        _ => {}
+    }
+}
+
 /// Every string in `value` as the templater reads it, one per line: what to
 /// search for the names a template may mention. YAML would escape the quotes
 /// in `units['terraform/dns']`.
@@ -984,7 +994,7 @@ pub fn workload_secrets(workload: &super::LoadedWorkload) -> BTreeSet<String> {
 }
 
 /// The declared secrets a cluster target's selected workloads and matching
-/// vars overlays reference, plus the one its `secret://` identity names:
+/// vars overlays reference, plus those of its own `spec`:
 /// what its executor receives with a targeted Assign. `of` is
 /// [`workload_secrets`], or what it said before of the same revision.
 pub fn secret_names_for_cluster(
@@ -1009,6 +1019,10 @@ pub fn secret_names_for_cluster(
         {
             names.extend(secret_references(&template_text(value)));
         }
+    }
+    let declared = revision.fleet.fleet.clusters.get(&ctx.host.id);
+    if let Some(spec) = declared.and_then(|target| target.spec.as_ref()) {
+        names.extend(secret_references(&template_text(spec)));
     }
     names.extend(identity.map(str::to_owned));
     names.retain(|n| revision.fleet.secrets.contains_key(n));

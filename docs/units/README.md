@@ -34,6 +34,7 @@ name everywhere.
 | `host` | the hosts an agent runs on | [tasks, handlers and actions](./host.md) |
 | `nomad`, `kubernetes` | the clusters in [`fleet.targets`](./fleet.md#targets) | [the resources to register](./clusters.md) |
 | `terraform` | the `terraform` targets in `fleet.targets` | [the process OpenTofu runs in](./terraform.md) |
+| a [plugin's](./plugins.md) | the targets in `fleet.targets` that name it | the plugin's own |
 
 The unit's own files sit beside its `unit.yaml`, in any folders below it. Folders
 that start with `.` and a folder called `_shared/` are not units; `terraform/_shared/` holds the
@@ -75,7 +76,7 @@ names the file and the key.
 | `parallel` | How many targets running the unit a rollout changes at once, across phases: a count or a percentage of them. Absent: only the phase's `parallel` applies. Not for `terraform`. |
 | `max_failures` | Failed targets (a count or a percentage of those running the unit) a rollout tolerates before it starts no others and blocks what needs the unit. Default `0`. Not for `terraform`. |
 | `bake` | How long a rollout watches a target whose run changed the unit, holding its `parallel` slot and what `needs` it ([Bake and promote](../operations/rollouts.md#_4-bake-and-promote)). Absent: until one passing reading. |
-| `health` | [Checks](./health.md) beside the driver's own. |
+| `health` | [Checks](./health.md) beside the driver's own. Not for units of a [plugin](./plugins.md). |
 | `removal` | What becomes of what the unit made once it leaves the repository or stops selecting a target: `remove`, `keep` or `purge` ([below](#removal)). |
 | `drift.every` | How often the unit is compared with what exists, at least `1m`. A `terraform` unit is by itself (default `24h`). The others are as often as their target is, so this can only make it sooner, and for the whole target: a host by its agent's `drift.interval`, a cluster by its `watch.drift`. |
 | `drift.approval` | When [drift](#drift) is put back without asking: `required` (the default, never), `if_destructive` or `auto`. |
@@ -123,11 +124,11 @@ A target can have `needs` too: every unit on it waits for those
 
 ## Removal
 
-| `removal` | `host` | `nomad`, `kubernetes` | `terraform` |
-|---|---|---|---|
-| `remove` | undoes what each task made (default) | stops what runs and keeps its data (default) | refused, as it does not say what becomes of the resources |
-| `keep` | leaves everything | leaves everything | leaves the resources and archives the state (default) |
-| `purge` | refused, as a task has no data of its own | removes the data too | destroys the resources, once approved |
+| `removal` | `host` | `nomad`, `kubernetes` | `terraform` | a [plugin's](./plugins.md) |
+|---|---|---|---|---|
+| `remove` | undoes what each task made (default) | stops what runs and keeps its data (default) | refused, as it does not say what becomes of the resources | the plugin removes what it made (default) |
+| `keep` | leaves everything | leaves everything | leaves the resources and archives the state (default) | leaves everything, without asking the plugin |
+| `purge` | refused, as a task has no data of its own | removes the data too | destroys the resources, once approved | refused |
 
 Removals are listed in every plan. A unit whose `when` cannot be decided (it reads a fact that has
 never been collected) is left alone, never treated as unselected.

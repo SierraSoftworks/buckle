@@ -55,6 +55,13 @@ pub fn apply_fleet(fleet: &mut Fleet, event: &LiveEvent) {
                 fleet.counts.clusters = fleet.clusters.len() as u32;
             }
         }
+        LiveEvent::HostChanged { host } if host.is_only_plugin() => {
+            fleet.hosts.retain(|h| h.id != host.id);
+            if apply_hosts(&mut fleet.plugins, event) {
+                fleet.counts = recount(&fleet.hosts);
+                fleet.counts.clusters = fleet.clusters.len() as u32;
+            }
+        }
         LiveEvent::HostChanged { .. } => {
             fleet.clusters.retain(|c| c.id != event_host_id(event));
             if apply_hosts(&mut fleet.hosts, event) {
@@ -404,6 +411,7 @@ mod tests {
             standing: Default::default(),
             id: id.into(),
             kind: Default::default(),
+            no_machine: false,
             cluster: None,
             status: HostStatus::Active,
             connection: Connection::Online,
@@ -447,6 +455,7 @@ mod tests {
             hosts_failed: 0,
             current_phase: None,
             pause_reason: None,
+            until_ready: false,
             end_reason: None,
             waits_for: None,
             superseded_by: None,
@@ -525,6 +534,7 @@ mod tests {
             ],
             clusters: vec![],
             stacks: vec![],
+            plugins: Vec::new(),
             stable_revision: None,
             active_rollout: None,
             counts: FleetCounts::default(),
@@ -562,6 +572,7 @@ mod tests {
             hosts: vec![],
             clusters: vec![],
             stacks: vec![],
+            plugins: Vec::new(),
             stable_revision: None,
             active_rollout: None,
             counts: FleetCounts::default(),
@@ -652,6 +663,7 @@ mod tests {
                     hosts: vec![],
                     clusters: vec![],
                     stacks: vec![],
+                    plugins: Vec::new(),
                     stable_revision: None,
                     active_rollout: None,
                     counts: FleetCounts::default(),

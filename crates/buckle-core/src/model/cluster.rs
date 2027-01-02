@@ -3,18 +3,20 @@
 //! executor, a host agent matching `executors`, with a credential Buckle
 //! issues for the occasion.
 
-use super::Need;
+use super::{Need, Outside};
 use crate::Filter;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 /// The scheduler a cluster target speaks to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ClusterKind {
     Nomad,
     Kubernetes,
+    /// A system that only its plugin knows.
+    Outside(Outside),
 }
+by_name!(ClusterKind);
 
 impl ClusterKind {
     /// The name as written in `buckle.yaml` and reported by the API.
@@ -22,6 +24,7 @@ impl ClusterKind {
         match self {
             ClusterKind::Nomad => "nomad",
             ClusterKind::Kubernetes => "kubernetes",
+            ClusterKind::Outside(driver) => driver.as_str(),
         }
     }
 }
@@ -37,10 +40,13 @@ impl std::str::FromStr for ClusterKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "nomad" => Ok(ClusterKind::Nomad),
-            "kubernetes" | "k8s" => Ok(ClusterKind::Kubernetes),
-            other => Err(format!(
-                "'{other}' is not a cluster kind; expected nomad or kubernetes"
-            )),
+            "kubernetes" => Ok(ClusterKind::Kubernetes),
+            other => match other.parse::<super::Driver>()?.cluster() {
+                Some(kind) => Ok(kind),
+                None => Err(format!(
+                    "'{other}' has no targets that take each unit by itself"
+                )),
+            },
         }
     }
 }
@@ -195,8 +201,8 @@ impl Bounds {
     }
 }
 
-/// A cluster target: an entry of `fleet.targets` whose driver is `nomad` or
-/// `kubernetes`. Clusters Buckle did not build may also be added through
+/// A cluster target: an entry of `fleet.targets` whose driver is `nomad`,
+/// `kubernetes` or one that a plugin brings. Clusters Buckle did not build may also be added through
 /// `POST /api/v1/targets`; where both exist the repository wins on the
 /// fields it sets.
 #[derive(Debug, Clone)]
@@ -235,6 +241,8 @@ pub struct ClusterDecl {
     /// that disrupts the node's work: take it out of scheduling first, and
     /// hand it back once the host is healthy. Absent: nothing (`never`).
     pub maintenance: Option<NodeMaintenance>,
+    /// The `spec` of an outside driver's target, as written.
+    pub spec: Option<serde_json::Value>,
 }
 
 /// `maintenance` on a cluster: whether a rollout drains a host's node
@@ -533,7 +541,12 @@ mod tests {
     #[rstest]
     #[case::unknown_key("{ driver: nomad, token: abc }", "unknown field")]
     #[case::unknown_spec_key("{ driver: nomad, spec: { nodes: 'true' } }", "unknown field")]
-    #[case::unknown_driver("{ driver: swarm }", "'swarm' is not a driver")]
+    #[case::unknown_driver("{ driver: swarm }", "set `served_by` to the plugin")]
+    #[case::bad_driver("{ driver: Swarm_1 }", "cannot name a driver")]
+    #[case::hosts_of_an_outside_driver(
+        "{ driver: swarm, served_by: 'true', hosts: 'true' }",
+        "has no use for"
+    )]
     #[case::a_host("{ driver: host }", "hosts join by enrolling")]
     #[case::hosts_of_terraform("{ driver: terraform, hosts: 'true' }", "no machines of its own")]
     #[case::unknown_policy(

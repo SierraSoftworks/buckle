@@ -1,7 +1,7 @@
 //! The server's end: the plugin protocol in front of a [`Backend`].
 
 use super::convert::{self, Assigned};
-use super::{LOCK, Names, UNLOCK};
+use super::{LOCK, Names, UNLOCK, locked};
 use crate::{TOKEN_METADATA_KEY, v1, v3};
 use futures::{Stream, StreamExt};
 use prost::Message;
@@ -50,6 +50,22 @@ pub trait Backend: Clone + Send + Sync + 'static {
         request: Request<v1::NodeOperationRequest>,
     ) -> Result<Response<v1::NodeOperationResult>, Status>;
 
+    /// Puts what a driver of somebody else's says in `steps` into the JSON that
+    /// the built-in ones send.
+    async fn explained(&self, request: Request<v3::FromPlugin>) -> v3::FromPlugin {
+        request.into_inner()
+    }
+
+    /// What the server answers itself, in which case the plugin is not asked.
+    async fn answered(&self, _request: Request<v3::ToPlugin>) -> Option<v3::FromPlugin> {
+        None
+    }
+
+    /// What a plugin is given of its target and a unit on it.
+    async fn rendered(&self, _request: Request<v3::Ref>) -> Result<v3::RenderedUnit, Status> {
+        Err(Status::unimplemented("This server renders nothing."))
+    }
+
     /// The newest state of the unit that the request names.
     async fn state(&self, request: Request<v3::Ref>) -> Result<Response<Boxed<v3::Chunk>>, Status>;
 
@@ -65,6 +81,24 @@ pub trait Backend: Clone + Send + Sync + 'static {
         request: Request<v3::Ask>,
         release: bool,
     ) -> Result<Response<v3::Held>, Status>;
+}
+
+/// How much of an answer one message holds.
+const PART: usize = 256 * 1024;
+
+/// An answer that is at hand as a whole.
+fn in_parts(data: Vec<u8>) -> Boxed<v3::Chunk> {
+    let total = data.len() as u64;
+    let parts: Vec<_> = data.chunks(PART).map(<[u8]>::to_vec).collect();
+    let first = parts.is_empty().then(Vec::new);
+    let parts = first.into_iter().chain(parts).enumerate();
+    Box::pin(futures::stream::iter(parts.map(move |(i, data)| {
+        Ok(v3::Chunk {
+            data,
+            total: if i == 0 { total } else { 0 },
+            ..Default::default()
+        })
+    })))
 }
 
 /// Serves plugins.
@@ -131,10 +165,27 @@ impl<B: Backend> v3::plugins_server::Plugins for Bridge<B> {
             like: asking.clone(),
             answers,
         };
+        let (own, owned) = mpsc::unbounded_channel();
+        let (server, whom) = (self.0.clone(), asking.clone());
+        // It ends with the plugin's messages.
+        let inbound = futures::stream::select(
+            inbound
+                .map(Some)
+                .chain(futures::stream::once(async { None })),
+            UnboundedReceiverStream::new(owned).map(|message| Some(Ok(message))),
+        )
+        .take_while(|message| futures::future::ready(message.is_some()))
+        .filter_map(futures::future::ready);
         let incoming = {
             let names = names.clone();
+            let (backend, like) = (self.0.clone(), asking.clone());
             futures::stream::iter(hello.into_iter().map(Ok)).chain(
                 inbound
+                    .then(move |message| {
+                        let backend = backend.clone();
+                        let message = message.map(|message| self::request(&locked(&like), message));
+                        async move { Ok(backend.explained(message?).await) }
+                    })
                     .map(move |message| match message {
                         Err(status) => vec![Err(status)],
                         Ok(v3::FromPlugin {
@@ -180,7 +231,19 @@ impl<B: Backend> v3::plugins_server::Plugins for Bridge<B> {
                     }) => Some(Err(refusal(r))),
                     Ok(message) => assigned.carry(&names, message).map(Ok),
                 };
-                async move { message }
+                let (server, own) = (server.clone(), own.clone());
+                let whom = self::request(&locked(&whom), ());
+                async move {
+                    let message = match message? {
+                        Ok(message) => message,
+                        refused => return Some(refused),
+                    };
+                    let asked = self::request(&whom, message.clone());
+                    match server.answered(asked).await {
+                        Some(answer) => own.send(answer).err().map(|_| Ok(message)),
+                        None => Some(Ok(message)),
+                    }
+                }
             });
         let ended = Arc::new(tokio::sync::Notify::new());
         let end = ended.clone();
@@ -214,6 +277,10 @@ impl<B: Backend> v3::plugins_server::Plugins for Bridge<B> {
         match reference.what {
             None => Err(Status::invalid_argument("Say what to read.")),
             Some(v3::r#ref::What::State(_)) => self.0.state(request).await,
+            Some(v3::r#ref::What::Rendered(_)) => {
+                let data = self.0.rendered(request).await?.encode_to_vec();
+                Ok(Response::new(in_parts(data)))
+            }
             Some(v3::r#ref::What::Files(_)) => {
                 let ask = self::request(&request, v1::FetchRevisionRequest { revision });
                 let chunks = self.0.revision(ask).await?.into_inner();
@@ -239,12 +306,7 @@ impl<B: Backend> v3::plugins_server::Plugins for Bridge<B> {
                 );
                 let bundle = self.0.secrets(ask).await?.into_inner();
                 let data = convert::secrets(bundle).encode_to_vec();
-                let chunk = v3::Chunk {
-                    total: data.len() as u64,
-                    data,
-                    ..Default::default()
-                };
-                Ok(Response::new(Box::pin(futures::stream::iter([Ok(chunk)]))))
+                Ok(Response::new(in_parts(data)))
             }
         }
     }

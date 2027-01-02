@@ -25,7 +25,7 @@ use buckle_api::{
     HostSummary, JoinOptions, JoinRequest, JoinTicket, Me, Overview, Page, PlacementList,
     PlanGroup, Plugin, RejectRequest, RevisionSummary, RolloutDetail, RolloutRuns, RolloutSummary,
     RunReport, RunSummary, StackDetail, StackList, StartActionRollout, StartRollout, State,
-    UnitDetail, UnitList, UnlockStack, UpgradeRequest,
+    UnitDetail, UnitList, UnlockStack, UnlockUnit, UpgradeRequest,
 };
 use gloo_net::http::{Request, RequestBuilder, Response};
 use serde::Serialize;
@@ -581,6 +581,23 @@ pub async fn unlock_stack(name: &str, reason: String) -> Result<StackDetail, Api
         Method::Post,
         &format!("/stacks/{}/unlock", enc(name)),
         Some(&UnlockStack {
+            reason,
+            confirm: name.to_owned(),
+        }),
+    )
+    .await
+}
+
+/// Takes the lock of `unit` on `target` away from the run that holds it;
+/// `reason` goes into the audit log.
+pub async fn unlock_unit(unit: &str, target: &str, reason: String) -> Result<UnitDetail, ApiError> {
+    demo!(demo_store::unlock_unit(unit, target, &reason));
+    let (driver, name) = unit.split_once('/').unwrap_or(("", unit));
+    write(
+        Method::Post,
+        &format!("/units/{}/{}/unlock", enc(driver), enc(name)),
+        Some(&UnlockUnit {
+            target: target.to_owned(),
             reason,
             confirm: name.to_owned(),
         }),

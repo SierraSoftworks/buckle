@@ -45,6 +45,7 @@ const sections = {
             { link: "/units/host.md" },
             { link: "/units/clusters.md" },
             { link: "/units/terraform.md" },
+            { link: "/units/plugins.md" },
             { link: "/units/expressions.md" },
             { link: "/units/secrets.md" },
             { link: "/units/health.md" },

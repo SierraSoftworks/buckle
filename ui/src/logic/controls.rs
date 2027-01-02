@@ -121,6 +121,8 @@ pub struct Standing {
     /// There is nothing to roll back to: an action, a repair, or a
     /// rollout of the revision the fleet was already on.
     pub no_rollback: bool,
+    /// It goes on by itself, unless it is paused.
+    pub until_ready: bool,
 }
 
 /// What an operator can decide for a rollout in `state`, with `approve` the
@@ -134,6 +136,7 @@ pub fn decisions(state: RolloutState, approve: Option<&str>, hosts: Standing) ->
     let failed = hosts.failed > 0;
     let hold: &[Decision] = match state {
         RolloutState::Paused if failed => &[Decision::Retry, Decision::SkipPhase],
+        RolloutState::Paused if hosts.until_ready => &[Decision::Resume, Decision::Pause],
         RolloutState::Paused => &[Decision::Resume],
         RolloutState::RollingBack => &[],
         _ if failed => &[Decision::Pause, Decision::Retry],
@@ -421,6 +424,15 @@ mod tests {
         // Approving does not take pausing away.
         assert!(menu(RolloutState::Rolling, Some("web")).contains(&Pause));
         assert!(menu(RolloutState::Paused, Some("web")).contains(&Resume));
+        // One that would go on by itself can be kept from it.
+        let stopped = Standing {
+            until_ready: true,
+            ..Default::default()
+        };
+        let stopped = decisions(RolloutState::Paused, None, stopped).unwrap();
+        assert_eq!(stopped.primary, Resume);
+        assert!(stopped.menu.contains(&Pause));
+        assert!(!menu(RolloutState::Paused, None).contains(&Pause));
     }
 
     #[test]

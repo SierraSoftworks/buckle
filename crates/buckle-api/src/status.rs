@@ -129,6 +129,18 @@ pub fn count(n: u32, one: &str, many: &str) -> String {
     }
 }
 
+/// How it is said that `who`, which serves a target, is away: `since` then, or
+/// connected and not active.
+pub fn away(who: &str, since: Option<DateTime<Utc>>) -> String {
+    match since {
+        Some(since) => format!(
+            "{who} is offline since {}",
+            since.format("%Y-%m-%d %H:%M UTC")
+        ),
+        None => format!("{who} is paused, or waits for approval"),
+    }
+}
+
 /// The first of `said` that says something.
 fn first_said<'a>(said: impl IntoIterator<Item = Option<&'a str>>) -> Option<&'a str> {
     said.into_iter().flatten().find(|s| !s.trim().is_empty())
@@ -274,7 +286,7 @@ impl Stands for RolloutHost {
                     return say(w.reason.clone());
                 }
                 if self.kind != TargetKind::Host && self.executor.is_none() {
-                    return say(error.unwrap_or_else(|| "No agent serves it yet".into()));
+                    return say(error.unwrap_or_else(|| "Nobody serves its target now".into()));
                 }
                 say(match (self.state, self.changes()) {
                     (S::Planned, None) => "Planned".into(),
@@ -500,15 +512,39 @@ impl Stands for HostSummary {
                 format!("Upgrade {agent}, the agent that serves it"),
             );
         }
+        // Nobody looks at it: what it said last says nothing about now.
+        if let Some(c) = cluster
+            && let Some(gone_one) = &c.away
+        {
+            let long = |since| Utc::now() - since > Duration::seconds(OFFLINE_ATTENTION);
+            let gone = gone_one.since.is_none_or(long);
+            let state = match gone {
+                true => State::NeedsYou,
+                false => State::Waiting,
+            };
+            return Status::new(state, away(&gone_one.name, gone_one.since));
+        }
         if let Some(c) = cluster.filter(|c| c.reachable == Some(false)) {
             let why = first_said([c.reachable_error.as_deref()]);
             return Status::new(State::Failed, why.unwrap_or("Cannot be reached"));
         }
-        if let Some(why) = cluster.and_then(|c| c.waiting.as_deref()) {
-            return Status::new(State::Waiting, why);
+        if let Some(c) = cluster
+            && let Some(why) = c.waiting.as_deref()
+        {
+            let state = match c.needs_someone {
+                true => State::NeedsYou,
+                false => State::Waiting,
+            };
+            return Status::new(state, why);
         }
         if cluster.is_some_and(|c| c.workloads > 0 && c.executor.is_none()) {
-            return Status::new(State::NeedsYou, "No agent serves it");
+            let why = match self.cluster.as_ref().map(|c| &c.spec.kind) {
+                Some(crate::ClusterKind::Outside(driver)) => format!(
+                    "No connected plugin has the driver `{driver}` and is selected by its `served_by`"
+                ),
+                _ => "No agent serves it".to_owned(),
+            };
+            return Status::new(State::NeedsYou, why);
         }
         if let Some(failing) = failing("Health checks failing") {
             let also = match self.drifted {
@@ -744,7 +780,7 @@ mod tests {
     )]
     #[case::no_steward(
         json!({"kind": "workload", "workload": "loki"}),
-        State::Waiting, "No agent serves it yet"
+        State::Waiting, "Nobody serves its target now"
     )]
     #[case::no_steward_since(
         json!({"kind": "workload", "workload": "loki", "error": "pi-1 went away"}),
@@ -847,6 +883,16 @@ mod tests {
     #[case::unreachable(
         json!({"kind": "cluster", "cluster_status": {"reachable": false}}),
         State::Failed, "Cannot be reached"
+    )]
+    #[case::its_plugin_is_away(
+        json!({"kind": "cluster", "cluster_status": {"steward": "notes-1", "workloads": 1,
+            "reachable": false, "reachable_error": "an error of before",
+            "away": {"name": "notes-1", "since": "2027-01-01T00:00:00Z"}}}),
+        State::NeedsYou, "notes-1 is offline since 2027-01-01 00:00 UTC"
+    )]
+    #[case::its_plugin_is_paused(
+        json!({"kind": "cluster", "cluster_status": {"workloads": 1, "away": {"name": "notes-1"}}}),
+        State::NeedsYou, "notes-1 is paused, or waits for approval"
     )]
     fn a_target_says_the_most_pressing_thing(
         #[case] with: Value,

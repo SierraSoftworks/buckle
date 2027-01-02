@@ -398,6 +398,7 @@ mod tests {
             standing: Default::default(),
             id: "pi-1".into(),
             kind: Default::default(),
+            no_machine: false,
             cluster: None,
             status: HostStatus::Active,
             connection,

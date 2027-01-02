@@ -619,7 +619,12 @@ fn plugin_row(p: &Plugin, clusters: &[String], now: DateTime<Utc>) -> Html {
     html! {
         <tr key={p.name.clone()} data-plugin={p.name.clone()} data-state={slug(p.status.state)}>
             <td>
-                <span class="mono strong">{ p.name.clone() }</span>
+                // One that nothing asked for has no record, so no page.
+                if p.machine || p.serves.is_empty() && p.status.state == State::Waiting {
+                    <span class="mono strong">{ p.name.clone() }</span>
+                } else {
+                    <RouteLink to={Route::target(&p.name)} classes="mono strong">{ p.name.clone() }</RouteLink>
+                }
                 if let Some(v) = &p.version { <span class="cell-sub nowrap">{ v.clone() }</span> }
             </td>
             <td class="cell-state"><StatusLine of={p.status.clone()} /></td>

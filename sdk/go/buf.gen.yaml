@@ -1,0 +1,16 @@
+version: v2
+inputs:
+  - directory: ../../crates/buckle-proto/proto
+    paths: [../../crates/buckle-proto/proto/buckle/v3]
+managed:
+  enabled: true
+  override:
+    - file_option: go_package
+      value: github.com/SierraSoftworks/buckle/sdk/go/pluginpb
+plugins:
+  - local: [go, run, google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12]
+    out: pluginpb
+    opt: module=github.com/SierraSoftworks/buckle/sdk/go/pluginpb
+  - local: [go, run, google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2]
+    out: pluginpb
+    opt: module=github.com/SierraSoftworks/buckle/sdk/go/pluginpb

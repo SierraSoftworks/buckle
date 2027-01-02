@@ -1,9 +1,9 @@
 //! One unit by itself: what the repository says of it, and who needs it.
 
 use crate::store::{Db, PlacementQuery};
-use buckle_api::{UnitDetail, UnitState};
+use buckle_api::{Connection, UnitDetail, UnitLock, UnitState};
 use buckle_core::engine::Revision;
-use buckle_core::model::{Driver, Need, UnitId};
+use buckle_core::model::{Driver, Need, UnitId, WorkloadRemoval};
 use std::collections::BTreeSet;
 
 /// The unit `id`, by the reference revision and where it is now; `None` when
@@ -32,6 +32,14 @@ pub fn detail(
         detail.targets = placed.targets;
         detail.counts = placed.counts;
     }
+    if let Driver::Outside(_) = id.driver {
+        for (target, lock) in crate::stacks::of_unit(db, &detail.unit)? {
+            let holder = db.hosts().get(&lock.holder.host)?;
+            let online = holder.is_some_and(|h| h.connection == Connection::Online);
+            let lock = super::stacks::shown_lock(lock, online);
+            detail.locks.push(UnitLock { target, lock });
+        }
+    }
     Ok(Some(detail))
 }
 
@@ -48,7 +56,7 @@ fn of(revision: &Revision, id: &UnitId) -> Option<UnitDetail> {
                 ..Default::default()
             }
         }
-        Driver::Nomad | Driver::Kubernetes => {
+        Driver::Nomad | Driver::Kubernetes | Driver::Outside(_) => {
             let unit = revision.workload(&id.id)?;
             if Some(unit.config.kind) != id.driver.cluster() {
                 return None;
@@ -58,7 +66,10 @@ fn of(revision: &Revision, id: &UnitId) -> Option<UnitDetail> {
                 description: unit.config.description.clone(),
                 needs: texts(&unit.needs()),
                 manages: once(resources.map(|r| r.kind.as_str().to_owned())),
-                removal: Some(lower(&unit.config.removal)),
+                removal: Some(match (id.driver, unit.config.removal) {
+                    (Driver::Outside(_), WorkloadRemoval::Stop) => "remove".to_owned(),
+                    (_, removal) => lower(&removal),
+                }),
                 actions: crate::actions::of_workload(unit),
                 ..Default::default()
             }

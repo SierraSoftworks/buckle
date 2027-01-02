@@ -42,14 +42,18 @@ pub fn api_kind(kind: buckle_core::model::ClusterKind) -> buckle_api::ClusterKin
     match kind {
         buckle_core::model::ClusterKind::Nomad => buckle_api::ClusterKind::Nomad,
         buckle_core::model::ClusterKind::Kubernetes => buckle_api::ClusterKind::Kubernetes,
+        buckle_core::model::ClusterKind::Outside(driver) => {
+            buckle_api::ClusterKind::Outside(driver.as_str().to_owned())
+        }
     }
 }
 
-pub fn core_kind(kind: buckle_api::ClusterKind) -> buckle_core::model::ClusterKind {
-    match kind {
-        buckle_api::ClusterKind::Nomad => buckle_core::model::ClusterKind::Nomad,
-        buckle_api::ClusterKind::Kubernetes => buckle_core::model::ClusterKind::Kubernetes,
-    }
+/// Only a name that the repository could hold is stored, so the other way
+/// round nothing is refused.
+pub fn core_kind(kind: &buckle_api::ClusterKind) -> buckle_core::model::ClusterKind {
+    kind.as_str()
+        .parse()
+        .unwrap_or(buckle_core::model::ClusterKind::Nomad)
 }
 
 /// Why a cluster spec cannot be accepted, as the operator should read it.

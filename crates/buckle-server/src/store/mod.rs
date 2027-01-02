@@ -34,7 +34,7 @@ pub use changes::{ChangeFeed, Changed};
 pub use drift::Drift;
 pub use health::{HEALTH_EPOCHS, HEALTH_RETENTION, HealthEventRecord, HealthEvents};
 pub(crate) use hosts::status_str as hosts_status_str;
-pub use hosts::{HostRecord, Hosts, NewCluster, NewHost, WORKLOAD_IDENTITY};
+pub use hosts::{Answer, HostRecord, Hosts, NewCluster, NewHost, WORKLOAD_IDENTITY};
 pub use kv::Kv;
 pub use notifications::Notifications;
 pub use paused::PausedUnits;

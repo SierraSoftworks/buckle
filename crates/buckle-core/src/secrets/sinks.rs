@@ -209,6 +209,15 @@ impl TransportSink {
     pub fn key_bytes(&self, key: &InstallKey) -> Vec<u8> {
         key.bytes(self.witness()).to_vec()
     }
+
+    /// `text` for the wire: a plugin that is not part of Buckle is given what
+    /// it applies with the values in it.
+    pub fn rendered(&self, text: Rendered) -> String {
+        match text {
+            Rendered::Plain(text) => text,
+            Rendered::Sensitive(text) => text.expose(self.witness()).clone(),
+        }
+    }
 }
 
 /// Sends values to a remote API that stores them (a Nomad variable, a

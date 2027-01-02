@@ -6,8 +6,27 @@
 //! [`filt_rs::Filter`]s; string fields that may contain `{{ }}` are kept as raw
 //! strings and rendered by the engine with the host's context.
 
+/// Written and read as its name.
+macro_rules! by_name {
+    ($ty:ty) => {
+        impl serde::Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                String::deserialize(d)?
+                    .parse()
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
 mod action_decl;
 mod cluster;
+mod outside;
 mod schedule;
 mod stack;
 mod target;
@@ -20,6 +39,7 @@ pub use cluster::{
     Bounds, ClusterDecl, ClusterIdentity, ClusterKind, ClusterPool, ClusterScope, ClusterWatch,
     DrainPolicy, NodeMaintenance, PoolChoice, yaml_scalar_text,
 };
+pub use outside::Outside;
 pub use schedule::{Parsed as ParsedSchedule, ScheduleApproval, ScheduleDecl};
 pub use stack::{
     RunnerDecl, StackApproval, StackConfig, StackIdentity, StackRemoval, StackTimeouts, StackWatch,
@@ -101,7 +121,19 @@ impl FleetConfig {
             let key = text
                 .split_once("unknown field `")
                 .and_then(|(_, rest)| rest.split('`').next());
-            match key.and_then(|k| Some((k, target::moved_key(k)?))) {
+            let driver = |key: &str| {
+                let targets = read.as_ref().ok()?.get("fleet")?.get("targets")?;
+                let mut holding = targets
+                    .as_mapping()?
+                    .values()
+                    .filter(|t| t.get(key).is_some());
+                match (holding.next(), holding.next()) {
+                    (Some(target), None) => target.get("driver")?.as_str(),
+                    _ => None,
+                }
+            };
+            let moved = |k: &str| target::moved_target_key(k, driver(k));
+            match key.and_then(|k| Some((k, moved(k)?))) {
                 Some((key, now)) => invalid(&format!("{text}; `{key}` {now}")),
                 None => invalid(&text),
             }
@@ -831,6 +863,18 @@ mod tests {
     #[case::an_old_key(
         "fleet:\n  clusters: {}\n",
         "`clusters` is now part of `fleet.targets`"
+    )]
+    #[case::a_cluster_key_beside_the_driver(
+        "fleet:\n  targets:\n    a: { driver: nomad, watch: { drift: 5m } }\n",
+        "`watch` goes under `spec`"
+    )]
+    #[case::a_cluster_key_on_a_plugins_target(
+        "fleet:\n  targets:\n    a: { driver: sprinkler, watch: { drift: 5m } }\n",
+        "a unit's `drift.every`"
+    )]
+    #[case::a_terraform_key_on_a_plugins_target(
+        "fleet:\n  targets:\n    a: { driver: sprinkler, env: { A: b } }\n",
+        "`env` is only for `terraform` targets"
     )]
     fn what_is_wrong_with_the_fleet_is_named(#[case] yaml: &str, #[case] says: &str) {
         let err = FleetConfig::parse(&format!("version: 3\n{yaml}")).unwrap_err();

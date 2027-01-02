@@ -311,7 +311,7 @@ impl Waiting {
     pub fn describe(&self) -> String {
         match self {
             Waiting::Held { reason, .. } => reason.clone(),
-            Waiting::Executor => "No agent serves it yet".into(),
+            Waiting::Executor => "Nobody serves it now".into(),
         }
     }
 

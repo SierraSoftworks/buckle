@@ -331,9 +331,20 @@ impl Controller {
     }
 
     /// Whether row `hi`'s health before its run says anything: not for a
-    /// stack that is not there yet, or is on its way out.
+    /// stack that is not there yet, or is on its way out, nor for a plugin's
+    /// unit that was never applied there. A plugin finds such a unit only by
+    /// what it was applied with, and where the target had another driver
+    /// before, the check would be asked of that one.
     pub(super) fn has_baseline(&self, ri: usize, hi: usize) -> bool {
-        let r = &self.live[ri].hosts[hi].runtime;
+        let live = &self.live[ri];
+        let row = &live.hosts[hi];
+        let r = &row.runtime;
+        let declared = live.revision.fleet.fleet.clusters.get(&row.host);
+        let outside = declared.is_some_and(|t| matches!(t.kind.into(), Driver::Outside(_)));
+        if r.kind == TargetKind::Workload && !r.removal && outside {
+            let unit = self.unit_path(r.kind, &row.host, &row.workload);
+            return self.applied.get(&row.host, &unit).is_some();
+        }
         r.stack.as_ref().is_none_or(|s| !s.first && !r.removal)
     }
 
@@ -353,12 +364,64 @@ impl Controller {
             .filter(|applied| !applied.inputs.is_empty())
     }
 
-    /// Row `hi` applied: a stack that was removed is there no more.
-    pub(super) fn stack_applied(&mut self, ri: usize, hi: usize) {
+    /// Row `hi` applied: what was removed is there no more.
+    pub(super) fn removal_applied(&mut self, ri: usize, hi: usize) {
         let row = &self.live[ri].hosts[hi];
-        if row.runtime.kind == TargetKind::Stack && row.runtime.removal {
-            self.destroyed.push(row.host.clone());
+        if !row.runtime.removal {
+            return;
         }
+        if row.runtime.kind == TargetKind::Stack {
+            self.destroyed.push(row.host.clone());
+        } else if self.row_lock(row).is_some() {
+            let unit = (row.host.clone(), row.workload.clone());
+            self.let_go_dirty.push(unit.clone());
+            self.let_go.push(unit);
+        }
+    }
+
+    /// Archives the states of outside units that were removed, so that one
+    /// that comes back does not start from what is there no more.
+    pub(super) async fn archive_removed(&mut self) {
+        let Some(states) = self.states.clone() else {
+            for (target, unit) in std::mem::take(&mut self.let_go) {
+                self.kept_let_go(&target, &unit);
+            }
+            return;
+        };
+        for (target, unit) in std::mem::take(&mut self.let_go) {
+            let path = self.unit_path(TargetKind::Workload, &target, &unit);
+            let back = self.live.iter().filter(|l| l.record.is_active()).any(|l| {
+                let of = |h: &&RolloutHostRecord| h.host == target && h.workload == unit;
+                l.hosts.iter().filter(of).any(|h| !h.runtime.removal)
+            });
+            let Some(key) = self.lock_key(&target, &unit) else {
+                self.kept_let_go(&target, &unit);
+                continue;
+            };
+            if back || self.applied.get(&target, &path).is_some() {
+                self.kept_let_go(&target, &unit);
+                continue;
+            }
+            let archived = match states.locked(&key).await {
+                Ok(None) => states.archive(&key).await.map(|()| true),
+                Ok(Some(_)) => Ok(false),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = &archived {
+                tracing::warn!(buckle.target = %target, unit = %path, %error, "the state of a removed unit could not be archived; it is tried again later");
+            }
+            match archived {
+                Ok(true) => self.kept_let_go(&target, &unit),
+                _ => self.let_go.push((target, unit)),
+            }
+        }
+    }
+
+    /// `unit` on `target` is no longer to be let go of: its state is archived,
+    /// or it came back.
+    fn kept_let_go(&mut self, target: &str, unit: &str) {
+        self.let_go_dirty.retain(|(t, u)| t != target || u != unit);
+        self.pending_clear.push(let_go_key(target, unit));
     }
 
     /// Whether removed stack `hi` may be destroyed: it goes last, once every
@@ -713,17 +776,42 @@ impl Controller {
         true
     }
 
-    /// Takes the lock of `target` for the run that `apply` starts on `plugin`,
-    /// where the target's driver has one.
+    /// What the lock of `unit` on `target` goes by, where its driver may have
+    /// one.
+    fn lock_key(&self, target: &str, unit: &str) -> Option<String> {
+        if let Some(stack) = of_target(target) {
+            return Some(stack.to_owned());
+        }
+        let driver = self.cluster_driver(target);
+        (matches!(driver, Driver::Outside(_)) && !unit.is_empty())
+            .then(|| crate::stacks::key(&format!("{driver}/{unit}"), target))
+    }
+
+    /// Whether `plugin` has its driver for `target` lock a unit.
+    async fn locks(&self, plugin: &str, target: &str) -> buckle_core::Result<bool> {
+        if of_target(target).is_some() {
+            return Ok(true);
+        }
+        let (plugin, driver) = (plugin.to_owned(), self.cluster_driver(target));
+        let record = self.store.read(move |db| db.hosts().get(&plugin)).await?;
+        Ok(record.is_some_and(|plugin| plugin.traits(driver).locks()))
+    }
+
+    /// Takes the lock of `unit` on `target` for the run that `apply` starts on
+    /// `plugin`, where the target's driver has one.
     pub(super) async fn lock_for(
         &self,
         plugin: &str,
         target: &str,
+        unit: &str,
         apply: &pb::Apply,
     ) -> Result<(), StateError> {
-        let Some(name) = of_target(target) else {
+        let Some(name) = self.lock_key(target, unit) else {
             return Ok(());
         };
+        if !self.locks(plugin, target).await? {
+            return Ok(());
+        }
         let states = self.states.as_ref().ok_or_else(|| {
             StateError::blocked(
                 "The Buckle server has nowhere to keep the state of units.",
@@ -734,10 +822,14 @@ impl Controller {
             host: plugin.to_owned(),
             run: apply.run_id.clone(),
         };
-        let taken = states.lock(name, &holder, "apply", &apply.revision, self.now());
+        let taken = states.lock(&name, &holder, "apply", &apply.revision, self.now());
         taken.await?;
-        self.events.stack_changed(name);
+        self.events.stack_changed(&name);
         Ok(())
+    }
+
+    fn row_lock(&self, row: &RolloutHostRecord) -> Option<String> {
+        self.lock_key(&row.host, &row.workload)
     }
 
     /// The Apply of `run` was not sent: something else holds `target`.
@@ -762,12 +854,12 @@ impl Controller {
     /// have a state: running it once more could make everything twice.
     pub(super) async fn apply_began(&self, ri: usize, hi: usize) -> bool {
         let h = &self.live[ri].hosts[hi];
-        let (Some(states), Some(unit)) = (&self.states, of_target(&h.host)) else {
+        let (Some(states), Some(unit)) = (&self.states, self.row_lock(h)) else {
             return false;
         };
-        match states.locked(unit).await {
+        match states.locked(&unit).await {
             Ok(Some(lock)) if h.runtime.apply_run.as_ref() == Some(&lock.holder.run) => {
-                states.began(unit, &lock).await
+                states.began(&unit, &lock).await
             }
             Ok(_) => false,
             Err(_) => true,
@@ -777,18 +869,16 @@ impl Controller {
     /// Leaves the lock of row `hi`'s run on `host` to an operator.
     pub(super) async fn keep_locked(&self, ri: usize, hi: usize, host: &str) {
         let h = &self.live[ri].hosts[hi];
-        let (Some(states), Some(unit), Some(run)) = (
-            &self.states,
-            of_target(&h.host),
-            h.runtime.apply_run.clone(),
-        ) else {
+        let (Some(states), Some(unit), Some(run)) =
+            (&self.states, self.row_lock(h), h.runtime.apply_run.clone())
+        else {
             return;
         };
         let holder = crate::stacks::Holder {
             host: host.to_owned(),
             run,
         };
-        if let Err(error) = states.is_unsure(unit, &holder).await {
+        if let Err(error) = states.is_unsure(&unit, &holder).await {
             tracing::error!(buckle.unit = %unit, %error, "the lock of a run that was lost could not be kept");
         }
     }
@@ -838,7 +928,8 @@ impl Controller {
         };
         if !applied.is_empty() {
             let stable = self.stable.as_deref() == Some(applied.as_str());
-            match self.assign_message(session, target, &applied, stable).await {
+            let assign = self.assign_message(session, target, "", &applied, stable);
+            match assign.await {
                 Some(assign) => {
                     if !self.link.send(session, assign) {
                         return false;
@@ -871,6 +962,7 @@ impl Controller {
                     drift: Some(seconds(every)),
                 }),
                 drift_in,
+                units: Vec::new(),
             })),
         )
     }

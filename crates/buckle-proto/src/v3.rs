@@ -49,3 +49,4 @@ redacted!(Node {
     pool,
 } hides { token });
 redacted!(Token { expires_at, issuer, audience, id } hides { token });
+redacted!(RenderedUnit {} hides { target, spec, files });

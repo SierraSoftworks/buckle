@@ -454,6 +454,8 @@ message Lease {
   // How long until the target is next due a drift check, where that is not
   // the whole interval: a stack is checked daily, by whichever host leases it.
   google.protobuf.Duration drift_in = 6;
+  // The units on it, for a plugin that does not read the revision itself.
+  repeated string units = 7;
 }
 
 // How often the lease holder reads a cluster when nothing wakes it.
@@ -483,6 +485,8 @@ message TargetStatus {
   bool waiting = 5;
   // Absent: as said before.
   buckle.v3.TargetMachines machines = 6;
+  // With `waiting`: until somebody does something about it.
+  bool needs_someone = 7;
 }
 
 // Runs a module's action on the host (or a workload's on a cluster target,

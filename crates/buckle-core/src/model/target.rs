@@ -157,6 +157,34 @@ pub(super) fn moved_key(key: &str) -> Option<&'static str> {
     })
 }
 
+/// What to do with `key`, which a target of `driver` does not take beside
+/// `driver`: [`moved_key`], unless it belongs under the `spec` of another
+/// driver's targets, where this one's would refuse it too.
+pub(super) fn moved_target_key(key: &str, driver: Option<&str>) -> Option<String> {
+    let takes: &[&str] = match key {
+        "api" | "ui" | "identity" | "cluster" | "namespaces" | "watch" | "pools"
+        | "maintenance" => &["nomad", "kubernetes"],
+        "parallel" | "env" => &["terraform"],
+        _ => &[],
+    };
+    let Some(driver) = driver.filter(|d| !takes.is_empty() && !takes.contains(d)) else {
+        return moved_key(key).map(str::to_owned);
+    };
+    let of = takes
+        .iter()
+        .map(|d| format!("`{d}`"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    Some(match key {
+        "watch" => format!(
+            "is only for {of} targets; a unit's `drift.every` says how often one of `{driver}` is compared"
+        ),
+        _ => format!(
+            "is only for {of} targets; what a `{driver}` target takes goes under `spec`, as its plugin says"
+        ),
+    })
+}
+
 /// Why `name` cannot be a target's: ids, paths and addresses hold it.
 fn name_problem(name: &str) -> Option<&'static str> {
     let valid = name.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -247,8 +275,51 @@ pub(super) fn sort(targets: IndexMap<String, TargetDecl>) -> crate::Result<Targe
                     watch: spec.watch.unwrap_or_default(),
                     pools: spec.pools,
                     maintenance: spec.maintenance,
+                    spec: None,
                 };
                 specs.insert(name, (cluster, written.0, written.1));
+            }
+            Driver::Outside(outside) => {
+                if !spec.is_mapping() {
+                    return Err(fail(
+                        &name,
+                        "has a `spec` that is not a set of keys and values".into(),
+                    ));
+                }
+                if decl.hosts.is_some() {
+                    return Err(fail(
+                        &name,
+                        format!("sets `hosts`, which the {driver} driver has no use for"),
+                    ));
+                }
+                // The likeliest reason for a name that nobody knows is a typo.
+                if decl.served_by.is_none() {
+                    return Err(fail(
+                        &name,
+                        format!(
+                            "has the driver `{driver}`, which does not come with Buckle ({} do); set `served_by` to the plugin that brings it",
+                            Driver::names()
+                        ),
+                    ));
+                }
+                let target = ClusterDecl {
+                    kind: super::ClusterKind::Outside(outside),
+                    description: decl.description,
+                    labels: decl.labels,
+                    served_by: decl.served_by,
+                    needs: decl.needs,
+                    hosts: None,
+                    api: None,
+                    ui: None,
+                    identity: Default::default(),
+                    cluster: None,
+                    scope: Default::default(),
+                    watch: Default::default(),
+                    pools: Vec::new(),
+                    maintenance: None,
+                    spec: Some(crate::engine::yaml_to_json(&spec)),
+                };
+                out.clusters.insert(name, target);
             }
         }
     }

@@ -881,7 +881,7 @@ async fn action_steps(
                 &["Run `buckle validate`."],
             )
         })?;
-    let (templater, ctx, _) = workload_templating(&a.revision, w, &ctx)?;
+    let (templater, ctx, _) = w.templating(&a.revision, &ctx)?;
     let render = |text: &str| {
         templater.render_plain(text, &ctx).map_err(|e| {
             buckle_core::error::wrap_user(
@@ -1096,7 +1096,7 @@ async fn compile(
     ctx: &HostContext,
 ) -> buckle_core::Result<Workload> {
     let cfg = &w.config;
-    let (templater, ctx, vars) = workload_templating(revision, w, ctx)?;
+    let (templater, ctx, vars) = w.templating(revision, ctx)?;
 
     let read = |file: String| {
         let templater = &templater;

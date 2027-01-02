@@ -615,6 +615,7 @@ pub(crate) fn controls(
         failed: failed(detail).len(),
         baking: baking(detail).len(),
         no_rollback: !detail.summary.of_commit(),
+        until_ready: detail.summary.until_ready,
     };
     let Some(d) = decisions(detail.summary.state, approve, standing) else {
         return html! {};
