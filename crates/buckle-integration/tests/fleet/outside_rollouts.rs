@@ -230,3 +230,35 @@ async fn a_commit_while_its_plugin_is_away_after_a_restart_holds_its_rollout() {
     assert_eq!(text(&system, "notes/hello").as_deref(), Some("two"));
     world.shutdown().await;
 }
+
+/// A target whose plugin is gone says so, and who and since when, as does a
+/// rollout that waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_says_that_its_plugin_is_gone() {
+    let world = world(
+        &fleet("notes-1", "notes", &[("hello", "one")]),
+        Default::default(),
+    )
+    .await;
+    let system = Arc::new(Notes::default());
+    let plugin = world.plugin("notes-1", system.clone());
+    finished(&world, &world.source_revision()).await;
+    drop(plugin);
+    let gone = "notes-1 is offline since";
+    eventually("the target says that its plugin is gone", WAIT, async || {
+        let pad: serde_json::Value = world.api().get("/api/v1/targets/pad").await;
+        let said = pad["standing"]["message"].as_str().unwrap_or_default().to_owned();
+        said.contains(gone).then_some(()).ok_or(said)
+    })
+    .await;
+
+    let next = fleet("notes-1", "notes", &[("hello", "two")]);
+    let revision = world.publish(&next).await.id;
+    let id = world.rollout_for(&revision).await.summary.id;
+    let waits = |d: &RolloutDetail| {
+        let why = d.summary.waits_for.as_deref().unwrap_or_default();
+        why.contains(&format!("its plugin {gone}"))
+    };
+    world.wait_rollout(&id, "it says who it waits for", waits).await;
+    world.shutdown().await;
+}

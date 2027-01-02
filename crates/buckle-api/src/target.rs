@@ -300,6 +300,10 @@ pub struct ClusterStatus {
     /// speak for the cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steward: Option<String>,
+    /// Since when its steward, a plugin or an agent, has been offline, while
+    /// it is: what the cluster said before that says nothing about now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steward_offline_since: Option<chrono::DateTime<chrono::Utc>>,
     /// The agent that would serve it, were its version not too old for this
     /// server to give it work.
     #[serde(default, skip_serializing_if = "Option::is_none")]

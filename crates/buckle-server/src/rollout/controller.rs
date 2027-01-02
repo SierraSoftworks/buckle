@@ -899,19 +899,44 @@ pub(crate) fn some_of(names: &[String]) -> String {
     shown.join(", ")
 }
 
+/// How the one that holds cluster `t`'s lease is named: a plugin, unless the
+/// target is of a driver that Buckle's agent brings.
+fn steward_word(t: &crate::store::HostRecord) -> &'static str {
+    let kind = t
+        .cluster
+        .as_ref()
+        .map(|c| crate::targets::core_kind(&c.spec.kind));
+    match kind.map(Driver::from) {
+        Some(Driver::Outside(_)) => "its plugin",
+        _ => "its agent",
+    }
+}
+
+/// What a rollout says of cluster `t` whose steward `s` is away.
+fn away_since(t: &crate::store::HostRecord, s: &crate::store::HostRecord) -> String {
+    let who = format!("{} {}", steward_word(t), s.id);
+    buckle_api::status::offline_since(&who, s.last_seen.unwrap_or(s.first_seen))
+}
+
 /// Why cluster `t`, which has a steward if it is `led`, cannot take work, if
-/// it cannot. `out` names the machines that the rollout drained.
+/// it cannot. `away` is the one that held its lease, where that is not
+/// connected now. `out` names the machines that the rollout drained.
 pub(super) fn not_ready(
     t: &crate::store::HostRecord,
     led: bool,
+    away: Option<&crate::store::HostRecord>,
     out: &BTreeSet<String>,
 ) -> Option<String> {
     if t.reachable == Some(false) {
+        // What it said before its steward went away says nothing about now.
+        if let Some(away) = away {
+            return Some(away_since(t, away));
+        }
         let error = t.reachable_error.clone();
         return Some(error.unwrap_or_else(|| "it does not answer".to_owned()));
     }
     if t.reachable.is_none() && led {
-        return Some("its agent has yet to look at it".to_owned());
+        return Some(format!("{} has yet to look at it", steward_word(t)));
     }
     let taking = t.machines.iter().flatten().filter(|m| m.available);
     let mut taking = taking.peekable();
@@ -926,6 +951,14 @@ pub(super) fn not_ready(
 
 /// Why a cluster without a steward cannot take work.
 const NO_AGENT: &str = "no up-to-date agent that may serve it is connected";
+
+/// Why the clusters of a phase cannot take work, by cluster, and what is said
+/// of those whose steward is away.
+#[derive(Default)]
+struct Unready {
+    unready: BTreeMap<String, String>,
+    away: BTreeMap<String, String>,
+}
 
 fn not_ready_yet(cluster: &str, why: &str) -> String {
     format!("{cluster} is not ready: {why}")
@@ -6965,6 +6998,14 @@ impl Controller {
                 if let Some(d) = h.runtime.disconnected_at {
                     consider(d + timeout);
                 }
+                // A cluster that is not ready stops the rollout once its time
+                // is up, though nothing else happens by then.
+                if let Some(since) = h.runtime.unready_since
+                    && matches!(h.state, HostPhase::PlanPending | HostPhase::Planned)
+                    && since + timeout > now
+                {
+                    consider(since + timeout + chrono::Duration::milliseconds(1));
+                }
                 if h.state == HostPhase::Rebooting
                     && let Some(w) = &h.runtime.reboot
                 {
@@ -7412,7 +7453,8 @@ impl Controller {
     }
 
     /// The cluster that keeps phase `p` from going on, while nothing in it runs.
-    fn waits_for(&self, ri: usize, p: usize, unready: &BTreeMap<String, String>) -> Option<String> {
+    fn waits_for(&self, ri: usize, p: usize, unready: &Unready) -> Option<String> {
+        let Unready { unready, away } = unready;
         let live = &self.live[ri];
         let rows = live.phase_hosts(p);
         let mut rows = rows.iter().map(|&hi| &live.hosts[hi]);
@@ -7426,8 +7468,10 @@ impl Controller {
         let waits = |h: &RolloutHostRecord| {
             h.runtime.kind == TargetKind::Workload && h.state == HostPhase::PlanPending
         };
-        let row = rows.find(|h| waits(h) && !led(h))?;
-        Some(not_ready_yet(&row.host, NO_AGENT))
+        let gone = |h: &RolloutHostRecord| away.contains_key(&h.host);
+        let row = rows.find(|h| waits(h) && (!led(h) || gone(h)))?;
+        let why = away.get(&row.host).map_or(NO_AGENT, String::as_str);
+        Some(not_ready_yet(&row.host, why))
     }
 
     /// Opens the rows of phase `p` whose current step's needs are now done:
@@ -7462,7 +7506,7 @@ impl Controller {
             let mut moved = false;
             for hi in rows {
                 let gate = match self.gate(ri, hi).await {
-                    Gate::Open => self.ready(ri, hi, &unready),
+                    Gate::Open => self.ready(ri, hi, &unready.unready),
                     other => {
                         // Its cluster's time starts once nothing else is in
                         // the way.
@@ -7566,9 +7610,9 @@ impl Controller {
     /// Why each cluster that phase `p` has work for cannot take it now, if it
     /// cannot: by the cluster's word, or that of the one it is a part of.
     /// Placements that need nothing else wait for it from here on.
-    async fn await_clusters(&mut self, ri: usize, p: usize) -> BTreeMap<String, String> {
+    async fn await_clusters(&mut self, ri: usize, p: usize) -> Unready {
         if self.live[ri].record.runtime.action.is_some() {
-            return BTreeMap::new();
+            return Unready::default();
         }
         let live = &self.live[ri];
         let waiting = |h: &RolloutHostRecord| {
@@ -7583,7 +7627,7 @@ impl Controller {
             .filter(|&i| waiting(&live.hosts[i]))
             .collect();
         if rows.is_empty() {
-            return BTreeMap::new();
+            return Unready::default();
         }
         let clusters: BTreeSet<&String> = rows.iter().map(|&i| &live.hosts[i].host).collect();
         let clusters: Vec<(String, String)> = clusters
@@ -7600,37 +7644,61 @@ impl Controller {
             .flat_map(|n| std::iter::once(&n.node).chain(&n.aliases))
             .map(|name| name.to_ascii_lowercase())
             .collect();
-        let led: BTreeSet<String> = self.executors.keys().cloned().collect();
-        let unready = self.store.read(move |db| {
-            let mut unready = BTreeMap::new();
+        type Said = (crate::store::HostRecord, Option<crate::store::HostRecord>);
+        let found = self.store.read(move |db| {
+            let said = |id: &str| -> buckle_core::Result<Option<Said>> {
+                let Some(target) = db.hosts().target(id)? else {
+                    return Ok(None);
+                };
+                let steward = match target.steward.as_deref() {
+                    Some(steward) => db.hosts().get(steward)?,
+                    None => None,
+                };
+                Ok(Some((target, steward)))
+            };
+            let mut found = Vec::new();
             for (cluster, whole) in clusters {
-                let says = |id: &str| {
-                    let target = db.hosts().target(id)?;
-                    let why = target.and_then(|t| not_ready(&t, led.contains(id), &out));
-                    Ok::<_, buckle_core::Error>(why)
-                };
-                let why = match says(&cluster)? {
-                    Some(why) => Some(why),
-                    None => says(&whole)?,
-                };
-                unready.extend(why.map(|why| (cluster, why)));
+                found.push((cluster.clone(), said(&cluster)?, said(&whole)?));
             }
-            Ok(unready)
+            Ok(found)
         });
-        let mut unready = unready.await.unwrap_or_default();
+        let found: Vec<(String, Option<Said>, Option<Said>)> = found.await.unwrap_or_default();
+        let mut unready = BTreeMap::new();
+        let mut away = BTreeMap::new();
+        for (cluster, own, whole) in found {
+            let gone = |said: &Option<Said>| {
+                let (target, steward) = said.as_ref()?;
+                let steward = steward.as_ref().filter(|s| !self.connected(&s.id))?;
+                Some((target.clone(), steward.clone()))
+            };
+            let (own_away, whole_away) = (gone(&own), gone(&whole));
+            let said = own_away.as_ref().or(whole_away.as_ref());
+            if let Some((target, steward)) = said {
+                away.insert(cluster.clone(), away_since(target, steward));
+            }
+            let (own_away, whole_away) = (own_away.map(|a| a.1), whole_away.map(|a| a.1));
+            let says = |said: Option<Said>, away: Option<&crate::store::HostRecord>| {
+                let (target, _) = said?;
+                let led = self.executors.contains_key(&target.id);
+                not_ready(&target, led, away, &out)
+            };
+            let why = says(own, own_away.as_ref()).or_else(|| says(whole, whole_away.as_ref()));
+            unready.extend(why.map(|why| (cluster, why)));
+        }
         let now = self.now();
         for hi in rows {
             let h = &mut self.live[ri].hosts[hi];
             if h.runtime.unready_since.is_some() && !self.executors.contains_key(&h.host) {
+                let away = away.get(&h.host).cloned();
                 let unled = unready.entry(h.host.clone());
-                unled.or_insert_with(|| NO_AGENT.to_owned());
+                unled.or_insert_with(|| away.unwrap_or_else(|| NO_AGENT.to_owned()));
             }
             if unready.contains_key(&h.host) && !h.runtime.has_needs() {
                 h.runtime.unready_since = Some(now);
                 self.touch_host(ri, hi);
             }
         }
-        unready
+        Unready { unready, away }
     }
 
     /// Whether the cluster of row `hi`, which needs nothing else any more, can
@@ -9358,16 +9426,41 @@ impl Controller {
     }
 
     /// Whether row `hi`, whose cluster nobody serves, stops the rollout rather
-    /// than miss its phase: anything that it brings there, outside the
-    /// stragglers stage. A removal misses it, as what nobody serves any more
-    /// may be gone already.
+    /// than miss its phase: where phases after its own go by what it brings,
+    /// or where nothing else of the rollout was applied, which would otherwise
+    /// end as if it had been and make its commit the stable one. One that did
+    /// something else goes on, as an offline host lets it.
     fn holds(&self, ri: usize, hi: usize) -> bool {
         let live = &self.live[ri];
+        let done =
+            |(i, h): (usize, &RolloutHostRecord)| h.runtime.applied && !self.unchanged(ri, i);
+        self.decides_what_follows(ri, hi)
+            || self.in_a_phase(ri, hi)
+                && live.hosts[hi].runtime.kind == TargetKind::Workload
+                && !live.hosts.iter().enumerate().any(done)
+    }
+
+    /// Whether row `hi` brings something in a phase of its own, not the
+    /// stragglers stage.
+    fn in_a_phase(&self, ri: usize, hi: usize) -> bool {
+        let live = &self.live[ri];
         let row = &live.hosts[hi].runtime;
-        let phase = row
-            .phase_index
-            .and_then(|p| live.record.runtime.phases.get(p));
-        !row.removal && row.kind == TargetKind::Workload && phase.is_some_and(|p| !p.virtual_stage)
+        let phase = row.phase_index.filter(|_| !row.removal);
+        let phase = phase.and_then(|p| live.record.runtime.phases.get(p));
+        phase.is_some_and(|p| !p.virtual_stage)
+    }
+
+    /// Whether row `hi` brings something to a cluster that phases after its own
+    /// go by.
+    fn decides_what_follows(&self, ri: usize, hi: usize) -> bool {
+        let live = &self.live[ri];
+        let phases = &live.record.runtime.phases;
+        let Some(own) = live.hosts[hi].runtime.phase_index else {
+            return false;
+        };
+        self.in_a_phase(ri, hi)
+            && (own + 1..phases.len())
+                .any(|p| !phases[p].virtual_stage && !live.phase_hosts(p).is_empty())
     }
 
     // ------------------------------------------------------------ late admission

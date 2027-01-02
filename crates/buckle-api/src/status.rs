@@ -130,6 +130,14 @@ pub fn count(n: u32, one: &str, many: &str) -> String {
 }
 
 /// The first of `said` that says something.
+/// How it is said that `who`, which serves a target, is away.
+pub fn offline_since(who: &str, since: DateTime<Utc>) -> String {
+    format!(
+        "{who} is offline since {}",
+        since.format("%Y-%m-%d %H:%M UTC")
+    )
+}
+
 fn first_said<'a>(said: impl IntoIterator<Item = Option<&'a str>>) -> Option<&'a str> {
     said.into_iter().flatten().find(|s| !s.trim().is_empty())
 }
@@ -500,6 +508,18 @@ impl Stands for HostSummary {
                 format!("Upgrade {agent}, the agent that serves it"),
             );
         }
+        // Nobody looks at it: what it said last says nothing about now.
+        if let Some(c) = cluster
+            && let Some(since) = c.steward_offline_since
+        {
+            let gone = Utc::now() - since > Duration::seconds(OFFLINE_ATTENTION);
+            let state = match gone {
+                true => State::NeedsYou,
+                false => State::Waiting,
+            };
+            let steward = c.steward.as_deref().unwrap_or("Its steward");
+            return Status::new(state, offline_since(steward, since));
+        }
         if let Some(c) = cluster.filter(|c| c.reachable == Some(false)) {
             let why = first_said([c.reachable_error.as_deref()]);
             return Status::new(State::Failed, why.unwrap_or("Cannot be reached"));
@@ -859,6 +879,12 @@ mod tests {
     #[case::unreachable(
         json!({"kind": "cluster", "cluster_status": {"reachable": false}}),
         State::Failed, "Cannot be reached"
+    )]
+    #[case::its_plugin_is_away(
+        json!({"kind": "cluster", "cluster_status": {"steward": "notes-1", "workloads": 1,
+            "reachable": false, "reachable_error": "an error of before",
+            "steward_offline_since": "2027-01-01T00:00:00Z"}}),
+        State::NeedsYou, "notes-1 is offline since 2027-01-01 00:00 UTC"
     )]
     fn a_target_says_the_most_pressing_thing(
         #[case] with: Value,

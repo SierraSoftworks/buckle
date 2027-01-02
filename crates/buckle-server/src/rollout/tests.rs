@@ -5247,7 +5247,7 @@ async fn what_keeps_a_cluster_from_taking_work(
         .unwrap()
         .unwrap();
     let out = out.iter().map(|name| name.to_string()).collect();
-    let why = super::controller::not_ready(&record, true, &out);
+    let why = super::controller::not_ready(&record, true, None, &out);
     assert_eq!(why.is_some(), expected.is_some(), "{why:?}");
     assert!(
         why.unwrap_or_default()

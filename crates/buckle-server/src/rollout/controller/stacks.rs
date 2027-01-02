@@ -331,12 +331,17 @@ impl Controller {
     }
 
     /// Whether row `hi`'s health before its run says anything: not for a
-    /// stack that is not there yet, or is on its way out, nor for a unit of a
-    /// cluster that was never applied there.
+    /// stack that is not there yet, or is on its way out, nor for a plugin's
+    /// unit that was never applied there. A plugin finds such a unit only by
+    /// what it was applied with, and where the target had another driver
+    /// before, the check would be asked of that one.
     pub(super) fn has_baseline(&self, ri: usize, hi: usize) -> bool {
-        let row = &self.live[ri].hosts[hi];
+        let live = &self.live[ri];
+        let row = &live.hosts[hi];
         let r = &row.runtime;
-        if r.kind == TargetKind::Workload && !r.removal {
+        let declared = live.revision.fleet.fleet.clusters.get(&row.host);
+        let outside = declared.is_some_and(|t| matches!(t.kind.into(), Driver::Outside(_)));
+        if r.kind == TargetKind::Workload && !r.removal && outside {
             let unit = self.unit_path(r.kind, &row.host, &row.workload);
             return self.applied.get(&row.host, &unit).is_some();
         }

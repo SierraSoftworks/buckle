@@ -269,7 +269,13 @@ pub fn cluster_status(
     }
     let steward = host.steward.clone().or(executor);
     let outdated_agent = outdated_agent(db, host, steward.as_deref(), fleet)?;
+    let away = match steward.as_deref() {
+        Some(id) => db.hosts().get(id)?,
+        None => None,
+    };
+    let away = away.filter(|s| s.connection == buckle_api::Connection::Offline);
     Ok(Some(ClusterStatus {
+        steward_offline_since: away.map(|s| s.last_seen.unwrap_or(s.first_seen)),
         outdated_agent,
         executor: steward.clone(),
         steward,
