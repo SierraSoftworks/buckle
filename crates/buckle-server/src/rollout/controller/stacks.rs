@@ -373,7 +373,9 @@ impl Controller {
         if row.runtime.kind == TargetKind::Stack {
             self.destroyed.push(row.host.clone());
         } else if self.row_lock(row).is_some() {
-            self.let_go.push((row.host.clone(), row.workload.clone()));
+            let unit = (row.host.clone(), row.workload.clone());
+            self.let_go_dirty.push(unit.clone());
+            self.let_go.push(unit);
         }
     }
 
@@ -381,7 +383,9 @@ impl Controller {
     /// that comes back does not start from what is there no more.
     pub(super) async fn archive_removed(&mut self) {
         let Some(states) = self.states.clone() else {
-            self.let_go.clear();
+            for (target, unit) in std::mem::take(&mut self.let_go) {
+                self.kept_let_go(&target, &unit);
+            }
             return;
         };
         for (target, unit) in std::mem::take(&mut self.let_go) {
@@ -391,9 +395,11 @@ impl Controller {
                 l.hosts.iter().filter(of).any(|h| !h.runtime.removal)
             });
             let Some(key) = self.lock_key(&target, &unit) else {
+                self.kept_let_go(&target, &unit);
                 continue;
             };
             if back || self.applied.get(&target, &path).is_some() {
+                self.kept_let_go(&target, &unit);
                 continue;
             }
             let archived = match states.locked(&key).await {
@@ -404,10 +410,18 @@ impl Controller {
             if let Err(error) = &archived {
                 tracing::warn!(buckle.target = %target, unit = %path, %error, "the state of a removed unit could not be archived; it is tried again later");
             }
-            if !matches!(archived, Ok(true)) {
-                self.let_go.push((target, unit));
+            match archived {
+                Ok(true) => self.kept_let_go(&target, &unit),
+                _ => self.let_go.push((target, unit)),
             }
         }
+    }
+
+    /// `unit` on `target` is no longer to be let go of: its state is archived,
+    /// or it came back.
+    fn kept_let_go(&mut self, target: &str, unit: &str) {
+        self.let_go_dirty.retain(|(t, u)| t != target || u != unit);
+        self.pending_clear.push(let_go_key(target, unit));
     }
 
     /// Whether removed stack `hi` may be destroyed: it goes last, once every

@@ -245,11 +245,18 @@ async fn a_target_says_that_its_plugin_is_gone() {
     finished(&world, &world.source_revision()).await;
     drop(plugin);
     let gone = "notes-1 is offline since";
-    eventually("the target says that its plugin is gone", WAIT, async || {
-        let pad: serde_json::Value = world.api().get("/api/v1/targets/pad").await;
-        let said = pad["standing"]["message"].as_str().unwrap_or_default().to_owned();
-        said.contains(gone).then_some(()).ok_or(said)
-    })
+    eventually(
+        "the target says that its plugin is gone",
+        WAIT,
+        async || {
+            let pad: serde_json::Value = world.api().get("/api/v1/targets/pad").await;
+            let said = pad["standing"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            said.contains(gone).then_some(()).ok_or(said)
+        },
+    )
     .await;
 
     let next = fleet("notes-1", "notes", &[("hello", "two")]);
@@ -259,6 +266,74 @@ async fn a_target_says_that_its_plugin_is_gone() {
         let why = d.summary.waits_for.as_deref().unwrap_or_default();
         why.contains(&format!("its plugin {gone}"))
     };
-    world.wait_rollout(&id, "it says who it waits for", waits).await;
+    world
+        .wait_rollout(&id, "it says who it waits for", waits)
+        .await;
+    world.shutdown().await;
+}
+
+/// The state of a removed unit is archived once the state store takes it,
+/// even when the server restarts before then: one that comes back under its
+/// name does not start from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_units_state_is_archived_after_a_restart() {
+    // Units whose states the server keeps, under a key of its secrets.
+    let kept = |units: &[(&str, &str)]| {
+        let fleet = fleet("notes-1", "notes", units);
+        let yaml = fleet.yaml().replacen(
+            "fleet:\n",
+            "secrets:\n  state_key: { file: state_key }\nfleet:\n  state: { key: state_key }\n",
+            1,
+        );
+        fleet.buckle_yaml(yaml)
+    };
+    let units = [("hello", "one"), ("other", "one")];
+    let mut world = World::start(Fleet::with_phases("", ONE_PHASE)).await;
+    world.write_secret("state_key", "a key of more than sixteen characters");
+    world.publish(&kept(&units)).await;
+    let system = Arc::new(Notes {
+        traits: buckle_proto::v3::Traits {
+            state: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let _plugin = world.plugin("notes-1", system.clone());
+    finished(&world, &world.source_revision()).await;
+
+    // Where the archive marker goes is taken, so the store refuses it.
+    let stored = world.paths.data.join("stacks/state/_units/notes/other/pad");
+    let generation = std::fs::read_dir(&stored)
+        .expect("the unit's state is kept")
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .find_map(|name| Some(name.split_once('-')?.0.to_owned()))
+        .expect("a state");
+    let marker = stored.join(format!("{generation}-archived"));
+    std::fs::create_dir_all(marker.join("in-the-way")).unwrap();
+    let gone = world.publish(&kept(&units[..1])).await.id;
+    finished(&world, &gone).await;
+    eventually("the archive is tried", WAIT, async || {
+        let tried = marker.with_extension("partial").exists();
+        tried.then_some(()).ok_or_else(|| "not yet".to_owned())
+    })
+    .await;
+
+    world.restart_server().await;
+    std::fs::remove_dir_all(&marker).unwrap();
+    eventually("the state is archived", WAIT, async || {
+        let marked = marker.is_file();
+        marked.then_some(()).ok_or_else(|| "not yet".to_owned())
+    })
+    .await;
+    system.states.lock().unwrap().clear();
+    let back = [("hello", "one"), ("other", "two")];
+    let back = world.publish(&kept(&back)).await.id;
+    finished(&world, &back).await;
+    assert_eq!(text(&system, "notes/other").as_deref(), Some("two"));
+    assert_eq!(
+        *system.states.lock().unwrap(),
+        [""; 0],
+        "what it started from"
+    );
     world.shutdown().await;
 }

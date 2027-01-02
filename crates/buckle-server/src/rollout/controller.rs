@@ -622,6 +622,11 @@ pub fn encode_pending_report(host: &str, report_id: u64, msg: &agent_message::Ms
         .to_string()
 }
 
+/// The key that keeps removed `unit` on `target` to be let go of.
+fn let_go_key(target: &str, unit: &str) -> String {
+    format!("{}{target} {unit}", keys::LET_GO_PREFIX)
+}
+
 fn decode_pending_report(value: &str) -> Option<(String, u64, agent_message::Msg)> {
     use prost::Message;
     let v: serde_json::Value = serde_json::from_str(value).ok()?;
@@ -1162,6 +1167,9 @@ struct Controller {
     /// Outside units removed, each by its target and id, whose states are still
     /// to be archived (see [`Controller::archive_removed`]).
     let_go: Vec<(String, String)>,
+    /// Of [`Self::let_go`], those the next checkpoint is to keep, so that a
+    /// restart before their states are archived does not lose them.
+    let_go_dirty: Vec<(String, String)>,
     /// Where stacks' states are kept.
     states: Option<crate::stacks::States>,
     /// Each host's status and effective labels as last seen, so a host
@@ -1173,7 +1181,8 @@ struct Controller {
     flush_failures: u32,
     /// Durable reports already reacted to by this process, by (host, id).
     consumed: HashSet<(String, u64, String)>,
-    /// Pending-report keys to delete with the next checkpoint.
+    /// Keys (pending reports, units let go of) to delete with the next
+    /// checkpoint.
     pending_clear: Vec<String>,
     /// Waiting for the next successful checkpoint to ack their reports.
     ack_waiters: Vec<oneshot::Sender<bool>>,
@@ -1445,6 +1454,7 @@ impl Controller {
                     .map(|h| (h.id.clone(), (h.status, h.effective_labels())))
                     .collect();
                 let pending = db.kv().with_prefix(keys::PENDING_REPORT_PREFIX)?;
+                let let_go = db.kv().with_prefix(keys::LET_GO_PREFIX)?;
                 let executors: BTreeMap<String, String> = db
                     .kv()
                     .with_prefix(keys::EXECUTOR_PREFIX)?
@@ -1454,13 +1464,23 @@ impl Controller {
                 Ok((
                     out,
                     db.kv().get(keys::STABLE_REVISION)?,
-                    (excluded, seen, pending, executors, paused),
+                    (excluded, seen, (pending, let_go), executors, paused),
                     (stacks, db.placements().all()?),
                 ))
             })
             .await?;
         let (stacks, applied) = stacks;
-        let (excluded, host_seen, pending, executors, paused) = excluded;
+        let (excluded, host_seen, (pending, let_go), executors, paused) = excluded;
+        let let_go: Vec<(String, String)> = let_go
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let unit = serde_json::from_str(&value).ok();
+                if unit.is_none() {
+                    tracing::warn!(key = %key, "a removed unit to archive the state of could not be decoded; ignoring it");
+                }
+                unit
+            })
+            .collect();
         let stacks = stacks.into_iter().map(KnownStack::of).collect();
         let mut replay = Vec::new();
         for (key, value) in pending {
@@ -1646,7 +1666,8 @@ impl Controller {
             said: HashMap::new(),
             unit_inputs: None,
             destroyed: Vec::new(),
-            let_go: Vec::new(),
+            let_go,
+            let_go_dirty: Vec::new(),
             drifted: Default::default(),
             states: deps.states,
             host_seen,
@@ -9724,6 +9745,14 @@ impl Controller {
         let runs = std::mem::take(&mut self.new_runs);
         let stable = self.stable_dirty.then(|| self.stable.clone()).flatten();
         let cleared = self.pending_clear.clone();
+        let let_go: Vec<(String, String)> = self
+            .let_go_dirty
+            .iter()
+            .map(|(target, unit)| {
+                let value = serde_json::to_string(&(target, unit)).unwrap_or_default();
+                (let_go_key(target, unit), value)
+            })
+            .collect();
         let executors: Vec<(String, String)> = self
             .executors_dirty
             .iter()
@@ -9743,6 +9772,7 @@ impl Controller {
             && runs.is_empty()
             && stable.is_none()
             && cleared.is_empty()
+            && let_go.is_empty()
             && executors.is_empty()
             && converged.is_empty()
             && applied.is_empty()
@@ -9772,6 +9802,9 @@ impl Controller {
                     }
                     if let Some(s) = &stable {
                         db.kv().set(keys::STABLE_REVISION, s)?;
+                    }
+                    for (key, value) in &let_go {
+                        db.kv().set(key, value)?;
                     }
                     for key in &cleared {
                         db.kv().delete(key)?;
@@ -9825,6 +9858,7 @@ impl Controller {
                     self.flush_retry = None;
                     self.flush_failures = 0;
                     self.pending_clear.clear();
+                    self.let_go_dirty.clear();
                     self.executors_dirty.clear();
                     self.applied.saved();
                     self.said.extend(said);
