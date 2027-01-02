@@ -58,6 +58,36 @@ impl HealthEventRecord {
             && self.rollout == other.rollout
             && self.revision == other.revision
     }
+
+    /// How much it weighs when several readings go by one name: a failure of
+    /// a required check comes first, as that is what the unit's state is.
+    fn weight(&self) -> (bool, u8) {
+        (self.required && self.status == "fail", rank(&self.status))
+    }
+}
+
+/// One reading for each check of each unit. A workload of several jobs reads
+/// `job` once for each, and a check is one row: the worst reading stands, with
+/// the reasons of all that read as badly.
+fn one_for_each(readings: &[HealthEventRecord]) -> Vec<HealthEventRecord> {
+    let mut by_check: BTreeMap<(&str, &str), Vec<&HealthEventRecord>> = BTreeMap::new();
+    for r in readings {
+        by_check.entry((&r.module, &r.check)).or_default().push(r);
+    }
+    let merged = by_check.into_values().filter_map(|same| {
+        // The first of the worst, so that the same readings say the same.
+        let mut worst = (*same.iter().rev().max_by_key(|r| r.weight())?).clone();
+        let as_bad = same.iter().filter(|r| r.weight() == worst.weight());
+        let mut reasons: Vec<&str> = Vec::new();
+        for reason in as_bad.filter_map(|r| r.reason.as_deref()) {
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+        worst.reason = (!reasons.is_empty()).then(|| reasons.join("; "));
+        Some(worst)
+    });
+    merged.collect()
 }
 
 /// Repository over `health`.
@@ -95,6 +125,7 @@ impl<'c> HealthEvents<'c> {
     /// With `whole` they are all the checks there are: others are no longer
     /// read.
     pub fn record(&self, host: &str, whole: bool, readings: &[HealthEventRecord]) -> Result<bool> {
+        let readings = one_for_each(readings);
         // A cluster's checks come in one unit at a time, of thousands.
         let units: BTreeSet<&str> = readings.iter().map(|r| r.module.as_str()).collect();
         let only = match units.len() {
@@ -108,7 +139,7 @@ impl<'c> HealthEvents<'c> {
             .collect();
         let applied = self.applied(host, only)?;
         let mut changed = false;
-        for read in readings {
+        for read in &readings {
             let mut reading = read.clone();
             if let Some((rollout, revision)) = applied.get(&reading.module) {
                 reading.rollout.clone_from(rollout);
@@ -503,6 +534,50 @@ mod tests {
             ]
         );
         assert_eq!(api.history[1].first_at.timestamp(), t0.timestamp());
+    }
+
+    /// A workload of several jobs reads `job` once for each of them.
+    #[rstest::rstest]
+    #[case::all_pass(&[("pass", true), ("pass", true)], "pass", None)]
+    #[case::one_fails(&[("fail", true), ("pass", true)], "fail", Some("0 is fail"))]
+    #[case::the_last_passes_no_more_than_the_rest(&[("pass", true), ("fail", true)], "fail", Some("1 is fail"))]
+    #[case::all_fail(&[("fail", true), ("unknown", true), ("fail", true)], "fail", Some("0 is fail; 2 is fail"))]
+    #[case::required_first(&[("fail", false), ("unknown", true), ("fail", true)], "fail", Some("2 is fail"))]
+    #[tokio::test]
+    async fn readings_of_one_name_are_one_check(
+        #[case] jobs: &[(&str, bool)],
+        #[case] status: &str,
+        #[case] reason: Option<&str>,
+    ) {
+        let store = store_with_host().await;
+        let jobs = |at: DateTime<Utc>| -> Vec<HealthEventRecord> {
+            let of = |(i, (status, required)): (usize, &(&str, bool))| HealthEventRecord {
+                required: *required,
+                reason: (*status != "pass").then(|| format!("{i} is {status}")),
+                ..reading("ro", "job", status, at)
+            };
+            let other = reading("ro", "services", "pass", at);
+            jobs.iter().enumerate().map(of).chain([other]).collect()
+        };
+        let now = Utc::now();
+        assert!(read(&store, jobs(now)).await);
+        assert!(
+            !read(&store, jobs(now + Duration::minutes(1))).await,
+            "the same again says nothing new"
+        );
+        let checks = checks(&store).await;
+        let job = checks.iter().find(|c| c.check == "job").unwrap();
+        assert_eq!((&*job.status, job.reason.as_deref()), (status, reason));
+        assert_eq!(checks.len(), 2, "the target's other checks are stored too");
+
+        // And once every job passes, so does the check.
+        let well = vec![
+            reading("ro", "job", "pass", now),
+            reading("ro", "job", "pass", now),
+        ];
+        read(&store, well).await;
+        let failing = store.call(|db| db.health().failing("pi-1")).await.unwrap();
+        assert!(!failing);
     }
 
     /// A rollout that leaves a unit alone starts no new history for it.
