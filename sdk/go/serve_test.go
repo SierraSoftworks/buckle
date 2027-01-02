@@ -3,6 +3,7 @@ package buckle
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"os"
@@ -272,6 +273,60 @@ func TestAnAnswerOutlivesItsSession(t *testing.T) {
 			gate <- struct{}{}
 			answer := server.session(t).answer(t)
 			if answer.GetFinished().GetSucceeded() != approved || (answer.GetPlanned().GetRun() == "run") == approved {
+				t.Errorf("got %v", answer)
+			}
+		})
+	}
+}
+
+// A plan is of no use to the next session, which asks for one itself.
+func TestAPlanEndsWithItsSession(t *testing.T) {
+	server := newServer(t)
+	began, first := make(chan struct{}), true
+	serve(t, server, Driver{Plan: func(ctx context.Context, _ *Unit) ([]Step, error) {
+		if first {
+			first = false
+			close(began)
+			<-ctx.Done()
+			time.Sleep(3 * time.Second) // until the next session is there
+			return nil, ctx.Err()
+		}
+		return steps(nothing)(nil, nil)
+	}}, Config{})
+	on := server.session(t)
+	plan := &pluginpb.Plan{Scope: scope(), Work: &pluginpb.Work{Revision: "r"}}
+	on.tell(t, &pluginpb.ToPlugin{Message: &pluginpb.ToPlugin_Plan{Plan: plan}})
+	within(t, began, "a plan")
+	on.end <- status.Error(codes.Unavailable, "it restarts")
+	on = server.session(t)
+	time.Sleep(3 * time.Second)
+	if planned := on.plan(t); planned.GetError() != "" || len(planned.GetSteps()) != 1 {
+		t.Errorf("got %v", planned)
+	}
+}
+
+func TestApprovals(t *testing.T) {
+	for name, c := range map[string]struct{ loose, applied bool }{
+		"of the very plan":  {false, false},
+		"of the same steps": {true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newServer(t)
+			looks := 0
+			serve(t, server, Driver{LooseApproval: c.loose, Plan: func(context.Context, *Unit) ([]Step, error) {
+				looks++
+				return []Step{{ID: "a", Kind: Update, Summary: fmt.Sprintf("Look %d", looks), Do: nothing}}, nil
+			}}, Config{})
+			on := server.session(t)
+			plan := on.plan(t)
+			approval := plan.GetApprovalDigest()
+			if approval == "" {
+				approval = plan.GetDigest() // as the server does
+			}
+			on.tell(t, &pluginpb.ToPlugin{Message: &pluginpb.ToPlugin_Apply{Apply: &pluginpb.Apply{
+				Scope: scope(), Work: &pluginpb.Work{Revision: "r"}, Run: "run", Digest: plan.Digest, ApprovalDigest: approval,
+			}}})
+			if answer := on.answer(t); answer.GetFinished().GetSucceeded() != c.applied {
 				t.Errorf("got %v", answer)
 			}
 		})

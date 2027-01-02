@@ -393,7 +393,7 @@ describe("every page renders in demo mode", () => {
     const serving = page.getByTestId("serving");
     assert.equal(await serving.locator("li").count(), 4);
     assert.match(await serving.locator('li[data-host="pi-1"]').textContent(), /serves it now/);
-    assert.match(await page.getByTestId("served-by").textContent(), /pi-1.*reaches the cluster · watched \d+m ago/s);
+    assert.match(await page.getByTestId("served-by").textContent(), /pi-1.*reaches it · watched \d+m ago/s);
     assert.equal(await page.getByText("Would land in").count(), 0);
 
     const units = page.getByTestId("units");
@@ -451,7 +451,7 @@ describe("every page renders in demo mode", () => {
     assert.equal(await heading(page), "lab-nomad");
     const grafana = page.getByTestId("units").locator('tr[data-unit="nomad/grafana"]');
     assert.equal(await grafana.getAttribute("data-state"), "not-applied-yet");
-    assert.match(await page.getByTestId("serving").textContent(), /No active agent matches/);
+    assert.match(await page.getByTestId("serving").textContent(), /None that is active matches/);
     // Added through the API, so it can be forgotten; a declared one cannot.
     assert.ok((await offered(page.getByTestId("cluster-actions"))).menu.includes("Remove…"));
     await close();

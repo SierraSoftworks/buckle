@@ -55,7 +55,7 @@ type lane struct {
 	// it is one that nobody else has.
 	key []byte
 	// Stops the runs on it, by unit.
-	stop map[string]context.CancelCauseFunc
+	runs map[string]running
 }
 
 // Serve runs the plugin until ctx is done: it connects, does what the server
@@ -188,7 +188,7 @@ func (p *plugin) lane(target string) *lane {
 	if l == nil {
 		key := make([]byte, 32)
 		_, _ = rand.Read(key)
-		l = &lane{key: key, looking: make(chan struct{}, 4), stop: map[string]context.CancelCauseFunc{}}
+		l = &lane{key: key, looking: make(chan struct{}, 4), runs: map[string]running{}}
 		p.targets[target] = l
 	}
 	return l
@@ -200,6 +200,12 @@ const (
 	patience     = 5 * time.Minute
 	checkingTime = time.Minute
 )
+
+// running is a run that can still be stopped.
+type running struct {
+	unit string
+	stop context.CancelCauseFunc
+}
 
 // look calls do while nothing changes the target.
 func (l *lane) look(ctx context.Context, do func(context.Context)) {
@@ -273,6 +279,20 @@ func (p *plugin) refusals() []*refusal {
 	return slices.Clone(p.refused)
 }
 
+// What was asked for in a session is answered in it: in the next one, it would
+// pass for the answer to another question.
+func (s *session) tellPlanned(m *pluginpb.Planned) {
+	s.tell(&pluginpb.FromPlugin{Message: &pluginpb.FromPlugin_Planned{Planned: m}})
+}
+
+func (s *session) tellStatus(m *pluginpb.Status) {
+	s.tell(&pluginpb.FromPlugin{Message: &pluginpb.FromPlugin_Status{Status: m}})
+}
+
+func (s *session) tellObserved(m *pluginpb.Observed) {
+	s.tell(&pluginpb.FromPlugin{Message: &pluginpb.FromPlugin_Observed{Observed: m}})
+}
+
 func (p *plugin) tellPlanned(m *pluginpb.Planned) {
 	p.tell(&pluginpb.FromPlugin{Message: &pluginpb.FromPlugin_Planned{Planned: m}})
 }
@@ -283,10 +303,6 @@ func (p *plugin) tellStatus(m *pluginpb.Status) {
 
 func (p *plugin) tellFinished(m *pluginpb.Finished) {
 	p.tell(&pluginpb.FromPlugin{Message: &pluginpb.FromPlugin_Finished{Finished: m}})
-}
-
-func (p *plugin) tellObserved(m *pluginpb.Observed) {
-	p.tell(&pluginpb.FromPlugin{Message: &pluginpb.FromPlugin_Observed{Observed: m}})
 }
 
 // session is one connection to the server.
@@ -501,9 +517,9 @@ func (s *session) cancel(c *pluginpb.Cancel) {
 	for _, unit := range c.Scope.GetUnits() {
 		named[unit] = true
 	}
-	for unit, stop := range l.stop {
-		if len(named) == 0 || named[unit] {
-			stop(fmt.Errorf("stopped: %s", c.Reason))
+	for _, run := range l.runs {
+		if len(named) == 0 || named[run.unit] {
+			run.stop(fmt.Errorf("stopped: %s", c.Reason))
 		}
 	}
 }

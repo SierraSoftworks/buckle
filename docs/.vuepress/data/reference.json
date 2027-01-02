@@ -885,7 +885,7 @@
             "default": null,
             "env": null,
             "flag": "--remove-existing",
-            "help": "Remove units of the test repository that are on the system before it starts. Without this, nothing is done where there are any",
+            "help": "Remove units of the test repository that are on the system before it starts, or take them over. Without this, nothing is done where there are any",
             "options": [],
             "repeatable": false,
             "required": false,
