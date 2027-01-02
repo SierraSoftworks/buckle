@@ -9323,10 +9323,10 @@ impl Controller {
                     self.fail_host(ri, hi, &why);
                 }
             }
-            HostPhase::PlanPending | HostPhase::Planned
-                if !is_stack && self.decides_what_follows(ri, hi) =>
-            {
-                // It had its time to come back.
+            HostPhase::PlanPending | HostPhase::Planned if !is_stack && self.holds(ri, hi) => {
+                // It had its time to come back. Nothing was done there, so
+                // the rollout stops on it: it would end as if it had, and make
+                // its commit the stable one.
                 let patience = chrono::Duration::from_std(self.options.disconnect_timeout);
                 let patience = patience.unwrap_or_default() + chrono::Duration::seconds(1);
                 let since = self.now() - patience;
@@ -9357,18 +9357,17 @@ impl Controller {
         }
     }
 
-    /// Whether row `hi` brings something to a cluster that phases after its own
-    /// go by.
-    fn decides_what_follows(&self, ri: usize, hi: usize) -> bool {
+    /// Whether row `hi`, whose cluster nobody serves, stops the rollout rather
+    /// than miss its phase: anything that it brings there, outside the
+    /// stragglers stage. A removal misses it, as what nobody serves any more
+    /// may be gone already.
+    fn holds(&self, ri: usize, hi: usize) -> bool {
         let live = &self.live[ri];
-        let phases = &live.record.runtime.phases;
         let row = &live.hosts[hi].runtime;
-        let Some(own) = row.phase_index.filter(|_| !row.removal) else {
-            return false;
-        };
-        !phases[own].virtual_stage
-            && (own + 1..phases.len())
-                .any(|p| !phases[p].virtual_stage && !live.phase_hosts(p).is_empty())
+        let phase = row
+            .phase_index
+            .and_then(|p| live.record.runtime.phases.get(p));
+        !row.removal && row.kind == TargetKind::Workload && phase.is_some_and(|p| !p.virtual_stage)
     }
 
     // ------------------------------------------------------------ late admission

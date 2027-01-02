@@ -161,3 +161,38 @@ async fn a_report_of_another_driver_is_dropped_once() {
     assert_ne!(row.state, HostRolloutState::Healthy, "{row:?}");
     world.shutdown().await;
 }
+
+/// A rollout to a target that no plugin serves does nothing, so it does not
+/// end as if it did, and its commit does not become the stable one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_that_nobody_serves_holds_its_rollout() {
+    let settings = ServerSettings {
+        disconnect_timeout: std::time::Duration::from_secs(3),
+        ..Default::default()
+    };
+    let units = [("hello", "one"), ("other", "one")];
+    let world = world(&fleet("notes-1", "notes", &units), settings).await;
+    let system = Arc::new(Notes::default());
+    let _plugin = world.plugin("notes-1", system.clone());
+    let first = world.source_revision();
+    finished(&world, &first).await;
+
+    let nobody = [("hello", "two"), ("other", "two")];
+    let revision = world.publish(&fleet("notes-9", "notes", &nobody)).await.id;
+    let id = world.rollout_for(&revision).await.summary.id;
+    tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+    let detail: RolloutDetail = world.api().get(&format!("/api/v1/rollouts/{id}")).await;
+    assert_eq!(detail.summary.state, RolloutState::Paused, "{detail:?}");
+    let why = detail.summary.waits_for.clone().unwrap_or_default();
+    assert!(why.contains("pad"), "{why}");
+    assert_eq!(stable(&world).await.as_deref(), Some(first.as_str()));
+    assert_eq!(text(&system, "notes/hello").as_deref(), Some("one"));
+
+    // Once one serves it, Resume goes on, as for any cluster that was away.
+    let _served = world.plugin("notes-9", system.clone());
+    let resume = format!("/api/v1/rollouts/{id}/resume");
+    world.api().post_ok(&resume, serde_json::json!({})).await;
+    finished(&world, &revision).await;
+    assert_eq!(text(&system, "notes/hello").as_deref(), Some("two"));
+    world.shutdown().await;
+}
