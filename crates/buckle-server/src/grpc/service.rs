@@ -858,7 +858,7 @@ impl FleetService {
         }
         if !auth::valid_host_id(&hello.host_id) {
             return Admitted::refused(
-                "A plugin needs a name (host_id) of letters, digits, '.', '_' or '-'.",
+                "A plugin needs a name (`BUCKLE_NAME`, or `host_id` in an agent's config) of letters, digits, '.', '_' or '-'.",
             );
         }
         let id = hello.host_id.clone();
@@ -876,7 +876,7 @@ impl FleetService {
         });
         if !ours {
             return Admitted::refused(format!(
-                "'{}' is already the name of something else; give this plugin its own host_id, or forget the other first.",
+                "'{}' is already the name of something else; give this plugin its own name (`BUCKLE_NAME`, or `host_id` in an agent's config), or forget the other first.",
                 hello.host_id
             ));
         }

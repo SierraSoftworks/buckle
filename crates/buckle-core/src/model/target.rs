@@ -157,6 +157,34 @@ pub(super) fn moved_key(key: &str) -> Option<&'static str> {
     })
 }
 
+/// What to do with `key`, which a target of `driver` does not take beside
+/// `driver`: [`moved_key`], unless it belongs under the `spec` of another
+/// driver's targets, where this one's would refuse it too.
+pub(super) fn moved_target_key(key: &str, driver: Option<&str>) -> Option<String> {
+    let takes: &[&str] = match key {
+        "api" | "ui" | "identity" | "cluster" | "namespaces" | "watch" | "pools"
+        | "maintenance" => &["nomad", "kubernetes"],
+        "parallel" | "env" => &["terraform"],
+        _ => &[],
+    };
+    let Some(driver) = driver.filter(|d| !takes.is_empty() && !takes.contains(d)) else {
+        return moved_key(key).map(str::to_owned);
+    };
+    let of = takes
+        .iter()
+        .map(|d| format!("`{d}`"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    Some(match key {
+        "watch" => format!(
+            "is only for {of} targets; a unit's `drift.every` says how often one of `{driver}` is compared"
+        ),
+        _ => format!(
+            "is only for {of} targets; what a `{driver}` target takes goes under `spec`, as its plugin says"
+        ),
+    })
+}
+
 /// Why `name` cannot be a target's: ids, paths and addresses hold it.
 fn name_problem(name: &str) -> Option<&'static str> {
     let valid = name.starts_with(|c: char| c.is_ascii_alphanumeric())

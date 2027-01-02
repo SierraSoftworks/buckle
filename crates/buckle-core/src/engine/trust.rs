@@ -185,6 +185,10 @@ fn issues_for(fleet: &FleetConfig, issuer: &str, target: &str) -> bool {
     let Some(cluster) = fleet.fleet.clusters.get(target) else {
         return false;
     };
+    // A plugin's system runs no jobs of its own to give tokens to.
+    if matches!(cluster.kind, crate::model::ClusterKind::Outside(_)) {
+        return false;
+    }
     let host = |address: &Option<String>| {
         let (_, rest) = address.as_deref()?.split_once("://")?;
         let host = rest.split(['/', '?']).next().unwrap_or_default();
@@ -322,6 +326,11 @@ fleet:
     )]
     #[case::served_by_another_cluster(
         "{ driver: nomad, served_by: 'plugin.issuer == \"edge\" && plugin.subject == \"default/buckle\"', spec: { api: 'http://nomad:4646' } }\n  issuers: { edge: { jwks: 'http://edge:4646/jwks' } }",
+        0,
+        0
+    )]
+    #[case::a_plugins_target_served_by_a_job(
+        "{ driver: sprinklers, served_by: 'plugin.issuer == \"nomad\" && plugin.subject == \"default/sprinklers\"' }\n  issuers: { nomad: { jwks: 'http://nomad.home:4646/.well-known/jwks.json' } }",
         0,
         0
     )]
