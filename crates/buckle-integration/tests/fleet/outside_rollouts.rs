@@ -85,6 +85,12 @@ async fn a_commit_hands_a_target_to_the_plugin_that_it_names() {
     let revision = world.publish(&moved).await.id;
     finished(&world, &revision).await;
     assert_eq!(text(&after, "notes/hello").as_deref(), Some("two"));
+    let was = after.before.lock().unwrap().last().cloned().flatten();
+    assert_eq!(
+        was.as_deref(),
+        Some("one"),
+        "what the plugin before applied"
+    );
     assert_eq!(stable(&world).await.as_deref(), Some(revision.as_str()));
 
     before.refusals.lock().unwrap().clear();

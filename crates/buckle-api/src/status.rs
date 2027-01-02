@@ -129,7 +129,6 @@ pub fn count(n: u32, one: &str, many: &str) -> String {
     }
 }
 
-/// The first of `said` that says something.
 /// How it is said that `who`, which serves a target, is away.
 pub fn offline_since(who: &str, since: DateTime<Utc>) -> String {
     format!(
@@ -138,6 +137,7 @@ pub fn offline_since(who: &str, since: DateTime<Utc>) -> String {
     )
 }
 
+/// The first of `said` that says something.
 fn first_said<'a>(said: impl IntoIterator<Item = Option<&'a str>>) -> Option<&'a str> {
     said.into_iter().flatten().find(|s| !s.trim().is_empty())
 }
