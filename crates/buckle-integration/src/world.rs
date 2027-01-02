@@ -178,6 +178,13 @@ impl World {
         Plugin::start(name, self.proxy.addr(), &self.fingerprint, system)
     }
 
+    /// Starts the plugin `name`, which enrols with `token` (none for the
+    /// server's bootstrap token) and manages `system`.
+    pub fn enrolling_plugin(&self, name: &str, token: Option<&str>, system: Arc<Notes>) -> Plugin {
+        let token = token.unwrap_or(crate::server::BOOTSTRAP_TOKEN);
+        Plugin::enrolling(name, self.proxy.addr(), &self.fingerprint, token, system)
+    }
+
     /// Starts the plugin `name` whose program is `binary`, configured by its
     /// environment as the SDKs have it. It is killed when dropped.
     pub fn plugin_program(&self, name: &str, binary: &std::path::Path) -> tokio::process::Child {

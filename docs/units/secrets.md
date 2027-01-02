@@ -82,6 +82,12 @@ command output, health check reasons and diffs of files on the host before they 
 A `command.run` whose environment carries a secret neither records its output nor shows it on the
 step while it runs, unless it sets `capture: always`.
 
+What a plugin says of a driver of its own is scrubbed on the server, of the values the secret has
+now and of the last few it had before. Those are kept in `data_dir/secrets/seen`, encrypted with a
+key from the server's install key, so a secret rotated by a restart (one from a variable) is still
+masked in the `-` lines of a plan after it. Where the server can't tell whether a text holds a
+secret, such as one it could not read, the text is withheld with the secret's name and the reason.
+
 ## Delivery
 
 The server works out which units each host selects, collects the secrets those units (and the

@@ -94,6 +94,10 @@ struct Spec {
 pub struct Plugin {
     pub system: Arc<Notes>,
     task: tokio::task::JoinHandle<()>,
+    endpoint: Endpoint,
+    /// The token that it presents now: the one that it enrolled with, then
+    /// the one that Buckle gave it.
+    token: Arc<Mutex<String>>,
 }
 
 impl buckle_server::plugin_kit::Running for Plugin {}
@@ -114,6 +118,52 @@ impl Plugin {
         Self::started(name, endpoint, "", system)
     }
 
+    /// One that enrols with `token` (a join or the bootstrap token), as a
+    /// plugin outside a cluster does, and presents the token that Buckle gives
+    /// it from then on.
+    pub fn enrolling(
+        name: &str,
+        server: SocketAddr,
+        fingerprint: &str,
+        token: &str,
+        system: Arc<Notes>,
+    ) -> Self {
+        let config: AgentConfig = serde_yaml::from_str(&format!(
+            "server: https://{server}\ntls: {{ ca_fingerprint: \"{fingerprint}\" }}\n"
+        ))
+        .expect("the configuration parses");
+        let endpoint = buckle_agent::transport::grpc::endpoint(&config).expect("an endpoint");
+        Self::started(name, endpoint, token, system)
+    }
+
+    /// What the server renders of `unit` (none for the target alone) on
+    /// `target` for this plugin, asked as it is now.
+    pub async fn rendered(
+        &self,
+        target: &str,
+        unit: &str,
+        revision: &str,
+    ) -> Result<v3::RenderedUnit, Status> {
+        let mut request = Request::new(v3::Ref {
+            revision: revision.to_owned(),
+            target: target.to_owned(),
+            unit: unit.to_owned(),
+            what: Some(v3::r#ref::What::Rendered(v3::Rendered {})),
+        });
+        let token = self.token.lock().expect("lock").clone();
+        if !token.is_empty() {
+            let token = token.parse().expect("a token");
+            request.metadata_mut().insert("x-buckle-token", token);
+        }
+        let mut client = Client::new(self.endpoint.connect_lazy());
+        let mut chunks = client.read(request).await?.into_inner();
+        let mut data = Vec::new();
+        while let Some(chunk) = chunks.message().await? {
+            data.extend(chunk.data);
+        }
+        v3::RenderedUnit::decode(data.as_slice()).map_err(|e| Status::internal(e.to_string()))
+    }
+
     /// As `buckle plugin test` starts one.
     pub fn under_test(access: &buckle_server::plugin_kit::Access, system: Arc<Notes>) -> Self {
         let endpoint = Endpoint::new(access.server.clone()).expect("an address");
@@ -121,14 +171,22 @@ impl Plugin {
     }
 
     fn started(name: &str, endpoint: Endpoint, token: &str, system: Arc<Notes>) -> Self {
-        let (name, token, held) = (name.to_owned(), token.to_owned(), system.clone());
+        // One with an identity is given a token for each session alone.
+        let enrols = !token.is_empty();
+        let token = Arc::new(Mutex::new(token.to_owned()));
+        let (name, kept, held) = (name.to_owned(), token.clone(), system.clone());
+        let connecting = endpoint.clone();
         let task = tokio::spawn(async move {
             loop {
                 let session = Session {
                     name: name.clone(),
-                    client: Client::new(endpoint.connect_lazy()),
+                    client: Client::new(connecting.connect_lazy()),
                     system: held.clone(),
-                    token: token.clone(),
+                    token: match enrols {
+                        true => kept.lock().expect("lock").clone(),
+                        false => String::new(),
+                    },
+                    kept: kept.clone(),
                     target: String::new(),
                     drift: None,
                 };
@@ -138,7 +196,12 @@ impl Plugin {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         });
-        Self { system, task }
+        Self {
+            system,
+            task,
+            endpoint,
+            token,
+        }
     }
 }
 
@@ -147,6 +210,8 @@ struct Session {
     client: Client,
     system: Arc<Notes>,
     token: String,
+    /// Where the token goes for the sessions after this one.
+    kept: Arc<Mutex<String>>,
     target: String,
     /// The units to look for drift in, and how often.
     drift: Option<(Duration, v3::Scope)>,
@@ -211,6 +276,7 @@ impl Session {
                 Some(To::Welcome(w)) => {
                     if !w.token.is_empty() {
                         self.token = w.token;
+                        *self.kept.lock().expect("lock") = self.token.clone();
                     }
                     for done in self.reports().values() {
                         tell(From::Finished(done.clone()));

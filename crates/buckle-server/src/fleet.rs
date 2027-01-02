@@ -75,11 +75,12 @@ pub fn missing_reserved(labels: &BTreeMap<String, String>, fleet: &FleetConfig) 
 }
 
 /// Who the plugin on `host` is to `fleet`'s trust decisions (`served_by`,
-/// an identity's or a secret's `allow`): its host, the tags the server
-/// verified and its reserved labels, or for one inside a cluster the token
-/// it proved itself with. Nothing the plugin reports is in it.
+/// an identity's or a secret's `allow`): for one inside a cluster the token
+/// it proved itself with; for one that enrolled with a token or over the
+/// tailnet its name, the tags the server verified and its reserved labels,
+/// whichever drivers it brings. Nothing the plugin reports is in it.
 pub fn trust_context(host: &HostRecord, fleet: &FleetConfig) -> PluginIdentity {
-    if !host.has_machine() {
+    if host.issuer.is_some() {
         let workload = host.workload();
         return PluginIdentity {
             issuer: workload.map(|(issuer, _)| issuer.to_owned()),
@@ -377,6 +378,49 @@ fleet:
         assert_eq!(trusts(r#"plugin.labels.zone == "home""#), trusted_zone);
         assert_eq!(trusts(r#"plugin.tags contains "tag:edge""#), trusted_tag);
         assert!(!trusts(r#"plugin.labels.role == "worker""#));
+    }
+
+    /// Whom a selector of plugins sees: one known by its name whatever its
+    /// drivers, one with a cluster's token by that token alone.
+    #[rstest]
+    #[case::token_without_a_host_driver(None, false, r#"plugin.host == "p1""#, true)]
+    #[case::token_with_a_host_driver(None, true, r#"plugin.host == "p1""#, true)]
+    #[case::reserved_label_without_a_host_driver(
+        None,
+        false,
+        r#"plugin.labels.zone == "home""#,
+        true
+    )]
+    #[case::workload_is_not_its_name(Some("ci"), false, r#"plugin.host == "p1""#, false)]
+    #[case::workload_by_its_token(
+        Some("ci"),
+        false,
+        r#"plugin.issuer == "ci" && plugin.subject == "p1""#,
+        true
+    )]
+    #[tokio::test]
+    async fn a_plugin_is_known_by_how_it_proved_itself(
+        #[case] issuer: Option<&str>,
+        #[case] host_driver: bool,
+        #[case] selector: &str,
+        #[case] trusted: bool,
+    ) {
+        let fleet = FleetConfig::parse(ZONED).unwrap();
+        let mut plugin = HostRecord::fixture("p1", &[], &[("zone", "home")], None).await;
+        let driver = |name: &str| buckle_api::OfferedDriver {
+            name: name.into(),
+            version: String::new(),
+            traits: Vec::new(),
+        };
+        let mut drivers = vec![driver("notes")];
+        if host_driver {
+            drivers.push(driver("host"));
+        }
+        plugin.drivers = Some(drivers);
+        plugin.issuer = issuer.map(str::to_owned);
+        plugin.subject = issuer.map(|_| "p1".to_owned());
+        let filter = buckle_core::Filter::new(selector).unwrap();
+        assert_eq!(trust_context(&plugin, &fleet).matches(&filter), trusted);
     }
 
     #[tokio::test]
