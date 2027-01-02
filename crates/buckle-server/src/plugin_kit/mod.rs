@@ -1188,7 +1188,9 @@ impl Kit<'_> {
     }
 
     async fn survives(&mut self) -> Tried {
-        let spot = self.last(|_| true);
+        // The last, which no other needs, can be removed alone.
+        let spots = self.spots();
+        let spot = spots[spots.len() - 1].clone();
         self.converge(&spot, true).await?;
         let plan = self.plan(&spot, false).await?;
         let run = format!("run-{}", self.runs + 1);
@@ -1227,7 +1229,8 @@ impl Kit<'_> {
             }
         }
         // It may have made something and not lived to say so.
-        let keeps = self.keeps(&spot.driver);
+        // A driver may keep a state of some of its units only.
+        let keeps = before > 0;
         let silent = keeps && self.states(&spot) == before;
         let lost = silent && same(&self.plan(&spot, false).await?, &plan);
         self.converge(&spot, false).await?;
@@ -1243,17 +1246,19 @@ impl Kit<'_> {
         drivers.any(|d| d.traits.is_some_and(|t| t.state))
     }
 
-    /// The last unit whose driver `is` so, which no other needs: one can be
-    /// removed alone.
-    fn last(&self, is: impl Fn(&str) -> bool) -> Spot {
-        let spots = self.levels.iter().flatten().rev();
-        let mut fits = spots.filter(|s| is(&s.driver));
-        fits.next().unwrap_or(&self.levels[0][0]).clone()
-    }
-
     async fn keeps_state(&mut self) -> Tried {
-        let spot = self.last(|driver| self.keeps(driver));
-        self.converge(&spot, true).await?;
+        let spots = self.spots();
+        let Some(at) = spots.iter().rposition(|s| self.states(s) > 0) else {
+            return Err(
+                "Its driver says that it keeps state, and no unit has one after it was applied."
+                    .into(),
+            );
+        };
+        let spot = spots[at].clone();
+        // Those after it may need it.
+        for spot in spots[at..].iter().rev() {
+            self.converge(spot, true).await?;
+        }
         let plan = self.plan(&spot, false).await?;
         {
             let mut state = self.server.state();
@@ -1281,7 +1286,10 @@ impl Kit<'_> {
                 "The server took no state while {spot} was applied, and the run is said to have succeeded: what it made would be lost."
             ));
         }
-        self.converge(&spot, false).await
+        for spot in &spots[at..] {
+            self.converge(spot, false).await?;
+        }
+        Ok(())
     }
 
     async fn leaves_nothing(&mut self, plans: &[v3::Planned]) -> Tried {
