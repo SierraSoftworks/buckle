@@ -286,6 +286,13 @@ impl ClusterSpec {
     }
 }
 
+/// Who is offline, and since when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Away {
+    pub name: String,
+    pub since: chrono::DateTime<chrono::Utc>,
+}
+
 /// How a cluster target stands now, beside its spec in the summary row:
 /// who speaks for it and how its workloads fare. Filled by the server when
 /// it lists the target.
@@ -300,10 +307,10 @@ pub struct ClusterStatus {
     /// speak for the cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steward: Option<String>,
-    /// Since when its steward, a plugin or an agent, has been offline, while
-    /// it is: what the cluster said before that says nothing about now.
+    /// The plugin or agent that served it, or would, while that is offline and
+    /// no other does: what the cluster said before says nothing about now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub steward_offline_since: Option<chrono::DateTime<chrono::Utc>>,
+    pub away: Option<Away>,
     /// The agent that would serve it, were its version not too old for this
     /// server to give it work.
     #[serde(default, skip_serializing_if = "Option::is_none")]

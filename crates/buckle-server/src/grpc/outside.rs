@@ -691,6 +691,11 @@ impl FleetService {
             self.entitled_to(&host, &served).await?;
         }
         self.must_serve(&host, &asked.target, &served).await?;
+        // A commit that rolls out may have given the unit to another plugin,
+        // along with secrets that this one is not to have.
+        if revision != served && in_force.iter().any(|r| r.id.0 == revision) {
+            self.must_serve(&host, &asked.target, &revision).await?;
+        }
         let given = self
             .given(&host, &asked.target, unit.as_ref(), &revision)
             .await?;

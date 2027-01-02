@@ -284,3 +284,47 @@ fn all_revisions(value: &serde_json::Value) -> Vec<String> {
         _ => Vec::new(),
     }
 }
+
+/// While a commit gives the target to another plugin, the one before sees what
+/// it applied itself, and none of the secrets that came with the commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plugin_that_loses_its_target_is_not_given_the_next_ones_secrets() {
+    let secrets = "  pin: { file: pin }\n";
+    let to = |name: &str, text: &str| {
+        let by = format!(r#"plugin.issuer == "ci" && plugin.subject == "{name}""#);
+        let fleet = fleet(&by, secrets, &[("hello", &note("", text))]);
+        let yaml = fleet.yaml().replacen("bake: 1s", "bake: 10m", 1);
+        match name {
+            "notes-2" => fleet.buckle_yaml(yaml),
+            _ => fleet,
+        }
+    };
+    let world = world(ServerSettings::default(), &to("notes-1", "one")).await;
+    let before = world.plugin("notes-1", Arc::new(Notes::default()));
+    finished(&world, &world.source_revision()).await;
+    let own = before.rendered("pad", "notes/hello", "").await;
+    assert!(own.expect("its own").spec.contains("one"));
+
+    let system = Arc::new(Notes::default());
+    let _after = world.plugin("notes-2", system.clone());
+    world
+        .publish(&to("notes-2", "'pin {{ secrets.pin }}'"))
+        .await;
+    eventually("the other one applied it", WAIT, async || {
+        let found = text(&system, "notes/hello");
+        found.is_some().then_some(()).ok_or(format!("{found:?}"))
+    })
+    .await;
+    let refused = eventually(
+        "the unit counts as the other's",
+        WAIT,
+        async || match before.rendered("pad", "notes/hello", "").await {
+            Ok(given) if given.spec.contains(PIN) => panic!("given the secret: {given:?}"),
+            Ok(given) => Err(format!("{given:?}")),
+            Err(refused) => Ok(refused),
+        },
+    )
+    .await;
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused:?}");
+    world.shutdown().await;
+}

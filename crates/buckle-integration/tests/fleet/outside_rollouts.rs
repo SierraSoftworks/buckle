@@ -60,6 +60,16 @@ async fn finished(world: &World, revision: &str) -> RolloutDetail {
     world.wait_rollout(&id, "it succeeds", done).await
 }
 
+const GONE: &str = "notes-1 is offline since";
+
+/// What is said of the target `name`.
+async fn target(world: &World, name: &str) -> String {
+    let path = format!("/api/v1/targets/{name}");
+    let target: serde_json::Value = world.api().get(&path).await;
+    let said = target["standing"]["message"].as_str();
+    said.unwrap_or_default().to_owned()
+}
+
 async fn stable(world: &World) -> Option<String> {
     let fleet: serde_json::Value = world.api().get("/api/v1/fleet").await;
     fleet["stable_revision"].as_str().map(str::to_owned)
@@ -191,13 +201,13 @@ async fn a_target_that_nobody_serves_holds_its_rollout() {
     assert_eq!(detail.summary.state, RolloutState::Paused, "{detail:?}");
     let why = detail.summary.waits_for.clone().unwrap_or_default();
     assert!(why.contains("pad"), "{why}");
+    let standing = target(&world, "pad").await;
+    assert!(standing.contains("No connected plugin has"), "{standing}");
     assert_eq!(stable(&world).await.as_deref(), Some(first.as_str()));
     assert_eq!(text(&system, "notes/hello").as_deref(), Some("one"));
 
-    // Once one serves it, Resume goes on, as for any cluster that was away.
+    // Once one serves it, the rollout goes on by itself.
     let _served = world.plugin("notes-9", system.clone());
-    let resume = format!("/api/v1/rollouts/{id}/resume");
-    world.api().post_ok(&resume, serde_json::json!({})).await;
     finished(&world, &revision).await;
     assert_eq!(text(&system, "notes/hello").as_deref(), Some("two"));
     world.shutdown().await;
@@ -228,12 +238,51 @@ async fn a_commit_while_its_plugin_is_away_after_a_restart_holds_its_rollout() {
     let detail: RolloutDetail = world.api().get(&format!("/api/v1/rollouts/{id}")).await;
     assert_eq!(detail.summary.state, RolloutState::Paused, "{detail:?}");
     assert_eq!(stable(&world).await.as_deref(), Some(first.as_str()));
+    // However long it has been away.
+    let why = detail.summary.waits_for.clone().unwrap_or_default();
+    assert!(why.contains(GONE), "{why}");
+    let standing = target(&world, "pad").await;
+    assert!(standing.contains(GONE), "{standing}");
 
     let _back = world.plugin("notes-1", system.clone());
-    let resume = format!("/api/v1/rollouts/{id}/resume");
-    world.api().post_ok(&resume, serde_json::json!({})).await;
     finished(&world, &revision).await;
     assert_eq!(text(&system, "notes/hello").as_deref(), Some("two"));
+    world.shutdown().await;
+}
+
+/// A target that nobody serves does not hold what else the rollout brings,
+/// though that was approved only after the target's time was up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_approval_is_not_held_by_a_target_that_nobody_serves() {
+    let settings = ServerSettings {
+        disconnect_timeout: std::time::Duration::from_secs(3),
+        ..Default::default()
+    };
+    let both = fleet("notes-1", "notes", &[("hello", "one")]);
+    let yaml = both.yaml().replacen(
+        "  targets:\n",
+        "  targets:\n    attic: { driver: notes, served_by: 'plugin.host == \"gone\"' }\n",
+        1,
+    );
+    let yaml = yaml.replacen("approval: auto", "approval: required", 1);
+    let world = world(&both.buckle_yaml(yaml), settings).await;
+    let system = Arc::new(Notes::default());
+    let _plugin = world.plugin("notes-1", system.clone());
+    let revision = world.source_revision();
+    let id = world.rollout_for(&revision).await.summary.id;
+    let waits = |d: &RolloutDetail| d.summary.state == RolloutState::AwaitingApproval;
+    world
+        .wait_rollout(&id, "it waits for approval", waits)
+        .await;
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    world.approve(&id, "fleet").await;
+
+    let over = |d: &RolloutDetail| d.summary.state == RolloutState::Completed;
+    let done = world.wait_rollout(&id, "it ends", over).await;
+    let attic = rollout_host(&done, "attic").expect("a row");
+    assert_ne!(attic.state, HostRolloutState::Healthy, "{attic:?}");
+    assert_eq!(text(&system, "notes/hello").as_deref(), Some("one"));
+    assert_eq!(stable(&world).await.as_deref(), Some(revision.as_str()));
     world.shutdown().await;
 }
 
@@ -250,17 +299,12 @@ async fn a_target_says_that_its_plugin_is_gone() {
     let plugin = world.plugin("notes-1", system.clone());
     finished(&world, &world.source_revision()).await;
     drop(plugin);
-    let gone = "notes-1 is offline since";
     eventually(
         "the target says that its plugin is gone",
         WAIT,
         async || {
-            let pad: serde_json::Value = world.api().get("/api/v1/targets/pad").await;
-            let said = pad["standing"]["message"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            said.contains(gone).then_some(()).ok_or(said)
+            let said = target(&world, "pad").await;
+            said.contains(GONE).then_some(()).ok_or(said)
         },
     )
     .await;
@@ -270,7 +314,7 @@ async fn a_target_says_that_its_plugin_is_gone() {
     let id = world.rollout_for(&revision).await.summary.id;
     let waits = |d: &RolloutDetail| {
         let why = d.summary.waits_for.as_deref().unwrap_or_default();
-        why.contains(&format!("its plugin {gone}"))
+        why.contains(&format!("its plugin {GONE}"))
     };
     world
         .wait_rollout(&id, "it says who it waits for", waits)

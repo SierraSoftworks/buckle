@@ -1224,7 +1224,7 @@ impl FleetService {
         match outcome {
             Err(id) => Err((
                 format!(
-                    "'{id}' is already registered; present its per-host token, or forget the host in the UI to enrol it again."
+                    "'{id}' is already registered; present its per-host token, or forget it in the UI to enrol it again. A second plugin needs a name of its own (`BUCKLE_NAME`, or `host_id` in an agent's config)."
                 ),
                 false,
             )),

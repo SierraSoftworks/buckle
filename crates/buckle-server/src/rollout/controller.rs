@@ -7227,6 +7227,9 @@ impl Controller {
             let mut changed = false;
             for ri in 0..self.live.len() {
                 let state = self.live[ri].record.state;
+                if state == RolloutState::Paused {
+                    changed |= self.go_on_once_ready(ri).await;
+                }
                 if self.live[ri].record.is_running() {
                     changed |= self.drive_phases(ri).await;
                 }
@@ -7416,6 +7419,10 @@ impl Controller {
             if !done {
                 // Nothing moves until an operator acts on a failed target.
                 if let Some((reason, host)) = self.stalled(ri, &upto) {
+                    if self.leave_unserved(ri, &upto) {
+                        changed = true;
+                        continue;
+                    }
                     self.pause(ri, "blocked", reason, host);
                     return true;
                 }
@@ -7655,11 +7662,32 @@ impl Controller {
         if rows.is_empty() {
             return Unready::default();
         }
+        let mut found = self.unready(ri, &rows).await;
+        let now = self.now();
+        for hi in rows {
+            let h = &mut self.live[ri].hosts[hi];
+            if h.runtime.unready_since.is_some() && !self.executors.contains_key(&h.host) {
+                let away = found.away.get(&h.host).cloned();
+                let unled = found.unready.entry(h.host.clone());
+                unled.or_insert_with(|| away.unwrap_or_else(|| NO_AGENT.to_owned()));
+            }
+            if found.unready.contains_key(&h.host) && !h.runtime.has_needs() {
+                h.runtime.unready_since = Some(now);
+                self.touch_host(ri, hi);
+            }
+        }
+        found
+    }
+
+    /// Why each cluster of `rows` cannot take work now, if it cannot.
+    async fn unready(&self, ri: usize, rows: &[usize]) -> Unready {
+        let live = &self.live[ri];
         let clusters: BTreeSet<&String> = rows.iter().map(|&i| &live.hosts[i].host).collect();
         let clusters: Vec<(String, String)> = clusters
             .into_iter()
             .map(|c| (c.clone(), self.family(c, &live.revision.fleet)))
             .collect();
+        let fleet = live.revision.fleet.clone();
         // A machine that the rollout itself took out of scheduling takes no
         // work, whether or not the cluster has said so yet.
         let out: BTreeSet<String> = live
@@ -7678,7 +7706,7 @@ impl Controller {
                 };
                 let steward = match target.steward.as_deref() {
                     Some(steward) => db.hosts().get(steward)?,
-                    None => None,
+                    None => crate::workload::would_serve(db, &target, &fleet)?,
                 };
                 Ok(Some((target, steward)))
             };
@@ -7711,20 +7739,73 @@ impl Controller {
             let why = says(own, own_away.as_ref()).or_else(|| says(whole, whole_away.as_ref()));
             unready.extend(why.map(|why| (cluster, why)));
         }
-        let now = self.now();
-        for hi in rows {
-            let h = &mut self.live[ri].hosts[hi];
-            if h.runtime.unready_since.is_some() && !self.executors.contains_key(&h.host) {
-                let away = away.get(&h.host).cloned();
-                let unled = unready.entry(h.host.clone());
-                unled.or_insert_with(|| away.unwrap_or_else(|| NO_AGENT.to_owned()));
-            }
-            if unready.contains_key(&h.host) && !h.runtime.has_needs() {
-                h.runtime.unready_since = Some(now);
-                self.touch_host(ri, hi);
-            }
-        }
         Unready { unready, away }
+    }
+
+    /// Whether row `hi` stands still because its cluster had its time to get
+    /// ready.
+    fn held_by_cluster(&self, ri: usize, hi: usize) -> bool {
+        let h = &self.live[ri].hosts[hi];
+        let blocked = h.runtime.waiting.as_ref();
+        h.runtime.unready_since.is_some()
+            && blocked.is_some_and(|w| w.kind == WaitKind::Blocked)
+            && matches!(h.state, HostPhase::PlanPending | HostPhase::Planned)
+    }
+
+    /// Lets the rows among `upto` whose cluster nobody serves miss their phase
+    /// where they [hold](Self::holds) the rollout no longer: what else it has
+    /// was applied after their time was up. Returns whether any did.
+    fn leave_unserved(&mut self, ri: usize, upto: &[usize]) -> bool {
+        let mut left = false;
+        for &hi in upto {
+            let host = &self.live[ri].hosts[hi].host;
+            if !self.held_by_cluster(ri, hi)
+                || self.executors.contains_key(host)
+                || self.holds(ri, hi)
+            {
+                continue;
+            }
+            let runtime = &mut self.live[ri].hosts[hi].runtime;
+            runtime.unready_since = None;
+            let why = runtime.waiting.take().map(|w| w.reason).unwrap_or_default();
+            runtime.error = Some(why.clone());
+            self.set_host_state(ri, hi, HostPhase::Missed, &why);
+            left = true;
+        }
+        left
+    }
+
+    /// Goes on with rollout `ri`, which stopped on a cluster that was not
+    /// ready, once that one is: nobody has anything to decide then.
+    async fn go_on_once_ready(&mut self, ri: usize) -> bool {
+        let rows = 0..self.live[ri].hosts.len();
+        let rows: Vec<usize> = rows.filter(|&hi| self.held_by_cluster(ri, hi)).collect();
+        let pause = self.live[ri].record.runtime.pause.as_ref();
+        let stopped = pause.is_some_and(|p| p.kind == "blocked") && self.pause_cleared(ri);
+        if rows.is_empty() || !stopped {
+            return false;
+        }
+        let found = self.unready(ri, &rows).await;
+        let host = |hi: usize| &self.live[ri].hosts[hi].host;
+        let ready: Vec<usize> = rows
+            .into_iter()
+            .filter(|&hi| self.executors.contains_key(host(hi)))
+            .filter(|&hi| !found.unready.contains_key(host(hi)))
+            .filter(|&hi| !found.away.contains_key(host(hi)))
+            .collect();
+        let Some(&first) = ready.first() else {
+            return false;
+        };
+        let why = format!("{} is ready again", host(first));
+        for hi in ready {
+            self.live[ri].hosts[hi].runtime.unready_since = None;
+            self.touch_host(ri, hi);
+        }
+        self.live[ri].record.runtime.pause = None;
+        self.set_rollout_state(ri, RolloutState::Rolling, "controller", &why);
+        // Nothing joins while the rollout is paused.
+        self.admit_late_targets(ri, None).await;
+        true
     }
 
     /// Whether the cluster of row `hi`, which needs nothing else any more, can

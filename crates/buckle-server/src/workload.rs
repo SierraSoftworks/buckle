@@ -100,6 +100,23 @@ pub fn takes(
     }
 }
 
+/// The plugin that was heard from last among those that may serve cluster
+/// `target`: with none of them connected, the one to bring back.
+pub fn would_serve(
+    db: &crate::store::Db<'_>,
+    target: &HostRecord,
+    fleet: &FleetConfig,
+) -> buckle_core::Result<Option<HostRecord>> {
+    let spec = target.cluster.as_ref().map(|c| &c.spec);
+    let may = |h: &HostRecord| {
+        h.kind == buckle_api::TargetKind::Host
+            && h.status == buckle_api::HostStatus::Active
+            && serves(h, &target.id, fleet, |_| spec.cloned())
+    };
+    let hosts = db.hosts().list()?.into_iter().filter(may);
+    Ok(hosts.max_by_key(|h| h.last_seen))
+}
+
 /// Whether the plugin on `host` may serve `target`: its `served_by` in
 /// `fleet` takes the plugin. `stored` has what the store says of a cluster,
 /// which decides for one that `fleet` does not declare.
