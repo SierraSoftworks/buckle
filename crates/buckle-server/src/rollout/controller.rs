@@ -2428,6 +2428,11 @@ impl Controller {
                 );
                 continue;
             }
+            // A refusal of an Apply that is not the row's any more, as one
+            // from before a retry, says nothing of the plan it has now.
+            if !plan.run_id.is_empty() && !of_apply {
+                continue;
+            }
             // One that failed early may not say of which revision: it has to show
             // all the same, or the row would wait for ever.
             let unsaid = plan.revision.is_empty() && !plan.error.is_empty();

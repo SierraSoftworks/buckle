@@ -1483,6 +1483,42 @@ async fn a_baseline_failure_after_approval_still_holds_the_target() {
     assert!(h.applies().is_empty(), "a new failure is not accepted");
 }
 
+/// A refusal of an Apply that is not the row's own any more (one before a
+/// retry) says nothing of the plan that the row waits with.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_an_earlier_apply_is_not_the_rows() {
+    let mut h = Harness::new().await;
+    h.revision(
+        "r1",
+        "  health: { bake: 30s }\n  phases:\n    - { name: web, select: 'true', approval: required }\n",
+    )
+    .await;
+    h.enrol("a", "web").await;
+    h.connect("a", None);
+    let id = h.start("r1").await;
+    h.wait_state(&id, RolloutState::AwaitingApproval).await;
+    h.handle.agent_message(
+        "a",
+        AMsg::Plan(PlanResult {
+            revision: "r1".into(),
+            run_id: "an-apply-before-a-retry".into(),
+            error: "refused long ago".into(),
+            ..Default::default()
+        }),
+    );
+    h.idle(5).await;
+    let (_, hosts) = h.snapshot(&id).await;
+    assert_eq!(
+        host(&hosts, "a").state,
+        HostPhase::Planned,
+        "{:?}",
+        host(&hosts, "a").runtime.error
+    );
+    approve_web(&mut h, &id).await;
+    let (_, hosts) = h.wait_state(&id, RolloutState::Completed).await;
+    assert_eq!(host(&hosts, "a").state, HostPhase::Healthy);
+}
+
 #[tokio::test(start_paused = true)]
 async fn max_failures_zero_pauses_on_the_first_failure() {
     let mut h = Harness::new().await;
