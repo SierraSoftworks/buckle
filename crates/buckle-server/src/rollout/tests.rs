@@ -5142,16 +5142,17 @@ async fn the_first_machine_of_a_new_cluster_joins_the_phase_that_waits_for_it(
 }
 
 /// A cluster that cannot take work, or that nobody can reach, holds back the
-/// phases that go by it. Once it is back, Resume goes on, whenever that was.
+/// phases that go by it. Once it is back the rollout goes on, whether or not
+/// somebody resumed it meanwhile.
 #[rstest::rstest]
 #[case::not_ready(false, false)]
-#[case::ready_before_resume(false, true)]
+#[case::not_ready_and_resumed(false, true)]
 #[case::no_agent(true, false)]
-#[case::agent_back_before_resume(true, true)]
+#[case::no_agent_and_resumed(true, true)]
 #[tokio::test(start_paused = true)]
 async fn a_canary_cluster_that_is_down_holds_back_the_next_phase(
     #[case] away: bool,
-    #[case] back_first: bool,
+    #[case] resumed: bool,
 ) {
     let mut h = Harness::new().await;
     let phases = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.id == \"home-nomad\"' }\n    - { name: prod, select: 'true' }\n";
@@ -5183,12 +5184,12 @@ async fn a_canary_cluster_that_is_down_holds_back_the_next_phase(
     assert!(said.contains(if away { "agent" } else { why }), "{said}");
     assert!(!host(&rows, "n1").runtime.applied, "prod waits for canary");
 
-    let resume = Command::Resume {
-        rollout: id.clone(),
-        note: String::new(),
-    };
-    if !back_first {
-        h.command(resume.clone()).await.unwrap();
+    if resumed {
+        let resume = Command::Resume {
+            rollout: id.clone(),
+            note: String::new(),
+        };
+        h.command(resume).await.unwrap();
         h.idle(30).await;
     }
     match away {
@@ -5196,10 +5197,6 @@ async fn a_canary_cluster_that_is_down_holds_back_the_next_phase(
             h.connect("out", Some("r1"));
         }
         false => says(&h, None, &["n1"]).await,
-    }
-    h.idle(30).await;
-    if back_first {
-        h.command(resume).await.unwrap();
     }
     let (_, rows) = h.wait_state(&id, RolloutState::Completed).await;
     let up = |x: &RolloutHostRecord| x.state == HostPhase::Healthy && x.phase != STRAGGLERS;
@@ -5241,12 +5238,6 @@ async fn linked_units_on_a_cluster_that_lost_its_agent_hold_back_the_next_phase(
     assert!(r.runtime.pause.unwrap().reason.contains("agent"));
 
     h.connect("out", None);
-    h.command(Command::Resume {
-        rollout: id.clone(),
-        note: String::new(),
-    })
-    .await
-    .unwrap();
     h.wait_state(&id, RolloutState::Completed).await;
 }
 
