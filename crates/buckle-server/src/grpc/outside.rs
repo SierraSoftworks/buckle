@@ -347,6 +347,17 @@ fn without_detail(message: &mut Message) {
     }
 }
 
+/// The revision that `message` is of, if it says.
+fn revision_of(message: &Message) -> &str {
+    match message {
+        Message::Planned(p) => &p.revision,
+        Message::Status(s) => s.step.as_ref().map_or("", |step| &step.revision),
+        Message::Finished(f) => &f.revision,
+        Message::Observed(o) => &o.revision,
+        Message::Register(_) | Message::Ask(_) => "",
+    }
+}
+
 fn scope_of(message: &mut Message) -> Option<&mut v3::Scope> {
     match message {
         Message::Planned(p) => p.scope.as_mut(),
@@ -500,8 +511,17 @@ impl FleetService {
         }
     }
 
-    /// The driver of `target`, unless it is a host or for Terraform.
-    async fn driver_of(&self, target: &str) -> Option<Driver> {
+    /// The driver of `target` as `revision` has it, or where that does not
+    /// declare it as it is now, unless it is a host or for Terraform. A report
+    /// goes by its own revision: one on what the target was before its driver
+    /// changed is not of another driver.
+    async fn driver_of(&self, target: &str, revision: &str) -> Option<Driver> {
+        if !revision.is_empty()
+            && let Ok(revision) = self.revisions.load(revision).await
+            && let Some(declared) = revision.fleet.fleet.clusters.get(target)
+        {
+            return Some(declared.kind.into());
+        }
         let target = target.to_owned();
         let record = self.store.read(move |db| db.hosts().target(&target)).await;
         let kind = record.ok()??.cluster?.spec.kind;
@@ -580,8 +600,12 @@ impl FleetService {
         Ok(())
     }
 
-    /// Refuses a plugin that the `served_by` of `target` does not take, at
-    /// `revision` and in one that is in force.
+    /// Refuses a plugin that the `served_by` of `target` does not take in a
+    /// revision that is in force, and one that asks for `revision` where that
+    /// does not take it either. What the target is on now is read by the
+    /// plugin that is to take it over, even where the commit before had
+    /// another `served_by`: a commit that corrects it would never roll out
+    /// otherwise.
     pub(super) async fn must_serve(
         &self,
         host: &str,
@@ -600,11 +624,20 @@ impl FleetService {
         let asked = self.revisions.load(revision).await;
         let asked = asked.map_err(|_| Status::not_found("no such revision"))?;
         let in_force = crate::views::revisions_in_force(&self.store, &self.revisions).await;
-        match takes(&asked) && in_force.iter().any(|r| takes(r)) {
-            true => Ok(()),
-            false => Err(Status::permission_denied(format!(
+        let refused = || {
+            Status::permission_denied(format!(
                 "The `served_by` of the target {target} does not select {host}."
-            ))),
+            ))
+        };
+        if !in_force.iter().any(|r| takes(r)) {
+            return Err(refused());
+        }
+        if takes(&asked) {
+            return Ok(());
+        }
+        match self.applied_with(target, None, "").await {
+            Ok(now) if now == revision => Ok(()),
+            _ => Err(refused()),
         }
     }
 
@@ -703,8 +736,10 @@ impl FleetService {
         let Some(mut message) = request.into_inner().message else {
             return v3::FromPlugin::default();
         };
+        let revision = revision_of(&message).to_owned();
+        let mut dropped = false;
         if let Some(scope) = scope_of(&mut message).filter(|scope| !scope.target.is_empty())
-            && let Some(driver) = self.driver_of(&scope.target).await
+            && let Some(driver) = self.driver_of(&scope.target, &revision).await
         {
             if scope.driver.is_empty() {
                 scope.driver = driver.as_str().to_owned();
@@ -716,23 +751,30 @@ impl FleetService {
                 scope.units.iter_mut().for_each(whole);
             } else if scope.driver != driver.as_str() {
                 tracing::warn!(target = %scope.target, said = %scope.driver, %driver, "a report of another driver than the target's was dropped");
-                return v3::FromPlugin::default();
+                dropped = true;
             }
         }
-        let (scope, revision) = match &message {
-            Message::Planned(p) => (&p.scope, p.revision.as_str()),
-            Message::Status(s) => {
-                let step = s.step.as_ref();
-                (&s.scope, step.map_or("", |step| step.revision.as_str()))
+        if dropped {
+            // Or it comes back for good.
+            if let Message::Finished(f) = &message
+                && f.report != 0
+                && let Ok(host) = self.caller(&asking).await
+            {
+                self.ack(&host, vec![f.report]);
             }
-            Message::Finished(f) => (&f.scope, f.revision.as_str()),
-            Message::Observed(o) => (&o.scope, o.revision.as_str()),
+            return v3::FromPlugin::default();
+        }
+        let scope = match &message {
+            Message::Planned(p) => &p.scope,
+            Message::Status(s) => &s.scope,
+            Message::Finished(f) => &f.scope,
+            Message::Observed(o) => &o.scope,
             Message::Register(_) | Message::Ask(_) => return said(message),
         };
         let Some((scope, unit)) = outside(scope.as_ref()) else {
             return said(message);
         };
-        let (target, revision) = (scope.target.clone(), revision.to_owned());
+        let target = scope.target.clone();
         without_detail(&mut message);
         // Nothing of an unknown plugin's is taken anyway.
         let Ok(host) = self.caller(&asking).await else {

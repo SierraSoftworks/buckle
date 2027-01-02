@@ -65,6 +65,15 @@ pub struct Notes {
     pub breaks: Option<Breaks>,
     /// What came of runs, by id, until it is acknowledged.
     pub reports: Mutex<BTreeMap<String, v3::Finished>>,
+    /// It reads its target's `spec` before it says that the target takes work,
+    /// as the Go SDK does for a driver with `Ready`.
+    pub looks_at_target: bool,
+    /// What the server refused it, newest last.
+    pub refusals: Mutex<Vec<String>>,
+    /// Has it read its last target's `spec` once more, as it would at any time.
+    pub look: tokio::sync::Notify,
+    /// The drivers that it brings besides `notes`, which work as that does.
+    pub also_drives: Vec<String>,
 }
 
 /// A mistake that the author of a plugin could make.
@@ -82,6 +91,8 @@ pub enum Breaks {
     LeavesHalf,
     NeverLooksForDrift,
     SeesNoDrift,
+    /// What came of a run is said of the driver `paper`.
+    NamesAnotherDriver,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -179,13 +190,16 @@ impl Session {
                 false => String::new(),
             },
             unreported_runs: self.reports().keys().cloned().collect(),
-            drivers: vec![v3::Driver {
-                name: "notes".into(),
-                version: "1.0.0".into(),
-                traits: Some(self.system.traits),
-                unit_schema: self.system.unit_schema.clone(),
-                ..Default::default()
-            }],
+            drivers: std::iter::once("notes")
+                .chain(self.system.also_drives.iter().map(String::as_str))
+                .map(|name| v3::Driver {
+                    name: name.into(),
+                    version: "1.0.0".into(),
+                    traits: Some(self.system.traits),
+                    unit_schema: self.system.unit_schema.clone(),
+                    ..Default::default()
+                })
+                .collect(),
             ..Default::default()
         }));
         let mut heard = self
@@ -194,16 +208,30 @@ impl Session {
             .await?
             .into_inner();
         loop {
-            let message = match self.drift.clone() {
-                Some((every, scope)) => match tokio::time::timeout(every, heard.message()).await {
-                    Ok(message) => message?,
-                    Err(_) => {
-                        let planned = self.plan(&scope, None).await;
-                        tell(From::Planned(said_of(scope, planned, true, String::new())));
-                        continue;
-                    }
-                },
-                None => heard.message().await?,
+            let system = self.system.clone();
+            let every = self.drift.as_ref().map(|(every, _)| *every);
+            let next = async {
+                match every {
+                    Some(every) => tokio::time::timeout(every, heard.message()).await.ok(),
+                    None => Some(heard.message().await),
+                }
+            };
+            let message = tokio::select! {
+                _ = system.look.notified(), if !self.target.is_empty() => {
+                    let what = v3::r#ref::What::Rendered(v3::Rendered {});
+                    let _ = self.read(what, "", "").await;
+                    continue;
+                }
+                message = next => message,
+            };
+            let message = match (message, self.drift.clone()) {
+                (Some(message), _) => message?,
+                (None, Some((_, scope))) => {
+                    let planned = self.plan(&scope, None).await;
+                    tell(From::Planned(said_of(scope, planned, true, String::new())));
+                    continue;
+                }
+                (None, None) => unreachable!("only a wait for drift runs out"),
             };
             let Some(message) = message else { break };
             tracing::debug!(?message, "heard");
@@ -231,9 +259,20 @@ impl Session {
                         let units = lease.units.first().cloned().into_iter().collect();
                         (every, v3::Scope { units, ..scope })
                     });
+                    let (state, message) = match self.system.looks_at_target {
+                        true => {
+                            let what = v3::r#ref::What::Rendered(v3::Rendered {});
+                            match self.read(what, "", "").await {
+                                Ok(_) => (v3::State::Ok, String::new()),
+                                Err(status) => (v3::State::Unknown, status.message().to_owned()),
+                            }
+                        }
+                        false => (v3::State::Ok, String::new()),
+                    };
                     tell(From::Status(v3::Status {
                         scope: lease.scope,
-                        state: v3::State::Ok as i32,
+                        state: state as i32,
+                        message,
                         ..Default::default()
                     }));
                 }
@@ -327,13 +366,21 @@ impl Session {
             unit: unit.to_owned(),
             what: Some(what),
         });
-        let mut chunks = self.client.read(request).await?.into_inner();
-        let (mut data, mut version) = (Vec::new(), 0);
-        while let Some(chunk) = chunks.message().await? {
-            data.extend(chunk.data);
-            version = version.max(chunk.version);
+        let read = async {
+            let mut chunks = self.client.read(request).await?.into_inner();
+            let (mut data, mut version) = (Vec::new(), 0);
+            while let Some(chunk) = chunks.message().await? {
+                data.extend(chunk.data);
+                version = version.max(chunk.version);
+            }
+            Ok((data, version))
+        };
+        let read: Result<_, Status> = read.await;
+        if let Err(status) = &read {
+            let mut refusals = self.system.refusals.lock().expect("lock");
+            refusals.push(status.message().to_owned());
         }
-        Ok((data, version))
+        read
     }
 
     async fn plan(&mut self, scope: &v3::Scope, work: Option<v3::Work>) -> Result<Desired, Status> {
@@ -429,8 +476,12 @@ impl Session {
                 error = kept.err().map(|status| status.message().to_owned());
             }
         }
+        let mut scope = scope.clone();
+        if self.system.breaks == Some(Breaks::NamesAnotherDriver) {
+            scope.driver = "paper".into();
+        }
         Ok(v3::Finished {
-            scope: Some(scope.clone()),
+            scope: Some(scope),
             run: apply.run.clone(),
             revision: desired.revision,
             plan_digest: desired.digest,

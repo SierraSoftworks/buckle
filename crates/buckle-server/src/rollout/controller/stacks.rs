@@ -331,9 +331,15 @@ impl Controller {
     }
 
     /// Whether row `hi`'s health before its run says anything: not for a
-    /// stack that is not there yet, or is on its way out.
+    /// stack that is not there yet, or is on its way out, nor for a unit of a
+    /// cluster that was never applied there.
     pub(super) fn has_baseline(&self, ri: usize, hi: usize) -> bool {
-        let r = &self.live[ri].hosts[hi].runtime;
+        let row = &self.live[ri].hosts[hi];
+        let r = &row.runtime;
+        if r.kind == TargetKind::Workload && !r.removal {
+            let unit = self.unit_path(r.kind, &row.host, &row.workload);
+            return self.applied.get(&row.host, &unit).is_some();
+        }
         r.stack.as_ref().is_none_or(|s| !s.first && !r.removal)
     }
 

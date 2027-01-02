@@ -1518,7 +1518,7 @@ impl FleetService {
     }
 
     /// Acknowledges durable reports the store has committed.
-    fn ack(&self, host: &str, report_ids: Vec<u64>) {
+    pub(super) fn ack(&self, host: &str, report_ids: Vec<u64>) {
         self.sessions.send(
             host,
             ServerMessage {
