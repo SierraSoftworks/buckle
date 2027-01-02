@@ -774,17 +774,36 @@ impl FleetService {
             if let (true, Message::Observed(o)) = (gone, &mut message) {
                 o.health.iter_mut().for_each(|h| h.readings.clear());
             }
-            let redactor = match given {
+            let redactor = |given: Result<Given, Status>| match given {
                 Err(status) => Err(status.message().to_owned()),
                 Ok(given) => match given.missing.iter().find(|n| !self.secrets.has_seen(n)) {
                     Some(name) => Err(self.unread(name)),
                     None => Ok(self.secrets.redactor(&given.secrets, &given.missing)),
                 },
             };
+            // What is replaced may hold secrets that only the earlier spec used.
+            let last = self.applied_with(&target, unit.as_ref(), "").await;
+            let last = last
+                .ok()
+                .filter(|last| !revision.is_empty() && *last != revision);
+            let before = match last {
+                Some(last) => {
+                    let before = self.given(&host, &target, unit.as_ref(), &last).await;
+                    redactor(before).map(Some)
+                }
+                None => Ok(None),
+            };
+            let redactor = redactor(given).and_then(|now| Ok((now, before?)));
             let texts = texts(&mut message).into_iter().filter(|t| !t.is_empty());
             for text in texts.filter(|t| !self.secrets.vouched(t)) {
                 *text = match &redactor {
-                    Ok(redactor) => redactor.redact(text).get().clone(),
+                    Ok((now, before)) => {
+                        let text = now.redact(text).get().clone();
+                        match before {
+                            Some(before) => before.redact(&text).get().clone(),
+                            None => text,
+                        }
+                    }
                     Err(why) => format!(
                         "(withheld, since whether it holds a secret could not be told: {why})"
                     ),

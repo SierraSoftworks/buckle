@@ -33,6 +33,13 @@ type Stream<T> = Pin<Box<dyn futures::Stream<Item = Result<T, Status>> + Send>>;
 pub struct State {
     /// The revision that the targets are on.
     pub current: String,
+    /// The revision that each unit on a target was applied last from.
+    applied: BTreeMap<(String, String), String>,
+    /// What each run is for, and whether it removes that.
+    runs: BTreeMap<String, ((String, String), String, bool)>,
+    /// A unit that is asked for as it was applied last is as `current` has it,
+    /// as if somebody had changed the system instead.
+    pub as_current: bool,
     session: Option<mpsc::UnboundedSender<Result<v3::ToPlugin, Status>>>,
     /// Which session it is: what an older one still says is not heard.
     number: u64,
@@ -75,7 +82,20 @@ impl Server {
     }
 
     pub fn tell(&self, message: To) {
-        if let Some(session) = &self.state().session {
+        let mut state = self.state();
+        if let To::Apply(v3::Apply {
+            run,
+            scope: Some(scope),
+            work: Some(work),
+            ..
+        }) = &message
+        {
+            let unit = scope.units.first().cloned().unwrap_or_default();
+            let what = (scope.target.clone(), unit);
+            let run = (run.clone(), (what, work.revision.clone(), work.remove));
+            state.runs.extend([run]);
+        }
+        if let Some(session) = &state.session {
             let message = Some(message);
             let _ = session.send(Ok(v3::ToPlugin { message }));
         }
@@ -85,6 +105,19 @@ impl Server {
     pub fn hang_up(&self) {
         if let Some(session) = self.state().session.take() {
             let _ = session.send(Err(Status::unavailable("the server restarts")));
+        }
+    }
+
+    /// What is on the targets once `done` is over.
+    fn settle(&self, done: &v3::Finished) {
+        let mut state = self.state();
+        if done.succeeded
+            && let Some((what, revision, removes)) = state.runs.get(&done.run).cloned()
+        {
+            match removes {
+                true => state.applied.remove(&what),
+                false => state.applied.insert(what, revision),
+            };
         }
     }
 
@@ -103,7 +136,17 @@ impl Server {
 
     async fn rendered(&self, asked: &v3::Ref) -> Result<Vec<u8>, Status> {
         let named = match asked.revision.as_str() {
-            "" => self.state().current.clone(),
+            "" => {
+                let state = self.state();
+                let what = (asked.target.clone(), asked.unit.clone());
+                match state.as_current || asked.unit.is_empty() {
+                    true => state.current.clone(),
+                    false => state.applied.get(&what).cloned().ok_or_else(|| {
+                        let text = format!("{} has not been applied to {} yet.", what.1, what.0);
+                        Status::not_found(text)
+                    })?,
+                }
+            }
             named => named.to_owned(),
         };
         let revision = self.revisions.get(&named);
@@ -186,6 +229,11 @@ impl plugins_server::Plugins for Served {
                     Ok(None) | Err(_) => Event::Gone,
                 };
                 let gone = matches!(event, Event::Gone);
+                if let Event::Said(said) = &event
+                    && let From::Finished(done) = said.as_ref()
+                {
+                    server.settle(done);
+                }
                 if server.events.send(event).is_err() || gone {
                     return;
                 }

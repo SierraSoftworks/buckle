@@ -112,6 +112,25 @@ type Unit struct {
 	// The run that is applying it, once its steps are being done.
 	run    string
 	states states
+	before func(context.Context) (*Unit, error)
+}
+
+// Applied is the unit as it was applied last, or nil where it never was. Until an
+// apply of it succeeds, it is as the first one had it.
+//
+// A Plan needs it where a unit makes several things: what the unit had then and
+// has no more is to be deleted, and the system can't tell that the unit made it.
+// What only a later run that failed had is not in it.
+func (u *Unit) Applied(ctx context.Context) (*Unit, error) {
+	if u.before == nil {
+		return nil, nil
+	}
+	return u.before(ctx)
+}
+
+// SetApplied makes before what Applied says, for the tests of a driver.
+func (u *Unit) SetApplied(before *Unit) {
+	u.before = func(context.Context) (*Unit, error) { return before, nil }
 }
 
 // states is where the state of a unit is kept.

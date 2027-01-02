@@ -1094,7 +1094,10 @@ impl Kit<'_> {
     async fn drift(&mut self, spot: &Spot, something: bool) -> Tried<v3::Planned> {
         let until = Instant::now() + self.suite.patience.min(SETTLES);
         loop {
-            let found = self.planned(spot, None).await?;
+            self.server.state().as_current = true;
+            let found = self.planned(spot, None).await;
+            self.server.state().as_current = false;
+            let found = found?;
             if found.steps.is_empty() != something || Instant::now() >= until {
                 return Ok(found);
             }

@@ -103,6 +103,8 @@ func main() {
 - **Approvals** are for the exact plan: if a word of it is different by the time it is applied, somebody
   is asked again. So a plan has to read the same while nothing changes. Put no time and no counter in it, or
   set `LooseApproval`, with which the same steps are enough.
+- **What a commit takes out of a unit** stays on the system unless a step deletes it. Where a unit makes
+  several things, compare it with `Unit.Applied`, which is the unit as it was applied last.
 - **Secrets** may be in a plan. The server takes out the values that it knows, also those from before
   a change. What only the system knows, such as a password that it made up, the driver has to leave out.
 - **Clients**: `Plan`, `Check` and `Ready` are called for each unit of each target, and often. Keep one client per

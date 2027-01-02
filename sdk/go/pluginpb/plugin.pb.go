@@ -4003,7 +4003,8 @@ type Ref struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// None means the one the fleet has settled on. Until it has, which is before
 	// the first rollout is done, name the one in hand. Of what is rendered, none
-	// means the unit as it was applied last, and a target as the newest revision
+	// means the unit as it was applied last (or first, until that succeeds: what
+	// it made and has no more is to go), and a target as the newest revision
 	// in force that has it. One that is not in force any more can't be read.
 	Revision string `protobuf:"bytes,1,opt,name=revision,proto3" json:"revision,omitempty"`
 	// Types that are valid to be assigned to What:

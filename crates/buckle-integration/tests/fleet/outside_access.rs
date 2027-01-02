@@ -187,6 +187,34 @@ async fn a_secret_that_was_replaced_before_a_restart_stays_masked() {
     world.shutdown().await;
 }
 
+/// A unit that no longer uses a secret still replaces a text that has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_that_a_unit_stops_using_stays_masked() {
+    const SHORT: &str = "7q0z";
+    let secrets = "  pin: { file: pin }\n  door: { file: door }\n";
+    let with = |text: &str| fleet(BY_IDENTITY, secrets, &[("hello", &note("", text))]);
+    let first = with("'pin {{ secrets.pin }} {{ secrets.door }}'");
+    let world = world(ServerSettings::default(), &first).await;
+    world.write_secret("door", SHORT);
+    let system = Arc::new(Notes::default());
+    let _plugin = world.plugin("notes-1", system.clone());
+    finished(&world, &world.source_revision()).await;
+
+    let revision = world.publish(&with("no more")).await.id;
+    let done = finished(&world, &revision).await;
+    let plans = format!("/api/v1/rollouts/{}/plans", done.summary.id);
+    let plans: serde_json::Value = world.api().get(&plans).await;
+    let shown = plans.to_string();
+    assert!(shown.contains("no more"), "{shown}");
+    for secret in [PIN, SHORT] {
+        assert!(!shown.contains(secret), "{secret} is shown: {shown}");
+    }
+    // While it is being changed, the plugin can ask for what the unit was.
+    let before = system.before.lock().unwrap().last().cloned();
+    assert_eq!(before, Some(Some(format!("pin {PIN} {SHORT}"))));
+    world.shutdown().await;
+}
+
 /// What can't be shown says why: the secret that the server could not read,
 /// and the server's own reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

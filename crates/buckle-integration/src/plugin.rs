@@ -59,6 +59,9 @@ pub struct Notes {
     pub unit_schema: String,
     /// The states that it found kept, oldest first.
     pub states: Mutex<Vec<String>>,
+    /// What each unit had been applied with, as the server said it during every
+    /// apply.
+    pub before: Mutex<Vec<Option<String>>>,
     /// How often it was last told to look for drift, in seconds.
     pub drift_every: Mutex<Option<i64>>,
     /// The promise that it does not keep.
@@ -457,6 +460,15 @@ impl Session {
         desired: Desired,
         tell: &impl Fn(From),
     ) -> Result<v3::Finished, Status> {
+        let what = v3::r#ref::What::Rendered(v3::Rendered {});
+        let before = self.read(what, &desired.unit, "").await.ok();
+        let before = before.map(|(data, _)| {
+            let given = v3::RenderedUnit::decode(data.as_slice()).unwrap_or_default();
+            serde_json::from_str::<Spec>(&given.spec)
+                .unwrap_or_default()
+                .text
+        });
+        self.system.before.lock().expect("lock").push(before);
         for step in &desired.steps {
             tell(From::Status(v3::Status {
                 scope: Some(scope.clone()),
