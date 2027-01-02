@@ -152,6 +152,11 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       # The protocol's code is generated, and has to be that of plugin.proto.
+      # Buf, which makes it, needs a newer Go than the SDK does.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
       - run: go generate ./... && git diff --exit-code .
 
   ui:

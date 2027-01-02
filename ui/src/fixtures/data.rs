@@ -1715,6 +1715,7 @@ fn finished(
                 1
             },
             current_phase: None,
+            until_ready: false,
             pause_reason: match state {
                 RolloutState::RolledBack => {
                     Some("pi-1 failed docker/daemon in canary (max_failures: 0).".into())
