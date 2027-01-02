@@ -11,12 +11,13 @@ use crate::stacks::Published;
 use buckle_core::engine::Revision;
 use buckle_core::secrets::providers::{ExecProvider, FileProvider, ScopedEnvProvider};
 use buckle_core::secrets::redact::Redactor;
-use buckle_core::secrets::sinks::TransportSink;
+use buckle_core::secrets::sinks::{Sink as _, TransportSink};
 use buckle_core::secrets::{InstallKey, Resolver, Secret, SecretStore};
 use buckle_core::selectors::{HostContext, PluginIdentity};
 use buckle_core::stacks::OutputRef;
 use buckle_proto::v1::{SecretBundle, SecretValue};
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// Resolves and scopes secrets for hosts.
@@ -32,9 +33,25 @@ pub struct ServerSecrets {
     /// What each workload of a revision mentions: a rollout asks once for
     /// every placement.
     mentioned: Arc<Mutex<Mentioned>>,
-    /// The last values that each secret had while this server ran, by its name:
-    /// one that was replaced may still be shown by what has it.
-    seen: Arc<Mutex<HashMap<String, VecDeque<Secret>>>>,
+    /// The last values that each secret had, by its name: one that was
+    /// replaced may still be shown by what has it. Kept across restarts.
+    seen: Arc<Mutex<Seen>>,
+    /// Why each secret that could not be read last time could not be.
+    unread: Arc<Mutex<HashMap<String, String>>>,
+    /// Texts that the server wrote itself, with no value of a secret in them,
+    /// which a plugin hands back as its own.
+    vouched: Arc<Mutex<VecDeque<[u8; 32]>>>,
+}
+
+/// So many texts of the server's are vouched for at once.
+const VOUCHED: usize = 256;
+
+/// The earlier values of secrets, and the file that they are kept in,
+/// encrypted with a key that comes from the install key.
+#[derive(Default)]
+struct Seen {
+    values: HashMap<String, VecDeque<Secret>>,
+    file: Option<PathBuf>,
 }
 
 /// So many values of one secret are remembered.
@@ -89,7 +106,48 @@ impl ServerSecrets {
             key: derive_from,
             mentioned: Arc::default(),
             seen: Arc::default(),
+            unread: Arc::default(),
+            vouched: Arc::default(),
         }
+    }
+
+    /// Keeps the earlier values of secrets in `file`, encrypted, so that what
+    /// has one that was replaced before a restart is still masked after it.
+    /// One that cannot be read is started afresh.
+    pub fn with_seen(self, file: PathBuf) -> Self {
+        let key = self.seen_key();
+        let values = match std::fs::read(&file) {
+            Ok(sealed) => match kept::open(&key, &sealed) {
+                Some(kept) => kept
+                    .into_iter()
+                    .map(|(name, values)| {
+                        let values = values.into_iter().take(SEEN);
+                        let values =
+                            values.map(|value| Secret::new(name.as_str(), value, &self.key));
+                        let values = values.collect();
+                        (name, values)
+                    })
+                    .collect(),
+                None => {
+                    tracing::warn!(file = %file.display(), "the earlier values of secrets cannot be read; what holds one that was replaced before now is withheld");
+                    HashMap::new()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => {
+                tracing::warn!(file = %file.display(), error = %e, "the earlier values of secrets cannot be read");
+                HashMap::new()
+            }
+        };
+        *self.seen.lock().unwrap() = Seen {
+            values,
+            file: Some(file),
+        };
+        self
+    }
+
+    fn seen_key(&self) -> Vec<u8> {
+        TransportSink.key_bytes(&self.key.derive("seen-secrets", ""))
     }
 
     /// Keeps the outputs of stacks in `dir`.
@@ -155,24 +213,56 @@ impl ServerSecrets {
         let seen = self.seen.lock().unwrap();
         let named = store.iter().map(|secret| secret.name());
         let named = named.chain(missing.iter().map(String::as_str));
-        let before = named.filter_map(|name| seen.get(name)).flatten();
+        let before = named.filter_map(|name| seen.values.get(name)).flatten();
         Redactor::of(store.iter().chain(before), true)
     }
 
     /// Whether any value of the secret `name` is known, from now or before.
     pub fn has_seen(&self, name: &str) -> bool {
-        self.seen.lock().unwrap().contains_key(name)
+        self.seen.lock().unwrap().values.contains_key(name)
+    }
+
+    /// Why the secret `name` could not be read the last time that it was
+    /// asked for.
+    pub fn why_unread(&self, name: &str) -> Option<String> {
+        self.unread.lock().unwrap().get(name).cloned()
+    }
+
+    /// Says that the server wrote `text` itself and that it holds no secret.
+    pub fn vouch(&self, text: &str) {
+        let mut vouched = self.vouched.lock().unwrap();
+        vouched.truncate(VOUCHED - 1);
+        vouched.push_front(kept::digest(text));
+    }
+
+    /// Whether the server wrote `text`, as [`Self::vouch`] says.
+    pub fn vouched(&self, text: &str) -> bool {
+        let digest = kept::digest(text);
+        self.vouched.lock().unwrap().contains(&digest)
     }
 
     fn remember(&self, secret: &Secret) {
         let mut seen = self.seen.lock().unwrap();
-        let values = seen.entry(secret.name().to_owned()).or_default();
+        let values = seen.values.entry(secret.name().to_owned()).or_default();
         if values
             .iter()
-            .all(|value| value.fingerprint() != secret.fingerprint())
+            .any(|value| value.fingerprint() == secret.fingerprint())
         {
-            values.truncate(SEEN - 1);
-            values.push_front(secret.clone());
+            return;
+        }
+        values.truncate(SEEN - 1);
+        values.push_front(secret.clone());
+        let Some(file) = seen.file.clone() else {
+            return;
+        };
+        let all = seen.values.iter().map(|(name, values)| {
+            let values = values
+                .iter()
+                .map(|v| v.reveal(TransportSink.witness()).to_owned());
+            (name.clone(), values.collect())
+        });
+        if let Err(e) = kept::save(&file, &self.seen_key(), all.collect()) {
+            tracing::warn!(file = %file.display(), error = %e, "the earlier values of secrets could not be kept; after a restart, what holds one is withheld");
         }
     }
 
@@ -251,11 +341,14 @@ impl ServerSecrets {
             };
             match self.resolver.resolve_one(name, &reference.source).await {
                 Ok(secret) => {
+                    self.unread.lock().unwrap().remove(name);
                     self.remember(&secret);
                     store.insert(secret)
                 }
                 Err(e) => {
-                    tracing::warn!(secret = %name, error = %e, "a secret could not be resolved")
+                    tracing::warn!(secret = %name, error = %e, "a secret could not be resolved");
+                    let why = e.description().to_string();
+                    self.unread.lock().unwrap().insert(name.clone(), why);
                 }
             }
         }
@@ -350,6 +443,65 @@ impl ServerSecrets {
         let mut reads = buckle_core::engine::outputs_for_host(revision, ctx);
         reads.retain(|output| requested.contains(&output.secret_name()));
         self.bundle(revision, &names, &reads).await
+    }
+}
+
+/// The file that the earlier values of secrets are kept in: AES-256-GCM, with
+/// a fresh nonce each time that it is written.
+mod kept {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::path::Path;
+
+    const MAGIC: &[u8] = b"buckle seen secrets 1\n";
+
+    type Values = BTreeMap<String, Vec<String>>;
+
+    fn key(bytes: &[u8]) -> Option<LessSafeKey> {
+        let key = UnboundKey::new(&AES_256_GCM, bytes).ok()?;
+        Some(LessSafeKey::new(key))
+    }
+
+    pub(super) fn digest(text: &str) -> [u8; 32] {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(text.as_bytes()).into()
+    }
+
+    /// What [`save`] wrote, or `None` for a file that is not one of its.
+    pub(super) fn open(bytes: &[u8], sealed: &[u8]) -> Option<Values> {
+        let rest = sealed.strip_prefix(MAGIC)?;
+        let (nonce, text) = rest.split_at_checked(NONCE_LEN)?;
+        let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
+        let mut text = text.to_vec();
+        let opened = key(bytes)?
+            .open_in_place(nonce, Aad::from(MAGIC), &mut text)
+            .ok()?;
+        serde_json::from_slice(opened).ok()
+    }
+
+    pub(super) fn save(file: &Path, bytes: &[u8], values: Values) -> std::io::Result<()> {
+        let failed = |_| std::io::Error::other("the values could not be encrypted");
+        let mut text = serde_json::to_vec(&values).map_err(std::io::Error::other)?;
+        drop(values);
+        let mut nonce = [0; NONCE_LEN];
+        aws_lc_rs::rand::fill(&mut nonce).map_err(failed)?;
+        let sealing = Nonce::try_assume_unique_for_key(&nonce).map_err(failed)?;
+        let key = key(bytes).ok_or_else(|| std::io::Error::other("no key"))?;
+        key.seal_in_place_append_tag(sealing, Aad::from(MAGIC), &mut text)
+            .map_err(failed)?;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let partial = file.with_extension("partial");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut out = options.open(&partial)?;
+        out.write_all(&[MAGIC, &nonce, &text].concat())?;
+        out.sync_all()?;
+        std::fs::rename(partial, file)
     }
 }
 
@@ -588,6 +740,68 @@ spec:
             },
             InstallKey::from_bytes([3; 32]),
         )
+    }
+
+    /// A revision that declares `secrets` and nothing else.
+    fn declaring(secrets: &str) -> (tempfile::TempDir, Revision) {
+        let repo = tempfile::tempdir().unwrap();
+        write(
+            repo.path(),
+            "buckle.yaml",
+            &format!("version: 3\nsecrets:\n{secrets}"),
+        );
+        let rev = buckle_core::engine::loader::load_dir(repo.path(), RevisionId::new("r")).unwrap();
+        (repo, rev)
+    }
+
+    #[tokio::test]
+    async fn a_value_replaced_before_a_restart_is_still_masked_after_it() {
+        let root = tempfile::tempdir().unwrap();
+        let kept = root.path().join("data/seen");
+        let (_repo, rev) = declaring("  pin: { file: pin }\n");
+        let names: BTreeSet<String> = ["pin".to_owned()].into();
+        std::fs::write(root.path().join("pin"), "the-first-pin").unwrap();
+        let before = file_server(root.path()).with_seen(kept.clone());
+        before.store(&rev, &names, &BTreeSet::new()).await;
+        drop(before);
+        let on_disk = std::fs::read(&kept).expect("the values are kept");
+        assert!(!String::from_utf8_lossy(&on_disk).contains("the-first-pin"));
+
+        std::fs::write(root.path().join("pin"), "the-second-pin").unwrap();
+        let after = file_server(root.path()).with_seen(kept.clone());
+        let now = after.store(&rev, &names, &BTreeSet::new()).await;
+        let redactor = after.redactor(&now, &[]);
+        let shown = redactor.redact("-the-first-pin\n+the-second-pin\n");
+        assert!(!shown.get().contains("-pin"), "{}", shown.get());
+        assert!(!shown.get().contains("the-"), "{}", shown.get());
+
+        // Another install key reads nothing of it.
+        let foreign =
+            ServerSecrets::new(&SecretsConfig::default(), InstallKey::from_bytes([9; 32]));
+        assert!(!foreign.with_seen(kept).has_seen("pin"));
+    }
+
+    #[tokio::test]
+    async fn a_secret_that_could_not_be_read_says_why() {
+        let (_repo, rev) = declaring("  ink: { env: BUCKLE_TEST_NO_SUCH_INK }\n");
+        let names: BTreeSet<String> = ["ink".to_owned()].into();
+        let server = ServerSecrets::new(&SecretsConfig::default(), InstallKey::from_bytes([3; 32]));
+        assert!(
+            server
+                .store(&rev, &names, &BTreeSet::new())
+                .await
+                .is_empty()
+        );
+        let why = server.why_unread("ink").expect("a reason");
+        assert!(why.contains("provider"), "{why}");
+    }
+
+    #[test]
+    fn only_what_the_server_vouched_for_passes_unredacted() {
+        let server = ServerSecrets::new(&SecretsConfig::default(), InstallKey::from_bytes([3; 32]));
+        server.vouch("It is not removed.");
+        assert!(server.vouched("It is not removed."));
+        assert!(!server.vouched("It is not removed. hunter2"));
     }
 
     #[tokio::test]

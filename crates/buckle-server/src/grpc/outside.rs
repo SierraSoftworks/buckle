@@ -446,8 +446,12 @@ impl FleetService {
             _ => record.applied_revision.clone(),
         };
         if let Some(before) = before {
-            loaded = self.revisions.load(&before).await.map_err(|_| {
-                Status::failed_precondition("What was applied last cannot be read any more.")
+            loaded = self.revisions.load(&before).await.map_err(|e| {
+                let short = before.get(..12).unwrap_or(&before);
+                Status::failed_precondition(format!(
+                    "What was applied last, of the revision {short}, cannot be read any more: {}",
+                    e.description()
+                ))
             })?;
         }
         let ctx = ctx(&loaded);
@@ -518,15 +522,23 @@ impl FleetService {
         revision: &str,
     ) -> Result<Given, Status> {
         let last = self.applied_with(target, unit, revision).await;
-        let revision = match last {
-            Ok(revision) => revision,
-            // Before the first rollout is done.
-            Err(unknown) => {
-                let all = crate::views::revisions_in_force(&self.store, &self.revisions).await;
-                all.first().ok_or(unknown)?.id.0.clone()
-            }
+        let unknown = match last {
+            Ok(revision) => return self.given(host, target, unit, &revision).await,
+            Err(unknown) => unknown,
         };
-        self.given(host, target, unit, &revision).await
+        // Before the first rollout is done, or where the plugin did not say of
+        // which revision (a plan that failed): one in force that puts the unit
+        // there, else the first.
+        let all = crate::views::revisions_in_force(&self.store, &self.revisions).await;
+        let mut first = None;
+        for revision in &all {
+            let given = self.given(host, target, unit, &revision.id.0).await;
+            if given.as_ref().is_ok_and(|given| !given.gone) {
+                return given;
+            }
+            first.get_or_insert(given);
+        }
+        first.unwrap_or(Err(unknown))
     }
 
     /// Keeps what the plugin `host` says of the `spec`s of the drivers that it
@@ -615,6 +627,17 @@ impl FleetService {
         request: Request<v3::Ref>,
     ) -> Result<v3::RenderedUnit, Status> {
         let host = self.caller(&request).await?;
+        // Whatever it serves, one that waits for approval or was paused is
+        // given nothing, secrets least of all.
+        let h = host.clone();
+        let plugin = self.store.read(move |db| db.hosts().get(&h)).await;
+        let plugin = plugin.map_err(internal)?;
+        let plugin = plugin.ok_or_else(|| Status::unauthenticated("unknown plugin"))?;
+        if plugin.status != buckle_api::HostStatus::Active {
+            return Err(Status::permission_denied(format!(
+                "{host} is not active, so it is given nothing to apply."
+            )));
+        }
         let asked = request.into_inner();
         let unit = match asked.unit.as_str() {
             "" => None,
@@ -676,6 +699,8 @@ impl FleetService {
                 why.message()
             ),
         };
+        // It comes back as if the plugin had said it, and is shown as it is.
+        self.secrets.vouch(&error);
         Some(said(match message {
             To::Apply(apply) => Message::Finished(v3::Finished {
                 scope: scope.clone(),
@@ -749,15 +774,20 @@ impl FleetService {
             if let (true, Message::Observed(o)) = (gone, &mut message) {
                 o.health.iter_mut().for_each(|h| h.readings.clear());
             }
-            let redactor = given.map_err(drop).and_then(|given| {
-                let known = given.missing.iter().all(|name| self.secrets.has_seen(name));
-                let redactor = self.secrets.redactor(&given.secrets, &given.missing);
-                known.then_some(redactor).ok_or(())
-            });
-            for text in texts(&mut message).into_iter().filter(|t| !t.is_empty()) {
+            let redactor = match given {
+                Err(status) => Err(status.message().to_owned()),
+                Ok(given) => match given.missing.iter().find(|n| !self.secrets.has_seen(n)) {
+                    Some(name) => Err(self.unread(name)),
+                    None => Ok(self.secrets.redactor(&given.secrets, &given.missing)),
+                },
+            };
+            let texts = texts(&mut message).into_iter().filter(|t| !t.is_empty());
+            for text in texts.filter(|t| !self.secrets.vouched(t)) {
                 *text = match &redactor {
                     Ok(redactor) => redactor.redact(text).get().clone(),
-                    Err(_) => "(withheld: whether it holds a secret could not be told)".to_owned(),
+                    Err(why) => format!(
+                        "(withheld, since whether it holds a secret could not be told: {why})"
+                    ),
                 };
             }
         }
@@ -802,6 +832,13 @@ impl FleetService {
             _ => {}
         }
         said(message)
+    }
+
+    /// Why nothing that a plugin says of the secret `name` can be shown.
+    fn unread(&self, name: &str) -> String {
+        let why = self.secrets.why_unread(name);
+        let why = why.unwrap_or_else(|| "It has no value now.".to_owned());
+        format!("the server has never read the secret '{name}'. {why}")
     }
 
     async fn plan_in_full(&self, host: &str, target: &str, unit: &UnitId, p: &mut v3::Planned) {

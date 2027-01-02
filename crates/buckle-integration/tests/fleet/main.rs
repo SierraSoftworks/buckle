@@ -14,6 +14,7 @@ mod gaps;
 mod health_gating;
 mod local_rollback;
 mod outside;
+mod outside_access;
 mod phased;
 mod reports;
 mod sdk;
