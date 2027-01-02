@@ -148,7 +148,8 @@ pub async fn run_with(
         &config.secrets,
         buckle_core::secrets::InstallKey::from_bytes(key),
     )
-    .with_outputs(config.data_dir.join("stacks/outputs"));
+    .with_outputs(config.data_dir.join("stacks/outputs"))
+    .with_seen(config.data_dir.join("secrets/seen"));
     let revisions = Arc::new(source::cache::RevisionCache::new(&config.data_dir));
     revisions.sweep();
     let events = events::EventBus::default();
