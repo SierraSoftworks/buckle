@@ -196,3 +196,37 @@ async fn a_target_that_nobody_serves_holds_its_rollout() {
     assert_eq!(text(&system, "notes/hello").as_deref(), Some("two"));
     world.shutdown().await;
 }
+
+/// The same for a commit that comes while the server restarted and its plugin
+/// is not back yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_while_its_plugin_is_away_after_a_restart_holds_its_rollout() {
+    let settings = ServerSettings {
+        disconnect_timeout: std::time::Duration::from_secs(3),
+        ..Default::default()
+    };
+    let mut world = world(&fleet("notes-1", "notes", &[("hello", "one")]), settings).await;
+    let system = Arc::new(Notes::default());
+    let plugin = world.plugin("notes-1", system.clone());
+    let first = world.source_revision();
+    finished(&world, &first).await;
+
+    drop(plugin);
+    world.restart_server().await;
+    let revision = world
+        .publish(&fleet("notes-1", "notes", &[("hello", "two")]))
+        .await
+        .id;
+    let id = world.rollout_for(&revision).await.summary.id;
+    tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+    let detail: RolloutDetail = world.api().get(&format!("/api/v1/rollouts/{id}")).await;
+    assert_eq!(detail.summary.state, RolloutState::Paused, "{detail:?}");
+    assert_eq!(stable(&world).await.as_deref(), Some(first.as_str()));
+
+    let _back = world.plugin("notes-1", system.clone());
+    let resume = format!("/api/v1/rollouts/{id}/resume");
+    world.api().post_ok(&resume, serde_json::json!({})).await;
+    finished(&world, &revision).await;
+    assert_eq!(text(&system, "notes/hello").as_deref(), Some("two"));
+    world.shutdown().await;
+}
