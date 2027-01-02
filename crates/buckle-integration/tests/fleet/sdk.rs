@@ -191,6 +191,7 @@ fn repository<const N: usize>(fleet: &str, driver: &str, specs: [&str; N]) -> te
 )]
 #[case::half(Some(Breaks::LeavesHalf), Some("nothing is left to do"))]
 #[case::drift(Some(Breaks::NeverLooksForDrift), Some("looks for drift"))]
+#[case::dropped(Some(Breaks::LeavesDropped), Some("leave nothing behind"))]
 #[case::blind(Some(Breaks::SeesNoDrift), Some("the change as drift"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plugin_that_breaks_a_promise_is_found_out(

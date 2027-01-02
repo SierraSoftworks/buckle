@@ -42,7 +42,7 @@ What [server.yaml](../agent/server.md) needs for it:
 | Key | When |
 |---|---|
 | `agents.auth: [workload_identity, …]` | The plugin signs in with the identity of its job or pod. |
-| `secrets.providers.env.allow` | It is set, and a secret that the plugin uses comes from a variable. |
+| `secrets.providers.env: {}` | A secret that the plugin uses comes from a variable. An `allow` there has to name the variable. |
 | `stacks.state`, and [`fleet.state.key`](./fleet.md#terraform-spec) in the repository | The driver keeps state. |
 
 A Nomad job for the plugin above:
@@ -104,7 +104,8 @@ func main() {
   is asked again. So a plan has to read the same while nothing changes. Put no time and no counter in it, or
   set `LooseApproval`, with which the same steps are enough.
 - **What a commit takes out of a unit** stays on the system unless a step deletes it. Where a unit makes
-  several things, compare it with `Unit.Applied`, which is the unit as it was applied last.
+  several things, compare it with `Unit.Applied`, which is the unit as the last apply that succeeded
+  had it. What a failed one made since is not in it: keep that in a state, saved as each is made.
 - **Secrets** may be in a plan. The server takes out the values that it knows, also those from before
   a change. What only the system knows, such as a password that it made up, the driver has to leave out.
 - **Clients**: `Plan`, `Check` and `Ready` are called for each unit of each target, and often. Keep one client per

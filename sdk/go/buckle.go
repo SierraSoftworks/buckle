@@ -120,7 +120,8 @@ type Unit struct {
 //
 // A Plan needs it where a unit makes several things: what the unit had then and
 // has no more is to be deleted, and the system can't tell that the unit made it.
-// What only a later run that failed had is not in it.
+// What only a later run that failed had is not in it: a driver that is not to lose
+// sight of that keeps a state, and saves it as it makes each thing.
 func (u *Unit) Applied(ctx context.Context) (*Unit, error) {
 	if u.before == nil {
 		return nil, nil

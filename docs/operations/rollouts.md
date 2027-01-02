@@ -166,8 +166,9 @@ start, or whose preview fails (something it needs provides what the plan reads),
 until it starts. A split host's later runs are planned when they start. A cluster with no
 connected host matching its `served_by` selector reads *No agent can run it yet*. After the
 disconnect grace the rollout **pauses** if a later phase would go by what ran there, as for a cluster
-that is [not ready](../units/fleet.md#machines-and-readiness). In the last phase the unit misses it,
-like an offline host, and converges in the stragglers stage once an agent appears.
+that is [not ready](../units/fleet.md#machines-and-readiness), or if nothing else was applied. Otherwise
+the unit misses its phase, like an offline host, and converges in the stragglers stage once an agent
+appears.
 
 Agents older than the release that added `group:` needs cannot plan a revision whose units use
 them, or need a unit their host does not run; such a host fails with a note to upgrade its

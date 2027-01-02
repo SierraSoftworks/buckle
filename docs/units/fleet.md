@@ -154,7 +154,7 @@ A cluster says which machines it runs on and whether it can take work. Both are 
 - **Ready** means that its API answers and, for Nomad, that it has a leader and a node that takes
   work. Until then its units wait, and say why. What is being removed does not.
   - After [`agents.disconnect_timeout`](../agent/server.md) the **rollout pauses**, so that no later
-    phase goes ahead. Resuming gives the cluster that long again, and skipping leaves the unit out.
+    phase goes ahead. It goes on by itself once the cluster is ready; skipping leaves the unit out.
     Under `on_failure: continue` the rollout goes on without it instead.
   - The first machines of a **new cluster** join the phase that waits for them when they enrol.
 

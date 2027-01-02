@@ -68,6 +68,8 @@ pub struct Notes {
     pub breaks: Option<Breaks>,
     /// What came of runs, by id, until it is acknowledged.
     pub reports: Mutex<BTreeMap<String, v3::Finished>>,
+    /// What changes took out of units and [`Breaks::LeavesDropped`] left.
+    pub dropped: Mutex<BTreeMap<String, String>>,
     /// It reads its target's `spec` before it says that the target takes work,
     /// as the Go SDK does for a driver with `Ready`.
     pub looks_at_target: bool,
@@ -94,6 +96,9 @@ pub enum Breaks {
     LeavesHalf,
     NeverLooksForDrift,
     SeesNoDrift,
+    /// What a change takes out of a unit stays, and is found by one that wants
+    /// it again.
+    LeavesDropped,
     /// What came of a run is said of the driver `paper`.
     NamesAnotherDriver,
 }
@@ -489,7 +494,11 @@ impl Session {
         let says = match self.system.breaks {
             Some(Breaks::PlansDiffer) => format!("{unit} {:?}", std::time::Instant::now()),
             Some(Breaks::DigestsOfUnitsAreAlike) => format!("{} steps", steps.len()),
-            _ => format!("{unit} {steps:?}"),
+            _ => {
+                let dropped = self.system.dropped.lock().expect("lock");
+                let found = text.is_some() && dropped.get(&unit) == text.as_ref();
+                format!("{unit} {steps:?} {found}")
+            }
         };
         Ok(Desired {
             digest: buckle_core::Digest::of(says.as_bytes()).to_string(),
@@ -543,7 +552,15 @@ impl Session {
                         true => text.chars().take(text.chars().count() / 2).collect(),
                         false => text.clone(),
                     };
-                    texts.insert(desired.unit.clone(), text)
+                    let was = texts.insert(desired.unit.clone(), text);
+                    let was = was.filter(|was| was != desired.text.as_ref().unwrap_or(was));
+                    if let Some(was) = &was
+                        && self.system.breaks == Some(Breaks::LeavesDropped)
+                    {
+                        let mut dropped = self.system.dropped.lock().expect("lock");
+                        dropped.insert(desired.unit.clone(), was.clone());
+                    }
+                    was
                 }
                 None => texts.remove(&desired.unit),
             };

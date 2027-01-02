@@ -378,7 +378,7 @@ impl Kit<'_> {
         } else {
             self.skip(what, "its driver keeps no state");
         }
-        let came = self.leaves_nothing(&plans).await;
+        let came = self.leaves_nothing(&all).await;
         let _ = self.note("Removed units leave nothing behind", came);
         let came = self.keeps_secrets();
         let _ = self.note("No secret is in its log", came);
@@ -1128,20 +1128,23 @@ impl Kit<'_> {
         looked
     }
 
+    fn has(&self, revision: &Arc<Revision>, spot: &Spot) -> bool {
+        let Some(ctx) = self.server.context(revision, &spot.target) else {
+            return false;
+        };
+        let units = buckle_core::engine::selected_workloads(revision, &ctx);
+        units
+            .iter()
+            .any(|u| u.config.path().to_string() == spot.unit)
+    }
+
     /// Moves the targets to the changed repository, and back.
     async fn changes(&mut self) -> Tried {
         self.on(THEN);
         let (_, then) = self.current();
         let mut changed = false;
         for spot in self.spots() {
-            let Some(ctx) = self.server.context(&then, &spot.target) else {
-                continue;
-            };
-            let units = buckle_core::engine::selected_workloads(&then, &ctx);
-            if !units
-                .iter()
-                .any(|u| u.config.path().to_string() == spot.unit)
-            {
+            if !self.has(&then, &spot) {
                 continue;
             }
             let plan = self.plan(&spot, false).await?;
@@ -1296,8 +1299,48 @@ impl Kit<'_> {
     }
 
     async fn leaves_nothing(&mut self, plans: &[v3::Planned]) -> Tried {
+        // From the changed repository where there is one: what that no longer
+        // has is not removed with the units, so the change has to have done it.
+        let spots = self.spots();
+        let then = self.suite.then.clone();
+        let then = then.filter(|then| spots.iter().all(|spot| self.has(then, spot)));
+        if then.is_some() {
+            self.on(THEN);
+            for spot in &spots {
+                self.converge(spot, false).await?;
+            }
+        }
         self.remove_all().await?;
-        for (spot, first) in self.levels[0].clone().iter().zip(plans) {
+        self.on(REVISION);
+        // What needs others is compared with these there, as it was at first.
+        let levels = match then.is_some() {
+            true => self.levels.clone(),
+            false => self.levels[..1].to_vec(),
+        };
+        let mut plans = plans.iter();
+        for (i, level) in levels.iter().enumerate() {
+            self.as_at_first(level, &mut plans, then.is_some()).await?;
+            if i + 1 < levels.len() {
+                for spot in level {
+                    self.converge(spot, false).await?;
+                }
+            }
+        }
+        for spot in levels[..levels.len() - 1].concat().iter().rev() {
+            self.converge(spot, true).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the removed `level` is planned as `plans` have it, from before
+    /// it was there, and not as if something of it were left.
+    async fn as_at_first(
+        &mut self,
+        level: &[Spot],
+        plans: &mut std::slice::Iter<'_, v3::Planned>,
+        changed: bool,
+    ) -> Tried {
+        for (spot, first) in level.iter().zip(plans) {
             let until = Instant::now() + self.suite.patience.min(SETTLES);
             let plan = loop {
                 let plan = self.plan(spot, false).await?;
@@ -1307,8 +1350,12 @@ impl Kit<'_> {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             };
             if !same(&plan, first) {
+                let changed = match changed {
+                    true => "changed as `--then` has it and then ",
+                    false => "",
+                };
                 return Err(format!(
-                    "{spot} was removed, and its plan is not what it was before there was any: {}, and it was {}.",
+                    "{spot} was {changed}removed, and its plan is not what it was before there was any: {}, and it was {}.",
                     summaries(&plan),
                     summaries(first)
                 ));
