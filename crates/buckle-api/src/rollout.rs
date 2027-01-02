@@ -361,6 +361,10 @@ pub struct RolloutSummary {
     pub current_phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    /// It is paused on a cluster that cannot take work, and goes on by itself
+    /// once that can. Pausing it keeps it from that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub until_ready: bool,
     /// What keeps its current phase from starting, while nothing else of it
     /// runs: a cluster that cannot take work.
     #[serde(default, skip_serializing_if = "Option::is_none")]

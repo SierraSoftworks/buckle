@@ -5203,6 +5203,32 @@ async fn a_canary_cluster_that_is_down_holds_back_the_next_phase(
     assert!(rows.iter().all(up), "{rows:#?}");
 }
 
+/// A rollout that would go on by itself stays as it is once somebody paused it.
+#[tokio::test(start_paused = true)]
+async fn a_rollout_that_waits_for_a_cluster_can_be_paused() {
+    let mut h = Harness::new().await;
+    let phases = "  health: { bake: 30s }\n  phases:\n    - { name: canary, select: 'target.id == \"home-nomad\"' }\n    - { name: prod, select: 'true' }\n";
+    let targets =
+        NOMAD_CLUSTER.replace("plugin.labels.tier == \"nomad\"", "plugin.host == \"out\"");
+    h.revision_with("r1", phases, &targets, FLAT).await;
+    h.enrol("out", "other").await;
+    h.enrol("n1", "nomad").await;
+    h.connect("n1", None);
+    let id = h.start("r1").await;
+    h.wait_state(&id, RolloutState::Paused).await;
+    let pause = Command::Pause {
+        rollout: id.clone(),
+        note: String::new(),
+    };
+    h.command(pause.clone()).await.unwrap();
+    h.command(pause).await.unwrap_err();
+    h.connect("out", None);
+    h.idle(60).await;
+    let (r, _) = h.snapshot(&id).await;
+    assert_eq!(r.state, RolloutState::Paused);
+    assert!(r.runtime.pause.unwrap().reason.starts_with("paused by"));
+}
+
 /// The same where the agent leaves after the previews, and one of the
 /// cluster's units needs another.
 #[tokio::test(start_paused = true)]

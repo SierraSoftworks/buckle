@@ -297,7 +297,10 @@ fn unserved(c: &HostSummary, now: DateTime<Utc>) -> Option<AttentionItem> {
     // As long as a host may be away before it is said to be.
     let away = |since| now - since > Duration::seconds(OFFLINE_ATTENTION);
     let lost = status.reachable == Some(false)
-        || status.away.as_ref().is_some_and(|a| away(a.since))
+        || status
+            .away
+            .as_ref()
+            .is_some_and(|a| a.since.is_none_or(away))
         || status.outdated_agent.is_some()
         || status.needs_someone
         || status.waiting.is_none() && status.executor.is_none() && status.workloads > 0;
@@ -313,7 +316,7 @@ fn unserved(c: &HostSummary, now: DateTime<Utc>) -> Option<AttentionItem> {
             "",
             why.message,
         )
-        .since(status.away.as_ref().map(|a| a.since))
+        .since(status.away.as_ref().and_then(|a| a.since))
     })
 }
 
@@ -832,6 +835,7 @@ mod tests {
                 hosts_failed: 0,
                 current_phase: None,
                 pause_reason: Some("operator".into()),
+                until_ready: false,
                 end_reason: None,
                 waits_for: None,
                 superseded_by: None,
@@ -1167,7 +1171,7 @@ mod tests {
             executor: Some("notes-1".into()),
             away: Some(crate::Away {
                 name: "notes-1".into(),
-                since: now - Duration::minutes(minutes),
+                since: Some(now - Duration::minutes(minutes)),
             }),
             reachable: Some(true),
             workloads: 1,

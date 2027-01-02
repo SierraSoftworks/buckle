@@ -295,8 +295,9 @@ revision's stragglers stage takes it only when no phase does.
 
 ## Pausing
 
-**Pause** in the split button's menu stops anything new from starting; hosts mid-apply finish their
-apply. The rollout's face then offers **Resume**.
+**Pause** in the split button's menu stops anything new from starting, also where a rollout would go
+on by itself once a cluster is ready; hosts mid-apply finish their apply. The rollout's face then
+offers **Resume**.
 
 <Screenshot name="rollout-paused" alt="A paused rollout with Resume, Roll back and Abort in its menu" />
 

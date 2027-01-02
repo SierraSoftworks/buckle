@@ -136,6 +136,9 @@ pub struct PauseInfo {
     #[serde(default)]
     pub host: Option<String>,
     pub at: DateTime<Utc>,
+    /// It goes on by itself once the cluster that it stopped on is ready.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub until_ready: bool,
 }
 
 /// The pre-phase gate's progress.

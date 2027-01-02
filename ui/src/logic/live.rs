@@ -455,6 +455,7 @@ mod tests {
             hosts_failed: 0,
             current_phase: None,
             pause_reason: None,
+            until_ready: false,
             end_reason: None,
             waits_for: None,
             superseded_by: None,

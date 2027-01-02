@@ -286,11 +286,14 @@ impl ClusterSpec {
     }
 }
 
-/// Who is offline, and since when.
+/// A plugin or agent that serves nothing now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Away {
     pub name: String,
-    pub since: chrono::DateTime<chrono::Utc>,
+    /// Since when it is offline. Absent: it is connected, but paused or still
+    /// to be approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// How a cluster target stands now, beside its spec in the summary row:

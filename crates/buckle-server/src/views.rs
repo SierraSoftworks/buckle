@@ -270,14 +270,15 @@ pub fn cluster_status(
     let steward = host.steward.clone().or(executor);
     let outdated_agent = outdated_agent(db, host, steward.as_deref(), fleet)?;
     let away = match (steward.as_deref(), fleet) {
-        (Some(id), _) => db.hosts().get(id)?,
-        (None, Some(fleet)) => crate::workload::would_serve(db, host, &fleet.fleet)?,
+        (steward, Some(fleet)) => crate::workload::server_of(db, host, steward, &fleet.fleet)?,
+        (Some(id), None) => db.hosts().get(id)?,
         (None, None) => None,
     };
-    let away = away.filter(|s| s.connection == buckle_api::Connection::Offline);
+    let offline = |h: &HostRecord| h.connection == buckle_api::Connection::Offline;
+    let away = away.filter(|h| offline(h) || h.status != buckle_api::HostStatus::Active);
     Ok(Some(ClusterStatus {
         away: away.map(|s| buckle_api::Away {
-            since: s.last_seen.unwrap_or(s.first_seen),
+            since: offline(&s).then(|| s.last_seen.unwrap_or(s.first_seen)),
             name: s.id,
         }),
         outdated_agent,

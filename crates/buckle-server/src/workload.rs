@@ -100,21 +100,28 @@ pub fn takes(
     }
 }
 
-/// The plugin that was heard from last among those that may serve cluster
-/// `target`: with none of them connected, the one to bring back.
-pub fn would_serve(
+/// The plugin that serves cluster `target`, or where none does, the one to
+/// bring back: of those that may, as `fleet` has it, one that is connected and
+/// not active, or else the one heard from last.
+pub fn server_of(
     db: &crate::store::Db<'_>,
     target: &HostRecord,
+    steward: Option<&str>,
     fleet: &FleetConfig,
 ) -> buckle_core::Result<Option<HostRecord>> {
     let spec = target.cluster.as_ref().map(|c| &c.spec);
     let may = |h: &HostRecord| {
-        h.kind == buckle_api::TargetKind::Host
-            && h.status == buckle_api::HostStatus::Active
-            && serves(h, &target.id, fleet, |_| spec.cloned())
+        h.kind == buckle_api::TargetKind::Host && serves(h, &target.id, fleet, |_| spec.cloned())
     };
+    if let Some(steward) = steward
+        && let Some(steward) = db.hosts().get(steward)?.filter(may)
+    {
+        return Ok(Some(steward));
+    }
     let hosts = db.hosts().list()?.into_iter().filter(may);
-    Ok(hosts.max_by_key(|h| h.last_seen))
+    let active = |h: &HostRecord| h.status == buckle_api::HostStatus::Active;
+    let online = |h: &HostRecord| h.connection != buckle_api::Connection::Offline;
+    Ok(hosts.max_by_key(|h| (online(h), active(h), h.last_seen)))
 }
 
 /// Whether the plugin on `host` may serve `target`: its `served_by` in

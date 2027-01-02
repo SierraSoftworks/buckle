@@ -129,12 +129,16 @@ pub fn count(n: u32, one: &str, many: &str) -> String {
     }
 }
 
-/// How it is said that `who`, which serves a target, is away.
-pub fn offline_since(who: &str, since: DateTime<Utc>) -> String {
-    format!(
-        "{who} is offline since {}",
-        since.format("%Y-%m-%d %H:%M UTC")
-    )
+/// How it is said that `who`, which serves a target, is away: `since` then, or
+/// connected and not active.
+pub fn away(who: &str, since: Option<DateTime<Utc>>) -> String {
+    match since {
+        Some(since) => format!(
+            "{who} is offline since {}",
+            since.format("%Y-%m-%d %H:%M UTC")
+        ),
+        None => format!("{who} is paused, or waits for approval"),
+    }
 }
 
 /// The first of `said` that says something.
@@ -510,14 +514,15 @@ impl Stands for HostSummary {
         }
         // Nobody looks at it: what it said last says nothing about now.
         if let Some(c) = cluster
-            && let Some(away) = &c.away
+            && let Some(gone_one) = &c.away
         {
-            let gone = Utc::now() - away.since > Duration::seconds(OFFLINE_ATTENTION);
+            let long = |since| Utc::now() - since > Duration::seconds(OFFLINE_ATTENTION);
+            let gone = gone_one.since.is_none_or(long);
             let state = match gone {
                 true => State::NeedsYou,
                 false => State::Waiting,
             };
-            return Status::new(state, offline_since(&away.name, away.since));
+            return Status::new(state, away(&gone_one.name, gone_one.since));
         }
         if let Some(c) = cluster.filter(|c| c.reachable == Some(false)) {
             let why = first_said([c.reachable_error.as_deref()]);
@@ -884,6 +889,10 @@ mod tests {
             "reachable": false, "reachable_error": "an error of before",
             "away": {"name": "notes-1", "since": "2027-01-01T00:00:00Z"}}}),
         State::NeedsYou, "notes-1 is offline since 2027-01-01 00:00 UTC"
+    )]
+    #[case::its_plugin_is_paused(
+        json!({"kind": "cluster", "cluster_status": {"workloads": 1, "away": {"name": "notes-1"}}}),
+        State::NeedsYou, "notes-1 is paused, or waits for approval"
     )]
     fn a_target_says_the_most_pressing_thing(
         #[case] with: Value,

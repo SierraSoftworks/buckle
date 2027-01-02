@@ -286,6 +286,47 @@ async fn a_late_approval_is_not_held_by_a_target_that_nobody_serves() {
     world.shutdown().await;
 }
 
+/// A phase that asks for an approval is not left behind without one: what is in
+/// it would be applied later, and nobody had seen its plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_that_nobody_serves_does_not_get_around_an_approval() {
+    let settings = ServerSettings {
+        disconnect_timeout: std::time::Duration::from_secs(3),
+        ..Default::default()
+    };
+    let both = fleet("notes-1", "notes", &[("hello", "one")]);
+    let yaml = both.yaml().replacen(
+        "  targets:\n",
+        "  targets:\n    attic: { driver: notes, served_by: 'plugin.issuer == \"ci\" && plugin.subject == \"notes-2\"' }\n",
+        1,
+    );
+    let yaml = yaml.replacen(
+        ONE_PHASE,
+        "    - { name: first, select: 'target.id == \"pad\"', approval: auto, bake: 1s }\n    - { name: last, select: 'true', approval: required, bake: 1s }\n",
+        1,
+    );
+    let world = world(&both.buckle_yaml(yaml), settings).await;
+    let _plugin = world.plugin("notes-1", Arc::new(Notes::default()));
+    let id = world.rollout_for(&world.source_revision()).await.summary.id;
+    let stopped = |d: &RolloutDetail| d.summary.state == RolloutState::Paused;
+    world.wait_rollout(&id, "it stops", stopped).await;
+
+    let system = Arc::new(Notes::default());
+    let _late = world.plugin("notes-2", system.clone());
+    let asks = |d: &RolloutDetail| {
+        d.summary.state == RolloutState::AwaitingApproval
+            && rollout_host(d, "attic").is_some_and(|r| r.plan_digest.is_some())
+    };
+    world
+        .wait_rollout(&id, "it asks for the approval", asks)
+        .await;
+    assert_eq!(text(&system, "notes/hello"), None);
+    world.approve(&id, "last").await;
+    finished(&world, &world.source_revision()).await;
+    assert_eq!(text(&system, "notes/hello").as_deref(), Some("one"));
+    world.shutdown().await;
+}
+
 /// A target whose plugin is gone says so, and who and since when, as does a
 /// rollout that waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

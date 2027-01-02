@@ -920,7 +920,10 @@ fn steward_word(t: &crate::store::HostRecord) -> &'static str {
 /// What a rollout says of cluster `t` whose steward `s` is away.
 fn away_since(t: &crate::store::HostRecord, s: &crate::store::HostRecord) -> String {
     let who = format!("{} {}", steward_word(t), s.id);
-    buckle_api::status::offline_since(&who, s.last_seen.unwrap_or(s.first_seen))
+    let offline = s.connection == buckle_api::Connection::Offline;
+    let since =
+        (offline || s.status == HostStatus::Active).then(|| s.last_seen.unwrap_or(s.first_seen));
+    buckle_api::status::away(&who, since)
 }
 
 /// Why cluster `t`, which has a steward if it is `led`, cannot take work, if
@@ -956,6 +959,9 @@ pub(super) fn not_ready(
 
 /// Why a cluster without a steward cannot take work.
 const NO_AGENT: &str = "no up-to-date agent that may serve it is connected";
+
+/// The same for one of a driver that Buckle does not come with.
+const NO_PLUGIN: &str = "no connected plugin has its driver and is selected by its `served_by`";
 
 /// Why the clusters of a phase cannot take work, by cluster, and what is said
 /// of those whose steward is away.
@@ -4294,7 +4300,15 @@ impl Controller {
             }
             Command::Pause { rollout, note } => {
                 let ri = self.find_rollout(&rollout)?;
-                if !self.live[ri].record.is_running() {
+                let pause = self.live[ri].record.runtime.pause.as_mut();
+                let goes_on = pause.filter(|p| p.until_ready);
+                if let Some(pause) = goes_on {
+                    // It would have gone on by itself.
+                    pause.until_ready = false;
+                    pause.kind = "operator".to_owned();
+                    pause.reason = format!("paused by {actor}");
+                    self.live[ri].dirty = true;
+                } else if !self.live[ri].record.is_running() {
                     return Err(CommandError::conflict(
                         "Only a running rollout can be paused.",
                         &["Check the rollout's state; it may already be paused or finished."],
@@ -6110,6 +6124,7 @@ impl Controller {
         }
         let now = self.now();
         self.live[ri].record.runtime.pause = Some(PauseInfo {
+            until_ready: false,
             kind: kind.to_owned(),
             reason: reason.clone(),
             host,
@@ -7424,6 +7439,10 @@ impl Controller {
                         continue;
                     }
                     self.pause(ri, "blocked", reason, host);
+                    let until_ready = upto.iter().any(|&hi| self.held_by_cluster(ri, hi));
+                    if let Some(pause) = &mut self.live[ri].record.runtime.pause {
+                        pause.until_ready = until_ready;
+                    }
                     return true;
                 }
                 return changed;
@@ -7503,7 +7522,9 @@ impl Controller {
         };
         let gone = |h: &RolloutHostRecord| away.contains_key(&h.host);
         let row = rows.find(|h| waits(h) && (!led(h) || gone(h)))?;
-        let why = away.get(&row.host).map_or(NO_AGENT, String::as_str);
+        let why = away
+            .get(&row.host)
+            .map_or(self.unserved(ri, &row.host), String::as_str);
         Some(not_ready_yet(&row.host, why))
     }
 
@@ -7665,11 +7686,12 @@ impl Controller {
         let mut found = self.unready(ri, &rows).await;
         let now = self.now();
         for hi in rows {
+            let unserved = self.unserved(ri, &self.live[ri].hosts[hi].host);
             let h = &mut self.live[ri].hosts[hi];
             if h.runtime.unready_since.is_some() && !self.executors.contains_key(&h.host) {
                 let away = found.away.get(&h.host).cloned();
                 let unled = found.unready.entry(h.host.clone());
-                unled.or_insert_with(|| away.unwrap_or_else(|| NO_AGENT.to_owned()));
+                unled.or_insert_with(|| away.unwrap_or_else(|| unserved.to_owned()));
             }
             if found.unready.contains_key(&h.host) && !h.runtime.has_needs() {
                 h.runtime.unready_since = Some(now);
@@ -7677,6 +7699,15 @@ impl Controller {
             }
         }
         found
+    }
+
+    /// Why `cluster`, which nobody serves, cannot take work.
+    fn unserved(&self, ri: usize, cluster: &str) -> &'static str {
+        let declared = self.live[ri].revision.fleet.fleet.clusters.get(cluster);
+        match declared.map(|t| Driver::from(t.kind)) {
+            Some(Driver::Outside(_)) => NO_PLUGIN,
+            _ => NO_AGENT,
+        }
     }
 
     /// Why each cluster of `rows` cannot take work now, if it cannot.
@@ -7704,10 +7735,8 @@ impl Controller {
                 let Some(target) = db.hosts().target(id)? else {
                     return Ok(None);
                 };
-                let steward = match target.steward.as_deref() {
-                    Some(steward) => db.hosts().get(steward)?,
-                    None => crate::workload::would_serve(db, &target, &fleet)?,
-                };
+                let steward = target.steward.as_deref();
+                let steward = crate::workload::server_of(db, &target, steward, &fleet)?;
                 Ok(Some((target, steward)))
             };
             let mut found = Vec::new();
@@ -7722,7 +7751,9 @@ impl Controller {
         for (cluster, own, whole) in found {
             let gone = |said: &Option<Said>| {
                 let (target, steward) = said.as_ref()?;
-                let steward = steward.as_ref().filter(|s| !self.connected(&s.id))?;
+                let steward = steward
+                    .as_ref()
+                    .filter(|s| !self.connected(&s.id) || s.status != HostStatus::Active)?;
                 Some((target.clone(), steward.clone()))
             };
             let (own_away, whole_away) = (gone(&own), gone(&whole));
@@ -7781,7 +7812,7 @@ impl Controller {
         let rows = 0..self.live[ri].hosts.len();
         let rows: Vec<usize> = rows.filter(|&hi| self.held_by_cluster(ri, hi)).collect();
         let pause = self.live[ri].record.runtime.pause.as_ref();
-        let stopped = pause.is_some_and(|p| p.kind == "blocked") && self.pause_cleared(ri);
+        let stopped = pause.is_some_and(|p| p.until_ready) && self.pause_cleared(ri);
         if rows.is_empty() || !stopped {
             return false;
         }
@@ -9536,15 +9567,21 @@ impl Controller {
     /// than miss its phase: where phases after its own go by what it brings,
     /// or where nothing else of the rollout was applied, which would otherwise
     /// end as if it had been and make its commit the stable one. One that did
-    /// something else goes on, as an offline host lets it.
+    /// something else goes on, as an offline host lets it, unless nobody has
+    /// approved anything of a phase that asks for it.
     fn holds(&self, ri: usize, hi: usize) -> bool {
         let live = &self.live[ri];
-        let done =
-            |(i, h): (usize, &RolloutHostRecord)| h.runtime.applied && !self.unchanged(ri, i);
+        let done = |(i, h): (usize, &RolloutHostRecord)| {
+            h.runtime.applied && h.state == HostPhase::Healthy && !self.unchanged(ri, i)
+        };
+        let unapproved = live.hosts[hi]
+            .runtime
+            .phase_index
+            .is_some_and(|p| self.unapproved(ri, p, &live.phase_hosts(p)));
         self.decides_what_follows(ri, hi)
             || self.in_a_phase(ri, hi)
                 && live.hosts[hi].runtime.kind == TargetKind::Workload
-                && !live.hosts.iter().enumerate().any(done)
+                && (unapproved || !live.hosts.iter().enumerate().any(done))
     }
 
     /// Whether row `hi` brings something in a phase of its own, not the
