@@ -26,6 +26,8 @@ type standIn struct {
 	refuses  error
 	sessions chan *peer
 	kept     chan []byte
+	// The spec of the unit by revision, where it matters.
+	specs map[string]string
 }
 
 // peer is one session of the plugin, as the server sees it.
@@ -81,8 +83,15 @@ func (s *standIn) Connect(stream grpc.BidiStreamingServer[pluginpb.FromPlugin, p
 	return <-on.end
 }
 
-func (s *standIn) Read(_ *pluginpb.Ref, stream grpc.ServerStreamingServer[pluginpb.Chunk]) error {
-	data, err := proto.Marshal(&pluginpb.RenderedUnit{Target: "{}", Spec: "{}"})
+func (s *standIn) Read(ref *pluginpb.Ref, stream grpc.ServerStreamingServer[pluginpb.Chunk]) error {
+	spec := "{}"
+	if s.specs != nil {
+		var known bool
+		if spec, known = s.specs[ref.Revision]; !known {
+			return status.Error(codes.NotFound, "it has not been applied yet")
+		}
+	}
+	data, err := proto.Marshal(&pluginpb.RenderedUnit{Target: "{}", Spec: spec})
 	if err != nil {
 		return err
 	}
@@ -377,5 +386,46 @@ func TestAReportThatCannotBeReadIsSetAside(t *testing.T) {
 	serve(t, server, Driver{Plan: steps(nothing)}, Config{StateDir: dir})
 	if on := server.session(t); len(on.hello.UnreportedRuns) != 0 || len(on.plan(t).GetSteps()) != 1 {
 		t.Errorf("it registered with %v", on.hello.UnreportedRuns)
+	}
+}
+
+func TestWhatAUnitHasNoMoreCanBeTold(t *testing.T) {
+	tests := map[string]struct {
+		revision string
+		removed  bool
+		applied  map[string]string
+		want     string
+	}{
+		"changed":     {revision: "r2", applied: map[string]string{"r2": "new", "": "old"}, want: "old"},
+		"never there": {revision: "r2", applied: map[string]string{"r2": "new"}, want: "nothing"},
+		"drift":       {applied: map[string]string{"": "old"}, want: "old"},
+		"removed":     {revision: "r2", removed: true, applied: map[string]string{"r2": "old"}, want: "old"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := newServer(t)
+			s.specs = test.applied
+			serve(t, s, Driver{Plan: func(ctx context.Context, u *Unit) ([]Step, error) {
+				before, err := u.Applied(ctx)
+				if err != nil {
+					return nil, err
+				}
+				had := "nothing"
+				if before != nil {
+					had = string(before.Spec)
+				}
+				return []Step{{ID: "it", Kind: Run, Summary: had, Do: nothing}}, nil
+			}}, Config{Token: "t"})
+			on := s.session(t)
+			m := &pluginpb.Plan{Scope: scope()}
+			if test.revision != "" {
+				m.Work = &pluginpb.Work{Revision: test.revision, Remove: test.removed}
+			}
+			on.tell(t, &pluginpb.ToPlugin{Message: &pluginpb.ToPlugin_Plan{Plan: m}})
+			planned := on.answer(t).GetPlanned()
+			if len(planned.GetSteps()) != 1 || planned.Steps[0].Summary != test.want {
+				t.Fatalf("it had %q, and the plan is %v", test.want, planned)
+			}
+		})
 	}
 }

@@ -54,6 +54,10 @@ struct Seen {
     file: Option<PathBuf>,
 }
 
+/// A value of so many bytes is in a text for no other reason than that it is the
+/// secret.
+const UNLIKELY: usize = 8;
+
 /// So many values of one secret are remembered.
 const SEEN: usize = 4;
 
@@ -208,12 +212,17 @@ impl ServerSecrets {
     }
 
     /// What takes the values of `store` out of a text, and those that its secrets
-    /// and `missing` ones had before.
+    /// and `missing` ones had before. So are all others that are too long to be
+    /// in it by chance: a unit that has just stopped using one still has it.
     pub fn redactor(&self, store: &SecretStore, missing: &[String]) -> Redactor {
         let seen = self.seen.lock().unwrap();
         let named = store.iter().map(|secret| secret.name());
-        let named = named.chain(missing.iter().map(String::as_str));
-        let before = named.filter_map(|name| seen.values.get(name)).flatten();
+        let named: BTreeSet<&str> = named.chain(missing.iter().map(String::as_str)).collect();
+        let long = |v: &&Secret| v.reveal(TransportSink.witness()).len() >= UNLIKELY;
+        let before = seen.values.iter().flat_map(|(name, values)| {
+            let all = named.contains(name.as_str());
+            values.iter().filter(move |value| all || long(value))
+        });
         Redactor::of(store.iter().chain(before), true)
     }
 

@@ -97,6 +97,16 @@ func (p *plugin) unitOn(ctx context.Context, scope *pluginpb.Scope, path, revisi
 	for _, file := range given.Files {
 		unit.Files[file.Path] = file.Data
 	}
+	unit.before = func(ctx context.Context) (*Unit, error) {
+		if revision == "" || removed {
+			return unit, nil
+		}
+		before, err := p.unitOn(ctx, scope, path, "", false)
+		if status.Code(err) == codes.NotFound {
+			return nil, nil
+		}
+		return before, err
+	}
 	return unit, nil
 }
 

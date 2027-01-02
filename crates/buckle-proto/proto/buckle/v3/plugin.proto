@@ -654,7 +654,8 @@ message Node {
 message Ref {
   // None means the one the fleet has settled on. Until it has, which is before
   // the first rollout is done, name the one in hand. Of what is rendered, none
-  // means the unit as it was applied last, and a target as the newest revision
+  // means the unit as it was applied last (or first, until that succeeds: what
+  // it made and has no more is to go), and a target as the newest revision
   // in force that has it. One that is not in force any more can't be read.
   string revision = 1;
   oneof what {
