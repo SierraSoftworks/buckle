@@ -25,7 +25,7 @@
   "homepage": "https://buckle.sierrasoftworks.com",
   "devDependencies": {
     "@vuepress/bundler-vite": "2.0.0-rc.33",
-    "@vuepress/plugin-register-components": "2.0.0-rc.142",
+    "@vuepress/plugin-register-components": "2.0.0-rc.143",
     "@vuepress/theme-default": "2.0.0-rc.142",
     "@vuepress/utils": "2.0.0-rc.33",
     "sass-embedded": "^2.3.0",
